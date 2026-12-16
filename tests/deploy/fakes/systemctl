@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Fake systemctl for test-updater.sh. Keeps one service's state in
+# $FAKE_SYSTEMD_DIR. "restart"/"start" run the worker binary that
+# $FAKE_STONK_ROOT/current points to (a fake worker script): its output becomes
+# the journal of a new invocation, and exit code 0 means "active".
+set -euo pipefail
+d="${FAKE_SYSTEMD_DIR:?}"
+echo "$*" >> "$d/calls"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  is-active)
+    state="$(cat "$d/state" 2>/dev/null || echo inactive)"
+    echo "$state"
+    [ "$state" = active ]
+    ;;
+  show)
+    # show -p InvocationID --value <unit>
+    cat "$d/invocation" 2>/dev/null || echo ""
+    ;;
+  restart | start)
+    n="$(( $(cat "$d/counter" 2>/dev/null || echo 0) + 1 ))"
+    echo "$n" > "$d/counter"
+    inv="inv$n"
+    echo "$inv" > "$d/invocation"
+    exe="$(readlink -f "${FAKE_STONK_ROOT:?}/current")/Stonk.Worker"
+    if out="$("$exe" 2>&1)"; then
+      echo active > "$d/state"
+    else
+      echo failed > "$d/state"
+    fi
+    printf '%s\n' "$out" > "$d/journal-$inv"
+    ;;
+  stop)
+    echo inactive > "$d/state"
+    ;;
+  reset-failed)
+    ;;
+  *)
+    echo "fake systemctl: unsupported command '$cmd'" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,91 @@
+name: Deploy scripts
+
+# Checks the server-side updater (deploy/linux) without a real server:
+# static checks, unit file verification, and the updater test suite against a
+# local fake release server and fake systemctl. Nothing contacts GitHub
+# releases or KIS, and no real worker runs.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-scripts-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  updater-tests:
+    name: Updater tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tool versions
+        run: |
+          bash --version | head -n 1
+          shellcheck --version | sed -n 2p
+          systemd-analyze --version | head -n 1
+          python3 --version
+
+      - name: ShellCheck
+        run: >-
+          shellcheck --shell=bash --severity=style --external-sources
+          deploy/linux/stonk-update
+          deploy/linux/install.sh
+          tests/deploy/test-updater.sh
+          tests/deploy/test-systemd.sh
+          tests/deploy/fakes/systemctl
+          tests/deploy/fakes/journalctl
+          tests/deploy/fakes/systemd-run
+          tests/deploy/fake-gh/gh
+
+      - name: Verify systemd units
+        run: |
+          # systemd-analyze checks that ExecStart exists and the User exists,
+          # so give it placeholders in this throwaway runner.
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin stonk
+          sudo install -d /opt/stonk/releases/v0.0.0
+          sudo install -m 0755 /bin/true /opt/stonk/releases/v0.0.0/Stonk.Worker
+          sudo ln -sfn releases/v0.0.0 /opt/stonk/current
+          sudo install -m 0755 deploy/linux/stonk-update /usr/local/bin/stonk-update
+          dir="$(mktemp -d)"
+          cp deploy/linux/*.service deploy/linux/*.timer "$dir/"
+          systemd-analyze verify "$dir"/stonk-worker.service "$dir"/stonk-update.service "$dir"/stonk-update.timer
+          echo "### systemd-analyze security (informational)" >> "$GITHUB_STEP_SUMMARY"
+          for unit in stonk-worker.service stonk-update.service; do
+            score="$(systemd-analyze security --offline=yes "$dir/$unit" 2>/dev/null | tail -n 1 || true)"
+            echo "- $unit: $score" >> "$GITHUB_STEP_SUMMARY"
+          done
+          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update
+          sudo userdel stonk
+
+      - name: Updater tests (fake systemd)
+        run: bash tests/deploy/test-updater.sh
+
+      # A real Stonk.Worker bundle, built here, so the systemd test can run the
+      # real .NET binary (--version only) under the worker unit's sandbox.
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build a real bundle for the sandbox check
+        env:
+          DOTNET_NOLOGO: "true"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+        run: scripts/package-release.sh 0.0.0-ci.${{ github.run_number }} "$(git rev-parse HEAD)" linux-x64 "$RUNNER_TEMP/real-bundle"
+
+      - name: Install and update under real systemd (fake worker)
+        run: >-
+          sudo GITHUB_ACTIONS="$GITHUB_ACTIONS"
+          REAL_BUNDLE="$(ls "$RUNNER_TEMP"/real-bundle/stonk-worker-*.tar.gz)"
+          bash tests/deploy/test-systemd.sh

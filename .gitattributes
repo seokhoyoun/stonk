@@ -1,0 +1,6 @@
+# Shell scripts and systemd files must keep LF line endings, also when copied
+# from a Windows checkout to a Linux server.
+*.sh text eol=lf
+deploy/linux/** text eol=lf
+tests/deploy/fakes/** text eol=lf
+tests/deploy/fake-gh/** text eol=lf

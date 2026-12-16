@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Fake systemd-run for test-updater.sh: records the sandbox properties it was
+# given, then runs the command after "--" with an empty environment (the real
+# one runs it in a transient unit as a fresh dynamic user).
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_SYSTEMD_DIR:?}/run-calls"
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+  shift
+done
+[ "$#" -gt 0 ] || { echo "fake systemd-run: no command" >&2; exit 1; }
+shift
+exec env -i PATH=/usr/bin:/bin "$@"

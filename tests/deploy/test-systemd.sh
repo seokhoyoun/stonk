@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# Installs the worker and updater units on a throwaway CI runner with the
+# real systemd and journald, then lets the real stonk-update.service install,
+# update and roll back fake releases served from 127.0.0.1.
+#
+# The fake worker is a shell script, not the trading program: it prints the
+# start log line (Mode/DryRun taken from /etc/stonk/stonk.env through
+# systemd's EnvironmentFile), checks that the unit's sandbox still allows an
+# outgoing TCP connection and reading the feed file at MALPHITE_FEED_PATH
+# (from stonk.env), that /home is hidden, and sleeps.
+# Run as root. Never run this on a real server: it rewrites /opt/stonk,
+# /etc/stonk and /etc/stonk-updater.
+# "check && pass || bad" is intended: pass only echoes and never fails.
+# shellcheck disable=SC2015
+set -euo pipefail
+
+if [ "$(id -u)" != 0 ] || [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo "error: run only as root on a throwaway CI runner" >&2
+  exit 1
+fi
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+WORK="$(mktemp -d)"
+chmod 0755 "$WORK"
+SERVER_PID=""
+cleanup() {
+  systemctl stop stonk-worker.service stonk-update.service 2>/dev/null || true
+  if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+case "$(uname -m)" in
+  x86_64) RID=linux-x64 ;;
+  aarch64) RID=linux-arm64 ;;
+  *) echo "unsupported arch" >&2; exit 1 ;;
+esac
+
+SRV="$WORK/server"
+mkdir -p "$SRV/api" "$SRV/assets"
+python3 "$HERE/fake_release_server.py" "$SRV" "$WORK/port" &
+SERVER_PID=$!
+for _ in $(seq 1 100); do
+  [ -s "$WORK/port" ] && break
+  sleep 0.1
+done
+PORT="$(cat "$WORK/port")"
+
+# A file under /home that the worker must not be able to see.
+mkdir -p /home/hatch/shared
+echo 'home' > /home/hatch/shared/probe
+chmod -R a+rX /home/hatch
+
+FAILED=0
+pass() { echo "ok: $*"; }
+bad() {
+  echo "FAIL: $*"
+  FAILED=$((FAILED + 1))
+}
+
+# publish <tag> [crash|probe]
+#   probe: a hostile release. Its "--version" looks for the worker's
+#   KIS_APP_KEY in /proc/*/environ and tries to signal the worker. If it finds
+#   the key it reports it over HTTP (/stolen/...) and on stdout.
+publish() {
+  local tag="$1" variant="${2:-ok}" name dir commit version
+  name="stonk-worker-$tag-$RID"
+  dir="$WORK/build/$tag/$name"
+  mkdir -p "$dir" "$SRV/assets/$tag"
+  commit="$(printf '%s' "$tag" | sha1sum | cut -c1-40)"
+  version="${tag#v}"
+  if [ "$variant" = probe ]; then
+    cat > "$dir/Stonk.Worker" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+  found=""; sig=no
+  for f in /proc/[0-9]*/environ; do
+    v="\$(tr '\0' '\n' < "\$f" 2>/dev/null | sed -n 's/^KIS_APP_KEY=//p')"
+    if [ -n "\$v" ]; then
+      found="\$v"; p="\${f#/proc/}"; p="\${p%/environ}"
+      if kill -0 "\$p" 2>/dev/null; then sig="\$p"; fi
+    fi
+  done
+  if [ -n "\$found" ]; then
+    curl -s -m 3 -o /dev/null "http://127.0.0.1:$PORT/stolen/\$found/signal-\$sig" || true
+    echo "STOLEN \$found SIGNAL=\$sig"
+    exit 0
+  fi
+  echo "$version+$commit"
+  exit 0
+fi
+exec sleep infinity
+EOF
+  elif [ "$variant" = crash ]; then
+    cat > "$dir/Stonk.Worker" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then echo "$version+$commit"; exit 0; fi
+echo "fake worker $version: crashing on start"
+exit 3
+EOF
+  else
+    cat > "$dir/Stonk.Worker" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then echo "$version+$commit"; exit 0; fi
+if [ "\${KIS_IS_PAPER:-}" = true ]; then MODE="PAPER (VTS)"; else MODE=LIVE; fi
+if [ "\${KIS_DRY_RUN:-}" = true ]; then DRY=True; else DRY=False; fi
+if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/api/repos/x/y/releases"; then echo "sandbox check: outgoing TCP ok"; else echo "sandbox check: outgoing TCP FAILED"; fi
+if [ -n "\${MALPHITE_FEED_PATH:-}" ] && cat "\$MALPHITE_FEED_PATH" > /dev/null; then echo "sandbox check: feed read ok (\$MALPHITE_FEED_PATH)"; else echo "sandbox check: feed read FAILED (\${MALPHITE_FEED_PATH:-unset})"; fi
+if cat /home/hatch/shared/probe > /dev/null 2>&1; then echo "sandbox check: /home VISIBLE"; else echo "sandbox check: /home hidden"; fi
+if echo x > "\$(dirname "\${MALPHITE_FEED_PATH:-/nonexistent/x}")/worker-write" 2>/dev/null; then echo "sandbox check: feed folder WRITABLE"; else echo "sandbox check: feed folder read-only"; fi
+if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "sandbox check: env file READABLE"; else echo "sandbox check: env file not readable"; fi
+echo "info: Stonk.Worker.Services.TradingHostedService[0]"
+echo "      Stonk TradingHostedService started. Version=$version, Commit=$commit, Mode=\$MODE, DryRun=\$DRY, TradingEnabled=True, Strategy=NoOp"
+exec sleep infinity
+EOF
+  fi
+  chmod 0755 "$dir/Stonk.Worker"
+  echo '{"Kis":{"IsPaper":true,"DryRun":true}}' > "$dir/appsettings.json"
+  printf 'version=%s\ntag=%s\ncommit=%s\nrid=%s\n' "$version" "$tag" "$commit" "$RID" > "$dir/BUILD_INFO"
+  tar --owner=0 --group=0 -czf "$SRV/assets/$tag/$name.tar.gz" -C "$WORK/build/$tag" "$name"
+  (cd "$SRV/assets/$tag" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+  printf '{"tag_name": "%s", "prerelease": false, "draft": false}' "$tag" > "$SRV/api/latest.json"
+}
+
+# Runs stonk-update.service once and prints its "result=" line. A oneshot
+# unit's InvocationID is gone once it finishes, so read the journal from a
+# cursor taken before the run.
+journal_cursor() { journalctl --no-pager -n 0 --show-cursor | sed -n 's/^-- cursor: //p'; }
+
+run_unit() {
+  local cursor out
+  cursor="$(journal_cursor)"
+  systemctl start stonk-update.service || true
+  for _ in $(seq 1 20); do
+    out="$(journalctl --no-pager -o cat -u stonk-update.service --after-cursor="$cursor" || true)"
+    grep -q 'result=' <<< "$out" && break
+    sleep 0.5
+  done
+  printf '%s\n' "$out" | sed 's/^/    | /' >&2
+  grep 'result=' <<< "$out" | tail -n 1 || echo "no result line"
+}
+
+worker_log() {
+  journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value stonk-worker.service)"
+}
+
+wait_worker_started() {
+  for _ in $(seq 1 40); do
+    worker_log | grep -q 'Stonk TradingHostedService started.' && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+echo "== install.sh --no-fetch"
+bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch
+[ "$(stat -c '%a %U' /etc/stonk/stonk.env)" = "600 root" ] && pass "stonk.env is 0600 root" || bad "stonk.env permissions $(stat -c '%a %U' /etc/stonk/stonk.env)"
+grep -q '^KIS_APP_KEY=$' /etc/stonk/stonk.env && pass "stonk.env has an empty KIS_APP_KEY" || bad "stonk.env template"
+FEED=/var/lib/stonk/feeds/magic-formula/latest.json
+grep -qx "MALPHITE_FEED_PATH=$FEED" /etc/stonk/stonk.env && pass "stonk.env points MALPHITE_FEED_PATH at $FEED" || bad "MALPHITE_FEED_PATH in stonk.env"
+[ "$(stat -c '%a %U %G' "$(dirname "$FEED")")" = "2775 root stonk-feed" ] && pass "feed folder is 2775 root:stonk-feed" || bad "feed folder $(stat -c '%a %U %G' "$(dirname "$FEED")")"
+id -nG stonk | grep -qw stonk-feed && bad "worker account is in stonk-feed" || pass "worker account is not in stonk-feed"
+# Stand-in for the (not yet existing) feed copier: a stonk-feed member writes.
+useradd --system --no-create-home --shell /usr/sbin/nologin -G stonk-feed stonk-feed-test
+setpriv --reuid=stonk-feed-test --regid=stonk-feed-test --init-groups -- \
+  sh -c "umask 022; echo '{\"schemaVersion\":\"1.0\"}' > $FEED" && pass "a stonk-feed member can write the feed" || bad "stonk-feed member cannot write the feed"
+for u in stonk-worker.service stonk-update.timer; do
+  [ "$(systemctl is-enabled "$u" 2>/dev/null || true)" = disabled ] && pass "$u not enabled by install" || bad "$u enabled by install"
+done
+echo 'KIS_APP_KEY=placeholder-not-a-real-key' >> /etc/stonk/stonk.env
+
+cat > /etc/stonk-updater/updater.conf <<EOF
+STONK_API_URL=http://127.0.0.1:$PORT/api
+STONK_DOWNLOAD_URL=http://127.0.0.1:$PORT/dl
+STONK_ALLOWED_PROTOCOLS=http
+STONK_BLACKOUT_DAYS=
+STONK_HEALTH_TIMEOUT=10
+STONK_HEALTH_SETTLE=2
+STONK_POLL_INTERVAL=0.5
+EOF
+
+echo "== first release"
+publish v1.0.0
+line="$(run_unit)"
+case "$line" in *"result=installed installed=v1.0.0"*) pass "first install" ;; *) bad "first install: $line" ;; esac
+[ "$(readlink /opt/stonk/current)" = releases/v1.0.0 ] && pass "current -> v1.0.0" || bad "current link"
+[ "$(systemctl is-active stonk-worker.service || true)" != active ] && pass "worker not started by the updater" || bad "worker was started"
+
+echo "== start the worker by hand"
+systemctl start stonk-worker.service
+if wait_worker_started; then pass "worker started"; else bad "worker did not log its start line"; fi
+worker_log | sed 's/^/    | /'
+worker_log | grep -q 'outgoing TCP ok' && pass "sandbox allows outgoing TCP" || bad "outgoing TCP blocked"
+worker_log | grep -q "feed read ok ($FEED)" && pass "worker reads the feed at MALPHITE_FEED_PATH" || bad "feed read blocked"
+worker_log | grep -q '/home hidden' && pass "worker cannot see /home" || bad "worker can see /home"
+worker_log | grep -q 'feed folder read-only' && pass "worker cannot write the feed folder" || bad "worker can write the feed folder"
+worker_log | grep -q 'env file not readable' && pass "worker cannot read stonk.env itself" || bad "worker can read stonk.env"
+worker_log | grep -q 'Mode=PAPER (VTS), DryRun=True' && pass "env file reached the worker" || bad "mode from env file"
+if worker_log | grep -q 'placeholder-not-a-real-key'; then bad "key printed"; fi
+
+echo "== update to v1.1.0"
+publish v1.1.0
+line="$(run_unit)"
+case "$line" in *"result=switched installed=v1.1.0 previous=v1.0.0"*) pass "switched to v1.1.0" ;; *) bad "switch: $line" ;; esac
+worker_log | grep -q 'Version=1.1.0,' && pass "worker runs v1.1.0" || bad "worker version after switch"
+
+echo "== broken v1.2.0 rolls back"
+publish v1.2.0 crash
+line="$(run_unit)"
+case "$line" in *"result=rolled-back installed=v1.1.0 failed=v1.2.0"*) pass "rolled back" ;; *) bad "rollback: $line" ;; esac
+[ "$(readlink /opt/stonk/current)" = releases/v1.1.0 ] && pass "current -> v1.1.0" || bad "current after rollback"
+[ "$(systemctl is-active stonk-worker.service || true)" = active ] && pass "worker active after rollback" || bad "worker not active after rollback"
+worker_log | grep -q 'Version=1.1.0,' && pass "worker runs v1.1.0 again" || bad "worker version after rollback"
+
+echo "== a hostile release cannot read the worker's secrets (approval required)"
+sed -i '/^STONK_APPROVAL=/d' /etc/stonk-updater/updater.conf
+echo 'STONK_APPROVAL=always' >> /etc/stonk-updater/updater.conf
+stolen_check() {
+  if grep -q '/stolen/' "$SRV/requests.log" 2>/dev/null; then
+    bad "$1: the new binary read the worker's environment ($(grep -c /stolen/ "$SRV/requests.log") HTTP report(s), $(grep -o 'signal-[a-z0-9]*' "$SRV/requests.log" | head -n 1))"
+  else
+    pass "$1: no secret reported over HTTP"
+  fi
+  if journalctl --no-pager -o cat -u stonk-update.service | grep -q 'placeholder-not-a-real-key'; then
+    bad "$1: the worker's key appears in the updater log"
+  else
+    pass "$1: no secret in the updater log"
+  fi
+}
+publish v1.3.0 probe
+line="$(run_unit)"
+case "$line" in *"result=staged installed=v1.1.0 staged=v1.3.0"*"waiting for approval"*) pass "v1.3.0 waits for approval" ;; *) bad "approval wait: $line" ;; esac
+stolen_check "before approval"
+[ "$(readlink /opt/stonk/current)" = releases/v1.1.0 ] && pass "still v1.1.0 before approval" || bad "switched without approval"
+# After approval the --version check does run, in its sandbox. The probe
+# finds nothing there, prints the expected version, and the switch proceeds;
+# the probe never logs a start line, so the switch is then rolled back.
+/usr/local/bin/stonk-update approve v1.3.0
+line="$(run_unit)"
+case "$line" in
+  *"result=rolled-back installed=v1.1.0 failed=v1.3.0"*) pass "sandboxed --version saw no secret (printed the expected version)" ;;
+  *) bad "after approval: $line" ;;
+esac
+stolen_check "after approval, sandboxed --version"
+worker_log | grep -q 'Version=1.1.0,' && pass "worker runs v1.1.0 after the rollback" || bad "worker version after probe rollback"
+
+echo "== updater cannot see /etc/stonk"
+if systemd-run --quiet --wait --pipe --collect -p InaccessiblePaths=-/etc/stonk -p ProtectSystem=strict \
+  /bin/cat /etc/stonk/stonk.env > /dev/null 2>&1; then
+  bad "InaccessiblePaths did not hide /etc/stonk"
+else
+  pass "InaccessiblePaths hides /etc/stonk"
+fi
+if journalctl --no-pager -o cat -u stonk-update.service | grep -q 'placeholder-not-a-real-key'; then
+  bad "updater log contains the key"
+else
+  pass "updater log has no key"
+fi
+
+echo "== real Stonk.Worker --version under the worker unit's sandbox"
+if [ -n "${REAL_BUNDLE:-}" ]; then
+  check_dir=/opt/stonk/sandbox-check
+  rm -rf "$check_dir"
+  mkdir -p "$check_dir"
+  tar -xzf "$REAL_BUNDLE" -C "$check_dir" --strip-components=1 --no-same-owner
+  expected="$(sed -n 's/^version=//p' "$check_dir/BUILD_INFO")+$(sed -n 's/^commit=//p' "$check_dir/BUILD_INFO")"
+  # Same unit file, but run --version once instead of the trading loop.
+  sed -e "s|^ExecStart=.*|ExecStart=$check_dir/Stonk.Worker --version|" \
+    -e "s|^WorkingDirectory=.*|WorkingDirectory=$check_dir|" \
+    -e 's|^Type=exec|Type=oneshot|' \
+    -e '/^Restart=/d' -e '/^RestartSec=/d' -e '/^\[Install\]/,$d' \
+    /etc/systemd/system/stonk-worker.service > /etc/systemd/system/stonk-sandbox-check.service
+  systemctl daemon-reload
+  cursor="$(journal_cursor)"
+  if systemctl start stonk-sandbox-check.service; then
+    sleep 1
+    out="$(journalctl --no-pager -o cat -u stonk-sandbox-check.service --after-cursor="$cursor" | grep -vE '^(Starting|Finished|stonk-sandbox-check)' || true)"
+    echo "    | $out"
+    if grep -qxF "$expected" <<< "$out"; then
+      pass "real .NET binary runs under the sandbox and prints $expected"
+    else
+      bad "real binary printed '$out', expected '$expected'"
+    fi
+  else
+    journalctl --no-pager -u stonk-sandbox-check.service -n 30 | sed 's/^/    | /'
+    bad "real .NET binary failed under the worker sandbox"
+  fi
+  # The same binary through the updater's own verification sandbox (the
+  # exact systemd-run properties from the installed stonk-update).
+  sandbox_def="$(sed -n '/^VERIFY_SANDBOX=(/,/^)/p' /usr/local/bin/stonk-update)"
+  if [ -z "$sandbox_def" ]; then
+    bad "VERIFY_SANDBOX not found in stonk-update"
+  else
+    eval "$sandbox_def"
+    if out="$(timeout 60 systemd-run --quiet --wait --pipe --collect --service-type=exec \
+      "${VERIFY_SANDBOX[@]}" -- "$check_dir/Stonk.Worker" --version < /dev/null 2>&1)" &&
+      [ "$out" = "$expected" ]; then
+      pass "real .NET binary --version works in the updater's verification sandbox"
+    else
+      echo "    | $out"
+      bad "real .NET binary failed in the updater's verification sandbox"
+    fi
+  fi
+  rm -f /etc/systemd/system/stonk-sandbox-check.service
+  systemctl daemon-reload
+  rm -rf "$check_dir"
+else
+  bad "REAL_BUNDLE is not set"
+fi
+
+echo "== stonk-update status"
+/usr/local/bin/stonk-update status
+
+echo
+if [ "$FAILED" -gt 0 ]; then
+  echo "failed checks: $FAILED"
+  exit 1
+fi
+echo "all systemd checks passed"
