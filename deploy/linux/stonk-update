@@ -33,7 +33,6 @@ umask 022
 PROG="stonk-update"
 FORCE_FLAG="--i-accept-replacing-during-market-hours"
 TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
-START_MARKER="Stonk TradingHostedService started."
 
 # Log lines go to stderr (the journal under systemd), so functions whose
 # stdout is captured can still log.
