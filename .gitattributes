@@ -3,3 +3,4 @@
 *.sh text eol=lf
 deploy/linux/** text eol=lf
 tests/deploy/fakes/** text eol=lf
+tests/deploy/fake-gh/** text eol=lf

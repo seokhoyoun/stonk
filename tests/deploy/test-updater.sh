@@ -34,9 +34,8 @@ for t in bash env curl tar gzip sha256sum python3 flock timeout date readlink aw
   mkdir rm mv ln chmod cat id uname sleep basename rmdir touch grep; do
   ln -s "$(command -v "$t")" "$TOOLS/$t"
 done
-GH_DIR="$WORK/gh"
-mkdir -p "$GH_DIR"
-ln -s "$FAKES/gh" "$GH_DIR/gh"
+# The fake gh lives in its own folder so most tests run without any gh.
+GH_DIR="$HERE/fake-gh"
 
 SRV="$WORK/server"
 mkdir -p "$SRV"
@@ -218,11 +217,15 @@ out_has() { grep -qF -- "$1" <<< "$OUT"; }
 rc_is() { [ "$RC" = "$1" ]; }
 running_version() { grep -q "Version=$1," "$SYSD/journal-$(cat "$SYSD/invocation")"; }
 service_active() { [ "$(cat "$SYSD/state" 2>/dev/null)" = active ]; }
-restarts() { grep -c '^restart' "$SYSD/calls" 2>/dev/null || true; }
+restarts() {
+  if [ -f "$SYSD/calls" ]; then grep -c '^restart' "$SYSD/calls" || true; else echo 0; fi
+}
 dir_exists() { [ -d "$ROOT/releases/$1" ]; }
 dir_missing() { [ ! -e "$ROOT/releases/$1" ]; }
 marked_bad() { [ -f "$STATE/bad/$1" ]; }
-downloads_of() { grep -c "/$1/stonk-worker-$1-$RID.tar.gz\$" "$SRV/requests.log" 2>/dev/null || true; }
+downloads_of() {
+  if [ -f "$SRV/requests.log" ]; then grep -c "/$1/stonk-worker-$1-$RID.tar.gz\$" "$SRV/requests.log" || true; else echo 0; fi
+}
 eq() { [ "$1" = "$2" ]; }
 
 run_case() {
@@ -470,7 +473,12 @@ t_concurrent_runs() {
   install_running v1.0.0
   publish v1.1.0
   mkdir -p "$STATE"
-  flock "$STATE/lock" sleep 30 &
+  # One process holds the lock (no child that would keep it after kill).
+  (
+    exec 8> "$STATE/lock"
+    flock 8
+    exec sleep 30
+  ) &
   HOLDER_PID=$!
   sleep 0.5
   run_updater check
@@ -566,9 +574,9 @@ t_approval_live_only() {
 }
 
 t_attestation_required() {
-  EXTRA_ENV=(STONK_ATTESTATION=required)
   install_running v1.0.0
   publish v1.1.0
+  EXTRA_ENV=(STONK_ATTESTATION=required)
   run_updater check
   check "refused without gh" out_has "reason=\"STONK_ATTESTATION=required but gh is not installed\""
   check "still v1.0.0" link_is v1.0.0
