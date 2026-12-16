@@ -523,6 +523,8 @@ t_cleanup_keeps_current_and_previous() {
   check "switched to v1.6.0" link_is v1.6.0
   check "rolled-back folder removed" dir_missing v1.5.0
   check "previous kept" dir_exists v1.4.0
+  check "one older kept (keep 3)" dir_exists v1.3.0
+  check "oldest removed (keep 3)" dir_missing v1.2.0
 }
 
 t_manual_rollback() {

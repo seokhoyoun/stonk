@@ -609,9 +609,15 @@ cleanup_releases() {
     if [ "$tag" = "$current" ] || [ "$tag" = "$previous" ]; then
       continue
     fi
-    # Never remove a version newer than the running one (it may be staged),
-    # unless it was rolled back.
-    if [ -n "$current" ] && [ "$(semver_cmp "$tag" "$current")" -gt 0 ] && ! is_bad "$tag"; then
+    # Rolled-back versions never count towards the kept ones.
+    if is_bad "$tag"; then
+      rm -rf "${RELEASES_DIR:?}/$tag"
+      rm -f "$STONK_STATE_DIR/verified/$tag" "$STONK_STATE_DIR/approved/$tag"
+      log "removed rolled-back release $tag"
+      continue
+    fi
+    # Never remove a version newer than the running one (it may be staged).
+    if [ -n "$current" ] && [ "$(semver_cmp "$tag" "$current")" -gt 0 ]; then
       continue
     fi
     keep+=("$tag")
