@@ -586,6 +586,11 @@ start_info() {
   rm -f "$tmp"
 }
 
+# A crash-looping new version can use up the unit's start limit
+# (StartLimitBurst), after which systemd refuses even the rollback's restart.
+# A rollback is a deliberate start, so clear the counter first.
+clear_start_limit() { systemctl reset-failed "$STONK_SERVICE" > /dev/null 2>&1 || true; }
+
 switch_link() {
   local tag="$1"
   ln -sfn "releases/$tag" "$CURRENT_LINK.new"
@@ -817,6 +822,7 @@ cmd_check() {
     rm -f "$STONK_STATE_DIR/previous"
   fi
   local rb_reason
+  clear_start_limit
   if rb_reason="$(restart_and_check "$current" "$baseline_mode" "$baseline_dry")"; then
     result rolled-back "installed=$current failed=$latest reason=\"$reason\""
     return 1
@@ -842,6 +848,7 @@ cmd_rollback() {
   fi
   mark_bad "$current" "rolled back by hand"
   switch_link "$previous"
+  clear_start_limit
   rm -f "$STONK_STATE_DIR/previous"
   if [ "$state" != active ]; then
     result rolled-back "installed=$previous failed=$current reason=\"rolled back by hand; service is not running ($state), not started\""

@@ -34,6 +34,8 @@ case "$cmd" in
   stop)
     echo inactive > "$d/state"
     ;;
+  reset-failed)
+    ;;
   *)
     echo "fake systemctl: unsupported command '$cmd'" >&2
     exit 1

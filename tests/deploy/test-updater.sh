@@ -427,6 +427,7 @@ t_crash_rolls_back_and_is_not_retried() {
   check "service active" service_active
   check "running v1.0.0" running_version 1.0.0
   check "v1.1.0 marked bad" marked_bad v1.1.0
+  check "start limit cleared before the rollback restart" grep -q '^reset-failed stonk-worker.service' "$SYSD/calls"
   run_updater check
   check "not retried" out_has "result=noop installed=v1.0.0 latest=v1.1.0 reason=\"v1.1.0 was rolled back before"
   check "no more restarts" eq "$(restarts)" 2
