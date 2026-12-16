@@ -106,8 +106,12 @@ run_unit() {
     fi
     sleep 0.5
   done
-  journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | sed 's/^/    | /' >&2
-  journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | grep 'result=' | tail -n 1
+  journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | sed 's/^/    | /' >&2 || true
+  if ! journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | grep 'result=' | tail -n 1; then
+    systemctl status --no-pager stonk-update.service >&2 || true
+    journalctl --no-pager -u stonk-update.service -n 40 >&2 || true
+    echo "no result line"
+  fi
 }
 
 worker_log() {
