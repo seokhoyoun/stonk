@@ -219,6 +219,9 @@ check() {
 link_is() { [ "$(readlink "$ROOT/current")" = "releases/$1" ]; }
 no_link() { [ ! -e "$ROOT/current" ] && [ ! -L "$ROOT/current" ]; }
 out_has() { grep -qF -- "$1" <<< "$OUT"; }
+out_lacks() { ! grep -qF -- "$1" <<< "$OUT"; }
+ne() { [ "$1" != "$2" ]; }
+run_calls_lack_user() { ! grep -qE 'User=|--uid' "$SYSD/run-calls"; }
 rc_is() { [ "$RC" = "$1" ]; }
 running_version() { grep -q "Version=$1," "$SYSD/journal-$(cat "$SYSD/invocation")"; }
 service_active() { [ "$(cat "$SYSD/state" 2>/dev/null)" = active ]; }
@@ -329,7 +332,7 @@ t_wrong_version_output() {
   run_updater check
   check "exit 1" rc_is 1
   check "refused version" out_has "reason=\"Stonk.Worker --version did not print the expected '1.1.0+"
-  check "binary output not logged" eval '! out_has "9.9.9"'
+  check "binary output not logged" out_lacks "9.9.9"
   check "still v1.0.0" link_is v1.0.0
   check "not kept" dir_missing v1.1.0
   check "not retried" marked_bad v1.1.0
@@ -683,7 +686,7 @@ t_version_check_runs_in_sandbox() {
   for p in DynamicUser=yes PrivateNetwork=yes ProtectProc=invisible ProcSubset=pid NoNewPrivileges=yes RestrictAddressFamilies=AF_UNIX "CapabilityBoundingSet= "; do
     check "sandbox has $p" grep -q -- "-p $p" "$SYSD/run-calls"
   done
-  check "not run as the worker account" eval '! grep -qE "User=|--uid" "$SYSD/run-calls"'
+  check "not run as the worker account" run_calls_lack_user
 }
 
 t_approval_bound_to_sha256() {
@@ -708,7 +711,7 @@ t_approval_bound_to_sha256() {
   publish v1.1.0 other
   local sha2
   sha2="$(cut -d' ' -f1 "$SRV/assets/v1.1.0/stonk-worker-v1.1.0-$RID.tar.gz.sha256")"
-  check "the new bundle differs" eval '[ "$sha" != "$sha2" ]'
+  check "the new bundle differs" ne "$sha" "$sha2"
   run_updater check
   check "approval for the old bytes does not apply" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256=$sha2 reason=\"waiting for approval"
   check "still v1.0.0" link_is v1.0.0
