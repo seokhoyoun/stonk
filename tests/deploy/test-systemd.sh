@@ -95,23 +95,22 @@ EOF
   printf '{"tag_name": "%s", "prerelease": false, "draft": false}' "$tag" > "$SRV/api/latest.json"
 }
 
-# Runs stonk-update.service once and prints its "result=" line.
+# Runs stonk-update.service once and prints its "result=" line. A oneshot
+# unit's InvocationID is gone once it finishes, so read the journal from a
+# cursor taken before the run.
+journal_cursor() { journalctl --no-pager -n 0 --show-cursor | sed -n 's/^-- cursor: //p'; }
+
 run_unit() {
+  local cursor out
+  cursor="$(journal_cursor)"
   systemctl start stonk-update.service || true
-  local inv
-  inv="$(systemctl show -p InvocationID --value stonk-update.service)"
   for _ in $(seq 1 20); do
-    if journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | grep -q 'result='; then
-      break
-    fi
+    out="$(journalctl --no-pager -o cat -u stonk-update.service --after-cursor="$cursor" || true)"
+    grep -q 'result=' <<< "$out" && break
     sleep 0.5
   done
-  journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | sed 's/^/    | /' >&2 || true
-  if ! journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | grep 'result=' | tail -n 1; then
-    systemctl status --no-pager stonk-update.service >&2 || true
-    journalctl --no-pager -u stonk-update.service -n 40 >&2 || true
-    echo "no result line"
-  fi
+  printf '%s\n' "$out" | sed 's/^/    | /' >&2
+  grep 'result=' <<< "$out" | tail -n 1 || echo "no result line"
 }
 
 worker_log() {
@@ -203,10 +202,10 @@ if [ -n "${REAL_BUNDLE:-}" ]; then
     -e '/^Restart=/d' -e '/^RestartSec=/d' -e '/^\[Install\]/,$d' \
     /etc/systemd/system/stonk-worker.service > /etc/systemd/system/stonk-sandbox-check.service
   systemctl daemon-reload
+  cursor="$(journal_cursor)"
   if systemctl start stonk-sandbox-check.service; then
-    inv="$(systemctl show -p InvocationID --value stonk-sandbox-check.service)"
     sleep 1
-    out="$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | grep -v '^stonk-sandbox-check' || true)"
+    out="$(journalctl --no-pager -o cat -u stonk-sandbox-check.service --after-cursor="$cursor" | grep -vE '^(Starting|Finished|stonk-sandbox-check)' || true)"
     echo "    | $out"
     if grep -qxF "$expected" <<< "$out"; then
       pass "real .NET binary runs under the sandbox and prints $expected"

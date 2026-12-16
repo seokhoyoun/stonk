@@ -516,6 +516,13 @@ t_cleanup_keeps_current_and_previous() {
   run_updater check
   check "rolled back" out_has "result=rolled-back installed=v1.4.0"
   check "running kept after rollback" dir_exists v1.4.0
+  run_updater status
+  check "status names the rolled-back version" out_has "rolled back:    v1.5.0"
+  publish v1.6.0
+  run_updater check
+  check "switched to v1.6.0" link_is v1.6.0
+  check "rolled-back folder removed" dir_missing v1.5.0
+  check "previous kept" dir_exists v1.4.0
 }
 
 t_manual_rollback() {

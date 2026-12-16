@@ -609,8 +609,9 @@ cleanup_releases() {
     if [ "$tag" = "$current" ] || [ "$tag" = "$previous" ]; then
       continue
     fi
-    # Never remove a version newer than the running one (it may be staged).
-    if [ -n "$current" ] && [ "$(semver_cmp "$tag" "$current")" -gt 0 ]; then
+    # Never remove a version newer than the running one (it may be staged),
+    # unless it was rolled back.
+    if [ -n "$current" ] && [ "$(semver_cmp "$tag" "$current")" -gt 0 ] && ! is_bad "$tag"; then
       continue
     fi
     keep+=("$tag")
@@ -822,7 +823,11 @@ cmd_status() {
     tag="${d##*/}"
     [ "$tag" = "$current" ] && continue
     if [ -n "$current" ] && [ "$(semver_cmp "$tag" "$current")" -gt 0 ]; then
-      echo "staged:         $tag$(is_approved "$tag" && echo " (approved)")"
+      if is_bad "$tag"; then
+        echo "rolled back:    $tag (folder kept until the next cleanup)"
+      else
+        echo "staged:         $tag$(is_approved "$tag" && echo " (approved)")"
+      fi
     fi
   done
   for d in "$STONK_STATE_DIR"/bad/*; do
