@@ -167,7 +167,9 @@ public sealed class TradingHostedService : BackgroundService
         var initialSymbols = await ResolveWatchSymbolsAsync(stoppingToken).ConfigureAwait(false);
 
         _logger.LogInformation(
-            "Stonk TradingHostedService started. Mode={Mode}, DryRun={DryRun}, TradingEnabled={TradingEnabled}, Strategy={Strategy}, MalphiteFeedEnabled={FeedEnabled}, ActiveWatchSymbols=[{Symbols}], MarketHours={Open}-{Close} (NewEntryCutoff={Cutoff})",
+            "Stonk TradingHostedService started. Version={Version}, Commit={Commit}, Mode={Mode}, DryRun={DryRun}, TradingEnabled={TradingEnabled}, Strategy={Strategy}, MalphiteFeedEnabled={FeedEnabled}, ActiveWatchSymbols=[{Symbols}], MarketHours={Open}-{Close} (NewEntryCutoff={Cutoff})",
+            BuildInfo.Current.Version,
+            BuildInfo.Current.Commit,
             _kisOptions.IsPaper ? "PAPER (VTS)" : "LIVE",
             _kisOptions.DryRun,
             _riskConfig.TradingEnabled,

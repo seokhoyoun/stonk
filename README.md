@@ -7,7 +7,8 @@
 ```text
 Stonk.sln
 ├── docs/
-│   └── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
+│   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
+│   └── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
 ├── src/
 │   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 마법공식 피드 로더(Feeds)
 │   ├── Stonk.Broker.Kis/    # KIS REST/WebSocket 클라이언트, OAuth2 토큰 관리자, TR ID/엔드포인트 설정
@@ -100,4 +101,11 @@ dotnet test Stonk.sln
 
 # 워커 실행 (기본값: 모의투자 + DryRun + NoOp 전략)
 dotnet run --project src/Stonk.Worker
+
+# 빌드의 버전과 커밋만 출력하고 종료 (호스트를 띄우지 않음)
+dotnet run --project src/Stonk.Worker -- --version
 ```
+
+## 릴리스
+
+`main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 `linux-x64`, `linux-arm64` 자체 포함 묶음과 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요.
