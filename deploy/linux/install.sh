@@ -35,7 +35,7 @@ if [ ! -d /run/systemd/system ]; then
 fi
 
 missing=()
-for tool in curl tar gzip sha256sum python3 flock systemctl systemd-run journalctl timeout useradd install; do
+for tool in curl tar gzip sha256sum python3 flock systemctl systemd-run journalctl timeout useradd groupadd getent install; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
@@ -61,7 +61,21 @@ if ! id stonk >/dev/null 2>&1; then
   echo "created user stonk"
 fi
 
+if ! getent group stonk-feed >/dev/null 2>&1; then
+  groupadd --system stonk-feed
+  echo "created group stonk-feed (for whatever later copies the feed here)"
+fi
+
 install -d -m 0755 -o root -g root /opt/stonk /opt/stonk/releases
+# Malphite feed: the worker only reads it; a future feed copier writes it.
+#   /var/lib/stonk/feeds/magic-formula  root:stonk-feed 2775
+# - Members of stonk-feed (the copier's account, not the worker) can write;
+#   setgid keeps new files in that group.
+# - The worker (stonk, not in stonk-feed) reads through the "other" bits. The
+#   feed is not secret, and the worker cannot change its own input. Its unit
+#   also mounts everything read-only (ProtectSystem=strict).
+install -d -m 0755 -o root -g root /var/lib/stonk /var/lib/stonk/feeds
+install -d -m 2775 -o root -g stonk-feed /var/lib/stonk/feeds/magic-formula
 install -d -m 0700 -o root -g root /var/lib/stonk-updater
 install -d -m 0700 -o root -g root /etc/stonk
 install -d -m 0755 -o root -g root /etc/stonk-updater

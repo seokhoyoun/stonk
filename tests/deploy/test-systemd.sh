@@ -6,7 +6,8 @@
 # The fake worker is a shell script, not the trading program: it prints the
 # start log line (Mode/DryRun taken from /etc/stonk/stonk.env through
 # systemd's EnvironmentFile), checks that the unit's sandbox still allows an
-# outgoing TCP connection and reading the feed file under /home, and sleeps.
+# outgoing TCP connection and reading the feed file at MALPHITE_FEED_PATH
+# (from stonk.env), that /home is hidden, and sleeps.
 # Run as root. Never run this on a real server: it rewrites /opt/stonk,
 # /etc/stonk and /etc/stonk-updater.
 # "check && pass || bad" is intended: pass only echoes and never fails.
@@ -46,9 +47,9 @@ for _ in $(seq 1 100); do
 done
 PORT="$(cat "$WORK/port")"
 
-FEED=/home/hatch/shared/stonk-feeds/magic-formula/latest.json
-mkdir -p "$(dirname "$FEED")"
-echo '{"schemaVersion":"1.0"}' > "$FEED"
+# A file under /home that the worker must not be able to see.
+mkdir -p /home/hatch/shared
+echo 'home' > /home/hatch/shared/probe
 chmod -R a+rX /home/hatch
 
 FAILED=0
@@ -105,7 +106,9 @@ if [ "\${1:-}" = "--version" ]; then echo "$version+$commit"; exit 0; fi
 if [ "\${KIS_IS_PAPER:-}" = true ]; then MODE="PAPER (VTS)"; else MODE=LIVE; fi
 if [ "\${KIS_DRY_RUN:-}" = true ]; then DRY=True; else DRY=False; fi
 if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/api/repos/x/y/releases"; then echo "sandbox check: outgoing TCP ok"; else echo "sandbox check: outgoing TCP FAILED"; fi
-if cat "$FEED" > /dev/null; then echo "sandbox check: feed read ok"; else echo "sandbox check: feed read FAILED"; fi
+if [ -n "\${MALPHITE_FEED_PATH:-}" ] && cat "\$MALPHITE_FEED_PATH" > /dev/null; then echo "sandbox check: feed read ok (\$MALPHITE_FEED_PATH)"; else echo "sandbox check: feed read FAILED (\${MALPHITE_FEED_PATH:-unset})"; fi
+if cat /home/hatch/shared/probe > /dev/null 2>&1; then echo "sandbox check: /home VISIBLE"; else echo "sandbox check: /home hidden"; fi
+if echo x > "\$(dirname "\${MALPHITE_FEED_PATH:-/nonexistent/x}")/worker-write" 2>/dev/null; then echo "sandbox check: feed folder WRITABLE"; else echo "sandbox check: feed folder read-only"; fi
 if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "sandbox check: env file READABLE"; else echo "sandbox check: env file not readable"; fi
 echo "info: Stonk.Worker.Services.TradingHostedService[0]"
 echo "      Stonk TradingHostedService started. Version=$version, Commit=$commit, Mode=\$MODE, DryRun=\$DRY, TradingEnabled=True, Strategy=NoOp"
@@ -154,6 +157,14 @@ echo "== install.sh --no-fetch"
 bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch
 [ "$(stat -c '%a %U' /etc/stonk/stonk.env)" = "600 root" ] && pass "stonk.env is 0600 root" || bad "stonk.env permissions $(stat -c '%a %U' /etc/stonk/stonk.env)"
 grep -q '^KIS_APP_KEY=$' /etc/stonk/stonk.env && pass "stonk.env has an empty KIS_APP_KEY" || bad "stonk.env template"
+FEED=/var/lib/stonk/feeds/magic-formula/latest.json
+grep -qx "MALPHITE_FEED_PATH=$FEED" /etc/stonk/stonk.env && pass "stonk.env points MALPHITE_FEED_PATH at $FEED" || bad "MALPHITE_FEED_PATH in stonk.env"
+[ "$(stat -c '%a %U %G' "$(dirname "$FEED")")" = "2775 root stonk-feed" ] && pass "feed folder is 2775 root:stonk-feed" || bad "feed folder $(stat -c '%a %U %G' "$(dirname "$FEED")")"
+id -nG stonk | grep -qw stonk-feed && bad "worker account is in stonk-feed" || pass "worker account is not in stonk-feed"
+# Stand-in for the (not yet existing) feed copier: a stonk-feed member writes.
+useradd --system --no-create-home --shell /usr/sbin/nologin -G stonk-feed stonk-feed-test
+setpriv --reuid=stonk-feed-test --regid=stonk-feed-test --init-groups -- \
+  sh -c "umask 022; echo '{\"schemaVersion\":\"1.0\"}' > $FEED" && pass "a stonk-feed member can write the feed" || bad "stonk-feed member cannot write the feed"
 for u in stonk-worker.service stonk-update.timer; do
   [ "$(systemctl is-enabled "$u" 2>/dev/null || true)" = disabled ] && pass "$u not enabled by install" || bad "$u enabled by install"
 done
@@ -181,7 +192,9 @@ systemctl start stonk-worker.service
 if wait_worker_started; then pass "worker started"; else bad "worker did not log its start line"; fi
 worker_log | sed 's/^/    | /'
 worker_log | grep -q 'outgoing TCP ok' && pass "sandbox allows outgoing TCP" || bad "outgoing TCP blocked"
-worker_log | grep -q 'feed read ok' && pass "sandbox allows reading the feed under /home" || bad "feed read blocked"
+worker_log | grep -q "feed read ok ($FEED)" && pass "worker reads the feed at MALPHITE_FEED_PATH" || bad "feed read blocked"
+worker_log | grep -q '/home hidden' && pass "worker cannot see /home" || bad "worker can see /home"
+worker_log | grep -q 'feed folder read-only' && pass "worker cannot write the feed folder" || bad "worker can write the feed folder"
 worker_log | grep -q 'env file not readable' && pass "worker cannot read stonk.env itself" || bad "worker can read stonk.env"
 worker_log | grep -q 'Mode=PAPER (VTS), DryRun=True' && pass "env file reached the worker" || bad "mode from env file"
 if worker_log | grep -q 'placeholder-not-a-real-key'; then bad "key printed"; fi

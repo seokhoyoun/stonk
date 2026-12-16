@@ -25,10 +25,11 @@ TimeoutStopSec=30
 KillSignal=SIGTERM
 
 # Hardening. The worker needs outgoing TCP (KIS REST/WebSocket), DNS, and read
-# access to the Malphite feed file (by default under /home); nothing else.
+# access to the Malphite feed under /var/lib/stonk/feeds (read-only through
+# ProtectSystem=strict); nothing else. /home, /root and /run/user are hidden.
 NoNewPrivileges=yes
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

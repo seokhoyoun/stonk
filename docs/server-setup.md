@@ -12,6 +12,7 @@
 | `/opt/stonk/current` | 지금 쓰는 버전으로 가는 링크 | stonk-update |
 | `/etc/stonk/stonk.env` | 비밀값과 서버 설정 (root, 0600) | 사람. systemd가 워커에 넘김. **stonk-update는 읽지 못한다** (유닛에서 막음) |
 | `/etc/stonk-updater/updater.conf` | 갱신기 설정 (비밀값 없음) | 사람 |
+| `/var/lib/stonk/feeds/magic-formula/` | 말파이트 피드 (`latest.json`). root:stonk-feed 2775 | 쓰기: `stonk-feed` 그룹(앞으로 피드를 가져다 놓는 쪽). 워커는 읽기만 |
 | `/var/lib/stonk-updater/` | 갱신기 상태 (멈춤 표시, 직전 버전, 재시도 금지 목록, 승인) | stonk-update |
 | `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
 | `stonk-update.timer` / `.service` | 15분마다 갱신기 한 번 실행 | systemd |
@@ -46,7 +47,7 @@
    sudo nano /etc/stonk/stonk.env     # KIS_APP_KEY, KIS_APP_SECRET, KIS_ACCOUNT_NO
    ```
 
-   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 다른 설정(리스크 한도 등)도 이 파일에 `Risk__MaxDailyLoss=100000`처럼 넣는다. `appsettings.Local.json`은 쓰지 않는다 (갱신기가 새 버전 폴더에 만들지 않는다). 말파이트 피드가 기본 경로(`/home/hatch/shared/...`)가 아니면 `MALPHITE_FEED_PATH`를 넣고, `stonk` 계정이 그 파일을 읽을 수 있게 한다.
+   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 다른 설정(리스크 한도 등)도 이 파일에 `Risk__MaxDailyLoss=100000`처럼 넣는다. `appsettings.Local.json`은 쓰지 않는다 (갱신기가 새 버전 폴더에 만들지 않는다). 피드 경로는 틀에 이미 `MALPHITE_FEED_PATH=/var/lib/stonk/feeds/magic-formula/latest.json`으로 들어 있다 (아래 "말파이트 피드").
 
 4. 워커 시작과 확인
 
@@ -63,6 +64,17 @@
    sudo systemctl enable --now stonk-update.timer
    systemctl list-timers stonk-update.timer
    ```
+
+## 말파이트 피드
+
+- 묶음의 `appsettings.json`에 든 기본 경로(`/home/hatch/shared/...`)는 다른 PC의 경로다. 서버에서는 `stonk.env`의 `MALPHITE_FEED_PATH=/var/lib/stonk/feeds/magic-formula/latest.json`이 그것을 덮는다.
+- 폴더 권한: `/var/lib/stonk/feeds/magic-formula`는 `root:stonk-feed`, 2775다.
+  - 피드를 가져다 놓을 계정을 `stonk-feed` 그룹에 넣으면 쓸 수 있다(`usermod -aG stonk-feed <계정>`).
+  - 워커 계정 `stonk`은 그 그룹이 아니라 읽기만 한다. 워커 유닛도 파일 시스템 전체를 읽기 전용으로 본다. 피드는 비밀이 아니고, 워커가 자기 입력을 바꿀 수 없게 하려는 것이다.
+  - 새 파일은 읽기 가능하게 둔다(umask 022). 같은 폴더에 임시 이름으로 쓴 뒤 `mv`로 바꾸면 워커가 반쯤 쓴 파일을 읽지 않는다.
+- 피드 파일이 없거나 형식이 틀리면 워커는 죽지 않는다. 경고를 남기고(`feed file not found ... Falling back to Worker:WatchSymbols`) 감시 종목을 `Worker:WatchSymbols`(기본 `005930` 한 종목)로 돌린다. 파일이 생기거나 바뀌면 다시 읽는다. `asOfDate`가 5일(`MalphiteFeed:MaxStaleDays`)보다 오래되면 경고한다.
+- 감시 종목을 바꾸려면 `stonk.env`에 `Worker__WatchSymbols__0=005930`, `Worker__WatchSymbols__1=...`처럼 넣는다.
+- **남은 일: 피드를 서버로 옮기는 동기화는 아직 없다.** 그전까지 서버의 워커는 폴백 종목만 본다.
 
 ## 갱신기가 하는 일 (15분마다)
 
@@ -168,6 +180,7 @@ CI에서 확인한 범위는 다음과 같다.
 - 가짜 systemctl로 갱신기의 모든 경우를 돌렸다.
 - 진짜 systemd(우분투 러너)에서 설치, 갱신, 자동 되돌리기를 가짜 워커로 돌렸다.
 - 실제 .NET 실행 파일의 `--version`을 워커 유닛의 보호 옵션 아래와, 갱신기의 검사용 샌드박스 아래에서 돌렸다.
+- 가짜 워커가 `stonk.env`의 `MALPHITE_FEED_PATH`로 `/var/lib/stonk/feeds/...`의 피드를 읽고, 그 폴더에 쓰지 못하고, `/home`을 보지 못하는 것을 확인했다. `stonk-feed` 그룹의 계정은 피드를 쓸 수 있었다.
 - 워커의 환경값을 찾아 밖으로 보내려는 적대적 릴리스를 승인 모드로 받게 했다: 승인 전에는 실행되지 않았고, 승인 뒤 샌드박스 실행에서도 키를 읽지 못했다.
 
 아래는 아직 확인하지 못했다.
