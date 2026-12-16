@@ -1,0 +1,103 @@
+name: CI
+
+# Build and unit tests only. This workflow never talks to the KIS API and
+# never receives any broker credentials (real or paper).
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+jobs:
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The SDK version (and roll-forward policy) comes from global.json.
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Show SDK
+        run: dotnet --info
+
+      - name: Restore
+        run: dotnet restore Stonk.sln
+
+      - name: Build
+        run: dotnet build Stonk.sln --configuration Release --no-restore
+
+      - name: Test
+        run: >-
+          dotnet test
+          --solution Stonk.sln
+          --configuration Release
+          --no-build
+          --results-directory "${{ runner.temp }}/test-results"
+          --report-xunit-trx
+          --report-xunit-trx-filename test-results.trx
+
+      - name: Test summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          files=("${RUNNER_TEMP}"/test-results/*.trx)
+          {
+            echo "## Test results"
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "No TRX file was produced (the build or the test host failed before tests ran)."
+              exit 0
+            fi
+            for f in "${files[@]}"; do
+              counters=$(grep -o '<Counters [^>]*>' "$f" | head -n 1 || true)
+              get() { echo "$counters" | grep -o " $1=\"[0-9]*\"" | grep -o '[0-9]*'; }
+              echo "| File | Total | Passed | Failed | Not executed |"
+              echo "| --- | --- | --- | --- | --- |"
+              echo "| $(basename "$f") | $(get total) | $(get passed) | $(get failed) | $(get notExecuted) |"
+              failed=$(grep -o '<UnitTestResult [^>]*outcome="Failed"[^>]*>' "$f" | grep -o 'testName="[^"]*"' | sed 's/^testName="//; s/"$//' || true)
+              if [ -n "$failed" ]; then
+                echo ""
+                echo "### Failed tests"
+                echo "$failed" | sed 's/^/- /'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: ${{ runner.temp }}/test-results/
+          if-no-files-found: warn
+          retention-days: 14
