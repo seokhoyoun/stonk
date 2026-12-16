@@ -46,7 +46,7 @@
    sudo nano /etc/stonk/stonk.env     # KIS_APP_KEY, KIS_APP_SECRET, KIS_ACCOUNT_NO
    ```
 
-   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 말파이트 피드가 기본 경로(`/home/hatch/shared/...`)가 아니면 `MALPHITE_FEED_PATH`를 넣고, `stonk` 계정이 그 파일을 읽을 수 있게 한다.
+   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 다른 설정(리스크 한도 등)도 이 파일에 `Risk__MaxDailyLoss=100000`처럼 넣는다. `appsettings.Local.json`은 쓰지 않는다 (갱신기가 새 버전 폴더에 만들지 않는다). 말파이트 피드가 기본 경로(`/home/hatch/shared/...`)가 아니면 `MALPHITE_FEED_PATH`를 넣고, `stonk` 계정이 그 파일을 읽을 수 있게 한다.
 
 4. 워커 시작과 확인
 

@@ -66,7 +66,7 @@ stonk-worker-v1.2.3-linux-x64/
    ```
 
    - 비밀값(`KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` 등)은 묶음 밖의 환경 파일로 넣는다 (systemd라면 `EnvironmentFile=/etc/stonk/stonk.env`, `WorkingDirectory=/opt/stonk/current`).
-   - `appsettings.Local.json`을 쓴다면 진짜 파일은 `/etc/stonk/`에 두고, 새 버전 폴더를 푼 뒤 그 안에 심볼릭 링크를 만든다. 워커는 작업 폴더(콘텐츠 루트)에서 `appsettings.json`과 `appsettings.Local.json`을 읽는다. 묶음에는 그 이름의 파일이 없으므로 풀기가 서버 설정을 덮어쓰는 일은 없다.
+   - 서버 설정도 환경 파일에 `Risk__MaxDailyLoss=...`처럼 계층형 이름으로 넣는다. 워커는 작업 폴더(콘텐츠 루트)에서 `appsettings.Local.json`도 읽지만, `deploy/linux`의 갱신기는 새 버전 폴더에 그 파일을 만들지 않으므로 쓰지 않는다. 묶음에는 그 이름의 파일이 없으므로 풀기가 서버 설정을 덮어쓰는 일은 없다.
    - `DOTNET_ENVIRONMENT`를 `Development`로 두지 않는다 (개발용 설정과 User Secrets를 읽게 된다).
 6. **되돌리기**: 직전 버전 폴더를 몇 개 남겨 두고 `current` 링크를 되돌린다.
 7. **서버 요구 사항**: glibc 기반 리눅스, ICU(`libicu`), 시간대 데이터(`tzdata`, `Asia/Seoul`).
