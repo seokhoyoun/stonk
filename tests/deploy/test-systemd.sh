@@ -185,6 +185,41 @@ else
   pass "updater log has no key"
 fi
 
+echo "== real Stonk.Worker --version under the worker unit's sandbox"
+if [ -n "${REAL_BUNDLE:-}" ]; then
+  check_dir=/opt/stonk/sandbox-check
+  rm -rf "$check_dir"
+  mkdir -p "$check_dir"
+  tar -xzf "$REAL_BUNDLE" -C "$check_dir" --strip-components=1 --no-same-owner
+  expected="$(sed -n 's/^version=//p' "$check_dir/BUILD_INFO")+$(sed -n 's/^commit=//p' "$check_dir/BUILD_INFO")"
+  # Same unit file, but run --version once instead of the trading loop.
+  sed -e "s|^ExecStart=.*|ExecStart=$check_dir/Stonk.Worker --version|" \
+    -e "s|^WorkingDirectory=.*|WorkingDirectory=$check_dir|" \
+    -e 's|^Type=exec|Type=oneshot|' \
+    -e '/^Restart=/d' -e '/^RestartSec=/d' -e '/^\[Install\]/,$d' \
+    /etc/systemd/system/stonk-worker.service > /etc/systemd/system/stonk-sandbox-check.service
+  systemctl daemon-reload
+  if systemctl start stonk-sandbox-check.service; then
+    inv="$(systemctl show -p InvocationID --value stonk-sandbox-check.service)"
+    sleep 1
+    out="$(journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" | grep -v '^stonk-sandbox-check' || true)"
+    echo "    | $out"
+    if grep -qxF "$expected" <<< "$out"; then
+      pass "real .NET binary runs under the sandbox and prints $expected"
+    else
+      bad "real binary printed '$out', expected '$expected'"
+    fi
+  else
+    journalctl --no-pager -u stonk-sandbox-check.service -n 30 | sed 's/^/    | /'
+    bad "real .NET binary failed under the worker sandbox"
+  fi
+  rm -f /etc/systemd/system/stonk-sandbox-check.service
+  systemctl daemon-reload
+  rm -rf "$check_dir"
+else
+  bad "REAL_BUNDLE is not set"
+fi
+
 echo "== stonk-update status"
 /usr/local/bin/stonk-update status
 

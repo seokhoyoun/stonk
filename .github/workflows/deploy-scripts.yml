@@ -70,5 +70,21 @@ jobs:
       - name: Updater tests (fake systemd)
         run: bash tests/deploy/test-updater.sh
 
+      # A real Stonk.Worker bundle, built here, so the systemd test can run the
+      # real .NET binary (--version only) under the worker unit's sandbox.
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build a real bundle for the sandbox check
+        env:
+          DOTNET_NOLOGO: "true"
+          DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+        run: scripts/package-release.sh 0.0.0-ci.${{ github.run_number }} "$(git rev-parse HEAD)" linux-x64 "$RUNNER_TEMP/real-bundle"
+
       - name: Install and update under real systemd (fake worker)
-        run: sudo GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/deploy/test-systemd.sh
+        run: >-
+          sudo GITHUB_ACTIONS="$GITHUB_ACTIONS"
+          REAL_BUNDLE="$(ls "$RUNNER_TEMP"/real-bundle/stonk-worker-*.tar.gz)"
+          bash tests/deploy/test-systemd.sh
