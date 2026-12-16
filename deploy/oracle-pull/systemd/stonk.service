@@ -1,0 +1,31 @@
+[Unit]
+Description=Stonk trading worker (paper/DryRun defaults; see /etc/stonk/stonk.env)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stonk
+Group=stonk
+WorkingDirectory=/opt/stonk/current
+ExecStart=/opt/stonk/current/Stonk.Worker
+EnvironmentFile=/etc/stonk/stonk.env
+Environment=DOTNET_ENVIRONMENT=Production
+Restart=always
+RestartSec=10
+# Give the worker time to finish an in-flight poll before SIGKILL.
+TimeoutStopSec=30
+KillSignal=SIGINT
+
+# Hardening: the worker only makes outbound connections and reads its feed.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/stonk
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

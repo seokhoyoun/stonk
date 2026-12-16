@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub Releases for a newer stonk worker and swap it in
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/stonk-update.sh
+# Optional: only needed if the repo ever becomes private.
+EnvironmentFile=-/etc/stonk/stonk-update.env

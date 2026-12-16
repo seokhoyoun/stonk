@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll for stonk releases every 10 minutes (swap is deferred during market hours)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+RandomizedDelaySec=60
+Persistent=true
+
+[Install]
+WantedBy=timers.target

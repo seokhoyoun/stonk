@@ -71,4 +71,4 @@ stonk-worker-v1.2.3-linux-x64/
 6. **되돌리기**: 직전 버전 폴더를 몇 개 남겨 두고 `current` 링크를 되돌린다.
 7. **서버 요구 사항**: glibc 기반 리눅스, ICU(`libicu`), 시간대 데이터(`tzdata`, `Asia/Seoul`).
 
-장중 교체 금지, 주기적 확인, 되돌리기 스크립트는 아직 저장소에 없다.
+장중 교체 금지, 주기적 확인, 되돌리기를 구현한 서버 쪽 패키지는 [`deploy/oracle-pull/`](../deploy/oracle-pull/README.md)에 있다 (systemd 타이머 10분 주기, 평일 08:50–15:40 KST 교체 연기, 재시작 실패 시 롤백).
