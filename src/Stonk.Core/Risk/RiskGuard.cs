@@ -1,0 +1,165 @@
+using System.Collections.Concurrent;
+using Stonk.Core.Interfaces;
+using Stonk.Core.Models;
+
+namespace Stonk.Core.Risk;
+
+public sealed class RiskGuard : IRiskGuard
+{
+    private readonly RiskConfig _config;
+    private readonly TimeProvider _timeProvider;
+    private readonly TimeZoneInfo _marketTimeZone;
+    private readonly ConcurrentDictionary<(string Symbol, OrderSide Side), DateTimeOffset> _lastOrderTimes = new();
+
+    public RiskGuard(RiskConfig config, TimeProvider? timeProvider = null)
+    {
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+        _timeProvider = timeProvider ?? TimeProvider.System;
+        _marketTimeZone = ResolveTimeZone(_config.MarketSession.TimeZoneId);
+    }
+
+    public RiskCheckResult EvaluateOrder(
+        OrderRequest request,
+        decimal referencePrice,
+        decimal dailyRealizedPnL,
+        decimal dailyUnrealizedPnL)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+
+        // 1. Kill switch
+        if (!_config.TradingEnabled)
+        {
+            return RiskCheckResult.Reject("Trading is disabled by kill switch (TradingEnabled = false).");
+        }
+
+        // 2. Basic request sanity checks
+        if (string.IsNullOrWhiteSpace(request.Symbol))
+        {
+            return RiskCheckResult.Reject("Order symbol must not be empty.");
+        }
+
+        if (request.Quantity <= 0)
+        {
+            return RiskCheckResult.Reject($"Order quantity must be positive (received {request.Quantity}).");
+        }
+
+        var effectivePrice = request.Type == OrderType.Limit ? request.Price : referencePrice;
+        if (effectivePrice <= 0m)
+        {
+            return RiskCheckResult.Reject($"Effective order price must be positive (received {effectivePrice}).");
+        }
+
+        // 3. KRX market hours & new-entry cutoff guard
+        var nowUtc = _timeProvider.GetUtcNow();
+        if (!IsMarketOpen(nowUtc))
+        {
+            var localNow = TimeZoneInfo.ConvertTime(nowUtc, _marketTimeZone);
+            return RiskCheckResult.Reject(
+                $"Market is closed ({localNow:yyyy-MM-dd HH:mm:ss} {_marketTimeZone.Id}). " +
+                $"Regular session is {_config.MarketSession.MarketOpenTime:HH:mm}-{_config.MarketSession.MarketCloseTime:HH:mm}.");
+        }
+
+        if (request.Side == OrderSide.Buy && !IsNewEntryAllowed(nowUtc))
+        {
+            var localNow = TimeZoneInfo.ConvertTime(nowUtc, _marketTimeZone);
+            return RiskCheckResult.Reject(
+                $"New buy entries are blocked after cutoff {_config.MarketSession.NewEntryCutoffTime:HH:mm} " +
+                $"(current time: {localNow:HH:mm:ss}).");
+        }
+
+        // 4. Max single-order amount cap
+        var orderAmount = effectivePrice * request.Quantity;
+        if (_config.MaxSingleOrderAmount > 0m && orderAmount > _config.MaxSingleOrderAmount)
+        {
+            return RiskCheckResult.Reject(
+                $"Single order amount {orderAmount:N0} KRW exceeds cap {_config.MaxSingleOrderAmount:N0} KRW.");
+        }
+
+        // 5. Max daily realized + unrealized loss limit
+        var totalDailyPnL = dailyRealizedPnL + dailyUnrealizedPnL;
+        if (_config.MaxDailyLoss > 0m && totalDailyPnL <= -_config.MaxDailyLoss)
+        {
+            return RiskCheckResult.Reject(
+                $"Daily loss limit breached (Realized: {dailyRealizedPnL:N0}, Unrealized: {dailyUnrealizedPnL:N0}, " +
+                $"Total: {totalDailyPnL:N0} KRW <= limit -{_config.MaxDailyLoss:N0} KRW).");
+        }
+
+        // 6. Duplicate order prevention (cooldown window per symbol/side)
+        if (_config.DuplicateOrderCooldown > TimeSpan.Zero)
+        {
+            var key = (NormalizeSymbol(request.Symbol), request.Side);
+            if (_lastOrderTimes.TryGetValue(key, out var lastSubmitted))
+            {
+                var elapsed = nowUtc - lastSubmitted;
+                if (elapsed < _config.DuplicateOrderCooldown)
+                {
+                    var remaining = _config.DuplicateOrderCooldown - elapsed;
+                    return RiskCheckResult.Reject(
+                        $"Duplicate {request.Side} order for {key.Item1} blocked by cooldown " +
+                        $"({remaining.TotalSeconds:F1}s remaining of {_config.DuplicateOrderCooldown.TotalSeconds:F1}s).");
+                }
+            }
+        }
+
+        return RiskCheckResult.Allow();
+    }
+
+    public void RecordOrderSubmission(string symbol, OrderSide side)
+    {
+        if (string.IsNullOrWhiteSpace(symbol))
+        {
+            return;
+        }
+
+        var key = (NormalizeSymbol(symbol), side);
+        _lastOrderTimes[key] = _timeProvider.GetUtcNow();
+    }
+
+    public bool IsMarketOpen(DateTimeOffset? utcNow = null)
+    {
+        var session = _config.MarketSession;
+        var localNow = TimeZoneInfo.ConvertTime(utcNow ?? _timeProvider.GetUtcNow(), _marketTimeZone);
+
+        if (!session.AllowWeekends && localNow.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
+        {
+            return false;
+        }
+
+        var localTime = TimeOnly.FromDateTime(localNow.DateTime);
+        return localTime >= session.MarketOpenTime && localTime <= session.MarketCloseTime;
+    }
+
+    public bool IsNewEntryAllowed(DateTimeOffset? utcNow = null)
+    {
+        if (!IsMarketOpen(utcNow))
+        {
+            return false;
+        }
+
+        var session = _config.MarketSession;
+        var localNow = TimeZoneInfo.ConvertTime(utcNow ?? _timeProvider.GetUtcNow(), _marketTimeZone);
+        var localTime = TimeOnly.FromDateTime(localNow.DateTime);
+        return localTime < session.NewEntryCutoffTime;
+    }
+
+    private static string NormalizeSymbol(string symbol) => symbol.Trim().ToUpperInvariant();
+
+    private static TimeZoneInfo ResolveTimeZone(string timeZoneId)
+    {
+        try
+        {
+            return TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        }
+        catch (TimeZoneNotFoundException) when (timeZoneId == "Asia/Seoul")
+        {
+            try
+            {
+                return TimeZoneInfo.FindSystemTimeZoneById("Korea Standard Time");
+            }
+            catch (TimeZoneNotFoundException)
+            {
+                return TimeZoneInfo.CreateCustomTimeZone("KST", TimeSpan.FromHours(9), "Korea Standard Time", "KST");
+            }
+        }
+    }
+}

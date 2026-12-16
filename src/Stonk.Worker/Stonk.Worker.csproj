@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk.Worker">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UserSecretsId>dotnet-Stonk.Worker-8c61e242-5a26-4129-9840-602281975a85</UserSecretsId>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.16" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Stonk.Core\Stonk.Core.csproj" />
+    <ProjectReference Include="..\Stonk.Broker.Kis\Stonk.Broker.Kis.csproj" />
+  </ItemGroup>
+</Project>

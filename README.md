@@ -1,2 +1,93 @@
 # stonk
-Korea Investment &amp; Securities (KIS) intraday short-term trading system in C# (.NET)
+
+한국투자증권(KIS Developers) 오픈 API 기반 국내 주식 데이트레이딩(단타) 자동매매 시스템의 C# (.NET 10) 초기 스켈레톤입니다.
+
+## 저장소 구조
+
+```text
+Stonk.sln
+├── src/
+│   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard)
+│   ├── Stonk.Broker.Kis/    # KIS REST/WebSocket 클라이언트, OAuth2 토큰 관리자, TR ID/엔드포인트 설정
+│   └── Stonk.Worker/        # .NET Generic Host 백그라운드 워커, DI 구성, 장중 루프 스켈레톤
+├── tests/
+│   └── Stonk.Tests/         # xUnit 단위 테스트 (RiskGuard, KisOptions, KisTokenManager, KisBrokerClient 등)
+├── .env.example             # 환경변수 템플릿 (실제 키/계좌번호는 .env 또는 OS 환경변수에만 보관)
+└── .gitignore               # 빌드 산출물 및 비밀정보(.env, Local appsettings, 키 파일 등) 차단
+```
+
+### 주요 컴포넌트
+
+- **`Stonk.Core`**
+  - 도메인 모델: `StockQuote`, `OrderRequest`, `OrderSide`, `OrderType`, `OrderResult`, `Position`, `AccountBalance`, `TradeSignal`, `MarketSessionConfig`, `RiskConfig`
+  - 인터페이스: `IBrokerClient`, `IMarketDataStream`, `ITradingStrategy`, `IRiskGuard`, `ITradeJournal`
+  - `RiskGuard`:
+    - 전역 킬 스위치 (`TradingEnabled`)
+    - 단일 주문 최대 금액 한도 (`MaxSingleOrderAmount`)
+    - 일일 실현 + 평가 손실 한도 (`MaxDailyLoss`)
+    - 동일 종목/방향 중복 주문 방지 쿨다운 (`DuplicateOrderCooldown`)
+    - KRX 정규장 시간(09:00~15:30 KST) 및 신규 매수 컷오프(기본 15:10 KST) 가드 (`TimeProvider` 주입으로 결정적 테스트 지원)
+- **`Stonk.Broker.Kis`**
+  - `KisOptions`: 모의투자(VTS) / 실전투자 엔드포인트 및 TR ID 자동 전환
+  - `KisTokenManager`: `/oauth2/tokenP` OAuth2 토큰 발급, 스레드 안전한 메모리 캐싱, 만료 전 선제 갱신
+  - `KisBrokerClient`: 현재가 조회(`FHKST01010100`), 계좌 잔고 조회(`VTTC8434R`/`TTTC8434R`), 현금 매수/매도 주문(`VTTC0802U`/`VTTC0801U`, `TTTC0802U`/`TTTC0801U`) 및 엄격한 `DryRun` 차단
+  - `KisWebSocketClient`: `/oauth2/Approval` 접속키 발급 및 국내주식 실시간 체결(`H0STCNT0`) 프레임 파싱 스캐폴드
+- **`Stonk.Worker`**
+  - `TradingHostedService`: 장중 루프 스켈레톤, 구조화 로깅, `NoOpIntradayStrategy` 플레이스홀더 연결
+
+## 안전 기본값 (Safety Defaults)
+
+실수로 실전 주문이 전송되는 것을 방지하기 위해 아래 기본값이 적용되어 있습니다.
+
+| 설정 | 기본값 | 설명 |
+| --- | --- | --- |
+| `Kis:IsPaper` (`KIS_IS_PAPER`) | `true` | 모의투자(VTS: `https://openapivts.koreainvestment.com:29443`) 사용 |
+| `Kis:DryRun` (`KIS_DRY_RUN`) | `true` | 주문 API HTTP 요청을 보내지 않고 로컬에서 시뮬레이션 결과만 반환 |
+| `Risk:TradingEnabled` | `true` | `false` 설정 시 모든 주문 즉시 차단 (킬 스위치) |
+| `Risk:MaxSingleOrderAmount` | `1,000,000` | 단일 주문 최대 금액 제한 (KRW) |
+| `Risk:MaxDailyLoss` | `100,000` | 일일 실현+평가 손실 한도 (KRW) |
+| `Risk:DuplicateOrderCooldown` | `00:00:10` | 동일 종목/매수·매도 방향 중복 주문 방지 시간 |
+
+> **보안 주의사항 (공개 저장소)**
+> 이 저장소는 공개(Public) 저장소입니다. **절대** 실제 `AppKey`, `AppSecret`, 접근 토큰, 계좌번호를 코드나 `appsettings.json`에 하드코딩하거나 커밋하지 마세요. `.env`, `appsettings.Development.json`, `appsettings.Local.json` 등은 `.gitignore`에 의해 차단됩니다.
+
+## KIS 모의투자 환경변수 설정
+
+1. [한국투자증권 KIS Developers](https://apiportal.koreainvestment.com/)에서 **모의투자용** App Key와 App Secret을 발급받습니다.
+2. `.env.example`을 참고하여 로컬 환경변수를 설정합니다 (예: `.env` 복사 후 셸에 로드).
+
+```bash
+cp .env.example .env
+# .env 파일에 모의투자용 키와 계좌번호 입력 후 로드
+set -a
+source .env
+set +a
+```
+
+주요 환경변수 목록:
+
+```bash
+export KIS_IS_PAPER=true
+export KIS_DRY_RUN=true
+export KIS_APP_KEY="발급받은_모의투자_APP_KEY"
+export KIS_APP_SECRET="발급받은_모의투자_APP_SECRET"
+export KIS_ACCOUNT_NO="8자리_계좌번호"
+export KIS_ACCOUNT_PRODUCT_CODE="01"
+```
+
+`.NET` 표준 계층형 환경변수(`Kis__AppKey`, `Risk__MaxSingleOrderAmount` 등)도 함께 지원합니다.
+
+## 빌드, 테스트 및 실행
+
+요구 사항: [.NET 10 SDK](https://dotnet.microsoft.com/)
+
+```bash
+# 솔루션 빌드
+dotnet build Stonk.sln
+
+# 전체 단위 테스트 실행
+dotnet test Stonk.sln
+
+# 워커 실행 (기본값: 모의투자 + DryRun + NoOp 전략)
+dotnet run --project src/Stonk.Worker
+```
