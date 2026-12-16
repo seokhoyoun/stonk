@@ -1,7 +1,9 @@
+using System.Globalization;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Broker.Kis;
+using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 
@@ -13,20 +15,30 @@ public sealed class TradingHostedService : BackgroundService
     private readonly ITradingStrategy _strategy;
     private readonly IRiskGuard _riskGuard;
     private readonly ITradeJournal _tradeJournal;
+    private readonly IMagicFormulaFeedProvider _feedProvider;
     private readonly KisOptions _kisOptions;
     private readonly RiskConfig _riskConfig;
     private readonly WorkerOptions _workerOptions;
+    private readonly MagicFormulaFeedOptions _feedOptions;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<TradingHostedService> _logger;
+
+    private IReadOnlyList<string>? _cachedFeedSymbols;
+    private DateOnly? _cachedFeedAsOfDate;
+    private DateTime? _cachedFeedLastWriteUtc;
+    private DateOnly? _cachedCheckDateUtc;
+    private bool _loggedMissingFeedFallback;
 
     public TradingHostedService(
         IBrokerClient brokerClient,
         ITradingStrategy strategy,
         IRiskGuard riskGuard,
         ITradeJournal tradeJournal,
+        IMagicFormulaFeedProvider feedProvider,
         IOptions<KisOptions> kisOptions,
         IOptions<RiskConfig> riskConfig,
         IOptions<WorkerOptions> workerOptions,
+        IOptions<MagicFormulaFeedOptions> feedOptions,
         TimeProvider timeProvider,
         ILogger<TradingHostedService> logger)
     {
@@ -34,22 +46,134 @@ public sealed class TradingHostedService : BackgroundService
         _strategy = strategy ?? throw new ArgumentNullException(nameof(strategy));
         _riskGuard = riskGuard ?? throw new ArgumentNullException(nameof(riskGuard));
         _tradeJournal = tradeJournal ?? throw new ArgumentNullException(nameof(tradeJournal));
+        _feedProvider = feedProvider ?? throw new ArgumentNullException(nameof(feedProvider));
         _kisOptions = (kisOptions ?? throw new ArgumentNullException(nameof(kisOptions))).Value;
         _riskConfig = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value;
         _workerOptions = (workerOptions ?? throw new ArgumentNullException(nameof(workerOptions))).Value;
+        _feedOptions = (feedOptions ?? throw new ArgumentNullException(nameof(feedOptions))).Value;
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
+    public async Task<IReadOnlyList<string>> ResolveWatchSymbolsAsync(CancellationToken cancellationToken = default)
+    {
+        if (!_feedOptions.Enabled)
+        {
+            return _workerOptions.WatchSymbols;
+        }
+
+        var feedPath = _feedOptions.FeedFilePath;
+        DateTime? currentLastWriteUtc = null;
+        if (!string.IsNullOrWhiteSpace(feedPath) && File.Exists(feedPath))
+        {
+            currentLastWriteUtc = File.GetLastWriteTimeUtc(feedPath);
+        }
+
+        var todayUtc = DateOnly.FromDateTime(_timeProvider.GetUtcNow().UtcDateTime);
+        if (_cachedFeedSymbols is not null
+            && currentLastWriteUtc.HasValue
+            && _cachedFeedLastWriteUtc == currentLastWriteUtc
+            && _cachedCheckDateUtc == todayUtc)
+        {
+            return _cachedFeedSymbols;
+        }
+
+        try
+        {
+            var feed = await _feedProvider.LoadLatestAsync(cancellationToken).ConfigureAwait(false);
+            if (feed is null)
+            {
+                ClearFeedCache();
+                if (!_loggedMissingFeedFallback)
+                {
+                    _logger.LogWarning(
+                        "Malphite Magic Formula feed file not found at '{FeedFilePath}'. Falling back to Worker:WatchSymbols ([{FallbackSymbols}]).",
+                        feedPath,
+                        string.Join(", ", _workerOptions.WatchSymbols));
+                    _loggedMissingFeedFallback = true;
+                }
+
+                return _workerOptions.WatchSymbols;
+            }
+
+            var topN = Math.Max(0, _feedOptions.TopN);
+            var selectedSymbols = feed.Items
+                .Take(topN)
+                .Select(item => item.Symbol)
+                .ToList()
+                .AsReadOnly();
+
+            if (selectedSymbols.Count == 0)
+            {
+                ClearFeedCache();
+                _logger.LogWarning(
+                    "Malphite Magic Formula feed yielded 0 symbols with TopN={TopN}. Falling back to Worker:WatchSymbols ([{FallbackSymbols}]).",
+                    _feedOptions.TopN,
+                    string.Join(", ", _workerOptions.WatchSymbols));
+                return _workerOptions.WatchSymbols;
+            }
+
+            var universeChanged = _cachedFeedSymbols is null
+                || _cachedFeedAsOfDate != feed.AsOfDate
+                || !_cachedFeedSymbols.SequenceEqual(selectedSymbols, StringComparer.Ordinal);
+
+            _cachedFeedSymbols = selectedSymbols;
+            _cachedFeedAsOfDate = feed.AsOfDate;
+            _cachedFeedLastWriteUtc = currentLastWriteUtc;
+            _cachedCheckDateUtc = todayUtc;
+            _loggedMissingFeedFallback = false;
+
+            if (universeChanged)
+            {
+                _logger.LogInformation(
+                    "Loaded Malphite Magic Formula watch universe: AsOfDate={AsOfDate}, SchemaVersion={SchemaVersion}, SelectedCount={SelectedCount}/{TotalCount}, Symbols=[{Symbols}]",
+                    feed.AsOfDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    feed.SchemaVersion,
+                    selectedSymbols.Count,
+                    feed.Items.Count,
+                    string.Join(", ", selectedSymbols));
+            }
+
+            return selectedSymbols;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (MagicFormulaFeedValidationException ex)
+        {
+            ClearFeedCache();
+            _logger.LogError(
+                ex,
+                "Malphite Magic Formula feed validation failed for '{FeedFilePath}'. Falling back to Worker:WatchSymbols ([{FallbackSymbols}]).",
+                feedPath,
+                string.Join(", ", _workerOptions.WatchSymbols));
+            return _workerOptions.WatchSymbols;
+        }
+        catch (Exception ex)
+        {
+            ClearFeedCache();
+            _logger.LogError(
+                ex,
+                "Failed to load Malphite Magic Formula feed from '{FeedFilePath}'. Falling back to Worker:WatchSymbols ([{FallbackSymbols}]).",
+                feedPath,
+                string.Join(", ", _workerOptions.WatchSymbols));
+            return _workerOptions.WatchSymbols;
+        }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var initialSymbols = await ResolveWatchSymbolsAsync(stoppingToken).ConfigureAwait(false);
+
         _logger.LogInformation(
-            "Stonk TradingHostedService started. Mode={Mode}, DryRun={DryRun}, TradingEnabled={TradingEnabled}, Strategy={Strategy}, WatchSymbols=[{Symbols}], MarketHours={Open}-{Close} (NewEntryCutoff={Cutoff})",
+            "Stonk TradingHostedService started. Mode={Mode}, DryRun={DryRun}, TradingEnabled={TradingEnabled}, Strategy={Strategy}, MalphiteFeedEnabled={FeedEnabled}, ActiveWatchSymbols=[{Symbols}], MarketHours={Open}-{Close} (NewEntryCutoff={Cutoff})",
             _kisOptions.IsPaper ? "PAPER (VTS)" : "LIVE",
             _kisOptions.DryRun,
             _riskConfig.TradingEnabled,
             _strategy.Name,
-            string.Join(", ", _workerOptions.WatchSymbols),
+            _feedOptions.Enabled,
+            string.Join(", ", initialSymbols),
             _riskConfig.MarketSession.MarketOpenTime.ToString("HH:mm"),
             _riskConfig.MarketSession.MarketCloseTime.ToString("HH:mm"),
             _riskConfig.MarketSession.NewEntryCutoffTime.ToString("HH:mm"));
@@ -93,6 +217,8 @@ public sealed class TradingHostedService : BackgroundService
 
     private async Task RunMarketCycleAsync(CancellationToken cancellationToken)
     {
+        var watchSymbols = await ResolveWatchSymbolsAsync(cancellationToken).ConfigureAwait(false);
+
         if (!_kisOptions.HasAccountCredentials)
         {
             _logger.LogWarning(
@@ -100,7 +226,7 @@ public sealed class TradingHostedService : BackgroundService
             return;
         }
 
-        if (_workerOptions.WatchSymbols.Count == 0)
+        if (watchSymbols.Count == 0)
         {
             _logger.LogDebug("No watch symbols configured.");
             return;
@@ -108,7 +234,7 @@ public sealed class TradingHostedService : BackgroundService
 
         var balance = await _brokerClient.GetAccountBalanceAsync(cancellationToken).ConfigureAwait(false);
 
-        foreach (var symbol in _workerOptions.WatchSymbols)
+        foreach (var symbol in watchSymbols)
         {
             if (string.IsNullOrWhiteSpace(symbol))
             {
@@ -170,6 +296,14 @@ public sealed class TradingHostedService : BackgroundService
             await _tradeJournal.RecordOrderAsync(orderRequest, orderResult, riskCheck, cancellationToken)
                 .ConfigureAwait(false);
         }
+    }
+
+    private void ClearFeedCache()
+    {
+        _cachedFeedSymbols = null;
+        _cachedFeedAsOfDate = null;
+        _cachedFeedLastWriteUtc = null;
+        _cachedCheckDateUtc = null;
     }
 
     private Task DelayAsync(TimeSpan delay, CancellationToken cancellationToken)

@@ -28,6 +28,7 @@ builder.Services
     .Bind(builder.Configuration.GetSection(WorkerOptions.SectionName));
 
 builder.Services.AddKisBroker(builder.Configuration);
+builder.Services.AddMalphiteFeed(builder.Configuration);
 
 builder.Services.AddSingleton<IRiskGuard>(sp =>
 {
