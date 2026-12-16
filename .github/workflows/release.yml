@@ -1,0 +1,264 @@
+name: Release
+
+# A release is a deployment: servers poll GitHub Releases and swap in the
+# newest bundle. So a release is only made when a person pushes a v* tag that
+# points at a commit already on main. Pull requests run the same publish and
+# packaging steps without creating a release, so a broken bundle shows up
+# before merge.
+#
+# This workflow never contacts the KIS API or any server and uses no
+# repository secrets; it only needs the automatic GITHUB_TOKEN.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+jobs:
+  verify:
+    name: Verify source, build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history, so the tag can be checked against main
+          persist-credentials: false
+
+      - name: Resolve version and check the tag is on main
+        id: meta
+        shell: bash
+        run: |
+          commit="$(git rev-parse HEAD)"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+            semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+            if ! [[ "$tag" =~ $semver_re ]]; then
+              echo "::error::Tag '$tag' is not vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-suffix."
+              exit 1
+            fi
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+              echo "::error::Tag '$tag' points at $commit, which is not on main. Release only commits that are merged to main."
+              exit 1
+            fi
+            version="${tag#v}"
+            is_release=true
+            if [[ "$version" == *-* ]]; then prerelease=true; else prerelease=false; fi
+          else
+            version="0.0.0-ci.${GITHUB_RUN_NUMBER}"
+            tag="v$version"
+            is_release=false
+            prerelease=false
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "commit=$commit"
+            echo "is_release=$is_release"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## Release source"
+            echo "| Version | Tag | Commit | Creates release | Prerelease |"
+            echo "| --- | --- | --- | --- | --- |"
+            echo "| $version | $tag | \`$commit\` | $is_release | $prerelease |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore Stonk.sln
+
+      - name: Build
+        run: dotnet build Stonk.sln --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test --solution Stonk.sln --configuration Release --no-build
+
+  package:
+    name: Package ${{ matrix.rid }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        # To add a target, add a line here. Each target builds and smoke-tests
+        # on a runner of the same architecture.
+        include:
+          - rid: linux-x64
+            runner: ubuntu-latest
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Check the checkout is the verified commit
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::Checked out $actual but verify ran on $EXPECTED_COMMIT."
+            exit 1
+          fi
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ runner.arch }}-${{ matrix.rid }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-${{ runner.arch }}-${{ matrix.rid }}-
+
+      - name: Publish and pack
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          RID: ${{ matrix.rid }}
+        run: scripts/package-release.sh "$VERSION" "$COMMIT" "$RID" "$RUNNER_TEMP/dist"
+
+      # Runs only "--version", which prints the stamped version and exits
+      # before the host (and the trading loop) starts. No network access.
+      - name: Smoke test (--version)
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          RID: ${{ matrix.rid }}
+        run: |
+          name="stonk-worker-v${VERSION}-${RID}"
+          work="$RUNNER_TEMP/smoke"
+          mkdir -p "$work"
+          (cd "$RUNNER_TEMP/dist" && sha256sum --check "$name.tar.gz.sha256")
+          tar -xzf "$RUNNER_TEMP/dist/$name.tar.gz" -C "$work"
+          actual="$(cd "$work/$name" && env -i PATH=/usr/bin:/bin HOME="$work" timeout 30 ./Stonk.Worker --version)"
+          expected="${VERSION}+${COMMIT}"
+          echo "Stonk.Worker --version: $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Expected '$expected' but the binary printed '$actual'."
+            exit 1
+          fi
+          echo "Smoke test (\`--version\`) on $RID: \`$actual\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-${{ matrix.rid }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: ${{ needs.verify.outputs.is_release == 'true' && 7 || 3 }}
+
+  release:
+    name: Create GitHub release
+    needs: [verify, package]
+    if: ${{ needs.verify.outputs.is_release == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release and upload its assets
+      id-token: write # sign the build provenance attestation
+      attestations: write # store the attestation
+
+    steps:
+      - name: Download bundles
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bundle-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and write SHA256SUMS
+        shell: bash
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          bundles=(stonk-worker-*.tar.gz)
+          if [ ${#bundles[@]} -eq 0 ]; then
+            echo "::error::No bundles were downloaded."
+            exit 1
+          fi
+          for b in "${bundles[@]}"; do
+            sha256sum --check "$b.sha256"
+          done
+          sha256sum "${bundles[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          ls -l
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/stonk-worker-*.tar.gz
+
+      - name: Create release
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          notes="Stonk.Worker ${TAG} built from ${COMMIT}.
+
+          Assets: one self-contained bundle per target (stonk-worker-${TAG}-<rid>.tar.gz), a .sha256 file for each, and SHA256SUMS for all of them. See docs/release.md for how servers should install a release."
+          flags=(--verify-tag --title "$TAG" --notes "$notes")
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease --latest=false)
+          else
+            flags+=(--latest)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
+            stonk-worker-*.tar.gz stonk-worker-*.tar.gz.sha256 SHA256SUMS
+          {
+            echo "## Release ${TAG}"
+            echo ""
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

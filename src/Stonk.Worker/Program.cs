@@ -11,6 +11,14 @@ using Stonk.Worker.Journal;
 using Stonk.Worker.Services;
 using Stonk.Worker.Strategies;
 
+// "--version" prints the stamped build version and exits without starting the host,
+// so deploy scripts can compare the installed build with the latest release.
+if (args.Length == 1 && args[0] == "--version")
+{
+    Console.WriteLine(BuildInfo.Current.InformationalVersion);
+    return;
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 builder.Configuration

@@ -158,6 +158,43 @@ public sealed class TradingHostedServiceFeedTests : IDisposable
         Assert.Equal(["005930"], symbols);
     }
 
+    [Fact]
+    public async Task StartupLog_IncludesVersionAndCommit()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // Saturday evening KST: the market is closed, so the loop only waits.
+        var time = FakeTimeProvider.FromKst(2026, 12, 19, 20, 0);
+        var feedOptions = new MagicFormulaFeedOptions { Enabled = false };
+        var feedProvider = new JsonMagicFormulaFeedProvider(
+            Options.Create(feedOptions),
+            new CapturingLogger<JsonMagicFormulaFeedProvider>(),
+            time);
+        var logger = new CapturingLogger<TradingHostedService>();
+        var service = CreateService(feedProvider, feedOptions, ["005930"], time, logger);
+
+        await service.StartAsync(ct);
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (!logger.Entries.ToArray().Any(IsStartedEntry) && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(20, ct);
+            }
+        }
+        finally
+        {
+            await service.StopAsync(ct);
+        }
+
+        var started = Assert.Single(logger.Entries, IsStartedEntry);
+        Assert.Equal(LogLevel.Information, started.Level);
+        Assert.Contains($"Version={BuildInfo.Current.Version}, Commit={BuildInfo.Current.Commit},", started.Message);
+        Assert.Contains("Mode=PAPER (VTS), DryRun=True", started.Message);
+    }
+
+    private static bool IsStartedEntry(CapturedLogEntry entry) =>
+        entry.Message.StartsWith("Stonk TradingHostedService started.", StringComparison.Ordinal);
+
     private static TradingHostedService CreateService(
         IMagicFormulaFeedProvider feedProvider,
         MagicFormulaFeedOptions feedOptions,
