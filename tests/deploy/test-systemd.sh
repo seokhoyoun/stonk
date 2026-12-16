@@ -220,6 +220,17 @@ line="$(run_unit)"
 case "$line" in *"result=staged installed=v1.1.0 staged=v1.3.0"*"waiting for approval"*) pass "v1.3.0 waits for approval" ;; *) bad "approval wait: $line" ;; esac
 stolen_check "before approval"
 [ "$(readlink /opt/stonk/current)" = releases/v1.1.0 ] && pass "still v1.1.0 before approval" || bad "switched without approval"
+# After approval the --version check does run, in its sandbox. The probe
+# finds nothing there, prints the expected version, and the switch proceeds;
+# the probe never logs a start line, so the switch is then rolled back.
+/usr/local/bin/stonk-update approve v1.3.0
+line="$(run_unit)"
+case "$line" in
+  *"result=rolled-back installed=v1.1.0 failed=v1.3.0"*) pass "sandboxed --version saw no secret (printed the expected version)" ;;
+  *) bad "after approval: $line" ;;
+esac
+stolen_check "after approval, sandboxed --version"
+worker_log | grep -q 'Version=1.1.0,' && pass "worker runs v1.1.0 after the rollback" || bad "worker version after probe rollback"
 
 echo "== updater cannot see /etc/stonk"
 if systemd-run --quiet --wait --pipe --collect -p InaccessiblePaths=-/etc/stonk -p ProtectSystem=strict \

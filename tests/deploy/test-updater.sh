@@ -101,11 +101,13 @@ make_release() {
     live) mode_override="LIVE" ;;
     nodry) dry_override="False" ;;
     wrongversion) printed="9.9.9+$commit" ;;
+    other) printed="$version+$commit" ;; # same version, different bytes (see below)
   esac
   cat > "$dir/Stonk.Worker" <<EOF
 #!/usr/bin/env bash
 # Fake worker: prints what the real worker's console logger would print.
-if [ "\${1:-}" = "--version" ]; then echo "$printed"; exit 0; fi
+# Every --version run leaves a trace, so tests can prove when it did not run.
+if [ "\${1:-}" = "--version" ]; then echo "$tag" >> "$SYSD/version-runs"; echo "$printed"; exit 0; fi
 MODE="PAPER (VTS)"; DRY=True
 if [ -f "\${FAKE_SYSTEMD_DIR:-/nonexistent}/server-env" ]; then
   MODE="\$(sed -n 's/^MODE=//p' "\$FAKE_SYSTEMD_DIR/server-env")"
@@ -122,6 +124,9 @@ EOF
   chmod 0755 "$dir/Stonk.Worker"
   echo '{"Kis":{"IsPaper":true,"DryRun":true}}' > "$dir/appsettings.json"
   printf 'version=%s\ntag=%s\ncommit=%s\nrid=%s\n' "$version" "$tag" "$commit" "$RID" > "$dir/BUILD_INFO"
+  if [ "$variant" = other ]; then
+    echo "# rebuilt" >> "$dir/Stonk.Worker"
+  fi
   if [ "$variant" = extra ]; then
     echo '{}' > "$dir/appsettings.Local.json"
   fi
@@ -183,7 +188,7 @@ run_updater() {
     STONK_UPDATER_CONF=/nonexistent \
     STONK_ROOT="$ROOT" STONK_STATE_DIR="$STATE" \
     STONK_API_URL="http://127.0.0.1:$PORT/api" STONK_DOWNLOAD_URL="http://127.0.0.1:$PORT/dl" \
-    STONK_ALLOWED_PROTOCOLS=http STONK_RUN_AS= STONK_RID="$RID" STONK_NOW="$NOW" \
+    STONK_ALLOWED_PROTOCOLS=http STONK_RID="$RID" STONK_NOW="$NOW" \
     STONK_HEALTH_TIMEOUT=3 STONK_HEALTH_SETTLE=0 STONK_POLL_INTERVAL=0.1 \
     STONK_ATTESTATION=off \
     "${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"}" \
@@ -323,9 +328,13 @@ t_wrong_version_output() {
   publish v1.1.0 wrongversion
   run_updater check
   check "exit 1" rc_is 1
-  check "refused version" out_has "Stonk.Worker --version printed '9.9.9+"
+  check "refused version" out_has "reason=\"Stonk.Worker --version did not print the expected '1.1.0+"
+  check "binary output not logged" eval '! out_has "9.9.9"'
   check "still v1.0.0" link_is v1.0.0
   check "not kept" dir_missing v1.1.0
+  check "not retried" marked_bad v1.1.0
+  run_updater check
+  check "second run does not download again" out_has "v1.1.0 was rolled back before"
 }
 
 t_never_downgrade() {
@@ -359,12 +368,13 @@ t_market_hours_stage_then_switch() {
   NOW="$WED_1000"
   run_updater check
   check "exit 0" rc_is 0
-  check "staged during market hours" out_has "result=staged installed=v1.0.0 staged=v1.1.0 reason=\"market hours (Wed 2026-12-16 10:00 KST)"
+  check "staged during market hours" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+  check "staged during market hours (reason)" out_has "reason=\"market hours (Wed 2026-12-16 10:00 KST)"
   check "still v1.0.0" link_is v1.0.0
   check "downloaded and unpacked" dir_exists v1.1.0
   check "no restart" eq "$(restarts)" 0
   run_updater status
-  check "status shows staged" out_has "staged:         v1.1.0"
+  check "status shows staged" out_has "staged:         v1.1.0 sha256="
   NOW="$WED_1600"
   run_updater check
   check "switched after hours" out_has "result=switched installed=v1.1.0"
@@ -559,7 +569,7 @@ t_approval_always() {
   install_running v1.0.0
   publish v1.1.0
   run_updater check
-  check "waits for approval" out_has "result=staged installed=v1.0.0 staged=v1.1.0 reason=\"waiting for approval (STONK_APPROVAL=always); run 'stonk-update approve v1.1.0'\""
+  check "waits for approval" out_has "reason=\"waiting for approval (STONK_APPROVAL=always); compare sha256 with SHA256SUMS of the GitHub release, then run 'stonk-update approve v1.1.0'\""
   check "still v1.0.0" link_is v1.0.0
   run_updater approve v1.1.0
   run_updater check
@@ -576,7 +586,8 @@ t_approval_live_only() {
   fake_systemctl restart stonk-worker.service
   publish v1.2.0
   run_updater check
-  check "live waits for approval" out_has "result=staged installed=v1.1.0 staged=v1.2.0 reason=\"waiting for approval (STONK_APPROVAL=live)"
+  check "live waits for approval" out_has "result=staged installed=v1.1.0 staged=v1.2.0 sha256="
+  check "live waits for approval (reason)" out_has "waiting for approval (STONK_APPROVAL=live)"
   run_updater approve v1.2.0
   run_updater check
   check "live switch keeps LIVE/False" out_has "reason=\"service restarted and reports v1.2.0, Mode=LIVE DryRun=False\""
@@ -615,7 +626,7 @@ t_config_file() {
   OUT="$(env -i PATH="$UPDATER_PATH" HOME="$WORK/home" FAKE_SYSTEMD_DIR="$SYSD" FAKE_STONK_ROOT="$ROOT" \
     STONK_UPDATER_CONF="$WORK/case/updater.conf" STONK_ROOT="$ROOT" STONK_STATE_DIR="$STATE" \
     STONK_API_URL="http://127.0.0.1:$PORT/api" STONK_DOWNLOAD_URL="http://127.0.0.1:$PORT/dl" \
-    STONK_ALLOWED_PROTOCOLS=http STONK_RUN_AS= STONK_RID="$RID" STONK_NOW="$NOW" STONK_ATTESTATION=off \
+    STONK_ALLOWED_PROTOCOLS=http STONK_RID="$RID" STONK_NOW="$NOW" STONK_ATTESTATION=off \
     bash "$UPDATER" check 2>&1)"
   RC=$?
   set -e
@@ -629,13 +640,81 @@ t_https_only_by_default() {
   set +e
   OUT="$(env -i PATH="$UPDATER_PATH" HOME="$WORK/home" FAKE_SYSTEMD_DIR="$SYSD" FAKE_STONK_ROOT="$ROOT" \
     STONK_UPDATER_CONF=/nonexistent STONK_ROOT="$ROOT" STONK_STATE_DIR="$STATE" \
-    STONK_API_URL="http://127.0.0.1:$PORT/api" STONK_RUN_AS= STONK_RID="$RID" STONK_ATTESTATION=off \
+    STONK_API_URL="http://127.0.0.1:$PORT/api" STONK_RID="$RID" STONK_ATTESTATION=off \
     bash "$UPDATER" check 2>&1)"
   RC=$?
   set -e
   printf '%s\n' "$OUT" | sed 's/^/      | /'
   check "exit 1" rc_is 1
   check "could not read" out_has "result=error installed=none reason=\"could not read the latest release from GitHub\""
+}
+
+version_runs() {
+  if [ -f "$SYSD/version-runs" ]; then grep -cx "$1" "$SYSD/version-runs" || true; else echo 0; fi
+}
+
+t_no_execution_before_approval_or_during_market_hours() {
+  EXTRA_ENV=(STONK_APPROVAL=always)
+  install_running v1.0.0
+  publish v1.1.0
+  run_updater check
+  check "waits for approval" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+  check "new binary never ran before approval" eq "$(version_runs v1.1.0)" 0
+  run_updater check
+  check "still not run on the next check" eq "$(version_runs v1.1.0)" 0
+  run_updater approve v1.1.0
+  NOW="$WED_1000"
+  run_updater check
+  check "staged during market hours" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+  check "new binary never ran during market hours" eq "$(version_runs v1.1.0)" 0
+  NOW="$WED_1600"
+  run_updater check
+  check "switched after hours" out_has "result=switched installed=v1.1.0"
+  check "ran exactly once, right before the switch" eq "$(version_runs v1.1.0)" 1
+}
+
+t_version_check_runs_in_sandbox() {
+  install_running v1.0.0
+  publish v1.1.0
+  run_updater check
+  check "switched" out_has "result=switched installed=v1.1.0"
+  check "--version ran through systemd-run" grep -q -- "-- $ROOT/releases/v1.1.0/Stonk.Worker --version" "$SYSD/run-calls"
+  local p
+  for p in DynamicUser=yes PrivateNetwork=yes ProtectProc=invisible ProcSubset=pid NoNewPrivileges=yes RestrictAddressFamilies=AF_UNIX "CapabilityBoundingSet= "; do
+    check "sandbox has $p" grep -q -- "-p $p" "$SYSD/run-calls"
+  done
+  check "not run as the worker account" eval '! grep -qE "User=|--uid" "$SYSD/run-calls"'
+}
+
+t_approval_bound_to_sha256() {
+  EXTRA_ENV=(STONK_APPROVAL=always)
+  install_running v1.0.0
+  publish v1.1.0
+  run_updater check
+  local sha
+  sha="$(cut -d' ' -f1 "$SRV/assets/v1.1.0/stonk-worker-v1.1.0-$RID.tar.gz.sha256")"
+  check "wait shows the staged sha256" out_has "staged=v1.1.0 sha256=$sha"
+  run_updater approve v1.1.0 0000000000000000000000000000000000000000000000000000000000000000
+  check "wrong sha256 is not accepted" out_has "staged v1.1.0 has sha256=$sha, not 0000"
+  run_updater approve v1.2.0
+  check "cannot approve what is not staged" out_has "v1.2.0 is not staged"
+  run_updater approve v1.1.0 "$sha"
+  check "approve shows sha256" out_has "result=approved tag=v1.1.0 sha256=$sha"
+  run_updater status
+  check "status shows sha256 and approval" out_has "staged:         v1.1.0 sha256=$sha (approved)"
+  # The release assets are replaced under the same tag and the staged copy is
+  # gone, so the bundle is downloaded again: the old approval must not apply.
+  rm -rf "$ROOT/releases/v1.1.0"
+  publish v1.1.0 other
+  local sha2
+  sha2="$(cut -d' ' -f1 "$SRV/assets/v1.1.0/stonk-worker-v1.1.0-$RID.tar.gz.sha256")"
+  check "the new bundle differs" eval '[ "$sha" != "$sha2" ]'
+  run_updater check
+  check "approval for the old bytes does not apply" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256=$sha2 reason=\"waiting for approval"
+  check "still v1.0.0" link_is v1.0.0
+  run_updater approve v1.1.0
+  run_updater check
+  check "switched after approving the new bytes" out_has "result=switched installed=v1.1.0"
 }
 
 for t in $(declare -F | awk '{ print $3 }' | grep '^t_'); do

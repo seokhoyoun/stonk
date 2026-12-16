@@ -35,7 +35,7 @@ if [ ! -d /run/systemd/system ]; then
 fi
 
 missing=()
-for tool in curl tar gzip sha256sum python3 flock setpriv systemctl journalctl timeout useradd install; do
+for tool in curl tar gzip sha256sum python3 flock systemctl systemd-run journalctl timeout useradd install; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [ "${#missing[@]}" -gt 0 ]; then

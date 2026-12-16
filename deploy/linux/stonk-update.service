@@ -7,8 +7,10 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/stonk-update run
-# Runs as root so it can swap /opt/stonk/current and restart the worker; it
-# runs the new binary's --version check as the stonk user.
+# Runs as root so it can swap /opt/stonk/current and restart the worker.
+# A new binary's --version check runs in a separate transient unit started
+# with systemd-run (fresh dynamic user, no network, other processes hidden),
+# never as the worker's account.
 # The worker's secrets are not visible to it at all.
 InaccessiblePaths=-/etc/stonk
 ProtectSystem=strict

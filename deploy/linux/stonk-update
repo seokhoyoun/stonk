@@ -18,8 +18,9 @@
 #   rollback               switch back to the previous version now
 #   pause [reason...]      stop all automatic changes until "resume"
 #   resume                 allow automatic changes again
-#   approve <tag>          allow a staged version to be switched in
-#                          (only needed when STONK_APPROVAL is live or always)
+#   approve <tag> [sha256] allow the bundle staged now for <tag> to be switched
+#                          in (only needed when STONK_APPROVAL is live or
+#                          always); bound to that bundle's SHA-256
 #   forget-bad <tag>       allow a version that was rolled back to be retried
 #
 #   check --i-accept-replacing-during-market-hours
@@ -83,7 +84,6 @@ load_config() {
   STONK_DOWNLOAD_URL="${STONK_DOWNLOAD_URL:-https://github.com}"
   STONK_ALLOWED_PROTOCOLS="${STONK_ALLOWED_PROTOCOLS:-https}"
   STONK_SERVICE="${STONK_SERVICE:-stonk-worker.service}"
-  STONK_RUN_AS="${STONK_RUN_AS-stonk}"
   STONK_RID="${STONK_RID:-}"
   STONK_TIMEZONE="${STONK_TIMEZONE:-Asia/Seoul}"
   STONK_BLACKOUT_DAYS="${STONK_BLACKOUT_DAYS:-1,2,3,4,5}"
@@ -102,7 +102,6 @@ load_config() {
   [[ "$STONK_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "STONK_REPO is not owner/name"
   [[ "$STONK_ALLOWED_PROTOCOLS" =~ ^[a-z]+(,[a-z]+)*$ ]] || fail "STONK_ALLOWED_PROTOCOLS is invalid"
   [[ "$STONK_SERVICE" =~ ^[A-Za-z0-9@_.-]+$ ]] || fail "STONK_SERVICE is invalid"
-  [[ -z "$STONK_RUN_AS" || "$STONK_RUN_AS" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "STONK_RUN_AS is invalid"
   [[ -z "$STONK_RID" || "$STONK_RID" =~ ^linux-[a-z0-9]+$ ]] || fail "STONK_RID is invalid"
   [[ "$STONK_TIMEZONE" =~ ^[A-Za-z0-9_+/-]+$ ]] || fail "STONK_TIMEZONE is invalid"
   [[ "$STONK_BLACKOUT_DAYS" =~ ^([1-7](,[1-7])*)?$ ]] || fail "STONK_BLACKOUT_DAYS must be like 1,2,3,4,5 (1=Monday)"
@@ -123,12 +122,9 @@ load_config() {
 
 require_tools() {
   local tool missing=()
-  for tool in curl tar sha256sum python3 flock systemctl journalctl timeout date readlink; do
+  for tool in curl tar sha256sum python3 flock systemctl systemd-run journalctl timeout date readlink; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
-  if [ "$(id -u)" = 0 ] && [ -n "$STONK_RUN_AS" ]; then
-    command -v setpriv >/dev/null 2>&1 || missing+=("setpriv")
-  fi
   if [ "${#missing[@]}" -gt 0 ]; then
     fail "missing tools: ${missing[*]}"
   fi
@@ -288,7 +284,17 @@ previous_tag() {
 
 is_paused() { [ -f "$STONK_STATE_DIR/paused" ]; }
 is_bad() { [ -f "$STONK_STATE_DIR/bad/$1" ]; }
-is_approved() { [ -f "$STONK_STATE_DIR/approved/$1" ]; }
+# SHA-256 of the bundle staged for <tag> (empty if none).
+staged_sha() {
+  if [ -f "$STONK_STATE_DIR/verified/$1" ]; then head -n 1 "$STONK_STATE_DIR/verified/$1"; fi
+}
+# Approved only if the approval names the SHA-256 of the bundle staged now.
+is_approved() {
+  local want
+  want="$(staged_sha "$1")"
+  [ -n "$want" ] && [ -f "$STONK_STATE_DIR/approved/$1" ] &&
+    [ "$(head -n 1 "$STONK_STATE_DIR/approved/$1")" = "$want" ]
+}
 
 mark_bad() {
   local tag="$1" reason="$2"
@@ -384,21 +390,50 @@ latest_release_tag() {
 
 build_info_value() { sed -n "s/^$2=//p" "$1/BUILD_INFO" | head -n 1; }
 
+# Properties of the throwaway sandbox that runs a new binary's --version.
+# The binary is not trusted yet, so it runs in its own transient unit:
+#   - DynamicUser: a fresh unprivileged UID, never the worker's account, so it
+#     cannot read /proc/<worker>/environ (the KIS keys) or signal the worker;
+#   - ProtectProc=invisible + ProcSubset=pid: it cannot even see other
+#     users' processes;
+#   - PrivateNetwork + AF_UNIX only: it cannot send anything anywhere;
+#   - read-only system, no home, private /tmp, no devices, no capabilities.
+VERIFY_SANDBOX=(
+  -p DynamicUser=yes
+  -p PrivateNetwork=yes
+  -p RestrictAddressFamilies=AF_UNIX
+  -p ProtectProc=invisible
+  -p ProcSubset=pid
+  -p ProtectSystem=strict
+  -p ProtectHome=yes
+  -p PrivateTmp=yes
+  -p PrivateDevices=yes
+  -p NoNewPrivileges=yes
+  -p CapabilityBoundingSet=
+  -p ProtectKernelTunables=yes
+  -p ProtectKernelModules=yes
+  -p ProtectKernelLogs=yes
+  -p ProtectControlGroups=yes
+  -p ProtectClock=yes
+  -p ProtectHostname=yes
+  -p RestrictNamespaces=yes
+  -p RestrictRealtime=yes
+  -p LockPersonality=yes
+  -p RuntimeMaxSec=30
+)
+
+# Runs "<exe> --version" in the sandbox above; prints at most 200 bytes.
 run_version() {
   local exe="$1"
-  if [ "$(id -u)" = 0 ] && [ -n "$STONK_RUN_AS" ]; then
-    timeout 30 setpriv --reuid="$STONK_RUN_AS" --regid="$STONK_RUN_AS" --init-groups -- \
-      env -i PATH=/usr/bin:/bin "$exe" --version
-  else
-    timeout 30 env -i PATH=/usr/bin:/bin "$exe" --version
-  fi
+  timeout 60 systemd-run --quiet --wait --pipe --collect --service-type=exec \
+    "${VERIFY_SANDBOX[@]}" -- "$exe" --version < /dev/null | head -c 200
 }
 
-# Checks an unpacked release folder: BUILD_INFO matches and --version
-# prints <version>+<commit> for this tag. Prints the reason on failure.
-verify_release_dir() {
-  local dir="$1" tag="$2" rid="$3" info_tag info_rid commit actual
-  [ -f "$dir/BUILD_INFO" ] && [ -x "$dir/Stonk.Worker" ] || {
+# Checks an unpacked release folder without running anything from it:
+# BUILD_INFO matches this tag and target. Prints the reason on failure.
+verify_release_files() {
+  local dir="$1" tag="$2" rid="$3" info_tag info_rid commit
+  [ -f "$dir/BUILD_INFO" ] && [ -f "$dir/Stonk.Worker" ] && [ -x "$dir/Stonk.Worker" ] || {
     echo "BUILD_INFO or an executable Stonk.Worker is missing"
     return 1
   }
@@ -413,12 +448,21 @@ verify_release_dir() {
     echo "BUILD_INFO has no valid commit"
     return 1
   fi
+}
+
+# Runs the new binary's --version in the sandbox and compares it with
+# BUILD_INFO. Only called right before a switch: never before approval and
+# never while the release is only staged. The binary's output is not logged
+# (a hostile binary could print anything). Prints the reason on failure.
+verify_release_exec() {
+  local dir="$1" tag="$2" commit actual
+  commit="$(build_info_value "$dir" commit)"
   if ! actual="$(run_version "$dir/Stonk.Worker" 2>/dev/null)"; then
-    echo "Stonk.Worker --version did not run"
+    echo "Stonk.Worker --version did not run in the verification sandbox"
     return 1
   fi
   if [ "$actual" != "${tag#v}+$commit" ]; then
-    echo "Stonk.Worker --version printed '$actual', expected '${tag#v}+$commit'"
+    echo "Stonk.Worker --version did not print the expected '${tag#v}+$commit' (output not logged)"
     return 1
   fi
 }
@@ -456,7 +500,7 @@ stage_release() {
   local tag="$1" rid="$2" name archive dl expected file_name actual code reason tmp
   name="stonk-worker-$tag-$rid"
   if [ -f "$STONK_STATE_DIR/verified/$tag" ] && [ -d "$RELEASES_DIR/$tag" ]; then
-    if reason="$(verify_release_dir "$RELEASES_DIR/$tag" "$tag" "$rid")"; then
+    if reason="$(verify_release_files "$RELEASES_DIR/$tag" "$tag" "$rid")"; then
       return 0
     fi
     log "staged $tag no longer verifies ($reason); downloading again"
@@ -510,7 +554,7 @@ stage_release() {
   fi
   chmod 0755 "$tmp/$name/Stonk.Worker"
   chmod 0644 "$tmp/$name/appsettings.json" "$tmp/$name/BUILD_INFO"
-  if ! reason="$(verify_release_dir "$tmp/$name" "$tag" "$rid")"; then
+  if ! reason="$(verify_release_files "$tmp/$name" "$tag" "$rid")"; then
     rm -rf "$tmp"
     echo "$reason"
     return 1
@@ -518,6 +562,7 @@ stage_release() {
   rm -rf "${RELEASES_DIR:?}/$tag"
   mv "$tmp/$name" "$RELEASES_DIR/$tag"
   rmdir "$tmp"
+  # A new download replaces any approval given for an earlier download.
   printf '%s\n' "$actual" > "$STONK_STATE_DIR/verified/$tag"
   rm -rf "$dl"
 }
@@ -641,6 +686,20 @@ cleanup_releases() {
 # Commands
 # --------------------------------------------------------------------------
 
+# Runs the staged binary's --version in the verification sandbox. On failure
+# the release is removed, marked do-not-retry, and the run ends "refused".
+refuse_unless_runs() {
+  local tag="$1" current="$2" reason
+  if reason="$(verify_release_exec "$RELEASES_DIR/$tag" "$tag")"; then
+    return 0
+  fi
+  mark_bad "$tag" "$reason"
+  rm -rf "${RELEASES_DIR:?}/$tag"
+  rm -f "$STONK_STATE_DIR/verified/$tag" "$STONK_STATE_DIR/approved/$tag"
+  result refused "installed=$current latest=$tag reason=\"$reason\""
+  return 1
+}
+
 cmd_check() {
   local force=false
   if [ "${1:-}" = "$FORCE_FLAG" ]; then
@@ -689,6 +748,7 @@ cmd_check() {
 
   # First install: nothing runs yet, so just point current at it.
   if [ -z "$current" ]; then
+    refuse_unless_runs "$latest" none || return 1
     switch_link "$latest"
     result installed "installed=$latest reason=\"first install; the service is not started by stonk-update\""
     return 0
@@ -710,17 +770,20 @@ cmd_check() {
     live) [ "$baseline_mode" = "PAPER (VTS)" ] || need_approval=true ;;
   esac
   if [ "$need_approval" = true ] && ! is_approved "$latest"; then
-    result staged "installed=$current staged=$latest reason=\"waiting for approval (STONK_APPROVAL=$STONK_APPROVAL); run 'stonk-update approve $latest'\""
+    result staged "installed=$current staged=$latest sha256=$(staged_sha "$latest") reason=\"waiting for approval (STONK_APPROVAL=$STONK_APPROVAL); compare sha256 with SHA256SUMS of the GitHub release, then run 'stonk-update approve $latest'\""
     return 0
   fi
 
   if in_market_hours; then
     if [ "$force" != true ]; then
-      result staged "installed=$current staged=$latest reason=\"market hours ($(local_time_text)); will switch after $STONK_BLACKOUT_END\""
+      result staged "installed=$current staged=$latest sha256=$(staged_sha "$latest") reason=\"market hours ($(local_time_text)); will switch after $STONK_BLACKOUT_END\""
       return 0
     fi
     log "switching during market hours because $FORCE_FLAG was given"
   fi
+
+  # Only now, approved and outside market hours, run the new binary at all.
+  refuse_unless_runs "$latest" "$current" || return 1
 
   if [ "$state" != active ]; then
     switch_link "$latest"
@@ -832,7 +895,7 @@ cmd_status() {
       if is_bad "$tag"; then
         echo "rolled back:    $tag (folder kept until the next cleanup)"
       else
-        echo "staged:         $tag$(is_approved "$tag" && echo " (approved)")"
+        echo "staged:         $tag sha256=$(staged_sha "$tag")$(is_approved "$tag" && echo " (approved)")"
       fi
     fi
   done
@@ -841,6 +904,21 @@ cmd_status() {
     tag="${d##*/}"
     echo "do not retry:   $tag ($(cut -d' ' -f2- "$STONK_STATE_DIR/bad/$tag"))"
   done
+}
+
+# approve <tag> [sha256]: approves exactly the bundle staged now. If a
+# SHA-256 is given (from the release's SHA256SUMS), it must match.
+cmd_approve() {
+  local tag="$1" given="${2:-}" sha
+  sha="$(staged_sha "$tag")"
+  if [ -z "$sha" ] || [ ! -d "$RELEASES_DIR/$tag" ]; then
+    fail "$tag is not staged; run 'stonk-update check' first"
+  fi
+  if [ -n "$given" ] && [ "$given" != "$sha" ]; then
+    fail "staged $tag has sha256=$sha, not $given; not approved"
+  fi
+  printf '%s\n' "$sha" > "$STONK_STATE_DIR/approved/$tag"
+  result approved "tag=$tag sha256=$sha"
 }
 
 valid_tag_arg() {
@@ -881,8 +959,7 @@ main() {
     approve)
       valid_tag_arg "${1:-}"
       state_init
-      : > "$STONK_STATE_DIR/approved/$1"
-      result approved "tag=$1"
+      cmd_approve "$@"
       ;;
     forget-bad)
       valid_tag_arg "${1:-}"

@@ -45,6 +45,7 @@ jobs:
           tests/deploy/test-systemd.sh
           tests/deploy/fakes/systemctl
           tests/deploy/fakes/journalctl
+          tests/deploy/fakes/systemd-run
           tests/deploy/fake-gh/gh
 
       - name: Verify systemd units
