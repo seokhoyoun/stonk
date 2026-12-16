@@ -1,0 +1,172 @@
+using Stonk.Core.Models;
+using Stonk.Core.Risk;
+using Stonk.Tests.TestDoubles;
+
+namespace Stonk.Tests;
+
+public sealed class RiskGuardTests
+{
+    private static RiskConfig CreateDefaultConfig() => new()
+    {
+        TradingEnabled = true,
+        MaxSingleOrderAmount = 1_000_000m,
+        MaxDailyLoss = 100_000m,
+        DuplicateOrderCooldown = TimeSpan.FromSeconds(10),
+        MarketSession = new MarketSessionConfig
+        {
+            TimeZoneId = "Asia/Seoul",
+            MarketOpenTime = new TimeOnly(9, 0),
+            NewEntryCutoffTime = new TimeOnly(15, 10),
+            MarketCloseTime = new TimeOnly(15, 30),
+            AllowWeekends = false
+        }
+    };
+
+    // 2026-12-16 is a Wednesday.
+    private static FakeTimeProvider CreateWeekdayKst(int hour, int minute, int second = 0) =>
+        FakeTimeProvider.FromKst(2026, 12, 16, hour, minute, second);
+
+    [Fact]
+    public void KillSwitchDisabled_RejectsOrder()
+    {
+        var config = CreateDefaultConfig();
+        config.TradingEnabled = false;
+
+        var guard = new RiskGuard(config, CreateWeekdayKst(10, 0));
+        var order = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        var result = guard.EvaluateOrder(order, 70_000m, 0m, 0m);
+
+        Assert.False(result.IsAllowed);
+        Assert.Contains("kill switch", result.RejectionReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(8, 59, 59, false)]
+    [InlineData(9, 0, 0, true)]
+    [InlineData(12, 30, 0, true)]
+    [InlineData(15, 9, 59, true)]
+    [InlineData(15, 30, 1, false)]
+    public void MarketHours_WeekdayRegularSession_EnforcedForBuyOrders(
+        int hour,
+        int minute,
+        int second,
+        bool expectedAllowed)
+    {
+        var guard = new RiskGuard(CreateDefaultConfig(), CreateWeekdayKst(hour, minute, second));
+        var order = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        var result = guard.EvaluateOrder(order, 70_000m, 0m, 0m);
+
+        Assert.Equal(expectedAllowed, result.IsAllowed);
+    }
+
+    [Fact]
+    public void NewEntryCutoff_BlocksBuyButAllowsSellUntilMarketClose()
+    {
+        // 15:15 KST is after the 15:10 new-entry cutoff, but before 15:30 close.
+        var guard = new RiskGuard(CreateDefaultConfig(), CreateWeekdayKst(15, 15));
+
+        var buyOrder = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+        var sellOrder = new OrderRequest("005930", OrderSide.Sell, OrderType.Limit, 1, 70_000m);
+
+        var buyResult = guard.EvaluateOrder(buyOrder, 70_000m, 0m, 0m);
+        var sellResult = guard.EvaluateOrder(sellOrder, 70_000m, 0m, 0m);
+
+        Assert.False(buyResult.IsAllowed);
+        Assert.Contains("cutoff", buyResult.RejectionReason, StringComparison.OrdinalIgnoreCase);
+        Assert.True(sellResult.IsAllowed);
+    }
+
+    [Fact]
+    public void Weekend_MarketClosed_RejectsOrder()
+    {
+        // 2026-12-19 is a Saturday.
+        var saturday = FakeTimeProvider.FromKst(2026, 12, 19, 10, 30);
+        var guard = new RiskGuard(CreateDefaultConfig(), saturday);
+        var order = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        Assert.False(guard.IsMarketOpen());
+        var result = guard.EvaluateOrder(order, 70_000m, 0m, 0m);
+        Assert.False(result.IsAllowed);
+    }
+
+    [Fact]
+    public void MaxSingleOrderAmount_EnforcedForLimitAndMarketOrders()
+    {
+        var guard = new RiskGuard(CreateDefaultConfig(), CreateWeekdayKst(10, 0));
+
+        // 10 * 100,000 = 1,000,000 (at cap -> allowed)
+        var allowedLimit = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 10, 100_000m);
+        Assert.True(guard.EvaluateOrder(allowedLimit, 100_000m, 0m, 0m).IsAllowed);
+
+        // 11 * 100,000 = 1,100,000 (above cap -> rejected)
+        var oversizedLimit = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 11, 100_000m);
+        var limitResult = guard.EvaluateOrder(oversizedLimit, 100_000m, 0m, 0m);
+        Assert.False(limitResult.IsAllowed);
+        Assert.Contains("exceeds cap", limitResult.RejectionReason, StringComparison.OrdinalIgnoreCase);
+
+        // Market order evaluated against referencePrice (20 * 60,000 = 1,200,000 -> rejected)
+        var oversizedMarket = new OrderRequest("005930", OrderSide.Buy, OrderType.Market, 20, 0m);
+        var marketResult = guard.EvaluateOrder(oversizedMarket, 60_000m, 0m, 0m);
+        Assert.False(marketResult.IsAllowed);
+    }
+
+    [Theory]
+    [InlineData(-100_000, 0, false)]      // Realized loss hits limit
+    [InlineData(0, -100_000, false)]      // Unrealized loss hits limit
+    [InlineData(-60_000, -45_000, false)] // Combined loss breaches limit
+    [InlineData(-60_000, -39_999, true)]  // Combined loss within limit
+    [InlineData(50_000, -100_000, true)]  // Net PnL is -50,000 (within limit)
+    public void MaxDailyLoss_EnforcesCombinedRealizedAndUnrealizedPnL(
+        decimal realizedPnL,
+        decimal unrealizedPnL,
+        bool expectedAllowed)
+    {
+        var guard = new RiskGuard(CreateDefaultConfig(), CreateWeekdayKst(10, 0));
+        var order = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        var result = guard.EvaluateOrder(order, 70_000m, realizedPnL, unrealizedPnL);
+
+        Assert.Equal(expectedAllowed, result.IsAllowed);
+    }
+
+    [Fact]
+    public void DuplicateOrderCooldown_BlocksSameSymbolAndSideUntilWindowExpires()
+    {
+        var time = CreateWeekdayKst(10, 0, 0);
+        var guard = new RiskGuard(CreateDefaultConfig(), time);
+
+        var buySamsung = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+        var sellSamsung = new OrderRequest("005930", OrderSide.Sell, OrderType.Limit, 1, 70_000m);
+        var buySkHynix = new OrderRequest("000660", OrderSide.Buy, OrderType.Limit, 1, 200_000m);
+
+        Assert.True(guard.EvaluateOrder(buySamsung, 70_000m, 0m, 0m).IsAllowed);
+        guard.RecordOrderSubmission(buySamsung.Symbol, buySamsung.Side);
+
+        // 5 seconds later: same symbol & side blocked, opposite side and other symbol allowed.
+        time.Advance(TimeSpan.FromSeconds(5));
+        var duplicateResult = guard.EvaluateOrder(buySamsung, 70_000m, 0m, 0m);
+        Assert.False(duplicateResult.IsAllowed);
+        Assert.Contains("cooldown", duplicateResult.RejectionReason, StringComparison.OrdinalIgnoreCase);
+
+        Assert.True(guard.EvaluateOrder(sellSamsung, 70_000m, 0m, 0m).IsAllowed);
+        Assert.True(guard.EvaluateOrder(buySkHynix, 200_000m, 0m, 0m).IsAllowed);
+
+        // After total 10 seconds elapsed: allowed again.
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.True(guard.EvaluateOrder(buySamsung, 70_000m, 0m, 0m).IsAllowed);
+    }
+
+    [Fact]
+    public void InvalidQuantityOrPrice_Rejected()
+    {
+        var guard = new RiskGuard(CreateDefaultConfig(), CreateWeekdayKst(10, 0));
+
+        var zeroQty = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 0, 70_000m);
+        Assert.False(guard.EvaluateOrder(zeroQty, 70_000m, 0m, 0m).IsAllowed);
+
+        var zeroLimitPrice = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 0m);
+        Assert.False(guard.EvaluateOrder(zeroLimitPrice, 70_000m, 0m, 0m).IsAllowed);
+    }
+}

@@ -1,0 +1,25 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="4.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Stonk.Core\Stonk.Core.csproj" />
+    <ProjectReference Include="..\..\src\Stonk.Broker.Kis\Stonk.Broker.Kis.csproj" />
+    <ProjectReference Include="..\..\src\Stonk.Worker\Stonk.Worker.csproj" />
+  </ItemGroup>
+
+</Project>
