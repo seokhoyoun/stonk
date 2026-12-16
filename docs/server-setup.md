@@ -1,0 +1,162 @@
+# 서버 설치와 운영 (리눅스, systemd)
+
+서버는 GitHub Release를 주기적으로 확인해 새 버전을 스스로 받아 교체한다 (pull 방식, [release.md](release.md)). 이 문서는 새 리눅스 서버(예: Oracle Cloud)에서 처음부터 따라 하는 절차와 평소 쓰는 명령이다.
+
+> **주의: 자동 교체의 뜻.** 기본 설정(`STONK_APPROVAL=none`)에서는 GitHub에 새 정식 릴리스가 올라오면 서버가 사람 없이 그것을 실계좌 키와 함께 실행한다. GitHub 계정이나 저장소가 탈취되면 공격자의 릴리스도 똑같이 실행된다. 체크섬과 출처 증명은 이것을 막지 못한다 (공격자의 릴리스도 이 저장소의 워크플로가 만든다). 실전 계좌로 돌리기 전에 아래 "자동 교체 대신 승인"을 검토한다.
+
+## 구성
+
+| 경로 | 내용 | 누가 쓰나 |
+| --- | --- | --- |
+| `/opt/stonk/releases/<tag>/` | 버전별 묶음 (`Stonk.Worker`, `appsettings.json`, `BUILD_INFO`) | stonk-update |
+| `/opt/stonk/current` | 지금 쓰는 버전으로 가는 링크 | stonk-update |
+| `/etc/stonk/stonk.env` | 비밀값과 서버 설정 (root, 0600) | 사람. systemd가 워커에 넘김. **stonk-update는 읽지 못한다** (유닛에서 막음) |
+| `/etc/stonk-updater/updater.conf` | 갱신기 설정 (비밀값 없음) | 사람 |
+| `/var/lib/stonk-updater/` | 갱신기 상태 (멈춤 표시, 직전 버전, 재시도 금지 목록, 승인) | stonk-update |
+| `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
+| `stonk-update.timer` / `.service` | 15분마다 갱신기 한 번 실행 | systemd |
+
+## 처음 설치 (Oracle Cloud, x64와 ARM 공통)
+
+인스턴스 모양은 상관없다. AMD/Intel은 `linux-x64`, Ampere A1(ARM)은 `linux-arm64` 묶음을 갱신기가 `uname -m`으로 골라 받는다.
+
+1. 패키지 설치
+
+   ```bash
+   # Oracle Linux 9
+   sudo dnf install -y git curl tar gzip python3 util-linux tzdata libicu
+   # Ubuntu 24.04
+   sudo apt-get update && sudo apt-get install -y git curl tar gzip python3 util-linux tzdata libicu74
+   ```
+
+   .NET 런타임은 필요 없다 (묶음이 자체 포함). 서버의 시간대는 바꾸지 않아도 된다 (장중 판단은 `Asia/Seoul`로 따로 계산한다).
+
+2. 저장소의 설치 파일을 받아 설치
+
+   ```bash
+   git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk
+   sudo /tmp/stonk/deploy/linux/install.sh
+   ```
+
+   계정 `stonk`, 폴더, 유닛, 빈 `/etc/stonk/stonk.env`(0600)를 만들고 최신 정식 릴리스를 받아 둔다. **아무것도 켜거나 시작하지 않는다.** 정식 릴리스가 아직 없으면(프리릴리스뿐이면) "no release is available"로 끝난다. 그때는 정식 태그를 낸 뒤 `sudo stonk-update check`를 다시 실행한다.
+
+3. 비밀값 넣기 (사람이 직접)
+
+   ```bash
+   sudo nano /etc/stonk/stonk.env     # KIS_APP_KEY, KIS_APP_SECRET, KIS_ACCOUNT_NO
+   ```
+
+   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 말파이트 피드가 기본 경로(`/home/hatch/shared/...`)가 아니면 `MALPHITE_FEED_PATH`를 넣고, `stonk` 계정이 그 파일을 읽을 수 있게 한다.
+
+4. 워커 시작과 확인
+
+   ```bash
+   sudo systemctl enable --now stonk-worker
+   journalctl -u stonk-worker -n 50 --no-pager
+   ```
+
+   `Stonk TradingHostedService started. Version=..., Commit=..., Mode=PAPER (VTS), DryRun=True` 줄이 보여야 한다.
+
+5. 자동 갱신 켜기
+
+   ```bash
+   sudo systemctl enable --now stonk-update.timer
+   systemctl list-timers stonk-update.timer
+   ```
+
+## 갱신기가 하는 일 (15분마다)
+
+1. 멈춤 표시가 있으면 아무것도 하지 않는다.
+2. 최신 **정식** 릴리스를 확인한다 (프리릴리스는 `STONK_ALLOW_PRERELEASE=true`일 때만).
+3. 판단:
+   - 지금 버전과 같으면 아무것도 하지 않는다.
+   - 낮으면 내리지 않는다.
+   - 전에 되돌린 버전이면 다시 시도하지 않는다.
+4. 묶음을 받아 확인하고 새 폴더에 푼다. 하나라도 어긋나면 지금 버전을 그대로 둔다.
+   - SHA-256 체크섬.
+   - 출처 증명: `gh`가 있고 로그인되어 있을 때. `STONK_ATTESTATION=required`면 필수다.
+   - 묶음 구조: 최상위 폴더 하나와 파일 3개만 있어야 한다.
+   - `BUILD_INFO`가 태그, 대상과 맞아야 한다.
+   - 새 실행 파일의 `--version`이 릴리스와 같아야 한다.
+5. 한국 시간 평일 08:30~15:40에는 받아 두기만 하고, 장이 끝난 뒤 실행에서 교체한다. 휴장일은 모르므로 평일 기준으로 막는다.
+6. 교체:
+   - `current` 링크를 원자적으로 바꾸고 워커를 재시작한다.
+   - 재시작 뒤 시작 로그의 버전과 커밋이 새 버전인지, **Mode와 DryRun이 교체 전과 같은지**, 20초 동안 살아 있는지 본다.
+   - 하나라도 아니면 직전 버전으로 되돌리고 그 버전을 "다시 시도하지 않음"으로 표시한다.
+   - 되돌린 버전도 확인에 실패하면 갱신을 멈춤 상태로 두고 사람을 기다린다.
+7. 워커가 꺼져 있으면 링크만 바꾸고 시작하지 않는다.
+8. 직전 몇 개 버전만 남기고 정리한다 (`STONK_KEEP_RELEASES`, 기본 3). 지금 버전과 직전 버전은 지우지 않는다.
+
+매 실행은 journal에 `result=` 한 줄로 남는다.
+
+| result | 뜻 |
+| --- | --- |
+| `noop` | 할 일 없음 (이유가 `reason=`에) |
+| `installed` | 첫 설치 |
+| `staged` | 받아 두었으나 교체하지 않음 (장중, 승인 대기 등) |
+| `switched` | 교체함 |
+| `refused` | 확인 실패로 받지 않음 |
+| `rolled-back` | 교체 뒤 확인 실패로 되돌림 |
+| `error` | 사람이 볼 것 |
+
+## 평소 쓰는 명령
+
+```bash
+sudo stonk-update status                  # 설치·직전·대기 버전, 멈춤, 장중 여부, 실행 중인 Mode/DryRun
+sudo stonk-update check                   # 지금 바로 확인 (타이머와 같은 일)
+journalctl -u stonk-update -n 30 --no-pager   # 갱신기 기록
+journalctl -u stonk-worker -f             # 워커 로그
+sudo stonk-update pause "사유"            # 자동 갱신 멈춤 (타이머가 돌아도 아무것도 안 함)
+sudo stonk-update resume                  # 다시 허용
+sudo stonk-update rollback                # 직전 버전으로 되돌리기 (지금 버전은 재시도 금지로 표시)
+sudo stonk-update forget-bad v1.2.3       # 재시도 금지 해제
+sudo stonk-update approve v1.2.3          # 승인 (STONK_APPROVAL이 live나 always일 때)
+sudo stonk-update check --i-accept-replacing-during-market-hours   # 장중 강제 교체
+```
+
+## 되돌리는 법
+
+- 보통: `sudo stonk-update rollback`. 직전 버전으로 링크를 바꾸고 재시작한 뒤 Mode와 DryRun을 확인한다. 장중에도 동작한다 (경고만 남긴다).
+- 직전 버전이 없을 때: 원하는 버전을 고른다.
+  1. `ls /opt/stonk/releases`로 남아 있는 버전을 본다.
+  2. 링크를 바꾼다: `sudo ln -sfn releases/v1.2.3 /opt/stonk/current.new && sudo mv -Tf /opt/stonk/current.new /opt/stonk/current`
+  3. `sudo systemctl restart stonk-worker`로 재시작한다.
+  4. 이 경우는 `sudo stonk-update pause "수동 고정"`으로 자동 갱신도 멈춘다.
+
+## 자동 교체 대신 승인
+
+`/etc/stonk-updater/updater.conf`에서 고른다.
+
+- `STONK_APPROVAL=live`: 모의투자로 돌 때는 자동으로 교체한다. 실전으로 돌거나 모드를 읽을 수 없을 때는 받아 두기만 하고 `stonk-update approve <tag>`를 기다린다.
+- `STONK_APPROVAL=always`: 항상 승인을 기다린다.
+- `STONK_ATTESTATION=required`: 이 저장소의 릴리스 워크플로가 만든 파일인지 `gh attestation verify`로 확인해야만 받는다. 서버에 `gh`를 설치하고 root로 `gh auth login`을 해야 한다 (읽기 권한만 있는 토큰이면 충분하다).
+
+## 문제가 생겼을 때
+
+- **`result=error ... updates paused`**: 자동 되돌리기마저 확인에 실패했다. 다음 순서로 본다.
+  1. `journalctl -u stonk-worker -n 100`으로 워커 로그를 본다.
+  2. 원인을 고친다.
+  3. `sudo stonk-update resume`으로 갱신을 다시 허용한다.
+- **워커가 `failed`로 멈춤**: 10분 안에 5번 넘게 재시작했다. 원인을 고친 뒤 `sudo systemctl reset-failed stonk-worker && sudo systemctl start stonk-worker`.
+- **`staged ... cannot read the running mode`**: 워커의 시작 로그 줄이 journal에 없다. journal이 오래되어 지워진 경우 등이다. 워커를 장 밖 시간에 한 번 재시작하면 다음 실행에서 교체한다.
+- **`refused`**: 이유가 `reason=`에 있다 (체크섬, 묶음 구조, `--version` 불일치, 다운로드 실패). 지금 버전은 그대로 돈다.
+- **SELinux(Oracle Linux 기본 enforcing)**: 워커나 갱신기가 권한 오류로 실패하면 `sudo ausearch -m avc -ts recent`로 거부 기록을 본다.
+
+## 진짜 서버에서 처음 확인할 것
+
+CI에서 확인한 범위는 다음과 같다.
+- 가짜 systemctl로 갱신기의 모든 경우를 돌렸다.
+- 진짜 systemd(우분투 러너)에서 설치, 갱신, 자동 되돌리기를 가짜 워커로 돌렸다.
+- 실제 .NET 실행 파일의 `--version`을 워커 유닛의 보호 옵션 아래에서 돌렸다.
+
+아래는 아직 확인하지 못했다.
+
+1. Oracle Linux 9의 SELinux enforcing에서 워커와 갱신기가 도는지 (`ausearch -m avc`).
+2. ARM(Ampere) 인스턴스에서 `linux-arm64` 묶음을 고르고 실행하는지.
+3. **실제 워커**를 유닛 보호 옵션 아래에서 띄웠을 때 다음이 되는지 (CI에서는 `--version`만 돌렸다).
+   - KIS 접속(HTTPS, `ws://` 웹소켓)
+   - 피드 파일 읽기
+   - 시작 로그 줄이 journal에 그대로 남는지
+4. 실제 GitHub(`api.github.com`, 릴리스 다운로드 리디렉션)에서 받기와 체크섬 확인.
+5. 장 밖 시간에 일부러 버전을 올려 교체와 재시작 뒤 확인이 되는지. 첫 교체는 사람이 지켜본다.
+6. `gh attestation verify`를 쓸 경우 root의 `gh` 로그인과 검증.
