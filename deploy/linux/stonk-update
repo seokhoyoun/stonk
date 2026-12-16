@@ -1,0 +1,892 @@
+#!/usr/bin/env bash
+# stonk-update: pull-based updater for the Stonk worker on Linux with systemd.
+#
+# It checks GitHub Releases, downloads the bundle for this machine, verifies
+# it, and swaps /opt/stonk/current to the new version. It only ever moves
+# upwards, never swaps during Korean market hours, and rolls back by itself
+# when the restarted worker does not come up with the same mode and DryRun
+# setting as before. When anything cannot be confirmed it leaves the running
+# version alone.
+#
+# It never reads /etc/stonk (the worker's secrets); systemd hands that file to
+# the worker, not to this script.
+#
+# Usage: stonk-update <command>
+#   status                 show installed, previous and staged versions, flags
+#   check                  check for a new release now (what the timer runs)
+#   run                    same as check (used by stonk-update.service)
+#   rollback               switch back to the previous version now
+#   pause [reason...]      stop all automatic changes until "resume"
+#   resume                 allow automatic changes again
+#   approve <tag>          allow a staged version to be switched in
+#                          (only needed when STONK_APPROVAL is live or always)
+#   forget-bad <tag>       allow a version that was rolled back to be retried
+#
+#   check --i-accept-replacing-during-market-hours
+#                          switch even inside the market-hours window
+#
+# Settings come from the environment or from /etc/stonk-updater/updater.conf
+# (see deploy/linux/updater.conf for every setting and its default).
+set -euo pipefail
+umask 022
+
+PROG="stonk-update"
+FORCE_FLAG="--i-accept-replacing-during-market-hours"
+TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+START_MARKER="Stonk TradingHostedService started."
+
+# Log lines go to stderr (the journal under systemd), so functions whose
+# stdout is captured can still log.
+log() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+# Every run ends with exactly one "result=" line saying what it did and why.
+result() {
+  local outcome="$1"
+  shift
+  log "result=$outcome $*"
+}
+fail() {
+  result error "reason=\"$*\""
+  exit 1
+}
+
+# --------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------
+
+load_config() {
+  local conf="${STONK_UPDATER_CONF:-/etc/stonk-updater/updater.conf}"
+  if [ -f "$conf" ]; then
+    local line key value
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      if [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]]; then
+        continue
+      fi
+      if [[ "$line" =~ ^(STONK_[A-Z_]+)=(.*)$ ]]; then
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        value="${value%\"}"
+        value="${value#\"}"
+        # The environment wins over the file.
+        if [ -z "${!key+x}" ]; then
+          printf -v "$key" '%s' "$value"
+        fi
+      else
+        fail "invalid line in $conf (expected STONK_NAME=value)"
+      fi
+    done < "$conf"
+  fi
+
+  STONK_ROOT="${STONK_ROOT:-/opt/stonk}"
+  STONK_STATE_DIR="${STONK_STATE_DIR:-/var/lib/stonk-updater}"
+  STONK_REPO="${STONK_REPO:-seokhoyoun/stonk}"
+  STONK_API_URL="${STONK_API_URL:-https://api.github.com}"
+  STONK_DOWNLOAD_URL="${STONK_DOWNLOAD_URL:-https://github.com}"
+  STONK_ALLOWED_PROTOCOLS="${STONK_ALLOWED_PROTOCOLS:-https}"
+  STONK_SERVICE="${STONK_SERVICE:-stonk-worker.service}"
+  STONK_RUN_AS="${STONK_RUN_AS-stonk}"
+  STONK_RID="${STONK_RID:-}"
+  STONK_TIMEZONE="${STONK_TIMEZONE:-Asia/Seoul}"
+  STONK_BLACKOUT_DAYS="${STONK_BLACKOUT_DAYS:-1,2,3,4,5}"
+  STONK_BLACKOUT_START="${STONK_BLACKOUT_START:-08:30}"
+  STONK_BLACKOUT_END="${STONK_BLACKOUT_END:-15:40}"
+  STONK_ALLOW_PRERELEASE="${STONK_ALLOW_PRERELEASE:-false}"
+  STONK_ATTESTATION="${STONK_ATTESTATION:-auto}"
+  STONK_APPROVAL="${STONK_APPROVAL:-none}"
+  STONK_KEEP_RELEASES="${STONK_KEEP_RELEASES:-3}"
+  STONK_HEALTH_TIMEOUT="${STONK_HEALTH_TIMEOUT:-90}"
+  STONK_HEALTH_SETTLE="${STONK_HEALTH_SETTLE:-20}"
+  STONK_POLL_INTERVAL="${STONK_POLL_INTERVAL:-2}"
+  # Test hook: pretend the current time is this Unix epoch.
+  STONK_NOW="${STONK_NOW:-}"
+
+  [[ "$STONK_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "STONK_REPO is not owner/name"
+  [[ "$STONK_ALLOWED_PROTOCOLS" =~ ^[a-z]+(,[a-z]+)*$ ]] || fail "STONK_ALLOWED_PROTOCOLS is invalid"
+  [[ "$STONK_SERVICE" =~ ^[A-Za-z0-9@_.-]+$ ]] || fail "STONK_SERVICE is invalid"
+  [[ -z "$STONK_RUN_AS" || "$STONK_RUN_AS" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "STONK_RUN_AS is invalid"
+  [[ -z "$STONK_RID" || "$STONK_RID" =~ ^linux-[a-z0-9]+$ ]] || fail "STONK_RID is invalid"
+  [[ "$STONK_TIMEZONE" =~ ^[A-Za-z0-9_+/-]+$ ]] || fail "STONK_TIMEZONE is invalid"
+  [[ "$STONK_BLACKOUT_DAYS" =~ ^([1-7](,[1-7])*)?$ ]] || fail "STONK_BLACKOUT_DAYS must be like 1,2,3,4,5 (1=Monday)"
+  [[ "$STONK_BLACKOUT_START" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || fail "STONK_BLACKOUT_START must be HH:MM"
+  [[ "$STONK_BLACKOUT_END" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || fail "STONK_BLACKOUT_END must be HH:MM"
+  [[ "$STONK_ALLOW_PRERELEASE" =~ ^(true|false)$ ]] || fail "STONK_ALLOW_PRERELEASE must be true or false"
+  [[ "$STONK_ATTESTATION" =~ ^(auto|required|off)$ ]] || fail "STONK_ATTESTATION must be auto, required or off"
+  [[ "$STONK_APPROVAL" =~ ^(none|live|always)$ ]] || fail "STONK_APPROVAL must be none, live or always"
+  [[ "$STONK_KEEP_RELEASES" =~ ^[1-9][0-9]*$ ]] || fail "STONK_KEEP_RELEASES must be a positive number"
+  [[ "$STONK_HEALTH_TIMEOUT" =~ ^[0-9]+$ ]] || fail "STONK_HEALTH_TIMEOUT must be a number of seconds"
+  [[ "$STONK_HEALTH_SETTLE" =~ ^[0-9]+$ ]] || fail "STONK_HEALTH_SETTLE must be a number of seconds"
+  [[ "$STONK_POLL_INTERVAL" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "STONK_POLL_INTERVAL must be a number of seconds"
+  [[ -z "$STONK_NOW" || "$STONK_NOW" =~ ^[0-9]+$ ]] || fail "STONK_NOW must be a Unix time"
+
+  RELEASES_DIR="$STONK_ROOT/releases"
+  CURRENT_LINK="$STONK_ROOT/current"
+}
+
+require_tools() {
+  local tool missing=()
+  for tool in curl tar sha256sum python3 flock systemctl journalctl timeout date readlink; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+  done
+  if [ "$(id -u)" = 0 ] && [ -n "$STONK_RUN_AS" ]; then
+    command -v setpriv >/dev/null 2>&1 || missing+=("setpriv")
+  fi
+  if [ "${#missing[@]}" -gt 0 ]; then
+    fail "missing tools: ${missing[*]}"
+  fi
+}
+
+# --------------------------------------------------------------------------
+# Small helpers (JSON, SemVer, tar inspection, log parsing) in Python
+# --------------------------------------------------------------------------
+
+PY_HELPER='
+import json, re, sys, tarfile
+
+TAG = re.compile(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?$")
+
+def parse(tag):
+    m = TAG.match(tag)
+    if not m:
+        raise ValueError(tag)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))), m.group(4)
+
+def cmp_pre(a, b):
+    if a == b:
+        return 0
+    if a is None:
+        return 1
+    if b is None:
+        return -1
+    pa, pb = a.split("."), b.split(".")
+    for x, y in zip(pa, pb):
+        if x == y:
+            continue
+        xn, yn = x.isdigit(), y.isdigit()
+        if xn and yn:
+            return -1 if int(x) < int(y) else 1
+        if xn:
+            return -1
+        if yn:
+            return 1
+        return -1 if x < y else 1
+    return (len(pa) > len(pb)) - (len(pa) < len(pb))
+
+def cmp(a, b):
+    (ca, pa), (cb, pb) = parse(a), parse(b)
+    return ((ca > cb) - (ca < cb)) or cmp_pre(pa, pb)
+
+def pick(mode, path, allow_pre):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    items = [data] if mode == "latest" else data
+    if not isinstance(items, list):
+        raise SystemExit("unexpected JSON")
+    best = None
+    for r in items:
+        if not isinstance(r, dict) or r.get("draft"):
+            continue
+        tag = r.get("tag_name")
+        if not isinstance(tag, str) or not tag.startswith("v") or not TAG.match(tag):
+            continue
+        if r.get("prerelease") and not allow_pre:
+            continue
+        if best is None or cmp(tag, best) > 0:
+            best = tag
+    print(best or "")
+
+def check_tar(path, top):
+    allowed = {top + "/BUILD_INFO", top + "/Stonk.Worker", top + "/appsettings.json"}
+    seen = set()
+    with tarfile.open(path, "r:gz") as t:
+        for m in t.getmembers():
+            name = m.name[2:] if m.name.startswith("./") else m.name
+            name = name.rstrip("/") if m.isdir() else name
+            if m.isdir() and name == top:
+                continue
+            if not m.isfile() or name not in allowed or name in seen:
+                print("unexpected entry: %r" % m.name)
+                sys.exit(1)
+            seen.add(name)
+    if seen != allowed:
+        print("missing entries: %s" % ", ".join(sorted(allowed - seen)))
+        sys.exit(1)
+
+def start_line(path):
+    found = None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if "Stonk TradingHostedService started." in line:
+                found = line
+    if found is None:
+        return
+    m = re.search(r"Version=([^,\s]+), Commit=([^,\s]+), Mode=([^,]+), DryRun=([^,\s]+),", found)
+    if m:
+        print("\t".join(m.groups()))
+
+def sort_desc(tags):
+    import functools
+    valid = [t for t in tags if TAG.match(t)]
+    for t in sorted(valid, key=functools.cmp_to_key(cmp), reverse=True):
+        print(t)
+
+cmd = sys.argv[1]
+if cmd == "cmp":
+    print(cmp(sys.argv[2], sys.argv[3]))
+elif cmd == "pick":
+    pick(sys.argv[2], sys.argv[3], sys.argv[4] == "true")
+elif cmd == "check-tar":
+    check_tar(sys.argv[2], sys.argv[3])
+elif cmd == "start-line":
+    start_line(sys.argv[2])
+elif cmd == "sort-desc":
+    sort_desc(sys.argv[2:])
+else:
+    raise SystemExit("unknown helper command")
+'
+
+py() { python3 -c "$PY_HELPER" "$@"; }
+
+semver_cmp() { py cmp "$1" "$2"; }
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+state_init() {
+  mkdir -p "$STONK_STATE_DIR"/{bad,approved,verified,download}
+  chmod 0700 "$STONK_STATE_DIR"
+  mkdir -p "$RELEASES_DIR"
+}
+
+acquire_lock() {
+  exec 9>"$STONK_STATE_DIR/lock"
+  if ! flock -n 9; then
+    result noop "reason=\"another stonk-update run is in progress\""
+    exit 0
+  fi
+}
+
+current_tag() {
+  local target
+  [ -L "$CURRENT_LINK" ] || return 0
+  target="$(readlink "$CURRENT_LINK")"
+  target="${target%/}"
+  target="${target##*/}"
+  if [[ "$target" =~ $TAG_RE ]]; then
+    printf '%s\n' "$target"
+  fi
+}
+
+previous_tag() {
+  local tag=""
+  if [ -f "$STONK_STATE_DIR/previous" ]; then
+    tag="$(head -n 1 "$STONK_STATE_DIR/previous")"
+  fi
+  if [[ "$tag" =~ $TAG_RE ]] && [ -d "$RELEASES_DIR/$tag" ]; then
+    printf '%s\n' "$tag"
+  fi
+}
+
+is_paused() { [ -f "$STONK_STATE_DIR/paused" ]; }
+is_bad() { [ -f "$STONK_STATE_DIR/bad/$1" ]; }
+is_approved() { [ -f "$STONK_STATE_DIR/approved/$1" ]; }
+
+mark_bad() {
+  local tag="$1" reason="$2"
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$reason" > "$STONK_STATE_DIR/bad/$tag"
+}
+
+pause_updates() {
+  printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" > "$STONK_STATE_DIR/paused"
+}
+
+detect_rid() {
+  if [ -n "$STONK_RID" ]; then
+    printf '%s\n' "$STONK_RID"
+    return
+  fi
+  case "$(uname -m)" in
+    x86_64 | amd64) echo linux-x64 ;;
+    aarch64 | arm64) echo linux-arm64 ;;
+    *) return 1 ;;
+  esac
+}
+
+# --------------------------------------------------------------------------
+# Market hours
+# --------------------------------------------------------------------------
+
+now_epoch() {
+  if [ -n "$STONK_NOW" ]; then
+    printf '%s\n' "$STONK_NOW"
+  else
+    date +%s
+  fi
+}
+
+# True when "now" in STONK_TIMEZONE is inside the blackout window. Uses the
+# timezone database directly, so the server's own timezone does not matter.
+in_market_hours() {
+  local now dow hm day
+  now="$(now_epoch)"
+  dow="$(TZ="$STONK_TIMEZONE" date -d "@$now" +%u)"
+  hm="$(TZ="$STONK_TIMEZONE" date -d "@$now" +%H:%M)"
+  for day in ${STONK_BLACKOUT_DAYS//,/ }; do
+    if [ "$day" = "$dow" ] && [[ ! "$hm" < "$STONK_BLACKOUT_START" ]] && [[ "$hm" < "$STONK_BLACKOUT_END" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+local_time_text() {
+  TZ="$STONK_TIMEZONE" date -d "@$(now_epoch)" '+%a %Y-%m-%d %H:%M %Z'
+}
+
+# --------------------------------------------------------------------------
+# GitHub
+# --------------------------------------------------------------------------
+
+# http_get <url> <output-file>: prints the HTTP status code.
+http_get() {
+  curl -sS -L --proto "=$STONK_ALLOWED_PROTOCOLS" --proto-redir "=$STONK_ALLOWED_PROTOCOLS" \
+    --connect-timeout 15 --max-time 300 --retry 2 \
+    -H "Accept: application/vnd.github+json" -H "User-Agent: stonk-update" \
+    -o "$2" -w '%{http_code}' "$1"
+}
+
+# Prints the newest release tag this server may install, or nothing.
+latest_release_tag() {
+  local tmp code url mode
+  tmp="$STONK_STATE_DIR/download/api.json"
+  if [ "$STONK_ALLOW_PRERELEASE" = true ]; then
+    url="$STONK_API_URL/repos/$STONK_REPO/releases?per_page=30"
+    mode="list"
+  else
+    url="$STONK_API_URL/repos/$STONK_REPO/releases/latest"
+    mode="latest"
+  fi
+  if ! code="$(http_get "$url" "$tmp")"; then
+    return 1
+  fi
+  case "$code" in
+    200) py pick "$mode" "$tmp" "$STONK_ALLOW_PRERELEASE" ;;
+    404) printf '\n' ;; # no release yet
+    *)
+      log "GitHub API returned HTTP $code for $url"
+      return 1
+      ;;
+  esac
+}
+
+# --------------------------------------------------------------------------
+# Download, verify, unpack
+# --------------------------------------------------------------------------
+
+build_info_value() { sed -n "s/^$2=//p" "$1/BUILD_INFO" | head -n 1; }
+
+run_version() {
+  local exe="$1"
+  if [ "$(id -u)" = 0 ] && [ -n "$STONK_RUN_AS" ]; then
+    timeout 30 setpriv --reuid="$STONK_RUN_AS" --regid="$STONK_RUN_AS" --init-groups -- \
+      env -i PATH=/usr/bin:/bin "$exe" --version
+  else
+    timeout 30 env -i PATH=/usr/bin:/bin "$exe" --version
+  fi
+}
+
+# Checks an unpacked release folder: BUILD_INFO matches and --version
+# prints <version>+<commit> for this tag. Prints the reason on failure.
+verify_release_dir() {
+  local dir="$1" tag="$2" rid="$3" info_tag info_rid commit actual
+  [ -f "$dir/BUILD_INFO" ] && [ -x "$dir/Stonk.Worker" ] || {
+    echo "BUILD_INFO or an executable Stonk.Worker is missing"
+    return 1
+  }
+  info_tag="$(build_info_value "$dir" tag)"
+  info_rid="$(build_info_value "$dir" rid)"
+  commit="$(build_info_value "$dir" commit)"
+  if [ "$info_tag" != "$tag" ] || [ "$info_rid" != "$rid" ]; then
+    echo "BUILD_INFO says tag=$info_tag rid=$info_rid, expected $tag $rid"
+    return 1
+  fi
+  if ! [[ "$commit" =~ ^[0-9a-f]{7,40}$ ]]; then
+    echo "BUILD_INFO has no valid commit"
+    return 1
+  fi
+  if ! actual="$(run_version "$dir/Stonk.Worker" 2>/dev/null)"; then
+    echo "Stonk.Worker --version did not run"
+    return 1
+  fi
+  if [ "$actual" != "${tag#v}+$commit" ]; then
+    echo "Stonk.Worker --version printed '$actual', expected '${tag#v}+$commit'"
+    return 1
+  fi
+}
+
+attestation_check() {
+  local archive="$1"
+  case "$STONK_ATTESTATION" in
+    off)
+      log "provenance attestation not checked (STONK_ATTESTATION=off)"
+      return 0
+      ;;
+    auto)
+      if ! command -v gh >/dev/null 2>&1 || ! gh auth status >/dev/null 2>&1; then
+        log "provenance attestation not checked (gh is not installed or not logged in)"
+        return 0
+      fi
+      ;;
+    required)
+      if ! command -v gh >/dev/null 2>&1; then
+        echo "STONK_ATTESTATION=required but gh is not installed"
+        return 1
+      fi
+      ;;
+  esac
+  if ! gh attestation verify "$archive" --repo "$STONK_REPO" >/dev/null 2>&1; then
+    echo "gh attestation verify failed"
+    return 1
+  fi
+  log "provenance attestation verified for $(basename "$archive")"
+}
+
+# Downloads, verifies and unpacks <tag> into releases/<tag>, unless it was
+# already staged by an earlier run. Prints the reason on failure.
+stage_release() {
+  local tag="$1" rid="$2" name archive dl expected file_name actual code reason tmp
+  name="stonk-worker-$tag-$rid"
+  if [ -f "$STONK_STATE_DIR/verified/$tag" ] && [ -d "$RELEASES_DIR/$tag" ]; then
+    if reason="$(verify_release_dir "$RELEASES_DIR/$tag" "$tag" "$rid")"; then
+      return 0
+    fi
+    log "staged $tag no longer verifies ($reason); downloading again"
+    rm -f "$STONK_STATE_DIR/verified/$tag"
+  fi
+
+  dl="$STONK_STATE_DIR/download/$tag"
+  rm -rf "$dl"
+  mkdir -p "$dl"
+  archive="$dl/$name.tar.gz"
+  local base="$STONK_DOWNLOAD_URL/$STONK_REPO/releases/download/$tag"
+  if ! code="$(http_get "$base/$name.tar.gz" "$archive")" || [ "$code" != 200 ]; then
+    echo "download of $name.tar.gz failed (HTTP ${code:-none})"
+    return 1
+  fi
+  if ! code="$(http_get "$base/$name.tar.gz.sha256" "$dl/$name.tar.gz.sha256")" || [ "$code" != 200 ]; then
+    echo "download of $name.tar.gz.sha256 failed (HTTP ${code:-none})"
+    return 1
+  fi
+
+  expected="$(awk 'NR==1 { print $1 }' "$dl/$name.tar.gz.sha256")"
+  file_name="$(awk 'NR==1 { print $2 }' "$dl/$name.tar.gz.sha256")"
+  file_name="${file_name#\*}"
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || [ "$file_name" != "$name.tar.gz" ]; then
+    echo "checksum file is malformed"
+    return 1
+  fi
+  actual="$(sha256sum "$archive" | awk '{ print $1 }')"
+  if [ "$actual" != "$expected" ]; then
+    echo "checksum mismatch for $name.tar.gz"
+    return 1
+  fi
+
+  if ! reason="$(attestation_check "$archive")"; then
+    echo "$reason"
+    return 1
+  fi
+
+  if ! reason="$(py check-tar "$archive" "$name" 2>&1)"; then
+    echo "bundle layout rejected: $reason"
+    return 1
+  fi
+
+  tmp="$RELEASES_DIR/.incoming-$tag"
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+  if ! tar -xzf "$archive" -C "$tmp" --no-same-owner --no-same-permissions; then
+    rm -rf "$tmp"
+    echo "unpacking failed"
+    return 1
+  fi
+  chmod 0755 "$tmp/$name/Stonk.Worker"
+  chmod 0644 "$tmp/$name/appsettings.json" "$tmp/$name/BUILD_INFO"
+  if ! reason="$(verify_release_dir "$tmp/$name" "$tag" "$rid")"; then
+    rm -rf "$tmp"
+    echo "$reason"
+    return 1
+  fi
+  rm -rf "${RELEASES_DIR:?}/$tag"
+  mv "$tmp/$name" "$RELEASES_DIR/$tag"
+  rmdir "$tmp"
+  printf '%s\n' "$actual" > "$STONK_STATE_DIR/verified/$tag"
+  rm -rf "$dl"
+}
+
+# --------------------------------------------------------------------------
+# Service control
+# --------------------------------------------------------------------------
+
+service_state() { systemctl is-active "$STONK_SERVICE" 2>/dev/null || true; }
+
+invocation_id() { systemctl show -p InvocationID --value "$STONK_SERVICE" 2>/dev/null || true; }
+
+# Prints "version<TAB>commit<TAB>mode<TAB>dryrun" from the start log line of
+# the given service invocation, or nothing.
+start_info() {
+  local inv="$1" tmp
+  [ -n "$inv" ] || return 0
+  tmp="$STONK_STATE_DIR/download/journal.txt"
+  journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$inv" > "$tmp" 2>/dev/null || true
+  py start-line "$tmp"
+  rm -f "$tmp"
+}
+
+switch_link() {
+  local tag="$1"
+  ln -sfn "releases/$tag" "$CURRENT_LINK.new"
+  mv -Tf "$CURRENT_LINK.new" "$CURRENT_LINK"
+}
+
+# Restarts the service and waits until it runs <tag> with the given mode and
+# DryRun. Prints the reason on failure.
+restart_and_check() {
+  local tag="$1" mode="$2" dry="$3" commit deadline state inv info v c m d
+  commit="$(build_info_value "$RELEASES_DIR/$tag" commit)"
+  if ! systemctl restart "$STONK_SERVICE"; then
+    echo "systemctl restart failed"
+    return 1
+  fi
+  deadline=$((SECONDS + STONK_HEALTH_TIMEOUT))
+  info=""
+  while :; do
+    state="$(service_state)"
+    if [ "$state" = active ]; then
+      inv="$(invocation_id)"
+      info="$(start_info "$inv")"
+      [ -n "$info" ] && break
+    fi
+    if [ "$state" = failed ]; then
+      echo "service failed after restart"
+      return 1
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "no start log line within ${STONK_HEALTH_TIMEOUT}s (service state: ${state:-unknown})"
+      return 1
+    fi
+    sleep "$STONK_POLL_INTERVAL"
+  done
+  IFS=$'\t' read -r v c m d <<< "$info"
+  if [ "$v" != "${tag#v}" ] || [ "$c" != "$commit" ]; then
+    echo "service reports Version=$v Commit=$c, expected ${tag#v} $commit"
+    return 1
+  fi
+  if [ "$m" != "$mode" ] || [ "$d" != "$dry" ]; then
+    echo "service reports Mode=$m DryRun=$d, expected Mode=$mode DryRun=$dry"
+    return 1
+  fi
+  sleep "$STONK_HEALTH_SETTLE"
+  if [ "$(service_state)" != active ] || [ "$(invocation_id)" != "$inv" ]; then
+    echo "service did not stay up for ${STONK_HEALTH_SETTLE}s after starting"
+    return 1
+  fi
+}
+
+# --------------------------------------------------------------------------
+# Cleanup
+# --------------------------------------------------------------------------
+
+cleanup_releases() {
+  local current previous keep=() tag d
+  current="$(current_tag)"
+  previous="$(previous_tag)"
+  local all=()
+  for d in "$RELEASES_DIR"/v*; do
+    [ -d "$d" ] && all+=("${d##*/}")
+  done
+  [ "${#all[@]}" -gt 0 ] || return 0
+  while IFS= read -r tag; do
+    [ -n "$tag" ] || continue
+    if [ "$tag" = "$current" ] || [ "$tag" = "$previous" ]; then
+      continue
+    fi
+    # Never remove a version newer than the running one (it may be staged).
+    if [ -n "$current" ] && [ "$(semver_cmp "$tag" "$current")" -gt 0 ]; then
+      continue
+    fi
+    keep+=("$tag")
+  done < <(py sort-desc "${all[@]}")
+  # current and previous always stay; older ones fill the rest of the quota.
+  local quota=$((STONK_KEEP_RELEASES - 1))
+  [ -n "$previous" ] && quota=$((quota - 1))
+  local i=0
+  for tag in "${keep[@]+"${keep[@]}"}"; do
+    i=$((i + 1))
+    if [ "$i" -gt "$quota" ]; then
+      rm -rf "${RELEASES_DIR:?}/$tag"
+      rm -f "$STONK_STATE_DIR/verified/$tag" "$STONK_STATE_DIR/approved/$tag"
+      log "removed old release $tag"
+    fi
+  done
+  rm -rf "$RELEASES_DIR"/.incoming-*
+}
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+cmd_check() {
+  local force=false
+  if [ "${1:-}" = "$FORCE_FLAG" ]; then
+    force=true
+  elif [ -n "${1:-}" ]; then
+    fail "unknown option '$1' (the only option is $FORCE_FLAG)"
+  fi
+
+  if is_paused; then
+    result noop "reason=\"updates are paused: $(cut -d' ' -f2- "$STONK_STATE_DIR/paused")\""
+    return 0
+  fi
+
+  local rid current latest cmp reason
+  rid="$(detect_rid)" || fail "unsupported machine architecture $(uname -m); set STONK_RID"
+  current="$(current_tag)"
+  if ! latest="$(latest_release_tag)"; then
+    result error "installed=${current:-none} reason=\"could not read the latest release from GitHub\""
+    return 1
+  fi
+  if [ -z "$latest" ]; then
+    result noop "installed=${current:-none} reason=\"no release is available\""
+    return 0
+  fi
+  if [ -n "$current" ]; then
+    cmp="$(semver_cmp "$latest" "$current")"
+    if [ "$cmp" -eq 0 ]; then
+      result noop "installed=$current reason=\"already on the latest release\""
+      return 0
+    fi
+    if [ "$cmp" -lt 0 ]; then
+      result noop "installed=$current latest=$latest reason=\"latest release is lower than the installed one; never downgrading\""
+      return 0
+    fi
+  fi
+  if is_bad "$latest"; then
+    result noop "installed=${current:-none} latest=$latest reason=\"$latest was rolled back before ($(cut -d' ' -f2- "$STONK_STATE_DIR/bad/$latest")); run 'stonk-update forget-bad $latest' to allow it again\""
+    return 0
+  fi
+
+  if ! reason="$(stage_release "$latest" "$rid")"; then
+    rm -rf "${STONK_STATE_DIR:?}/download/$latest" "${RELEASES_DIR:?}/.incoming-$latest"
+    result refused "installed=${current:-none} latest=$latest reason=\"$reason\""
+    return 1
+  fi
+
+  # First install: nothing runs yet, so just point current at it.
+  if [ -z "$current" ]; then
+    switch_link "$latest"
+    result installed "installed=$latest reason=\"first install; the service is not started by stonk-update\""
+    return 0
+  fi
+
+  local state info baseline_mode="" baseline_dry=""
+  state="$(service_state)"
+  if [ "$state" = active ]; then
+    info="$(start_info "$(invocation_id)")"
+    if [ -n "$info" ]; then
+      IFS=$'\t' read -r _ _ baseline_mode baseline_dry <<< "$info"
+    fi
+  fi
+
+  # Optional human approval (see STONK_APPROVAL in updater.conf).
+  local need_approval=false
+  case "$STONK_APPROVAL" in
+    always) need_approval=true ;;
+    live) [ "$baseline_mode" = "PAPER (VTS)" ] || need_approval=true ;;
+  esac
+  if [ "$need_approval" = true ] && ! is_approved "$latest"; then
+    result staged "installed=$current staged=$latest reason=\"waiting for approval (STONK_APPROVAL=$STONK_APPROVAL); run 'stonk-update approve $latest'\""
+    return 0
+  fi
+
+  if in_market_hours; then
+    if [ "$force" != true ]; then
+      result staged "installed=$current staged=$latest reason=\"market hours ($(local_time_text)); will switch after $STONK_BLACKOUT_END\""
+      return 0
+    fi
+    log "switching during market hours because $FORCE_FLAG was given"
+  fi
+
+  if [ "$state" != active ]; then
+    switch_link "$latest"
+    printf '%s\n' "$current" > "$STONK_STATE_DIR/previous"
+    cleanup_releases
+    result switched "installed=$latest previous=$current reason=\"service is not running ($state); switched the link only and did not start it\""
+    return 0
+  fi
+  if [ -z "$baseline_mode" ]; then
+    result staged "installed=$current staged=$latest reason=\"cannot read the running mode and DryRun from the service's start log; not switching\""
+    return 0
+  fi
+
+  log "switching $current -> $latest (Mode=$baseline_mode DryRun=$baseline_dry)"
+  local old_previous
+  old_previous="$(previous_tag)"
+  switch_link "$latest"
+  printf '%s\n' "$current" > "$STONK_STATE_DIR/previous"
+  if reason="$(restart_and_check "$latest" "$baseline_mode" "$baseline_dry")"; then
+    cleanup_releases
+    result switched "installed=$latest previous=$current reason=\"service restarted and reports $latest, Mode=$baseline_mode DryRun=$baseline_dry\""
+    return 0
+  fi
+
+  log "$latest failed its check: $reason; rolling back to $current"
+  mark_bad "$latest" "$reason"
+  switch_link "$current"
+  if [ -n "$old_previous" ]; then
+    printf '%s\n' "$old_previous" > "$STONK_STATE_DIR/previous"
+  else
+    rm -f "$STONK_STATE_DIR/previous"
+  fi
+  local rb_reason
+  if rb_reason="$(restart_and_check "$current" "$baseline_mode" "$baseline_dry")"; then
+    result rolled-back "installed=$current failed=$latest reason=\"$reason\""
+    return 1
+  fi
+  pause_updates "rollback to $current failed: $rb_reason"
+  result error "installed=$current failed=$latest reason=\"$reason; rollback check also failed: $rb_reason; updates paused\""
+  return 1
+}
+
+cmd_rollback() {
+  local current previous state info mode="" dry="" reason
+  current="$(current_tag)"
+  previous="$(previous_tag)"
+  [ -n "$current" ] || fail "nothing is installed"
+  [ -n "$previous" ] || fail "no previous version to roll back to"
+  if in_market_hours; then
+    log "warning: rolling back during market hours ($(local_time_text))"
+  fi
+  state="$(service_state)"
+  if [ "$state" = active ]; then
+    info="$(start_info "$(invocation_id)")"
+    [ -n "$info" ] && IFS=$'\t' read -r _ _ mode dry <<< "$info"
+  fi
+  mark_bad "$current" "rolled back by hand"
+  switch_link "$previous"
+  rm -f "$STONK_STATE_DIR/previous"
+  if [ "$state" != active ]; then
+    result rolled-back "installed=$previous failed=$current reason=\"rolled back by hand; service is not running ($state), not started\""
+    return 0
+  fi
+  if [ -z "$mode" ]; then
+    systemctl restart "$STONK_SERVICE"
+    result rolled-back "installed=$previous failed=$current reason=\"rolled back by hand; restarted without a mode check (start log not found)\""
+    return 0
+  fi
+  if reason="$(restart_and_check "$previous" "$mode" "$dry")"; then
+    result rolled-back "installed=$previous failed=$current reason=\"rolled back by hand\""
+    return 0
+  fi
+  result error "installed=$previous reason=\"rolled back by hand but the check failed: $reason\""
+  return 1
+}
+
+cmd_status() {
+  local current previous state info tag
+  current="$(current_tag)"
+  previous="$(previous_tag)"
+  state="$(service_state)"
+  echo "installed:      ${current:-none}"
+  echo "previous:       ${previous:-none}"
+  echo "service:        $STONK_SERVICE ${state:-unknown}"
+  info="$(start_info "$(invocation_id)")"
+  if [ -n "$info" ]; then
+    local v c m d
+    IFS=$'\t' read -r v c m d <<< "$info"
+    echo "running:        Version=$v Commit=$c Mode=$m DryRun=$d"
+  fi
+  if is_paused; then
+    echo "paused:         yes ($(cat "$STONK_STATE_DIR/paused"))"
+  else
+    echo "paused:         no"
+  fi
+  if in_market_hours; then
+    echo "market hours:   yes, switching is blocked ($(local_time_text))"
+  else
+    echo "market hours:   no ($(local_time_text))"
+  fi
+  echo "approval:       $STONK_APPROVAL"
+  echo "attestation:    $STONK_ATTESTATION"
+  local d
+  for d in "$RELEASES_DIR"/v*; do
+    [ -d "$d" ] || continue
+    tag="${d##*/}"
+    [ "$tag" = "$current" ] && continue
+    if [ -n "$current" ] && [ "$(semver_cmp "$tag" "$current")" -gt 0 ]; then
+      echo "staged:         $tag$(is_approved "$tag" && echo " (approved)")"
+    fi
+  done
+  for d in "$STONK_STATE_DIR"/bad/*; do
+    [ -f "$d" ] || continue
+    tag="${d##*/}"
+    echo "do not retry:   $tag ($(cut -d' ' -f2- "$STONK_STATE_DIR/bad/$tag"))"
+  done
+}
+
+valid_tag_arg() {
+  [[ "${1:-}" =~ $TAG_RE ]] || fail "expected a release tag such as v1.2.3"
+}
+
+main() {
+  local cmd="${1:-}"
+  [ "$#" -gt 0 ] && shift
+  load_config
+  case "$cmd" in
+    status)
+      state_init
+      cmd_status
+      ;;
+    check | run)
+      require_tools
+      state_init
+      acquire_lock
+      cmd_check "$@"
+      ;;
+    rollback)
+      require_tools
+      state_init
+      acquire_lock
+      cmd_rollback
+      ;;
+    pause)
+      state_init
+      pause_updates "${*:-paused by hand}"
+      result paused "reason=\"${*:-paused by hand}\""
+      ;;
+    resume)
+      state_init
+      rm -f "$STONK_STATE_DIR/paused"
+      result resumed "reason=\"automatic updates allowed again\""
+      ;;
+    approve)
+      valid_tag_arg "${1:-}"
+      state_init
+      : > "$STONK_STATE_DIR/approved/$1"
+      result approved "tag=$1"
+      ;;
+    forget-bad)
+      valid_tag_arg "${1:-}"
+      state_init
+      rm -f "$STONK_STATE_DIR/bad/$1"
+      result forgotten "tag=$1 reason=\"$1 may be installed again\""
+      ;;
+    -h | --help | help | "")
+      sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
+      ;;
+    *)
+      fail "unknown command '$cmd' (see stonk-update --help)"
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,12 @@
+[Unit]
+Description=Check for a new Stonk release every 15 minutes
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/server-setup.md
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*:0/15
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target

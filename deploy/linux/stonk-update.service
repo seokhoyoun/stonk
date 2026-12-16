@@ -1,0 +1,33 @@
+[Unit]
+Description=Stonk release updater (one run)
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/server-setup.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/stonk-update run
+# Runs as root so it can swap /opt/stonk/current and restart the worker; it
+# runs the new binary's --version check as the stonk user.
+# The worker's secrets are not visible to it at all.
+InaccessiblePaths=-/etc/stonk
+ProtectSystem=strict
+ReadWritePaths=/opt/stonk /var/lib/stonk-updater
+# read-only, not yes: an optional gh login for the attestation check lives in /root.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+TimeoutStartSec=15min

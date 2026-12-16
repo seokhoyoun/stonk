@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fake gh for test-updater.sh: "auth status" succeeds; "attestation verify"
+# succeeds unless FAKE_GH_ATTESTATION=fail.
+set -euo pipefail
+echo "$*" >> "${FAKE_SYSTEMD_DIR:?}/gh-calls"
+case "${1:-} ${2:-}" in
+  "auth status") exit 0 ;;
+  "attestation verify") [ "${FAKE_GH_ATTESTATION:-ok}" = ok ] ;;
+  *) exit 1 ;;
+esac

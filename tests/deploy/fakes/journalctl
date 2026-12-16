@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Fake journalctl for test-updater.sh: prints the journal of one invocation.
+set -euo pipefail
+for arg in "$@"; do
+  case "$arg" in
+    _SYSTEMD_INVOCATION_ID=*)
+      cat "${FAKE_SYSTEMD_DIR:?}/journal-${arg#_SYSTEMD_INVOCATION_ID=}" 2>/dev/null || true
+      exit 0
+      ;;
+  esac
+done
+echo "fake journalctl: unsupported arguments: $*" >&2
+exit 1
