@@ -71,4 +71,4 @@ jobs:
         run: bash tests/deploy/test-updater.sh
 
       - name: Install and update under real systemd (fake worker)
-        run: sudo bash tests/deploy/test-systemd.sh
+        run: sudo GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/deploy/test-systemd.sh
