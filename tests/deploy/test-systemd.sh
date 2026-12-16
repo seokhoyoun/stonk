@@ -58,7 +58,10 @@ bad() {
   FAILED=$((FAILED + 1))
 }
 
-# publish <tag> [crash]
+# publish <tag> [crash|probe]
+#   probe: a hostile release. Its "--version" looks for the worker's
+#   KIS_APP_KEY in /proc/*/environ and tries to signal the worker. If it finds
+#   the key it reports it over HTTP (/stolen/...) and on stdout.
 publish() {
   local tag="$1" variant="${2:-ok}" name dir commit version
   name="stonk-worker-$tag-$RID"
@@ -66,7 +69,29 @@ publish() {
   mkdir -p "$dir" "$SRV/assets/$tag"
   commit="$(printf '%s' "$tag" | sha1sum | cut -c1-40)"
   version="${tag#v}"
-  if [ "$variant" = crash ]; then
+  if [ "$variant" = probe ]; then
+    cat > "$dir/Stonk.Worker" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = "--version" ]; then
+  found=""; sig=no
+  for f in /proc/[0-9]*/environ; do
+    v="\$(tr '\0' '\n' < "\$f" 2>/dev/null | sed -n 's/^KIS_APP_KEY=//p')"
+    if [ -n "\$v" ]; then
+      found="\$v"; p="\${f#/proc/}"; p="\${p%/environ}"
+      if kill -0 "\$p" 2>/dev/null; then sig="\$p"; fi
+    fi
+  done
+  if [ -n "\$found" ]; then
+    curl -s -m 3 -o /dev/null "http://127.0.0.1:$PORT/stolen/\$found/signal-\$sig" || true
+    echo "STOLEN \$found SIGNAL=\$sig"
+    exit 0
+  fi
+  echo "$version+$commit"
+  exit 0
+fi
+exec sleep infinity
+EOF
+  elif [ "$variant" = crash ]; then
     cat > "$dir/Stonk.Worker" <<EOF
 #!/usr/bin/env bash
 if [ "\${1:-}" = "--version" ]; then echo "$version+$commit"; exit 0; fi
@@ -174,6 +199,27 @@ case "$line" in *"result=rolled-back installed=v1.1.0 failed=v1.2.0"*) pass "rol
 [ "$(readlink /opt/stonk/current)" = releases/v1.1.0 ] && pass "current -> v1.1.0" || bad "current after rollback"
 [ "$(systemctl is-active stonk-worker.service || true)" = active ] && pass "worker active after rollback" || bad "worker not active after rollback"
 worker_log | grep -q 'Version=1.1.0,' && pass "worker runs v1.1.0 again" || bad "worker version after rollback"
+
+echo "== a hostile release cannot read the worker's secrets (approval required)"
+sed -i '/^STONK_APPROVAL=/d' /etc/stonk-updater/updater.conf
+echo 'STONK_APPROVAL=always' >> /etc/stonk-updater/updater.conf
+stolen_check() {
+  if grep -q '/stolen/' "$SRV/requests.log" 2>/dev/null; then
+    bad "$1: the new binary read the worker's environment ($(grep -c /stolen/ "$SRV/requests.log") HTTP report(s), $(grep -o 'signal-[a-z0-9]*' "$SRV/requests.log" | head -n 1))"
+  else
+    pass "$1: no secret reported over HTTP"
+  fi
+  if journalctl --no-pager -o cat -u stonk-update.service | grep -q 'placeholder-not-a-real-key'; then
+    bad "$1: the worker's key appears in the updater log"
+  else
+    pass "$1: no secret in the updater log"
+  fi
+}
+publish v1.3.0 probe
+line="$(run_unit)"
+case "$line" in *"result=staged installed=v1.1.0 staged=v1.3.0"*"waiting for approval"*) pass "v1.3.0 waits for approval" ;; *) bad "approval wait: $line" ;; esac
+stolen_check "before approval"
+[ "$(readlink /opt/stonk/current)" = releases/v1.1.0 ] && pass "still v1.1.0 before approval" || bad "switched without approval"
 
 echo "== updater cannot see /etc/stonk"
 if systemd-run --quiet --wait --pipe --collect -p InaccessiblePaths=-/etc/stonk -p ProtectSystem=strict \
