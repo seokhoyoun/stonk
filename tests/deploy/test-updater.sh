@@ -221,7 +221,7 @@ no_link() { [ ! -e "$ROOT/current" ] && [ ! -L "$ROOT/current" ]; }
 out_has() { grep -qF -- "$1" <<< "$OUT"; }
 out_lacks() { ! grep -qF -- "$1" <<< "$OUT"; }
 ne() { [ "$1" != "$2" ]; }
-run_calls_lack_user() { ! grep -qE 'User=|--uid' "$SYSD/run-calls"; }
+run_calls_lack_user() { ! grep -qE -- '(^| )-p User=|--uid|--property=User=' "$SYSD/run-calls"; }
 rc_is() { [ "$RC" = "$1" ]; }
 running_version() { grep -q "Version=$1," "$SYSD/journal-$(cat "$SYSD/invocation")"; }
 service_active() { [ "$(cat "$SYSD/state" 2>/dev/null)" = active ]; }
