@@ -273,6 +273,22 @@ if [ -n "${REAL_BUNDLE:-}" ]; then
     journalctl --no-pager -u stonk-sandbox-check.service -n 30 | sed 's/^/    | /'
     bad "real .NET binary failed under the worker sandbox"
   fi
+  # The same binary through the updater's own verification sandbox (the
+  # exact systemd-run properties from the installed stonk-update).
+  sandbox_def="$(sed -n '/^VERIFY_SANDBOX=(/,/^)/p' /usr/local/bin/stonk-update)"
+  if [ -z "$sandbox_def" ]; then
+    bad "VERIFY_SANDBOX not found in stonk-update"
+  else
+    eval "$sandbox_def"
+    if out="$(timeout 60 systemd-run --quiet --wait --pipe --collect --service-type=exec \
+      "${VERIFY_SANDBOX[@]}" -- "$check_dir/Stonk.Worker" --version < /dev/null 2>&1)" &&
+      [ "$out" = "$expected" ]; then
+      pass "real .NET binary --version works in the updater's verification sandbox"
+    else
+      echo "    | $out"
+      bad "real .NET binary failed in the updater's verification sandbox"
+    fi
+  fi
   rm -f /etc/systemd/system/stonk-sandbox-check.service
   systemctl daemon-reload
   rm -rf "$check_dir"
