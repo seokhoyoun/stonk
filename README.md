@@ -4,15 +4,18 @@
 
 ## 저장소 구조
 
+전체 흐름(개발 PC에서 서버까지, 말파이트 피드, 매매 프로그램의 한 주기)은 [docs/architecture.md](docs/architecture.md)의 그림을 참고하세요.
+
 ```text
 Stonk.sln
-├── deploy/linux/            # 서버 쪽: systemd 유닛, 자동 갱신기(stonk-update), 설치 스크립트
+├── deploy/linux/            # 서버 쪽: systemd 유닛, 자동 업데이트 스크립트(stonk-update), 설치 스크립트
 ├── docs/
+│   ├── architecture.md      # 전체 흐름도 (개발 PC → 릴리스 → 서버, 말파이트 피드, 매매 주기)
 │   ├── backtest.md          # 매매 규칙 검증 틀: 돌리는 법, 전략 인터페이스, 체결과 비용의 가정
 │   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
 │   ├── minute-bar-format.md # 분 단위 시세 파일 형식 (v1)
 │   ├── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
-│   └── server-setup.md      # 리눅스 서버 설치, 자동 갱신기 운영, 되돌리기
+│   └── server-setup.md      # 리눅스 서버 설치, 자동 업데이트 스크립트 운영, 되돌리기
 ├── src/
 │   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 마법공식 피드 로더(Feeds), 분봉과 시세 파일 형식(MarketData)
 │   ├── Stonk.Broker.Kis/    # KIS REST/WebSocket 클라이언트, OAuth2 토큰 관리자, TR ID/엔드포인트 설정
@@ -21,7 +24,7 @@ Stonk.sln
 │   └── Stonk.Backtest.Cli/  # 검증 도구의 실행 파일
 ├── tests/
 │   ├── Stonk.Tests/         # xUnit 단위 테스트 (RiskGuard, KisOptions, KisTokenManager, KisBrokerClient, 검증 틀 등)
-│   └── deploy/              # 갱신기 시험 (가짜 릴리스 서버와 가짜/진짜 systemd, CI의 "Updater tests")
+│   └── deploy/              # 자동 업데이트 스크립트 시험 (가짜 릴리스 서버와 가짜/진짜 systemd, CI의 "Updater tests")
 ├── .env.example             # 환경변수 템플릿 (실제 키/계좌번호는 .env 또는 OS 환경변수에만 보관)
 └── .gitignore               # 빌드 산출물 및 비밀정보(.env, Local appsettings, 키 파일 등) 차단
 ```
@@ -137,4 +140,4 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 
 ## 릴리스
 
-`main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 `linux-x64`, `linux-arm64` 자체 포함 묶음과 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요. 서버 설치와 자동 갱신기(`deploy/linux/`)는 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.
+`main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 `linux-x64`, `linux-arm64` 자체 포함 묶음과 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 기본 설정에서는 장중에도 바로 교체합니다 (교체는 매매 프로그램의 재시작이고, 지금 매매 프로그램은 중복 주문 방지 기록을 메모리에만 두므로 재시작하면 잊습니다). 교체 금지 시간과 승인은 선택 기능입니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요. 서버 설치와 자동 업데이트 스크립트(`deploy/linux/`)는 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.
