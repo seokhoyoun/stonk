@@ -23,7 +23,7 @@ namespace Stonk.Tests.Virtual;
 /// rule and RiskGuard see the virtual account, it survives a restart, and nothing
 /// virtual ever reaches real trading.
 /// </summary>
-public sealed class VirtualFillTests : IDisposable
+public sealed partial class VirtualFillTests : IDisposable
 {
     private const string A = "005930";
     private const string B = "000660";

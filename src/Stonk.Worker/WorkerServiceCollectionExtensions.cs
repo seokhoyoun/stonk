@@ -9,6 +9,7 @@ using Stonk.Core.Trading;
 using Microsoft.Extensions.Logging;
 using Stonk.Worker.MarketData;
 using Stonk.Worker.Orders;
+using Stonk.Worker.Recipes;
 using Stonk.Worker.Virtual;
 
 namespace Stonk.Worker;
@@ -28,6 +29,7 @@ public static class WorkerServiceCollectionExtensions
         services.AddOptions<RiskConfig>().Bind(configuration.GetSection(RiskConfig.SectionName));
         services.AddOptions<WorkerOptions>().Bind(configuration.GetSection(WorkerOptions.SectionName));
         services.AddOptions<VirtualTradingOptions>().Bind(configuration.GetSection(VirtualTradingOptions.SectionName));
+        services.AddOptions<RecipeOptions>().Bind(configuration.GetSection(RecipeOptions.SectionName));
 
         services.AddOrderSubmissionGate(configuration);
         services.AddTossBroker(configuration);

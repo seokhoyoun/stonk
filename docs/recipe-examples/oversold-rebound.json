@@ -1,0 +1,21 @@
+{
+  "kind": "stonk-recipe",
+  "formatVersion": 1,
+  "id": "example-rebound-0001",
+  "createdAt": "2026-12-18T18:00:00+09:00",
+  "validFrom": "2026-12-21",
+  "validTo": "2026-12-31",
+  "rule": {
+    "type": "oversold-rebound",
+    "numbers": {
+      "dropPercent": 3.0,
+      "reboundPercent": 0.5,
+      "takeProfitPercent": 1.5,
+      "stopLossPercent": 1.0,
+      "exitByMinute": 360
+    }
+  },
+  "evidence": {
+    "note": "EXAMPLE ONLY. The numbers are made-up and were never tested on any data. This says nothing about profit."
+  }
+}

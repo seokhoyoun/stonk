@@ -24,7 +24,7 @@
 
 없는 것:
 
-- **매매 규칙.** 이 저장소에는 아직 쓸 규칙이 없습니다. 들어 있는 규칙 둘(`framework-check-do-nothing`, `framework-check-open-to-close`)은 틀이 맞게 도는지 보는 기준이고 매매에 쓸 규칙이 아닙니다.
+- **검증 도구 안의 매매 규칙.** 매매 규칙은 `Stonk.Core/Rules`에 있고 레시피 파일로 돌립니다 (`run --recipe`, [docs/recipes.md](recipes.md)). 검증 도구 안에 들어 있는 규칙 둘(`framework-check-do-nothing`, `framework-check-open-to-close`)은 틀이 맞게 도는지 보는 기준이고 매매에 쓸 규칙이 아닙니다.
 - **증권사 접속.** 이 도구는 파일만 읽고 씁니다. `Stonk.Backtest`는 증권사 어댑터(`Stonk.Broker.*`)도 네트워크 코드도 참조하지 않으며, 시험이 그것을 확인합니다.
 - **실제 시세.** 저장소에는 가짜 시세 생성기와 시험 코드 안의 손으로 만든 작은 봉만 있습니다. 증권사에서 받은 실제 시세는 저장소에 넣지 않습니다 (공개 저장소이고, 재배포할 수 있는 데이터가 아닙니다). 서버에서 가져온 묶음 파일, 시세 폴더, 결과 폴더는 저장소 밖에 두십시오. `.gitignore`에 흔한 이름을 막아 두었지만 그것만 믿지 마십시오.
 
@@ -86,7 +86,8 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 | --- | --- | --- |
 | `--data <경로>` | 필수 | 서버에서 가져온 묶음 파일(`.tar.gz`), 그 묶음을 푼 폴더, 또는 시세 폴더(`<폴더>/YYYY-MM-DD/<종목>.csv`, [형식](minute-bar-format.md)). 위치는 이 옵션으로만 받습니다 |
 | `--out <폴더>` | 필수 | 보고서를 쓸 폴더 (같은 이름의 파일은 덮어씁니다) |
-| `--strategy <이름>` | 필수 | 규칙 이름 |
+| `--strategy <이름>` | `--recipe`와 둘 중 하나 | 규칙 이름 |
+| `--recipe <파일>` | `--strategy`와 둘 중 하나 | 레시피 파일 ([docs/recipes.md](recipes.md)). 워커와 같은 검사로 읽고 같은 규칙 클래스를 돌립니다. 레시피의 유효 기간은 보지 않습니다. `--param`과 함께 쓸 수 없습니다 |
 | `--cash <원>` | 필수 | 시작 금액. 코드에 기본값을 두지 않았습니다 |
 | `--from`, `--to <YYYY-MM-DD>` | 시세가 있는 모든 날 | 돌릴 기간 (양 끝 포함) |
 | `--symbols <a,b,c>` | 없음 | 고정 감시 종목 |
@@ -164,7 +165,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - 실전 루프는 **끝난 봉만** 규칙에 넘깁니다. 증권사는 아직 거래 중인 분의 봉도 돌려주므로, 봉이 끝난 시각을 서버의 시계와 응답의 시계 가운데 이른 쪽에 견주어 거릅니다.
 - 같은 봉을 두 번 넘기지 않습니다.
 - 프로그램이 장중에 다시 시작하면 그날 장 시작부터의 봉을 다시 받아 채웁니다. 규칙은 다시 시작하기 전과 같은 `Bars`를 받습니다.
-- 자리 표시 전략 `NoOpIntradayStrategy`는 항상 `null`을 돌려줍니다. 시험 `ThePlaceholderStrategy_StillNeverSignals_SoNoOrderIsPlaced`가 한 시간치 주기를 돌려 주문도 신호 기록도 없음을 확인합니다.
+- 워커에 연결된 전략은 레시피를 읽는 `RecipeStrategy`입니다 ([docs/recipes.md](recipes.md)). 자리 표시 전략 `NoOpIntradayStrategy`는 항상 `null`을 돌려줍니다. 시험 `ThePlaceholderStrategy_StillNeverSignals_SoNoOrderIsPlaced`가 한 시간치 주기를 돌려 주문도 신호 기록도 없음을 확인합니다.
 - 같은 봉을 넣으면 실전과 검증이 규칙에 같은 입력을 줍니다 (시험 `TheLiveLoopAndTheBacktest_GiveARuleTheSameInput_ForTheSameBars`: 종목, 시각, 봉들, 당일 요약, 전일 종가).
 
 ### 실전과 검증이 그래도 다른 곳
@@ -335,6 +336,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - 보고서: 요약 지표(낙폭, 이긴 비율, 잣대 비교), 사람용·기계용·CSV의 숫자가 같음, 가짜 시세 경고.
 - 시세 파일 형식, 가짜 시세 생성기(씨앗 고정), 명령줄의 끝 코드.
 - 가상 체결(DryRun인 실전): 같은 봉과 같은 규칙으로 하루를 돌리면 체결 하나하나와 실현손익, 끝 현금이 검증과 같음 (중간에 재시작해도), 재시작해도 가상 계좌가 이어짐, DryRun을 끄면 가상 보유를 보지도 팔지도 않음.
+- 레시피의 규칙 ([docs/recipes.md](recipes.md)): 두 규칙의 진입과 청산을 손으로 만든 봉에서, 미래를 보지 않음(`LookAheadProbe`), 같은 레시피를 검증과 가상 체결에 돌리면 주문과 체결이 같음(재시작 포함), 쓸 수 없는 레시피는 매매하지 않음, DryRun이 꺼지면 레시피를 쓰지 않음, 보유 중에는 규칙을 바꾸지 않음.
 - 실전 루프: 끝난 봉 하나에 규칙을 한 번만 부름, 늦게 온 봉은 적기만 하고 묻지 않음, 한 종목의 조회 실패가 다른 종목을 막지 않음, 자리 표시 전략은 주문을 내지 않음, 같은 봉에 대해 실전과 검증의 입력이 같음.
 
 ## 확인한 것과 확인하지 못한 것

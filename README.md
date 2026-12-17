@@ -1,6 +1,6 @@
 # stonk
 
-토스증권 Open API 기반 국내 주식 데이트레이딩(단타) 자동매매 시스템입니다 (C#, .NET 10). 아직 매매 규칙이 없고, 기본 설정에서는 주문을 보내지 않습니다 (DryRun).
+토스증권 Open API 기반 국내 주식 데이트레이딩(단타) 자동매매 시스템입니다 (C#, .NET 10). 매매 규칙은 레시피(규칙의 종류와 숫자를 적은 파일)로 정하고, 레시피는 지금 가상 체결(DryRun)에서만 씁니다. 기본 설정에서는 주문을 보내지 않습니다 (DryRun).
 
 > **토스증권에는 모의투자 서버가 없습니다.** 모든 호출이 실전 계좌의 API로 갑니다. 주문이 나가지 않게 막는 것은 DryRun 하나이고 기본으로 켜져 있습니다. 실전에 필요한 기능(체결 확인, 주문 기록의 보존, 실현손익 계산, 장 마감 전 정리)이 아직 없으므로 **지금은 DryRun을 끄지 않습니다.** 자세한 것은 [docs/architecture.md](docs/architecture.md)의 "주문이 나가기까지"와 "아직 없는 것".
 
@@ -17,6 +17,8 @@ Stonk.sln
 │   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
 │   ├── market-data.md       # 서버의 시세 기록(분봉), 과거 분봉 받기, 묶음으로 내보내고 가져오기
 │   ├── minute-bar-format.md # 분 단위 시세 파일 형식 (v1)
+│   ├── recipes.md           # 규칙의 종류와 숫자, 레시피 파일 형식, 서버가 레시피를 쓰는 법
+│   ├── recipe-examples/     # 예시 레시피 (숫자는 지어낸 것)
 │   ├── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
 │   └── server-setup.md      # 리눅스 서버 설치, 토스증권 연결 확인, 자동 업데이트 스크립트 운영, 되돌리기
 ├── src/
@@ -52,8 +54,9 @@ Stonk.sln
   - `TossMarketCalendar`: 장 운영 정보(거래일, 휴장일, 정규장 시간)
   - `TossRateLimiter`: 호출 한도 묶음별 간격, 429의 `Retry-After`
 - **`Stonk.Worker`**
-  - `TradingHostedService`: 장중 루프. 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), `NoOpIntradayStrategy` 플레이스홀더 연결. 전략은 감시 종목의 1분봉이 하나 끝날 때마다 한 번 불립니다
+  - `TradingHostedService`: 장중 루프. 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), 규칙은 레시피 파일이 정하는 `RecipeStrategy` (DryRun일 때만. 쓸 수 있는 레시피가 없으면 신호를 내지 않음, [docs/recipes.md](docs/recipes.md)). 전략은 감시 종목의 1분봉이 하나 끝날 때마다 한 번 불립니다
   - `MarketDataHostedService`: 감시 종목의 분봉을 서버에 쌓는 시세 기록 (기본 켜짐, 증권사 키가 없으면 기록하지 않음). 아래 "서버의 시세 기록" 참고
+  - `Stonk.Worker recipe check`: 레시피를 워커와 같은 검사로 읽고 오늘 그것으로 가상 매매하는지 말하는 명령 (주문 없음)
   - `Stonk.Worker broker check`: 서버에서 토스증권 연결을 확인하는 명령 (조회만, 주문 없음). [docs/server-setup.md](docs/server-setup.md#토스증권-연결-확인)
 - **`Stonk.Backtest`**, **`Stonk.Backtest.Cli`**
   - 분 단위 시세 파일로 매매 규칙을 돌려 세후 결과를 내는 검증 도구. 실전과 같은 전략 인터페이스와 같은 `RiskGuard`를 씁니다. 아래 "매매 규칙 검증" 참고
@@ -110,7 +113,7 @@ dotnet build Stonk.sln
 # 전체 단위 테스트 실행
 dotnet test --solution Stonk.sln
 
-# 워커 실행 (기본값: DryRun + NoOp 전략. 키가 없으면 증권사를 부르지 않음)
+# 워커 실행 (기본값: DryRun, 레시피 없음 = 신호 없음. 키가 없으면 증권사를 부르지 않음)
 dotnet run --project src/Stonk.Worker
 
 # 빌드의 버전과 커밋만 출력하고 종료 (호스트를 띄우지 않음)
@@ -134,7 +137,7 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
   --strategy framework-check-do-nothing --cash 10000000
 ```
 
-- **이 저장소에는 아직 매매 규칙이 없습니다.** 들어 있는 `framework-check-*` 둘은 틀이 맞게 도는지 보는 기준이고 매매에 쓸 규칙이 아닙니다.
+- 매매 규칙은 레시피로 돌립니다: `run --recipe <파일>` ([docs/recipes.md](docs/recipes.md)). 규칙 종류는 장 초반 고가 돌파와 과하게 빠진 뒤의 반등 둘이고, **어느 것도 돈을 번다고 확인된 것이 아닙니다.** 들어 있는 `framework-check-*` 둘은 틀이 맞게 도는지 보는 기준이고 매매에 쓸 규칙이 아닙니다.
 - **실제 시세 파일은 저장소에 넣지 않습니다.** 시세 폴더와 결과 폴더는 저장소 밖에 두세요.
 
 ## 서버의 시세 기록
