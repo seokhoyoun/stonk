@@ -33,6 +33,12 @@ public static partial class MinuteBarFile
     /// <summary>Bars made up by the synthetic generator. Results on them mean nothing.</summary>
     public const string SourceSynthetic = "synthetic";
 
+    /// <summary>Bars the worker built from its polled quotes during the session: an approximation.</summary>
+    public const string SourcePollAggregate = "poll-aggregate";
+
+    /// <summary>Bars from the broker's minute-bar queries: exact open, high, low, close and volume.</summary>
+    public const string SourceKisMinuteApi = "kis-minute-api";
+
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public static bool IsValidSymbol(string? symbol) => symbol is not null && SymbolRegex().IsMatch(symbol);
@@ -50,6 +56,30 @@ public static partial class MinuteBarFile
         }
 
         return Parse(text, path);
+    }
+
+    /// <summary>
+    /// The <c>source</c> of a file, read from its first line only, or <c>null</c> when
+    /// the file is missing or its first line is not a valid metadata line.
+    /// </summary>
+    public static string? TryReadSource(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Utf8NoBom, detectEncodingFromByteOrderMarks: true);
+            var first = reader.ReadLine();
+            return first is null ? null : ParseMetadata(first, path).Source;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or MinuteBarFormatException)
+        {
+            return null;
+        }
     }
 
     public static MinuteBarFileContent Parse(string text, string? path = null)

@@ -27,6 +27,7 @@ public static class KisServiceCollectionExtensions
 
         services.AddHttpClient<IBrokerClient, KisBrokerClient>();
         services.AddHttpClient<IMarketDataStream, KisWebSocketClient>();
+        services.AddHttpClient<IMinuteBarHistoryClient, KisMinuteBarClient>();
 
         return services;
     }

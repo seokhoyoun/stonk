@@ -27,6 +27,7 @@ public sealed class TradingHostedServiceStrategyTests
     private static (TradingHostedService Service, FakeBroker Broker, FakeTimeProvider Time, RecordingJournal Journal) Create(
         ITradingStrategy strategy,
         RiskConfig? riskConfig = null,
+        IMinuteBarSink? barSink = null,
         params string[] symbols)
     {
         var time = FakeTimeProvider.FromKst(2026, 12, 16, 9, 0, 5);
@@ -46,7 +47,8 @@ public sealed class TradingHostedServiceStrategyTests
             workerOptions: Options.Create(new WorkerOptions { WatchSymbols = symbols.Length == 0 ? [Symbol] : [.. symbols] }),
             feedOptions: Options.Create(feedOptions),
             timeProvider: time,
-            logger: new CapturingLogger<TradingHostedService>());
+            logger: new CapturingLogger<TradingHostedService>(),
+            barSink: barSink);
         return (service, broker, time, journal);
     }
 
@@ -170,6 +172,52 @@ public sealed class TradingHostedServiceStrategyTests
         Assert.Equal(0, broker.PriceCalls);
         Assert.Equal(0, broker.BalanceCalls);
         Assert.Empty(strategy.Contexts);
+    }
+
+    [Fact]
+    public async Task EveryCompletedBar_IsOfferedToTheRecorder_AndTheStrategyStillRuns()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var sink = new ListSink();
+        var strategy = new ScriptedStrategy(_ => null);
+        var (service, broker, time, _) = Create(strategy, barSink: sink);
+
+        // Polls from 09:00:05 to 09:03:00: the last one shows the 09:02 bar to be complete.
+        for (var i = 0; i < 36; i++)
+        {
+            broker.AccumulatedVolume += 10;
+            await service.RunMarketCycleAsync(ct);
+            time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal([new TimeOnly(9, 0), new TimeOnly(9, 1), new TimeOnly(9, 2)], sink.Bars.Select(b => b.Time));
+        Assert.All(sink.Bars, b => Assert.True(b.Volume > 0));
+        Assert.All(sink.Bars, b => Assert.Equal(Symbol, b.Symbol));
+        Assert.Equal(sink.Bars, strategy.Contexts.Select(c => c.LastBar));
+        Assert.Empty(broker.Orders);
+    }
+
+    [Fact]
+    public async Task WithNoRecorder_TheLoopRunsAsBefore()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var strategy = new ScriptedStrategy(_ => null);
+        var (service, _, time, _) = Create(strategy); // barSink: null, as in older tests
+
+        for (var i = 0; i < 13; i++)
+        {
+            await service.RunMarketCycleAsync(ct);
+            time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Single(strategy.Contexts);
+    }
+
+    private sealed class ListSink : IMinuteBarSink
+    {
+        public List<MinuteBar> Bars { get; } = [];
+
+        public void Offer(MinuteBar bar) => Bars.Add(bar);
     }
 
     /// <summary>

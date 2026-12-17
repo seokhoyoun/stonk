@@ -8,6 +8,7 @@ using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Worker;
 using Stonk.Worker.Journal;
+using Stonk.Worker.MarketData;
 using Stonk.Worker.Services;
 using Stonk.Worker.Strategies;
 
@@ -16,7 +17,15 @@ using Stonk.Worker.Strategies;
 if (args.Length == 1 && args[0] == "--version")
 {
     Console.WriteLine(BuildInfo.Current.InformationalVersion);
-    return;
+    return 0;
+}
+
+// "market-data ..." runs one market-data command (status, export, fetch) and exits.
+// It never starts the trading loop and has no order code path.
+if (args.Length >= 1 && args[0] == MarketDataCommand.Name)
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    return await MarketDataCommand.RunAsync(args[1..], Console.Out, Console.Error);
 }
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -37,6 +46,7 @@ builder.Services
 
 builder.Services.AddKisBroker(builder.Configuration);
 builder.Services.AddMalphiteFeed(builder.Configuration);
+builder.Services.AddMarketData(builder.Configuration);
 
 builder.Services.AddSingleton<IRiskGuard>(sp =>
 {
@@ -48,6 +58,8 @@ builder.Services.AddSingleton<IRiskGuard>(sp =>
 builder.Services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
 builder.Services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
 builder.Services.AddHostedService<TradingHostedService>();
+builder.Services.AddHostedService<MarketDataHostedService>();
 
 var host = builder.Build();
 await host.RunAsync();
+return 0;

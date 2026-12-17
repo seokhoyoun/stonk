@@ -10,8 +10,8 @@ using Stonk.Core.Models;
 namespace Stonk.Backtest.Cli;
 
 /// <summary>
-/// The backtest command line: <c>run</c>, <c>generate-synthetic</c>, <c>strategies</c>.
-/// It reads and writes files only.
+/// The backtest command line: <c>run</c>, <c>verify-bundle</c>, <c>generate-synthetic</c>,
+/// <c>strategies</c>. It reads and writes files only.
 /// </summary>
 public static class BacktestCommandLine
 {
@@ -46,6 +46,8 @@ public static class BacktestCommandLine
             {
                 case "run":
                     return await RunBacktestAsync(options, registry, output, cancellationToken).ConfigureAwait(false);
+                case "verify-bundle":
+                    return VerifyBundle(options, output);
                 case "generate-synthetic":
                     return GenerateSynthetic(options, output);
                 case "strategies":
@@ -68,6 +70,7 @@ public static class BacktestCommandLine
             return ExitFailed;
         }
         catch (Exception ex) when (ex is MinuteBarFormatException
+                                       or MinuteBarBundleException
                                        or MagicFormulaFeedValidationException
                                        or IOException
                                        or UnauthorizedAccessException
@@ -86,7 +89,7 @@ public static class BacktestCommandLine
         TextWriter output,
         CancellationToken cancellationToken)
     {
-        var dataDirectory = options.Required("data");
+        var dataPath = options.Required("data");
         var outDirectory = options.Required("out");
         var strategyName = options.Required("strategy");
         var cash = options.RequiredDecimal("cash");
@@ -140,9 +143,9 @@ public static class BacktestCommandLine
                 $"규칙 '{strategyName}'을(를) 모릅니다. 쓸 수 있는 이름: {string.Join(", ", registry.All.Select(r => r.Name))}");
         }
 
-        if (!Directory.Exists(dataDirectory))
+        if (!Directory.Exists(dataPath) && !File.Exists(dataPath))
         {
-            throw new UsageException($"시세 폴더 '{dataDirectory}'가 없습니다.");
+            throw new UsageException($"시세 폴더나 묶음 파일 '{dataPath}'가 없습니다.");
         }
 
         var risk = riskSettingsPath is null ? new RiskConfig() : LoadRiskConfig(riskSettingsPath);
@@ -184,7 +187,9 @@ public static class BacktestCommandLine
             watchlist = fixedList ?? new AllDataSymbolsWatchlist();
         }
 
-        var engine = new BacktestEngine(new FileMinuteBarSource(new MinuteBarStore(dataDirectory)), watchlist, settings);
+        // A bundle (or an unpacked bundle) is checked against its manifest before anything runs.
+        using var data = OpenedData.Open(dataPath, output);
+        var engine = new BacktestEngine(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings);
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
 
         var summaryText = ReportWriter.WriteAll(outDirectory, result, registration.IsFrameworkCheck);
@@ -195,6 +200,108 @@ public static class BacktestCommandLine
             $"  {ReportWriter.SummaryTextFile}, {ReportWriter.SummaryJsonFile}, {ReportWriter.DailyFile}, " +
             $"{ReportWriter.SignalsFile}, {ReportWriter.FillsFile}, {ReportWriter.TradesFile}, {ReportWriter.RejectedOrdersFile}");
         return ExitOk;
+    }
+
+    private static int VerifyBundle(Options options, TextWriter output)
+    {
+        var bundlePath = options.Required("bundle");
+        options.RejectUnknown();
+        if (!Directory.Exists(bundlePath) && !File.Exists(bundlePath))
+        {
+            throw new UsageException($"묶음 '{bundlePath}'가 없습니다.");
+        }
+
+        using var data = OpenedData.Open(bundlePath, output);
+        if (data.Manifest is null)
+        {
+            throw new MinuteBarBundleException($"'{bundlePath}'에는 {MinuteBarBundle.ManifestName}이 없습니다. 묶음이 아닙니다.");
+        }
+
+        output.WriteLine("묶음이 온전합니다.");
+        return ExitOk;
+    }
+
+    /// <summary>
+    /// The folder of bars to run on, from a plain folder, an unpacked bundle, or a
+    /// bundle file. A bundle file is unpacked into a temporary folder that is removed afterwards.
+    /// </summary>
+    private sealed class OpenedData : IDisposable
+    {
+        private readonly string? _temporary;
+
+        private OpenedData(string barsDirectory, MinuteBarBundleManifest? manifest, string? temporary)
+        {
+            BarsDirectory = barsDirectory;
+            Manifest = manifest;
+            _temporary = temporary;
+        }
+
+        public string BarsDirectory { get; }
+
+        public MinuteBarBundleManifest? Manifest { get; }
+
+        public static OpenedData Open(string path, TextWriter output)
+        {
+            if (File.Exists(path))
+            {
+                var temporary = Path.Combine(Path.GetTempPath(), $"stonk-bars-{Guid.NewGuid():N}");
+                try
+                {
+                    var manifest = MinuteBarBundle.Extract(path, temporary);
+                    Describe(manifest, output);
+                    return new OpenedData(Path.Combine(temporary, MinuteBarBundle.BarsFolder), manifest, temporary);
+                }
+                catch
+                {
+                    DeleteQuietly(temporary);
+                    throw;
+                }
+            }
+
+            if (MinuteBarBundle.IsExtractedBundle(path))
+            {
+                var manifest = MinuteBarBundle.VerifyDirectory(path);
+                Describe(manifest, output);
+                return new OpenedData(Path.Combine(path, MinuteBarBundle.BarsFolder), manifest, temporary: null);
+            }
+
+            return new OpenedData(path, manifest: null, temporary: null);
+        }
+
+        public void Dispose()
+        {
+            if (_temporary is not null)
+            {
+                DeleteQuietly(_temporary);
+            }
+        }
+
+        private static void Describe(MinuteBarBundleManifest manifest, TextWriter output)
+        {
+            var range = manifest.FirstDate is null
+                ? "시세 없음"
+                : $"{manifest.FirstDate.Value.ToString("yyyy-MM-dd", Invariant)} ~ {manifest.LastDate!.Value.ToString("yyyy-MM-dd", Invariant)}";
+            output.WriteLine(
+                $"묶음 확인: 날짜 {manifest.DateCount.ToString(Invariant)}일 ({range}), 종목 {manifest.SymbolCount.ToString(Invariant)}개, " +
+                $"파일 {manifest.FileCount.ToString(Invariant)}개, 봉 {manifest.BarCount.ToString(Invariant)}개. " +
+                "빠지거나 깨진 파일이 없고 해시가 모두 맞습니다.");
+            output.WriteLine();
+        }
+
+        private static void DeleteQuietly(string directory)
+        {
+            try
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A leftover temporary folder is not worth failing the run for.
+            }
+        }
     }
 
     private static int GenerateSynthetic(Options options, TextWriter output)
@@ -416,11 +523,16 @@ public static class BacktestCommandLine
 
         명령:
           run                 규칙을 돌리고 보고서를 씁니다.
+          verify-bundle       서버에서 가져온 시세 묶음이 빠지거나 깨지지 않았는지 확인합니다.
+                              --bundle <묶음 파일 또는 푼 폴더>
           generate-synthetic  가짜 시세 파일을 만듭니다 (도구가 도는지 볼 때만 씁니다).
           strategies          쓸 수 있는 규칙 이름을 보여 줍니다.
 
         run 의 옵션:
-          --data <폴더>              시세 폴더 (<폴더>/YYYY-MM-DD/<종목>.csv). 필수.
+          --data <경로>              시세가 있는 곳. 필수. 셋 중 하나:
+                                     서버에서 가져온 묶음 파일(.tar.gz), 그 묶음을 푼 폴더,
+                                     또는 시세 폴더(<폴더>/YYYY-MM-DD/<종목>.csv).
+                                     묶음은 목록(manifest.json)과 해시를 먼저 확인합니다.
           --out <폴더>               보고서를 쓸 폴더. 필수.
           --strategy <이름>          규칙 이름 (strategies 명령으로 확인). 필수.
           --cash <원>                시작 금액. 필수.

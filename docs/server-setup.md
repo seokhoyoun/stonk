@@ -14,6 +14,7 @@
 | `/etc/stonk-updater/updater.conf` | 자동 업데이트 스크립트 설정 (비밀값 없음) | 사람 |
 | `/var/lib/stonk/feeds/magic-formula/` | 말파이트 피드 (`latest.json`). root:stonk-feed 2775 | 쓰기: `stonk-feed` 그룹(앞으로 피드를 가져다 놓는 쪽). 워커는 읽기만 |
 | `/var/lib/stonk-updater/` | 자동 업데이트 스크립트 상태 (멈춤 표시, 직전 버전, 재시도 금지 목록, 승인) | stonk-update |
+| `/var/lib/stonk-worker/` | 워커의 상태 폴더. `market-data/` 아래에 기록한 분봉이 쌓인다 ([market-data.md](market-data.md)). `stonk:stonk` 0750 | 워커. 폴더는 systemd가 만든다 (유닛의 `StateDirectory=stonk-worker`). 워커가 쓸 수 있는 곳은 여기뿐이다 |
 | `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
 | `stonk-update.timer` / `.service` | 15분마다 자동 업데이트 스크립트 한 번 실행 | systemd |
 
@@ -56,7 +57,7 @@
    journalctl -u stonk-worker -n 50 --no-pager
    ```
 
-   `Stonk TradingHostedService started. Version=..., Commit=..., Mode=PAPER (VTS), DryRun=True` 줄이 보여야 한다.
+   `Stonk TradingHostedService started. Version=..., Commit=..., Mode=PAPER (VTS), DryRun=True` 줄이 보여야 한다. 키를 넣었으면 `Recording minute bars under /var/lib/stonk-worker/market-data ...` 줄도 한 번 보인다 (시세 기록, [market-data.md](market-data.md)). 기록은 기본으로 켜져 있고 따로 설정할 것이 없다.
 
 5. 자동 업데이트 켜기
 
@@ -67,6 +68,18 @@
 
 ## 말파이트 피드
 
+**피드는 뮤즈가 서버의 피드 경로로 보낸다** (소유자 결정, 2026-12-17). 보내는 쪽은 이 저장소 밖이다. 서버가 받는 조건은 다음과 같다.
+
+| 조건 | 값 |
+| --- | --- |
+| 경로 | `/var/lib/stonk/feeds/magic-formula/latest.json` (`stonk.env`의 `MALPHITE_FEED_PATH`) |
+| 형식 | UTF-8 JSON, [malphite-feed-spec.md](malphite-feed-spec.md)의 `v1.x`. 형식이 틀리면 워커는 그 파일을 쓰지 않고 폴백 종목으로 돌아간다 |
+| 쓰는 계정 | `stonk-feed` 그룹의 계정 (`sudo usermod -aG stonk-feed <계정>`). 폴더는 `root:stonk-feed` 2775다 |
+| 쓰는 법 | 같은 폴더에 임시 이름(예: `latest.json.tmp.<pid>`)으로 다 쓴 뒤 `mv`로 `latest.json`에 덮는다. 워커가 반쯤 쓴 파일을 읽지 않게 하려는 것이다 |
+| 파일 권한 | 워커 계정(`stonk`, 그룹 밖)이 읽을 수 있게 다른 사용자 읽기를 둔다 (umask 022, 곧 0644) |
+| 얼마나 자주 | 워커는 파일이 바뀌면 다시 읽는다. `asOfDate`가 5일보다 오래되면 경고만 한다 |
+
+- **피드가 서버에 있어야 감시 종목 전체를 보고, 그 전체의 시세가 기록된다.** 없으면 워커는 폴백 종목(`Worker:WatchSymbols`, 기본 `005930` 한 종목)만 보고 그 한 종목의 시세만 기록한다 ([market-data.md](market-data.md)).
 - 묶음의 `appsettings.json`에 든 기본 경로(`/home/hatch/shared/...`)는 다른 PC의 경로다. 서버에서는 `stonk.env`의 `MALPHITE_FEED_PATH=/var/lib/stonk/feeds/magic-formula/latest.json`이 그것을 덮는다.
 - 폴더 권한: `/var/lib/stonk/feeds/magic-formula`는 `root:stonk-feed`, 2775다.
   - 피드를 가져다 놓을 계정을 `stonk-feed` 그룹에 넣으면 쓸 수 있다(`usermod -aG stonk-feed <계정>`).
@@ -74,7 +87,7 @@
   - 새 파일은 읽기 가능하게 둔다(umask 022). 같은 폴더에 임시 이름으로 쓴 뒤 `mv`로 바꾸면 워커가 반쯤 쓴 파일을 읽지 않는다.
 - 피드 파일이 없거나 형식이 틀리면 워커는 죽지 않는다. 경고를 남기고(`feed file not found ... Falling back to Worker:WatchSymbols`) 감시 종목을 `Worker:WatchSymbols`(기본 `005930` 한 종목)로 돌린다. 파일이 생기거나 바뀌면 다시 읽는다. `asOfDate`가 5일(`MalphiteFeed:MaxStaleDays`)보다 오래되면 경고한다.
 - 감시 종목을 바꾸려면 `stonk.env`에 `Worker__WatchSymbols__0=005930`, `Worker__WatchSymbols__1=...`처럼 넣는다.
-- **남은 일: 피드를 서버로 옮기는 동기화는 아직 없다.** 그전까지 서버의 워커는 폴백 종목만 본다.
+- 피드가 서버에 처음 놓였는지는 워커 로그의 `Loaded Malphite Magic Formula watch universe: AsOfDate=..., SelectedCount=...` 줄로 확인한다.
 
 ## 자동 업데이트 스크립트가 하는 일 (15분마다)
 
@@ -123,6 +136,8 @@ sudo stonk-update status                  # 설치·직전·대기 버전, 멈�
 sudo stonk-update check                   # 지금 바로 확인 (타이머와 같은 일)
 journalctl -u stonk-update -n 30 --no-pager   # 자동 업데이트 스크립트 기록
 journalctl -u stonk-worker -f             # 워커 로그
+sudo /opt/stonk/current/Stonk.Worker market-data status   # 기록된 시세: 날 수, 종목 수, 용량 (파일만 읽는다)
+sudo /opt/stonk/current/Stonk.Worker market-data export --from 2026-12-01 --to 2026-12-17 --out /tmp/stonk-bars.tar.gz   # 시세를 묶음 파일 하나로 (market-data.md)
 sudo stonk-update pause "사유"            # 자동 업데이트 멈춤 (타이머가 돌아도 아무것도 안 함)
 sudo stonk-update resume                  # 다시 허용
 sudo stonk-update rollback                # 직전 버전으로 되돌리기 (지금 버전은 재시도 금지로 표시)
@@ -143,9 +158,36 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 교체 금�
 
 ## 이미 설치한 서버
 
-자동 업데이트 스크립트(`/usr/local/bin/stonk-update`)와 systemd 유닛은 릴리스 묶음에 들어 있지 않다. 릴리스를 받아 교체해도 이 스크립트는 바뀌지 않고, 저장소의 `deploy/linux/install.sh`가 설치할 때만 바뀐다.
+자동 업데이트 스크립트(`/usr/local/bin/stonk-update`)와 systemd 유닛은 릴리스 묶음에 들어 있지 않다. 릴리스를 받아 교체해도 이 스크립트와 유닛은 바뀌지 않고, 저장소의 `deploy/linux/install.sh`가 설치할 때만 바뀐다.
 
-- 새 기본값(교체 금지 없음)을 쓰려면 저장소를 새로 받아 `install.sh`를 다시 실행한다: `git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk && sudo /tmp/stonk/deploy/linux/install.sh --no-fetch`. 스크립트와 유닛을 덮어쓰고 `daemon-reload`를 하지만 `stonk.env`, `updater.conf`, 설치된 버전은 건드리지 않고, 아무것도 재시작하지 않는다. `--no-fetch`를 빼면 끝에 `stonk-update check`를 한 번 돌리므로, 새 릴리스가 있으면 그 자리에서 교체(재시작)한다.
+**재설치 한 번으로 반영되는 것은 둘이다.**
+
+| 바뀐 것 | 어디에 있나 | 재설치하지 않으면 |
+| --- | --- | --- |
+| 자동 업데이트의 새 기본값 (교체 금지 시간 없음) | `/usr/local/bin/stonk-update` | 예전 스크립트가 평일 08:30~15:40에는 받아 두기만 한다 |
+| 시세 기록 폴더 (`StateDirectory=stonk-worker`) | `stonk-worker.service` | 워커가 쓸 수 있는 폴더가 없어 시세가 쌓이지 않는다. 워커는 경고를 한 번 남기고 매매는 그대로 돈다 ([market-data.md](market-data.md#서버에서-한-번-해야-하는-일)) |
+
+절차 (장 밖 시간에 하는 것이 좋다):
+
+```bash
+git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk
+sudo /tmp/stonk/deploy/linux/install.sh --no-fetch
+sudo systemctl restart stonk-worker        # 유닛이 바뀐 것은 재시작해야 반영된다
+```
+
+확인:
+
+```bash
+systemctl cat stonk-worker | grep StateDirectory          # StateDirectory=stonk-worker
+sudo ls -ld /var/lib/stonk-worker                         # drwxr-x--- ... stonk stonk
+journalctl -u stonk-worker -n 50 --no-pager | grep -i "minute bars"   # Recording minute bars under /var/lib/stonk-worker/market-data ...
+sudo stonk-update status                                  # blackout: 줄
+```
+
+- `install.sh`는 스크립트와 유닛을 덮어쓰고 `daemon-reload`를 하지만 `stonk.env`, `updater.conf`, 설치된 버전은 건드리지 않고, 아무것도 재시작하지 않는다. 그래서 워커의 재시작은 위처럼 따로 한다. 재시작은 교체와 마찬가지로 매매 프로그램이 메모리에 둔 것을 잊게 한다 (아래 "장중 교체와 교체 금지 시간").
+- `--no-fetch`를 빼면 끝에 `stonk-update check`를 한 번 돌리므로, 새 릴리스가 있으면 그 자리에서 교체(재시작)한다.
+- 재설치와 새 릴리스의 순서는 상관없다. 시세 기록이 든 릴리스가 먼저 올라가면 워커는 `Market data is NOT being recorded: the parent folder of '/var/lib/stonk-worker/market-data' does not exist. ...` 경고를 한 번 남기고 돌다가, 재설치와 재시작 뒤부터 기록한다. 재설치가 먼저면 폴더만 생기고, 새 릴리스가 올라온 뒤부터 기록한다.
+- `/var/lib/stonk`과 피드 폴더의 소유자와 권한은 바뀌지 않는다. 시세 기록 폴더는 그것과 다른 `/var/lib/stonk-worker`다.
 - 기존 `updater.conf`는 그대로 남는다. 처음 설치한 틀 그대로(교체 금지 줄이 주석)라면 새 스크립트에서는 교체 금지가 없다. 틀의 주석 설명만 예전 것으로 남는다.
 - 다시 설치하지 않고 예전 스크립트에서 설정만으로 교체 금지를 끄려면 `updater.conf`에 `STONK_BLACKOUT_START=00:00`과 `STONK_BLACKOUT_END=00:00`을 넣는다 (시작과 끝이 같으면 금지 시간이 비어 있다). 예전 스크립트에서는 `STONK_BLACKOUT_DAYS=`처럼 비워 두면 기본값(평일)으로 돌아가므로 쓰지 않는다. 이 두 줄은 새 스크립트에서도 같은 뜻(교체 금지 없음)이다.
 
@@ -199,6 +241,7 @@ CI에서 확인한 범위는 다음과 같다.
 - 진짜 systemd(우분투 러너)에서 설치, 업데이트, 자동 되돌리기를 가짜 워커로 돌렸다.
 - 실제 .NET 실행 파일의 `--version`을 워커 유닛의 보호 옵션 아래와, 자동 업데이트 스크립트의 검사용 샌드박스 아래에서 돌렸다.
 - 가짜 워커가 `stonk.env`의 `MALPHITE_FEED_PATH`로 `/var/lib/stonk/feeds/...`의 피드를 읽고, 그 폴더에 쓰지 못하고, `/home`을 보지 못하는 것을 확인했다. `stonk-feed` 그룹의 계정은 피드를 쓸 수 있었다.
+- 가짜 워커가 상태 폴더 `/var/lib/stonk-worker`(`stonk:stonk` 0750)에 쓸 수 있고, 거기 쓴 파일이 교체(재시작) 뒤에도 남으며, `/var/lib/stonk`과 `/opt/stonk`에는 쓰지 못하는 것을 확인한다.
 - 워커의 환경값을 찾아 밖으로 보내려는 적대적 릴리스를 승인 모드로 받게 했다: 승인 전에는 실행되지 않았고, 승인 뒤 샌드박스 실행에서도 키를 읽지 못했다.
 
 아래는 아직 확인하지 못했다.
@@ -211,4 +254,5 @@ CI에서 확인한 범위는 다음과 같다.
    - 시작 로그 줄이 journal에 그대로 남는지
 4. 실제 GitHub(`api.github.com`, 릴리스 다운로드 리디렉션)에서 받기와 체크섬 확인.
 5. 장 밖 시간에 일부러 버전을 올려 교체와 재시작 뒤 확인이 되는지. 첫 교체는 사람이 지켜본다.
-6. `gh attestation verify`를 쓸 경우 root의 `gh` 로그인과 검증.
+6. **실제 워커**가 상태 폴더에 시세를 쌓는지, 증권사의 분봉 조회가 가정대로 답하는지. 볼 것과 명령은 [market-data.md의 "서버에서 처음 돌릴 때 볼 것"](market-data.md#서버에서-처음-돌릴-때-볼-것)에 있다.
+7. `gh attestation verify`를 쓸 경우 root의 `gh` 로그인과 검증.
