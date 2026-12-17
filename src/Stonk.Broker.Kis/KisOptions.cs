@@ -33,11 +33,23 @@ public sealed class KisOptions
     /// <summary>Proactively refresh OAuth2 access token this far ahead of expiry.</summary>
     public TimeSpan TokenRefreshBuffer { get; set; } = TimeSpan.FromMinutes(10);
 
+    /// <summary>
+    /// Shortest time between two minute-bar queries (after-close and backfill fetches).
+    /// One second by default: slow on purpose, these fetches are never urgent.
+    /// </summary>
+    public TimeSpan MinuteBarRequestInterval { get; set; } = TimeSpan.FromSeconds(1);
+
     public string BaseUrl => IsPaper ? PaperBaseUrl : LiveBaseUrl;
 
     public string WebSocketUrl => IsPaper ? PaperWebSocketUrl : LiveWebSocketUrl;
 
     public string CurrentPriceTrId => "FHKST01010100";
+
+    /// <summary>주식당일분봉조회. The same TR ID for real and paper accounts.</summary>
+    public string TodayMinuteBarsTrId => "FHKST03010200";
+
+    /// <summary>주식일별분봉조회 (minute bars of past dates).</summary>
+    public string DailyMinuteBarsTrId => "FHKST03010230";
 
     public string AccountBalanceTrId => IsPaper ? "VTTC8434R" : "TTTC8434R";
 

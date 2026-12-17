@@ -24,9 +24,18 @@ RestartSec=15
 TimeoutStopSec=30
 KillSignal=SIGTERM
 
-# Hardening. The worker needs outgoing TCP (KIS REST/WebSocket), DNS, and read
+# The one place the worker may write: /var/lib/stonk-worker, for the minute
+# bars it records (docs/market-data.md). systemd creates it, owned by the
+# worker's account, and keeps it writable under ProtectSystem=strict. It is
+# not /var/lib/stonk: that folder and the feed folder in it stay root-owned
+# and read-only to the worker.
+StateDirectory=stonk-worker
+StateDirectoryMode=0750
+
+# Hardening. The worker needs outgoing TCP (KIS REST/WebSocket), DNS, read
 # access to the Malphite feed under /var/lib/stonk/feeds (read-only through
-# ProtectSystem=strict); nothing else. /home, /root and /run/user are hidden.
+# ProtectSystem=strict), and write access to its state directory above;
+# nothing else. /home, /root and /run/user are hidden.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

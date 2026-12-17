@@ -1,0 +1,390 @@
+using System.Formats.Tar;
+using System.Globalization;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Stonk.Core.MarketData;
+
+/// <summary>One minute-bar file inside a bundle.</summary>
+/// <param name="Path">Path inside the bundle, e.g. <c>bars/2026-12-16/005930.csv</c>.</param>
+/// <param name="Sha256">SHA-256 of the file's bytes, lowercase hex.</param>
+public sealed record MinuteBarBundleFile(
+    string Path,
+    string Symbol,
+    DateOnly Date,
+    string Source,
+    int Bars,
+    long Bytes,
+    string Sha256);
+
+/// <summary>What a bundle holds, so the receiving side can tell that nothing is missing or damaged.</summary>
+public sealed record MinuteBarBundleManifest(
+    string Format,
+    int Version,
+    DateTimeOffset CreatedAt,
+    DateOnly RequestedFrom,
+    DateOnly RequestedTo,
+    DateOnly? FirstDate,
+    DateOnly? LastDate,
+    int DateCount,
+    int SymbolCount,
+    int FileCount,
+    long BarCount,
+    long TotalBytes,
+    IReadOnlyList<string> Sources,
+    IReadOnlyList<MinuteBarBundleFile> Files);
+
+/// <summary>Thrown when a bundle is damaged, incomplete, or holds something it must not.</summary>
+public sealed class MinuteBarBundleException : Exception
+{
+    public MinuteBarBundleException(string message, Exception? innerException = null)
+        : base(message, innerException)
+    {
+    }
+}
+
+/// <summary>
+/// Packs recorded minute bars into one compressed file and unpacks it again
+/// (docs/market-data.md). The bundle is the only boundary between the server
+/// that records prices and the machine that runs the backtest: how the file
+/// travels is not this code's business.
+///
+/// A bundle is a gzip-compressed tar holding <c>bars/&lt;date&gt;/&lt;symbol&gt;.csv</c>
+/// files and one <c>manifest.json</c>. The export reads minute-bar files through
+/// <see cref="MinuteBarStore"/> and nothing else, so no other file of the server
+/// can end up in a bundle; the import refuses any entry that is not one of those.
+/// </summary>
+public static partial class MinuteBarBundle
+{
+    public const string FormatName = "stonk-minute-bar-bundle";
+    public const int FormatVersion = 1;
+    public const string ManifestName = "manifest.json";
+    public const string BarsFolder = "bars";
+
+    // Guards against a hostile or broken archive, far above any real bundle.
+    private const long MaxEntryBytes = 16L * 1024 * 1024;
+    private const long MaxTotalBytes = 8L * 1024 * 1024 * 1024;
+    private const int MaxEntries = 2_000_000;
+
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    /// <summary>The default file name for a bundle covering <paramref name="from"/> to <paramref name="to"/>.</summary>
+    public static string DefaultFileName(DateOnly from, DateOnly to) =>
+        $"stonk-bars-{Format(from)}_{Format(to)}.tar.gz";
+
+    /// <summary>
+    /// Writes every minute-bar file of <paramref name="store"/> dated within
+    /// [<paramref name="from"/>, <paramref name="to"/>] into one bundle at <paramref name="outputPath"/>.
+    /// The bundle appears under its final name only when it is complete.
+    /// </summary>
+    public static MinuteBarBundleManifest Export(
+        MinuteBarStore store,
+        DateOnly from,
+        DateOnly to,
+        string outputPath,
+        TimeProvider? timeProvider = null)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        if (from > to)
+        {
+            throw new ArgumentException("The start date is after the end date.");
+        }
+
+        var fullOutput = Path.GetFullPath(outputPath);
+        var directory = Path.GetDirectoryName(fullOutput)!;
+        Directory.CreateDirectory(directory);
+        var temporary = Path.Combine(directory, $".{Path.GetFileName(fullOutput)}.{Guid.NewGuid():N}.tmp");
+
+        var files = new List<MinuteBarBundleFile>();
+        MinuteBarBundleManifest manifest;
+        try
+        {
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var gzip = new GZipStream(output, CompressionLevel.Optimal))
+            using (var tar = new TarWriter(gzip, TarEntryFormat.Pax, leaveOpen: false))
+            {
+                foreach (var date in store.ListDates())
+                {
+                    if (date < from || date > to)
+                    {
+                        continue;
+                    }
+
+                    foreach (var symbol in store.ListSymbols(date))
+                    {
+                        var bytes = ReadAllBytesShared(store.GetPath(date, symbol));
+                        var content = ParseEntry(bytes, symbol, date, store.GetPath(date, symbol));
+                        var entryPath = $"{BarsFolder}/{Format(date)}/{symbol}{MinuteBarFile.FileExtension}";
+                        WriteEntry(tar, entryPath, bytes);
+                        files.Add(new MinuteBarBundleFile(
+                            entryPath, symbol, date, content.Source, content.Bars.Count, bytes.LongLength, Sha256Hex(bytes)));
+                    }
+                }
+
+                manifest = BuildManifest(files, from, to, (timeProvider ?? TimeProvider.System).GetUtcNow());
+                WriteEntry(tar, ManifestName, Utf8NoBom.GetBytes(JsonSerializer.Serialize(manifest, JsonOptions) + "\n"));
+            }
+
+            File.Move(temporary, fullOutput, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+            {
+                File.Delete(temporary);
+            }
+        }
+
+        return manifest;
+    }
+
+    /// <summary>
+    /// Unpacks a bundle into <paramref name="targetDirectory"/> (which must be empty or
+    /// absent) and checks it against its manifest. The bars end up under
+    /// <c>&lt;targetDirectory&gt;/bars</c>, a folder a <see cref="MinuteBarStore"/> can read.
+    /// </summary>
+    public static MinuteBarBundleManifest Extract(string bundlePath, string targetDirectory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(bundlePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetDirectory);
+        if (!File.Exists(bundlePath))
+        {
+            throw new MinuteBarBundleException($"Bundle file '{bundlePath}' does not exist.");
+        }
+
+        var target = Path.GetFullPath(targetDirectory);
+        if (Directory.Exists(target) && Directory.EnumerateFileSystemEntries(target).Any())
+        {
+            throw new MinuteBarBundleException($"Folder '{targetDirectory}' is not empty; a bundle is only unpacked into an empty folder.");
+        }
+
+        Directory.CreateDirectory(target);
+        try
+        {
+            using var input = new FileStream(bundlePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var gzip = new GZipStream(input, CompressionMode.Decompress);
+            using var tar = new TarReader(gzip);
+
+            long total = 0;
+            var entries = 0;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            while (tar.GetNextEntry(copyData: false) is { } entry)
+            {
+                if (entry.EntryType is TarEntryType.GlobalExtendedAttributes or TarEntryType.ExtendedAttributes)
+                {
+                    continue;
+                }
+
+                // Nothing but the manifest and bar files, each a plain file under an exact name.
+                var name = entry.Name;
+                if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile)
+                    || !(name == ManifestName || BarEntryRegex().IsMatch(name)))
+                {
+                    throw new MinuteBarBundleException(
+                        $"The bundle holds an entry that does not belong in it: '{name}' ({entry.EntryType}).");
+                }
+
+                if (!seen.Add(name))
+                {
+                    throw new MinuteBarBundleException($"The bundle holds '{name}' twice.");
+                }
+
+                if (++entries > MaxEntries || entry.Length > MaxEntryBytes || (total += entry.Length) > MaxTotalBytes)
+                {
+                    throw new MinuteBarBundleException("The bundle is larger than any real bundle could be.");
+                }
+
+                var destination = Path.Combine(target, name.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                using var file = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                entry.DataStream?.CopyTo(file);
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or FormatException)
+        {
+            throw new MinuteBarBundleException($"'{bundlePath}' is not a readable bundle (cut off or not a gzip-compressed tar): {ex.Message}", ex);
+        }
+
+        return VerifyDirectory(target);
+    }
+
+    /// <summary>Whether <paramref name="directory"/> looks like an unpacked bundle.</summary>
+    public static bool IsExtractedBundle(string directory) =>
+        Directory.Exists(directory) && File.Exists(Path.Combine(directory, ManifestName));
+
+    /// <summary>
+    /// Checks an unpacked bundle against its manifest: every listed file is there with the
+    /// listed size and hash, there is no file that is not listed, every file is a valid
+    /// minute-bar file for the symbol and date of its path, and the totals add up.
+    /// </summary>
+    public static MinuteBarBundleManifest VerifyDirectory(string directory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        var manifestPath = Path.Combine(directory, ManifestName);
+        if (!File.Exists(manifestPath))
+        {
+            throw new MinuteBarBundleException($"'{directory}' has no {ManifestName}; the bundle is incomplete.");
+        }
+
+        MinuteBarBundleManifest? manifest;
+        try
+        {
+            manifest = JsonSerializer.Deserialize<MinuteBarBundleManifest>(File.ReadAllText(manifestPath), JsonOptions);
+        }
+        catch (JsonException ex)
+        {
+            throw new MinuteBarBundleException($"{ManifestName} is not valid JSON: {ex.Message}", ex);
+        }
+
+        if (manifest is null || manifest.Format != FormatName || manifest.Files is null)
+        {
+            throw new MinuteBarBundleException($"{ManifestName} is not a {FormatName} manifest.");
+        }
+
+        if (manifest.Version != FormatVersion)
+        {
+            throw new MinuteBarBundleException(
+                $"Bundle version {manifest.Version} is not supported (this reader understands version {FormatVersion}).");
+        }
+
+        var listed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in manifest.Files)
+        {
+            if (file?.Path is null || !BarEntryRegex().IsMatch(file.Path) || !listed.Add(file.Path))
+            {
+                throw new MinuteBarBundleException($"{ManifestName} lists an invalid or repeated path: '{file?.Path}'.");
+            }
+
+            var path = Path.Combine(directory, file.Path.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(path))
+            {
+                throw new MinuteBarBundleException($"'{file.Path}' is listed in the manifest but missing from the bundle.");
+            }
+
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.LongLength != file.Bytes || !string.Equals(Sha256Hex(bytes), file.Sha256, StringComparison.Ordinal))
+            {
+                throw new MinuteBarBundleException($"'{file.Path}' does not match its hash in the manifest; the bundle is damaged.");
+            }
+
+            var expectedPath = $"{BarsFolder}/{Format(file.Date)}/{file.Symbol}{MinuteBarFile.FileExtension}";
+            if (file.Path != expectedPath)
+            {
+                throw new MinuteBarBundleException($"'{file.Path}' is listed for {file.Symbol} {Format(file.Date)}, which belongs at '{expectedPath}'.");
+            }
+
+            var content = ParseEntry(bytes, file.Symbol, file.Date, file.Path);
+            if (content.Bars.Count != file.Bars || content.Source != file.Source)
+            {
+                throw new MinuteBarBundleException($"'{file.Path}' does not hold what the manifest says ({file.Bars} bars, source {file.Source}).");
+            }
+        }
+
+        var barsRoot = Path.Combine(directory, BarsFolder);
+        var present = Directory.Exists(barsRoot)
+            ? Directory.EnumerateFiles(barsRoot, "*", SearchOption.AllDirectories)
+                .Select(p => BarsFolder + "/" + Path.GetRelativePath(barsRoot, p).Replace(Path.DirectorySeparatorChar, '/'))
+                .ToList()
+            : [];
+        var unlisted = present.FirstOrDefault(p => !listed.Contains(p));
+        if (unlisted is not null)
+        {
+            throw new MinuteBarBundleException($"'{unlisted}' is in the bundle but not in the manifest.");
+        }
+
+        var expected = BuildManifest(manifest.Files, manifest.RequestedFrom, manifest.RequestedTo, manifest.CreatedAt);
+        if (expected.FileCount != manifest.FileCount
+            || expected.DateCount != manifest.DateCount
+            || expected.SymbolCount != manifest.SymbolCount
+            || expected.BarCount != manifest.BarCount
+            || expected.TotalBytes != manifest.TotalBytes
+            || expected.FirstDate != manifest.FirstDate
+            || expected.LastDate != manifest.LastDate)
+        {
+            throw new MinuteBarBundleException($"The totals in {ManifestName} do not match the files it lists.");
+        }
+
+        return manifest;
+    }
+
+    private static MinuteBarBundleManifest BuildManifest(
+        IReadOnlyList<MinuteBarBundleFile> files,
+        DateOnly from,
+        DateOnly to,
+        DateTimeOffset createdAt)
+    {
+        var dates = files.Select(f => f.Date).Distinct().Order().ToList();
+        return new MinuteBarBundleManifest(
+            Format: FormatName,
+            Version: FormatVersion,
+            CreatedAt: createdAt,
+            RequestedFrom: from,
+            RequestedTo: to,
+            FirstDate: dates.Count == 0 ? null : dates[0],
+            LastDate: dates.Count == 0 ? null : dates[^1],
+            DateCount: dates.Count,
+            SymbolCount: files.Select(f => f.Symbol).Distinct(StringComparer.Ordinal).Count(),
+            FileCount: files.Count,
+            BarCount: files.Sum(f => (long)f.Bars),
+            TotalBytes: files.Sum(f => f.Bytes),
+            Sources: files.Select(f => f.Source).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList(),
+            Files: files.ToList());
+    }
+
+    private static MinuteBarFileContent ParseEntry(byte[] bytes, string symbol, DateOnly date, string path)
+    {
+        MinuteBarFileContent content;
+        try
+        {
+            content = MinuteBarFile.Parse(Utf8NoBom.GetString(bytes), path);
+        }
+        catch (MinuteBarFormatException ex)
+        {
+            throw new MinuteBarBundleException(ex.Message, ex);
+        }
+
+        if (content.Symbol != symbol || content.Date != date)
+        {
+            throw new MinuteBarBundleException(
+                $"'{path}' says symbol={content.Symbol} date={Format(content.Date)}, but its place says {symbol} {Format(date)}.");
+        }
+
+        return content;
+    }
+
+    private static void WriteEntry(TarWriter tar, string name, byte[] bytes)
+    {
+        using var data = new MemoryStream(bytes, writable: false);
+        tar.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, name)
+        {
+            DataStream = data,
+            Mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead
+        });
+    }
+
+    private static byte[] ReadAllBytesShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var buffer = new MemoryStream();
+        stream.CopyTo(buffer);
+        return buffer.ToArray();
+    }
+
+    private static string Sha256Hex(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    private static string Format(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    [GeneratedRegex(@"^bars/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9][0-9A-Z]{5}\.csv$", RegexOptions.CultureInvariant)]
+    private static partial Regex BarEntryRegex();
+}

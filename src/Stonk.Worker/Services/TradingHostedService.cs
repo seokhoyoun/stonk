@@ -26,6 +26,7 @@ public sealed class TradingHostedService : BackgroundService
     private readonly ILogger<TradingHostedService> _logger;
     private readonly TimeZoneInfo _marketTimeZone;
     private readonly QuoteMinuteBarAggregator _barAggregator;
+    private readonly IMinuteBarSink _barSink;
 
     private IReadOnlyList<string>? _cachedFeedSymbols;
     private DateOnly? _cachedFeedAsOfDate;
@@ -44,7 +45,8 @@ public sealed class TradingHostedService : BackgroundService
         IOptions<WorkerOptions> workerOptions,
         IOptions<MagicFormulaFeedOptions> feedOptions,
         TimeProvider timeProvider,
-        ILogger<TradingHostedService> logger)
+        ILogger<TradingHostedService> logger,
+        IMinuteBarSink? barSink = null)
     {
         _brokerClient = brokerClient ?? throw new ArgumentNullException(nameof(brokerClient));
         _strategy = strategy ?? throw new ArgumentNullException(nameof(strategy));
@@ -59,6 +61,7 @@ public sealed class TradingHostedService : BackgroundService
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _marketTimeZone = MarketTimeZone.Resolve(_riskConfig.MarketSession.TimeZoneId);
         _barAggregator = new QuoteMinuteBarAggregator(_marketTimeZone);
+        _barSink = barSink ?? NullMinuteBarSink.Instance;
     }
 
     public async Task<IReadOnlyList<string>> ResolveWatchSymbolsAsync(CancellationToken cancellationToken = default)
@@ -259,6 +262,10 @@ public sealed class TradingHostedService : BackgroundService
             {
                 continue;
             }
+
+            // Hand the finished bar to the recorder. This only queues it: no disk
+            // work happens here, and the sink never throws (docs/market-data.md).
+            _barSink.Offer(completedBar.Bars[^1]);
 
             var context = StrategyContextFactory.Create(
                 completedBar.Bars,

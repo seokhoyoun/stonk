@@ -13,6 +13,7 @@ Stonk.sln
 │   ├── architecture.md      # 전체 흐름도 (개발 PC → 릴리스 → 서버, 말파이트 피드, 매매 주기)
 │   ├── backtest.md          # 매매 규칙 검증 틀: 돌리는 법, 전략 인터페이스, 체결과 비용의 가정
 │   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
+│   ├── market-data.md       # 서버의 시세 기록(분봉), 과거 분봉 받기, 묶음으로 내보내고 가져오기
 │   ├── minute-bar-format.md # 분 단위 시세 파일 형식 (v1)
 │   ├── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
 │   └── server-setup.md      # 리눅스 서버 설치, 자동 업데이트 스크립트 운영, 되돌리기
@@ -45,8 +46,10 @@ Stonk.sln
   - `KisTokenManager`: `/oauth2/tokenP` OAuth2 토큰 발급, 스레드 안전한 메모리 캐싱, 만료 전 선제 갱신
   - `KisBrokerClient`: 현재가 조회(`FHKST01010100`), 계좌 잔고 조회(`VTTC8434R`/`TTTC8434R`), 현금 매수/매도 주문(`VTTC0802U`/`VTTC0801U`, `TTTC0802U`/`TTTC0801U`) 및 엄격한 `DryRun` 차단
   - `KisWebSocketClient`: `/oauth2/Approval` 접속키 발급 및 국내주식 실시간 체결(`H0STCNT0`) 프레임 파싱 스캐폴드
+  - `KisMinuteBarClient`: 당일 분봉 조회(`FHKST03010200`)와 과거 분봉 조회(`FHKST03010230`). 시세 조회만 하며 계좌와 주문을 건드리지 않습니다
 - **`Stonk.Worker`**
   - `TradingHostedService`: 장중 루프 스켈레톤, 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), 구조화 로깅, `NoOpIntradayStrategy` 플레이스홀더 연결. 전략은 감시 종목의 분봉이 하나 완성될 때마다 한 번 불립니다
+  - `MarketDataHostedService`: 감시 종목의 분봉을 서버에 쌓는 시세 기록 (기본 켜짐, 증권사 키가 없으면 기록하지 않음). 아래 "서버의 시세 기록" 참고
 - **`Stonk.Backtest`**, **`Stonk.Backtest.Cli`**
   - 분 단위 시세 파일로 매매 규칙을 돌려 세후 결과를 내는 검증 도구. 실전과 같은 전략 인터페이스와 같은 `RiskGuard`를 씁니다. 아래 "매매 규칙 검증" 참고
 
@@ -137,6 +140,28 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 
 - **이 저장소에는 아직 매매 규칙이 없습니다.** 들어 있는 `framework-check-*` 둘은 틀이 맞게 도는지 보는 기준이고 매매에 쓸 규칙이 아닙니다.
 - **실제 시세 파일은 저장소에 넣지 않습니다.** 시세 폴더와 결과 폴더는 저장소 밖에 두세요.
+
+## 서버의 시세 기록
+
+검증에 쓸 분 단위 시세는 서버의 매매 프로그램이 스스로 쌓습니다. 자세한 내용은 [docs/market-data.md](docs/market-data.md)를 참고하세요.
+
+- **기본으로 켜져 있고, 증권사 키가 없으면 아무것도 기록하지 않습니다.** 개발 PC에서는 증권사를 부르지 않고 폴더도 만들지 않습니다.
+- 장중에는 이미 조회한 현재가로 분봉을 만들어 적고(증권사 호출을 더하지 않음), 장이 끝난 뒤 그날의 정확한 분봉을, 장 밖 시간에 과거의 분봉을 증권사에서 천천히 받습니다.
+- 기록 위치는 `/var/lib/stonk-worker/market-data`입니다. 이 폴더는 systemd 유닛이 만들므로 **이미 설치한 서버는 `install.sh`를 한 번 다시 돌려야 쌓이기 시작합니다** ([docs/server-setup.md](docs/server-setup.md#이미-설치한-서버)). 그 전에는 경고를 한 번 남기고 매매는 그대로 돕니다.
+- 기록에 문제가 생겨도 매매 루프는 멈추지 않습니다. 보관 기간(기본 400일)과 용량 한도(기본 1,024MB)가 있습니다.
+- 쌓인 시세는 서버에서 묶음 파일 하나로 만들고, 검증 도구가 그 묶음을 확인한 뒤 읽습니다.
+
+```bash
+# 서버에서: 기록 상태 보기, 날짜 범위를 묶음 파일 하나로 내보내기
+sudo /opt/stonk/current/Stonk.Worker market-data status
+sudo /opt/stonk/current/Stonk.Worker market-data export --from 2026-12-01 --to 2026-12-17 --out /tmp/stonk-bars.tar.gz
+
+# 검증하는 곳에서: 묶음이 온전한지 확인하고 그대로 돌리기
+dotnet run --project src/Stonk.Backtest.Cli -- verify-bundle --bundle <묶음 파일>
+dotnet run --project src/Stonk.Backtest.Cli -- run --data <묶음 파일> --out <결과 폴더> --strategy <규칙 이름> --cash <시작 금액>
+```
+
+> **실제 시세는 이 저장소에 넣지 않습니다.** 증권사에서 받은 시세는 재배포할 수 있는 데이터가 아닙니다. 묶음 파일과 푼 폴더는 저장소 밖에 두세요.
 
 ## 릴리스
 

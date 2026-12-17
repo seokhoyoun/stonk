@@ -1,0 +1,26 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Stonk.Core.Interfaces;
+
+namespace Stonk.Worker.MarketData;
+
+public static class MarketDataServiceCollectionExtensions
+{
+    /// <summary>Registers the minute-bar recorder and everything it needs, without starting it.</summary>
+    public static IServiceCollection AddMarketData(this IServiceCollection services, IConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        services
+            .AddOptions<MarketDataOptions>()
+            .Bind(configuration.GetSection(MarketDataOptions.SectionName));
+
+        services.AddSingleton<MarketDataStorage>();
+        services.AddSingleton<MinuteBarRecorder>();
+        services.AddSingleton<IMinuteBarSink>(sp => sp.GetRequiredService<MinuteBarRecorder>());
+        services.AddSingleton<MarketDataWatchlist>();
+        services.AddSingleton<MarketDataService>();
+        return services;
+    }
+}

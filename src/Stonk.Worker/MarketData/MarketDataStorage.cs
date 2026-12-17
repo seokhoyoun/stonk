@@ -1,0 +1,81 @@
+using Microsoft.Extensions.Options;
+using Stonk.Core.MarketData;
+
+namespace Stonk.Worker.MarketData;
+
+/// <summary>
+/// The folders under <see cref="MarketDataOptions.DataDirectory"/>:
+/// <c>minute/</c> holds the minute-bar files (docs/minute-bar-format.md) and
+/// <c>state/</c> the backfill progress. Only <c>minute/</c> ever goes into a bundle.
+/// </summary>
+public sealed class MarketDataStorage
+{
+    public const string MinuteFolder = "minute";
+    public const string StateFolder = "state";
+
+    private readonly MarketDataOptions _options;
+
+    public MarketDataStorage(IOptions<MarketDataOptions> options)
+    {
+        _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
+    }
+
+    public string DataDirectory => _options.DataDirectory;
+
+    public string MinuteDirectory => Path.Combine(_options.DataDirectory, MinuteFolder);
+
+    public string StateDirectory => Path.Combine(_options.DataDirectory, StateFolder);
+
+    public MinuteBarStore Store => new(MinuteDirectory);
+
+    /// <summary>
+    /// Makes sure the folders exist and can be written. Returns a description of the
+    /// problem, or <c>null</c> when the storage is usable. Never throws.
+    /// </summary>
+    public string? TryPrepare()
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(_options.DataDirectory))
+            {
+                return "MarketData:DataDirectory is empty.";
+            }
+
+            var full = Path.GetFullPath(_options.DataDirectory);
+            var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(full));
+
+            // The parent is made by whoever installs the server (systemd's StateDirectory),
+            // never by the worker: on a machine without it nothing is created anywhere.
+            if (parent is null || !Directory.Exists(parent))
+            {
+                return $"the parent folder of '{_options.DataDirectory}' does not exist.";
+            }
+
+            Directory.CreateDirectory(MinuteDirectory);
+            Directory.CreateDirectory(StateDirectory);
+
+            var probe = Path.Combine(StateDirectory, $".write-test-{Guid.NewGuid():N}");
+            File.WriteAllText(probe, string.Empty);
+            File.Delete(probe);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return $"'{_options.DataDirectory}' cannot be written ({ex.GetType().Name}: {ex.Message})";
+        }
+    }
+
+    /// <summary>Free room on the disk holding the data, or <c>null</c> when it cannot be told.</summary>
+    public long? TryGetFreeBytes()
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(_options.DataDirectory));
+            return string.IsNullOrEmpty(root) ? null : new DriveInfo(Path.GetFullPath(_options.DataDirectory)).AvailableFreeSpace;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
+    }
+}

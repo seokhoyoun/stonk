@@ -88,3 +88,6 @@ minute-bars/
 backtest-data/
 backtest-out/
 backtest-results/
+# Bundles of recorded bars brought from the server, and folders they were unpacked into.
+stonk-bars-*.tar.gz
+stonk-bars-*/

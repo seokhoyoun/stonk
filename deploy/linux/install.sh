@@ -111,4 +111,8 @@ Next steps (by hand):
   2. systemctl enable --now stonk-worker      # start the worker
   3. journalctl -u stonk-worker -n 50         # check Version, Mode and DryRun
   4. systemctl enable --now stonk-update.timer   # turn on automatic updates
+
+If the worker was already running (this was a re-install): unit changes only
+take effect when it restarts.
+  systemctl restart stonk-worker             # outside market hours if you can
 EOF

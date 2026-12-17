@@ -7,7 +7,9 @@
 # start log line (Mode/DryRun taken from /etc/stonk/stonk.env through
 # systemd's EnvironmentFile), checks that the unit's sandbox still allows an
 # outgoing TCP connection and reading the feed file at MALPHITE_FEED_PATH
-# (from stonk.env), that /home is hidden, and sleeps.
+# (from stonk.env), that /home is hidden, that its state folder
+# /var/lib/stonk-worker (StateDirectory) is the one place it can write and
+# that files there outlive a restart, and sleeps.
 # Run as root. Never run this on a real server: it rewrites /opt/stonk,
 # /etc/stonk and /etc/stonk-updater.
 # "check && pass || bad" is intended: pass only echoes and never fails.
@@ -110,6 +112,10 @@ if [ -n "\${MALPHITE_FEED_PATH:-}" ] && cat "\$MALPHITE_FEED_PATH" > /dev/null; 
 if cat /home/hatch/shared/probe > /dev/null 2>&1; then echo "sandbox check: /home VISIBLE"; else echo "sandbox check: /home hidden"; fi
 if echo x > "\$(dirname "\${MALPHITE_FEED_PATH:-/nonexistent/x}")/worker-write" 2>/dev/null; then echo "sandbox check: feed folder WRITABLE"; else echo "sandbox check: feed folder read-only"; fi
 if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "sandbox check: env file READABLE"; else echo "sandbox check: env file not readable"; fi
+if [ -e /var/lib/stonk-worker/market-data/kept ]; then echo "sandbox check: state folder kept its files (\$(cat /var/lib/stonk-worker/market-data/kept))"; else echo "sandbox check: state folder has no earlier file"; fi
+if mkdir -p /var/lib/stonk-worker/market-data && echo "$version" > /var/lib/stonk-worker/market-data/kept; then echo "sandbox check: state folder writable"; else echo "sandbox check: state folder NOT WRITABLE"; fi
+if echo x > /var/lib/stonk/worker-write 2>/dev/null; then echo "sandbox check: /var/lib/stonk WRITABLE"; else echo "sandbox check: /var/lib/stonk read-only"; fi
+if echo x > /opt/stonk/worker-write 2>/dev/null; then echo "sandbox check: /opt/stonk WRITABLE"; else echo "sandbox check: /opt/stonk read-only"; fi
 echo "info: Stonk.Worker.Services.TradingHostedService[0]"
 echo "      Stonk TradingHostedService started. Version=$version, Commit=$commit, Mode=\$MODE, DryRun=\$DRY, TradingEnabled=True, Strategy=NoOp"
 exec sleep infinity
@@ -203,6 +209,14 @@ worker_log | grep -q "feed read ok ($FEED)" && pass "worker reads the feed at MA
 worker_log | grep -q '/home hidden' && pass "worker cannot see /home" || bad "worker can see /home"
 worker_log | grep -q 'feed folder read-only' && pass "worker cannot write the feed folder" || bad "worker can write the feed folder"
 worker_log | grep -q 'env file not readable' && pass "worker cannot read stonk.env itself" || bad "worker can read stonk.env"
+# The state folder for recorded minute bars: created by systemd for the
+# worker's account, and the only place the worker can write.
+worker_log | grep -q 'state folder writable' && pass "worker can write its state folder" || bad "worker cannot write /var/lib/stonk-worker"
+worker_log | grep -q 'state folder has no earlier file' && pass "state folder starts empty" || bad "state folder was not empty on first start"
+[ "$(stat -c '%a %U %G' /var/lib/stonk-worker)" = "750 stonk stonk" ] && pass "state folder is 0750 stonk:stonk" || bad "state folder $(stat -c '%a %U %G' /var/lib/stonk-worker)"
+worker_log | grep -q '/var/lib/stonk read-only' && pass "worker cannot write /var/lib/stonk" || bad "worker can write /var/lib/stonk"
+worker_log | grep -q '/opt/stonk read-only' && pass "worker cannot write /opt/stonk" || bad "worker can write /opt/stonk"
+[ "$(stat -c '%a %U %G' /var/lib/stonk)" = "755 root root" ] && pass "/var/lib/stonk is still 0755 root:root" || bad "/var/lib/stonk $(stat -c '%a %U %G' /var/lib/stonk)"
 worker_log | grep -q 'Mode=PAPER (VTS), DryRun=True' && pass "env file reached the worker" || bad "mode from env file"
 if worker_log | grep -q 'placeholder-not-a-real-key'; then bad "key printed"; fi
 
@@ -211,6 +225,7 @@ publish v1.1.0
 line="$(run_unit)"
 case "$line" in *"result=switched installed=v1.1.0 previous=v1.0.0"*) pass "switched to v1.1.0" ;; *) bad "switch: $line" ;; esac
 worker_log | grep -q 'Version=1.1.0,' && pass "worker runs v1.1.0" || bad "worker version after switch"
+worker_log | grep -q 'state folder kept its files (1.0.0)' && pass "recorded files outlive an update" || bad "state folder lost its files across the update"
 
 echo "== broken v1.2.0 rolls back"
 publish v1.2.0 crash
