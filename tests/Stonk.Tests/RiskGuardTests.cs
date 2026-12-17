@@ -131,6 +131,120 @@ public sealed class RiskGuardTests
         Assert.Equal(expectedAllowed, result.IsAllowed);
     }
 
+    [Theory]
+    [InlineData(-100_000, 0)]
+    [InlineData(0, -100_000)]
+    [InlineData(-500_000, -500_000)]
+    public void PastTheDailyLossLimit_ASellIsStillAllowed(decimal realizedPnL, decimal unrealizedPnL)
+    {
+        // The limit is there to stop the loss from growing. Refusing the exit would keep the losing position open.
+        var guard = new RiskGuard(CreateDefaultConfig(), CreateWeekdayKst(10, 0));
+        var sell = new OrderRequest("005930", OrderSide.Sell, OrderType.Market, 10);
+        var buy = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        Assert.True(guard.EvaluateOrder(sell, 70_000m, realizedPnL, unrealizedPnL).IsAllowed);
+
+        var refusedBuy = guard.EvaluateOrder(buy, 70_000m, realizedPnL, unrealizedPnL);
+        Assert.False(refusedBuy.IsAllowed);
+        Assert.Contains("New buys are blocked; sells are not", refusedBuy.RejectionReason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheDailyOrderLimit_CountsBuysAndSells_AndStopsNewBuysOnly()
+    {
+        var config = CreateDefaultConfig();
+        config.MaxOrdersPerDay = 3;
+        config.MaxOrdersPerMinute = 0;
+        config.DuplicateOrderCooldown = TimeSpan.Zero;
+        var time = CreateWeekdayKst(10, 0);
+        var guard = new RiskGuard(config, time);
+        var buy = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+        var sell = new OrderRequest("005930", OrderSide.Sell, OrderType.Limit, 1, 70_000m);
+
+        foreach (var order in new[] { buy, sell, buy })
+        {
+            Assert.True(guard.EvaluateOrder(order, 70_000m, 0m, 0m).IsAllowed);
+            guard.RecordOrderSubmission(order.Symbol, order.Side);
+            time.Advance(TimeSpan.FromMinutes(5));
+        }
+
+        var refused = guard.EvaluateOrder(buy, 70_000m, 0m, 0m);
+        Assert.False(refused.IsAllowed);
+        Assert.Contains("Daily order limit reached (3 orders today, limit 3)", refused.RejectionReason, StringComparison.Ordinal);
+        Assert.True(guard.EvaluateOrder(sell, 70_000m, 0m, 0m).IsAllowed); // a position can still be closed
+
+        // The next trading day starts from zero.
+        time.SetKst(2026, 12, 17, 9, 30);
+        Assert.True(guard.EvaluateOrder(buy, 70_000m, 0m, 0m).IsAllowed);
+    }
+
+    [Fact]
+    public void ThePerMinuteOrderLimit_LooksAtTheLast60Seconds()
+    {
+        var config = CreateDefaultConfig();
+        config.MaxOrdersPerMinute = 2;
+        config.DuplicateOrderCooldown = TimeSpan.Zero;
+        var time = CreateWeekdayKst(10, 0);
+        var guard = new RiskGuard(config, time);
+        var buy = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        guard.RecordOrderSubmission("005930", OrderSide.Buy);
+        time.Advance(TimeSpan.FromSeconds(20));
+        guard.RecordOrderSubmission("000660", OrderSide.Sell);
+
+        var refused = guard.EvaluateOrder(buy, 70_000m, 0m, 0m);
+        Assert.False(refused.IsAllowed);
+        Assert.Contains("Per-minute order limit reached (2 orders in the last 60s, limit 2)", refused.RejectionReason, StringComparison.Ordinal);
+        Assert.True(guard.EvaluateOrder(buy with { Side = OrderSide.Sell }, 70_000m, 0m, 0m).IsAllowed);
+
+        // 61 seconds after the first order only one is left in the window.
+        time.Advance(TimeSpan.FromSeconds(41));
+        Assert.True(guard.EvaluateOrder(buy, 70_000m, 0m, 0m).IsAllowed);
+    }
+
+    [Fact]
+    public void TheOrderLimits_AreOffWhenSetToZero_AndOnByDefault()
+    {
+        var defaults = new RiskConfig();
+        Assert.Equal(100, defaults.MaxOrdersPerDay);
+        Assert.Equal(10, defaults.MaxOrdersPerMinute);
+
+        var config = CreateDefaultConfig();
+        config.MaxOrdersPerDay = 0;
+        config.MaxOrdersPerMinute = 0;
+        config.DuplicateOrderCooldown = TimeSpan.Zero;
+        var guard = new RiskGuard(config, CreateWeekdayKst(10, 0));
+        for (var i = 0; i < 500; i++)
+        {
+            guard.RecordOrderSubmission("005930", OrderSide.Buy);
+        }
+
+        Assert.True(guard.EvaluateOrder(new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m), 70_000m, 0m, 0m).IsAllowed);
+    }
+
+    [Fact]
+    public void OrdersPutBackAfterARestart_CountAndCoolDownAsIfTheProgramHadNeverStopped()
+    {
+        var config = CreateDefaultConfig();
+        config.MaxOrdersPerDay = 2;
+        var time = CreateWeekdayKst(10, 0, 0);
+        var buy = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        // A new process: the order records say two orders went out today, the last one four seconds ago.
+        var restarted = new RiskGuard(config, time);
+        restarted.RecordOrderSubmission("005930", OrderSide.Buy, time.GetUtcNow().AddHours(-1));
+        restarted.RecordOrderSubmission("005930", OrderSide.Sell, time.GetUtcNow().AddSeconds(-4));
+
+        Assert.Contains("Daily order limit reached", restarted.EvaluateOrder(buy, 70_000m, 0m, 0m).RejectionReason, StringComparison.Ordinal);
+        Assert.Contains("cooldown", restarted.EvaluateOrder(buy with { Side = OrderSide.Sell }, 70_000m, 0m, 0m).RejectionReason, StringComparison.OrdinalIgnoreCase);
+
+        // Yesterday's orders are not today's.
+        var nextDay = new RiskGuard(config, time);
+        nextDay.RecordOrderSubmission("005930", OrderSide.Buy, time.GetUtcNow().AddDays(-1));
+        nextDay.RecordOrderSubmission("005930", OrderSide.Buy, time.GetUtcNow().AddDays(-1));
+        Assert.True(nextDay.EvaluateOrder(buy, 70_000m, 0m, 0m).IsAllowed);
+    }
+
     [Fact]
     public void DuplicateOrderCooldown_BlocksSameSymbolAndSideUntilWindowExpires()
     {

@@ -5,6 +5,7 @@ using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Core.Strategies;
+using Stonk.Core.Trading;
 
 namespace Stonk.Backtest;
 
@@ -40,19 +41,6 @@ public sealed class BacktestEngine
         return new Run(_source, _watchlist, _settings, strategy).ExecuteAsync(cancellationToken);
     }
 
-    private sealed class Holding
-    {
-        public int Quantity;
-
-        /// <summary>Sum of fill amounts of the shares held (no commission).</summary>
-        public decimal Cost;
-
-        /// <summary>Buy commission paid for the shares held, not yet charged to a closed trade.</summary>
-        public decimal BuyCommission;
-
-        public decimal AveragePrice => Quantity == 0 ? 0m : Cost / Quantity;
-    }
-
     private sealed record PendingOrder(
         long Sequence,
         OrderRequest Request,
@@ -85,7 +73,8 @@ public sealed class BacktestEngine
         private readonly TimeZoneInfo _zone;
         private readonly MarketSessionConfig _session;
 
-        private readonly Dictionary<string, Holding> _holdings = new(StringComparer.Ordinal);
+        // The account's positions and what a sale realizes: the same class the live order records use.
+        private readonly PositionBook _book = new();
         private readonly Dictionary<string, decimal> _lastPrice = new(StringComparer.Ordinal);
         private readonly Dictionary<string, TimeOnly> _lastBarTimeToday = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (DateOnly Date, decimal Close)> _lastCloseRead = new(StringComparer.Ordinal);
@@ -172,7 +161,7 @@ public sealed class BacktestEngine
             // Watched symbols, plus anything still held (it has to be priced and sold).
             var dayBars = new Dictionary<string, IReadOnlyList<MinuteBar>>(StringComparer.Ordinal);
             var sessions = new Dictionary<string, SessionAccumulator>(StringComparer.Ordinal);
-            var held = _holdings.Where(h => h.Value.Quantity > 0).Select(h => h.Key).OrderBy(s => s, StringComparer.Ordinal);
+            var held = _book.Positions.Select(p => p.Symbol);
             foreach (var symbol in selection.Symbols.Concat(held).Distinct(StringComparer.Ordinal))
             {
                 // Look up yesterday's close first: loading today's file replaces the remembered close.
@@ -304,7 +293,7 @@ public sealed class BacktestEngine
                 Tax: dayFills.Sum(f => f.Tax),
                 SpreadSlippageCost: dayFills.Sum(f => f.SpreadSlippageCost),
                 EndCash: _cash + _unsettledProceeds,
-                OpenPositions: _holdings.Count(h => h.Value.Quantity > 0),
+                OpenPositions: _book.Positions.Count,
                 WatchedSymbols: selection.Symbols.Count,
                 WatchedSymbolsWithData: watched.Count,
                 WatchlistOrigin: selection.Origin));
@@ -392,7 +381,7 @@ public sealed class BacktestEngine
             var reserved = 0m;
             if (request.Side == OrderSide.Sell)
             {
-                var heldQuantity = _holdings.TryGetValue(request.Symbol, out var holding) ? holding.Quantity : 0;
+                var heldQuantity = _book.QuantityOf(request.Symbol);
                 var alreadySelling = _pending
                     .Where(p => p.Request.Side == OrderSide.Sell && p.Request.Symbol == request.Symbol)
                     .Sum(p => p.Request.Quantity);
@@ -490,7 +479,6 @@ public sealed class BacktestEngine
             long barVolume)
         {
             var request = order.Request;
-            var holding = GetHolding(request.Symbol);
 
             if (request.Side == OrderSide.Buy)
             {
@@ -513,9 +501,7 @@ public sealed class BacktestEngine
                 _cash -= amount + commission;
                 _minimumCash = Math.Min(_minimumCash, _cash);
 
-                holding.Quantity += quantity;
-                holding.Cost += amount;
-                holding.BuyCommission += commission;
+                _book.ApplyBuy(request.Symbol, quantity, amount, commission);
 
                 _fills.Add(new FillRecord(
                     date, time, order.SignalTime, request.Symbol, request.Side, request.Type, kind,
@@ -524,7 +510,7 @@ public sealed class BacktestEngine
                 return;
             }
 
-            var sellQuantity = Math.Min(request.Quantity, holding.Quantity);
+            var sellQuantity = Math.Min(request.Quantity, _book.QuantityOf(request.Symbol));
             if (sellQuantity <= 0)
             {
                 Reject(date, time, request, RejectionStage.Fill, "Nothing is held to sell.");
@@ -536,14 +522,7 @@ public sealed class BacktestEngine
             var tax = _costs.SellTax(sellAmount);
 
             // Average cost: the sold shares take their share of the cost and of the buy commission.
-            var sellsAll = sellQuantity == holding.Quantity;
-            var costOut = sellsAll ? holding.Cost : holding.Cost * sellQuantity / holding.Quantity;
-            var buyCommissionOut = sellsAll ? holding.BuyCommission : holding.BuyCommission * sellQuantity / holding.Quantity;
-            var averageBuyPrice = holding.AveragePrice;
-
-            holding.Quantity -= sellQuantity;
-            holding.Cost -= costOut;
-            holding.BuyCommission -= buyCommissionOut;
+            var sale = _book.ApplySell(request.Symbol, sellQuantity, sellAmount, sellCommission, tax);
 
             var proceeds = sellAmount - sellCommission - tax;
             if (_settings.ProceedsUse == SaleProceedsUse.SameDay)
@@ -555,17 +534,15 @@ public sealed class BacktestEngine
                 _unsettledProceeds += proceeds;
             }
 
-            var gross = sellAmount - costOut;
-            var net = gross - buyCommissionOut - sellCommission - tax;
-            _realizedToday += net;
+            _realizedToday += sale.Net;
 
             _fills.Add(new FillRecord(
                 date, time, order.SignalTime, request.Symbol, request.Side, request.Type, kind,
                 request.Quantity, sellQuantity, referencePrice, price, sellAmount, sellCommission, tax,
                 Math.Abs(price - spreadReference) * sellQuantity, _cash, barVolume, request.Reason ?? string.Empty));
             _trades.Add(new ClosedTrade(
-                date, time, request.Symbol, sellQuantity, averageBuyPrice, price,
-                gross, buyCommissionOut, sellCommission, tax, net));
+                date, time, request.Symbol, sellQuantity, sale.AverageBuyPrice, price,
+                sale.Gross, sale.BuyCommissionOut, sellCommission, tax, sale.Net));
         }
 
         /// <summary>From the flatten time on: cancel what is open and sell everything held.</summary>
@@ -577,17 +554,14 @@ public sealed class BacktestEngine
             }
 
             _pending.Clear();
-            foreach (var (symbol, holding) in _holdings.OrderBy(h => h.Key, StringComparer.Ordinal))
+            foreach (var position in _book.Positions)
             {
-                if (holding.Quantity > 0)
-                {
-                    _pending.Add(new PendingOrder(
-                        ++_sequence,
-                        new OrderRequest(symbol, OrderSide.Sell, OrderType.Market, holding.Quantity, Reason: "End-of-day flatten"),
-                        closeTime,
-                        ReservedCash: 0m,
-                        IsFlatten: true));
-                }
+                _pending.Add(new PendingOrder(
+                    ++_sequence,
+                    new OrderRequest(position.Symbol, OrderSide.Sell, OrderType.Market, position.Quantity, Reason: "End-of-day flatten"),
+                    closeTime,
+                    ReservedCash: 0m,
+                    IsFlatten: true));
             }
         }
 
@@ -612,13 +586,9 @@ public sealed class BacktestEngine
 
             // Flatten is on, so nothing may stay overnight. A symbol with no bar after
             // the flatten time is sold at its last close, moved against the sale.
-            foreach (var (symbol, holding) in _holdings.OrderBy(h => h.Key, StringComparer.Ordinal))
+            foreach (var holding in _book.Positions)
             {
-                if (holding.Quantity <= 0)
-                {
-                    continue;
-                }
-
+                var symbol = holding.Symbol;
                 var reference = _lastPrice[symbol];
                 var price = KrxTickSize.StepDown(reference, _settings.Fills.AdverseTicks);
                 var time = _lastBarTimeToday.TryGetValue(symbol, out var lastBarTime) ? lastBarTime : close;
@@ -636,13 +606,9 @@ public sealed class BacktestEngine
         {
             var positions = new List<Position>();
             var unrealized = 0m;
-            foreach (var (symbol, holding) in _holdings.OrderBy(h => h.Key, StringComparer.Ordinal))
+            foreach (var holding in _book.Positions)
             {
-                if (holding.Quantity <= 0)
-                {
-                    continue;
-                }
-
+                var symbol = holding.Symbol;
                 var price = _lastPrice[symbol];
                 var average = holding.AveragePrice;
                 var pnl = (price - average) * holding.Quantity;
@@ -672,18 +638,7 @@ public sealed class BacktestEngine
         private decimal OrderableCash() => Math.Max(0m, _cash - _pending.Sum(p => p.ReservedCash));
 
         private decimal Equity() =>
-            _cash + _unsettledProceeds + _holdings.Sum(h => h.Value.Quantity * _lastPrice.GetValueOrDefault(h.Key));
-
-        private Holding GetHolding(string symbol)
-        {
-            if (!_holdings.TryGetValue(symbol, out var holding))
-            {
-                holding = new Holding();
-                _holdings[symbol] = holding;
-            }
-
-            return holding;
-        }
+            _cash + _unsettledProceeds + _book.Positions.Sum(p => p.Quantity * _lastPrice.GetValueOrDefault(p.Symbol));
 
         private void Reject(DateOnly date, TimeOnly time, OrderRequest request, RejectionStage stage, string reason) =>
             _rejections.Add(new RejectedOrder(

@@ -107,31 +107,68 @@ public sealed class BacktestRiskAndSessionTests
     }
 
     [Fact]
-    public async Task UnrealizedLossCountsTowardTheDailyLossLimit_AndBlocksEvenTheExit()
+    public async Task PastTheDailyLossLimit_TheExitStillGoesThrough_AndOnlyNewBuysAreBlocked()
     {
-        // This is what RiskGuard does today, live and here: once realized + unrealized loss is
-        // past the limit it refuses sells too. The test pins that, so the report shows it.
+        // Until this change RiskGuard refused sells too once realized + unrealized loss was
+        // past the limit (the test here was "..._AndBlocksEvenTheExit"). A loss limit that
+        // keeps a losing position open does the opposite of what it is for, so it now stops
+        // new buys only. The same RiskGuard runs live.
         var data = new InMemoryMinuteBarSource().Add(A, Wednesday,
         [
             Flat(A, Wednesday, "09:00", 10_000),
             Flat(A, Wednesday, "09:01", 10_000),
             Flat(A, Wednesday, "09:02", 9_000),
-            Flat(A, Wednesday, "09:03", 9_000)
+            Flat(A, Wednesday, "09:03", 9_000),
+            Flat(A, Wednesday, "09:04", 9_000),
+            Flat(A, Wednesday, "09:05", 9_000)
         ]);
         var strategy = ScriptedStrategy.At(new()
         {
             ["09:00"] = c => Buy(c, 50),
-            ["09:02"] = c => Sell(c, 50)
+            ["09:02"] = c => Sell(c, 50),   // 50 x (9,000 - 10,010) = -50,500 unrealized: past the limit
+            ["09:04"] = c => Buy(c, 10)     // the loss is realized by now: still past the limit
         });
         var settings = Settings() with { Risk = new RiskConfig { MaxDailyLoss = 20_000m } };
 
         var result = await RunAsync(data, strategy, settings);
 
-        // 50 x (9,000 - 10,010) = -50,500 unrealized when the rule tries to sell.
+        // The sell was allowed and filled on the next bar, one tick below its open.
+        Assert.Equal([OrderSide.Buy, OrderSide.Sell], result.Fills.Select(f => f.Side));
+        Assert.Equal(8_990m, result.Fills[1].Price);
+        Assert.Equal(0, result.Days[0].OpenPositions);
+
+        // The buy after it was not.
         var rejected = Assert.Single(result.RejectedOrders);
-        Assert.Equal(OrderSide.Sell, rejected.Side);
+        Assert.Equal(OrderSide.Buy, rejected.Side);
+        Assert.Equal(RejectionStage.RiskGuard, rejected.Stage);
         Assert.Contains("Daily loss limit", rejected.Reason, StringComparison.Ordinal);
-        Assert.Single(result.Fills);
+        Assert.Contains("New buys are blocked; sells are not", rejected.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TheOrderCountLimits_ApplyInTheBacktestToo_AndStopBuysOnly()
+    {
+        var bars = Enumerable.Range(0, 12).Select(i => Flat(A, Wednesday, $"09:{i:00}", 10_000)).ToList();
+        var data = new InMemoryMinuteBarSource().Add(A, Wednesday, bars);
+
+        // Buy one share on every even bar, sell it on every odd one.
+        var strategy = new ScriptedStrategy(c => c.LastBar.Time.Minute % 2 == 0 ? Buy(c, 1) : Sell(c, 1));
+        var settings = Settings() with { Risk = new RiskConfig { MaxOrdersPerDay = 5, DuplicateOrderCooldown = TimeSpan.Zero } };
+
+        var result = await RunAsync(data, strategy, settings);
+
+        // Orders 1 to 5 go out (buy, sell, buy, sell, buy). After that every buy is
+        // refused, and the one sell that still has something to sell goes through.
+        var refusedBuys = result.RejectedOrders.Where(r => r.Stage == RejectionStage.RiskGuard).ToList();
+        Assert.NotEmpty(refusedBuys);
+        Assert.All(refusedBuys, r =>
+        {
+            Assert.Equal(OrderSide.Buy, r.Side);
+            Assert.Contains("Daily order limit reached (", r.Reason, StringComparison.Ordinal);
+        });
+        Assert.Equal(3, result.Fills.Count(f => f.Side == OrderSide.Buy));
+        Assert.Equal(3, result.Fills.Count(f => f.Side == OrderSide.Sell));
+        Assert.Equal(0, result.Days[0].OpenPositions);
     }
 
     [Fact]
