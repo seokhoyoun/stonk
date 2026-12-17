@@ -272,8 +272,12 @@ public sealed class BrokerCommandTests : IDisposable
             [Bar(new DateOnly(2026, 12, 15), 15, 29, 69_400m), Bar(new DateOnly(2026, 12, 15), 15, 30, 69_500m)]);
         storage.Store.Write(today, "005930", MinuteBarFile.SourceTossCandlesLive, [Bar(today, 9, 0, 70_000m)]);
 
+        storage.Store.Write(new DateOnly(2026, 12, 11), "035420", MinuteBarFile.SourceTossCandles,
+            [new MinuteBar("035420", new DateOnly(2026, 12, 11), new TimeOnly(15, 30), 200_000m, 200_000m, 200_000m, 200_000m, 1)]);
+
         Assert.Equal(69_500m, provider.GetPreviousClose("005930", today));
         Assert.Null(provider.GetPreviousClose("000660", today));       // no file for that symbol
+        Assert.Null(provider.GetPreviousClose("035420", today));       // not on the day before: the backtest would not know it either
         Assert.Null(provider.GetPreviousClose("../etc/passwd", today)); // not a symbol: nothing is opened
         Assert.IsAssignableFrom<IPreviousCloseProvider>(provider);
     }

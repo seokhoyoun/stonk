@@ -14,7 +14,7 @@
 | `/etc/stonk-updater/updater.conf` | 자동 업데이트 스크립트 설정 (비밀값 없음) | 사람 |
 | `/var/lib/stonk/feeds/magic-formula/` | 말파이트 피드 (`latest.json`). root:stonk-feed 2775 | 쓰기: `stonk-feed` 그룹(앞으로 피드를 가져다 놓는 쪽). 워커는 읽기만 |
 | `/var/lib/stonk-updater/` | 자동 업데이트 스크립트 상태 (멈춤 표시, 직전 버전, 재시도 금지 목록, 승인) | stonk-update |
-| `/var/lib/stonk-worker/` | 워커의 상태 폴더. `market-data/` 아래에 기록한 분봉이 쌓인다 ([market-data.md](market-data.md)). `stonk:stonk` 0750 | 워커. 폴더는 systemd가 만든다 (유닛의 `StateDirectory=stonk-worker`). 워커가 쓸 수 있는 곳은 여기뿐이다 |
+| `/var/lib/stonk-worker/` | 워커의 상태 폴더. `market-data/` 아래에 기록한 분봉이 쌓이고 ([market-data.md](market-data.md)), `toss/token.json`에 토스증권 접근 토큰을 둔다 (0600). `stonk:stonk` 0750 | 워커. 폴더는 systemd가 만든다 (유닛의 `StateDirectory=stonk-worker`). 워커가 쓸 수 있는 곳은 여기뿐이다 |
 | `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
 | `stonk-update.timer` / `.service` | 15분마다 자동 업데이트 스크립트 한 번 실행 | systemd |
 
@@ -42,29 +42,150 @@
 
    계정 `stonk`, 폴더, 유닛, 빈 `/etc/stonk/stonk.env`(0600)를 만들고 최신 정식 릴리스를 받아 둔다. **아무것도 켜거나 시작하지 않는다.** 정식 릴리스가 아직 없으면(프리릴리스뿐이면) "no release is available"로 끝난다. 그때는 정식 태그를 낸 뒤 `sudo stonk-update check`를 다시 실행한다.
 
-3. 비밀값 넣기 (사람이 직접)
+3. 토스증권에서 준비할 것 (사람이 직접, 서버 밖에서)
+
+   - 토스증권 WTS의 설정 > Open API에서 클라이언트를 등록해 `client_id`와 `client_secret`을 받는다.
+   - 같은 화면의 **허용 IP 관리**에 **이 서버의 고정 공인 IP**를 등록한다. 등록하지 않은 IP에서의 호출은 모두 403으로 막힌다. 서버의 공인 IP가 재시작할 때마다 바뀌는 구성이면 고정 IP(Oracle Cloud의 예약된 공인 IP)를 먼저 붙인다.
+   - 토스증권 앱에서 계좌의 **투자자지시 거래소가 통합(SOR)** 인지 확인한다. 아니면 국내 주식 주문이 거절된다. 조회는 이 설정과 상관없이 된다.
+
+4. 비밀값 넣기 (사람이 직접)
 
    ```bash
-   sudo nano /etc/stonk/stonk.env     # KIS_APP_KEY, KIS_APP_SECRET, KIS_ACCOUNT_NO
+   sudo nano /etc/stonk/stonk.env     # TOSS_CLIENT_ID, TOSS_CLIENT_SECRET
    ```
 
-   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 다른 설정(리스크 한도 등)도 이 파일에 `Risk__MaxDailyLoss=100000`처럼 넣는다. `appsettings.Local.json`은 쓰지 않는다 (자동 업데이트 스크립트가 새 버전 폴더에 만들지 않는다). 피드 경로는 틀에 이미 `MALPHITE_FEED_PATH=/var/lib/stonk/feeds/magic-formula/latest.json`으로 들어 있다 (아래 "말파이트 피드").
+   | 값 | 뜻 |
+   | --- | --- |
+   | `TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET` | 위에서 받은 값. 화면의 복사 버튼으로 복사해 따옴표나 공백 없이 넣는다 |
+   | `TOSS_ACCOUNT_SEQ` | 쓸 계좌의 `accountSeq`. **계좌가 하나뿐이면 넣지 않는다** (그 계좌를 쓴다). 계좌가 여럿인데 이 값이 없으면 워커는 잔고 조회와 주문을 모두 거절한다 |
+   | `STONK_DRY_RUN` | 틀에 `true`로 들어 있다. **그대로 둔다.** 정확히 `false`일 때만 주문을 보내고, 토스증권에는 모의투자 서버가 없으므로 그 주문은 모두 실제 주문이다 |
 
-4. 워커 시작과 확인
+   다른 설정(리스크 한도 등)도 이 파일에 `Risk__MaxDailyLoss=100000`처럼 넣는다. `appsettings.Local.json`은 쓰지 않는다 (자동 업데이트 스크립트가 새 버전 폴더에 만들지 않는다). 피드 경로는 틀에 이미 `MALPHITE_FEED_PATH=/var/lib/stonk/feeds/magic-formula/latest.json`으로 들어 있다 (아래 "말파이트 피드").
+
+5. 워커 시작과 확인
 
    ```bash
    sudo systemctl enable --now stonk-worker
    journalctl -u stonk-worker -n 50 --no-pager
    ```
 
-   `Stonk TradingHostedService started. Version=..., Commit=..., Mode=PAPER (VTS), DryRun=True` 줄이 보여야 한다. 키를 넣었으면 `Recording minute bars under /var/lib/stonk-worker/market-data ...` 줄도 한 번 보인다 (시세 기록, [market-data.md](market-data.md)). 기록은 기본으로 켜져 있고 따로 설정할 것이 없다.
+   `Stonk TradingHostedService started. Version=..., Commit=..., Mode=LIVE, DryRun=True` 줄과 그 바로 뒤의 `DryRun is ON (STONK_DRY_RUN=true): no order is sent to the broker.` 줄이 보여야 한다. `Mode=LIVE`는 모의투자 서버가 없다는 뜻이고, 주문이 켜졌다는 뜻이 아니다. 주문이 나가는지는 `DryRun`이 말한다. 키를 넣었으면 `Recording minute bars under /var/lib/stonk-worker/market-data ...` 줄도 한 번 보인다 (시세 기록, [market-data.md](market-data.md)). 이어서 아래 "토스증권 연결 확인"을 한다.
 
-5. 자동 업데이트 켜기
+6. 자동 업데이트 켜기
 
    ```bash
    sudo systemctl enable --now stonk-update.timer
    systemctl list-timers stonk-update.timer
    ```
+
+## 토스증권 연결 확인
+
+토스증권 연동이 든 릴리스가 서버에 처음 올라간 날 하는 확인이다. **이 저장소의 시험과 개발 PC는 토스증권에 접속하지 않는다** (허용 IP가 아니다). 그래서 아래는 서버에서 처음 돌려 봐야 아는 것들이고, 명령과 로그의 예는 코드에서 옮긴 것이지 서버에서 본 것이 아니다. 아래 명령은 모두 조회만 하고, 토큰·키·계좌 번호·금액을 화면에 내지 않는다.
+
+### 1. 새 릴리스가 올라갔는지, 워커가 도는지
+
+```bash
+sudo stonk-update status                         # installed: 줄의 버전, running: 줄의 Mode=LIVE DryRun=True
+journalctl -u stonk-update -n 5 --no-pager       # result=switched ... (mode changed from PAPER (VTS); accepted because DryRun=True before and after)
+systemctl is-active stonk-worker                 # active
+```
+
+`result=rolled-back ... expected Mode=PAPER (VTS)`가 보이면 자동 업데이트 스크립트가 예전 것이다. 아래 "브로커를 바꾸는 릴리스와 재설치의 순서"대로 푼다.
+
+### 2. 시작 로그에서 DryRun이 켜져 있는지
+
+```bash
+journalctl -u stonk-worker -n 80 --no-pager | grep -E "TradingHostedService started|DryRun is|KIS_|credentials"
+```
+
+| 보이는 줄 | 뜻 |
+| --- | --- |
+| `... Mode=LIVE, DryRun=True, TradingEnabled=True, Strategy=..., Broker=Toss, ...` | 정상 |
+| `DryRun is ON (STONK_DRY_RUN=true): no order is sent to the broker. ...` | 정상. 괄호 안은 무엇이 정했는지다. 환경 파일에 `STONK_DRY_RUN`이 없으면 `Trading:DryRun=true`(묶음의 기본값)로 나온다 |
+| `KIS_DRY_RUN is set but no longer read. ... remove KIS_DRY_RUN from the environment file.` | 환경 파일에 예전 설정이 남아 있다. 주문에는 영향이 없다. `KIS_`로 시작하는 줄을 지우면 사라진다 |
+| `STONK_DRY_RUN has a value that is neither true nor false. It is treated as true: no orders are sent.` | 값을 잘못 적었다. 주문은 막힌 채다 |
+| `Toss credentials are not configured. The trading loop makes no broker call ...` | 환경 파일에 `TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`이 없다. 워커는 돌지만 증권사를 부르지 않는다 |
+| `DryRun is OFF (...): this program is set to send REAL orders ...` | **주문이 켜져 있다.** 의도한 것이 아니면 `STONK_DRY_RUN=true`로 고치고 재시작한다 |
+
+### 3. 토스증권이 답하는지 (`broker check`)
+
+워커와 같은 계정, 같은 환경 파일로 조회 몇 가지를 해 본다. 워커가 받아 둔 접근 토큰을 함께 쓰므로 워커의 토큰을 끊지 않는다.
+
+```bash
+sudo systemd-run --pty --wait --collect --uid=stonk --gid=stonk \
+  -p EnvironmentFile=/etc/stonk/stonk.env \
+  --working-directory=/opt/stonk/current \
+  /opt/stonk/current/Stonk.Worker broker check
+```
+
+모두 되면 이렇게 보인다 (값은 예다).
+
+```text
+브로커: Toss (모드 LIVE: 실전 계좌용 API. 모의투자 서버는 없습니다)
+주문 미전송(DryRun): 켜짐 (STONK_DRY_RUN=true). 주문을 보내지 않습니다.
+이 명령은 조회만 합니다. 주문을 내거나 고치거나 취소하지 않습니다.
+
+[ 확인 ] 키: 설정되어 있음 (값은 표시하지 않습니다)
+[ 확인 ] 토큰: 워커가 받아 둔 것을 함께 씀, 만료까지 1310분, 공유 됨
+[ 확인 ] 장 운영 정보: 오늘(2026-12-18)은 거래일, 정규장 09:00~15:30
+[ 확인 ] 현재가 조회: 3종목을 물어 3종목의 가격을 받음 (005930, 000660, 035420)
+[ 확인 ] 1분봉 조회: 005930: 가장 최근에 끝난 정규장 봉 3개, 마지막 봉은 2026-12-18 10:04 시작 (토스증권이 10:05로 찍은 봉), 거래량 15200
+[ 확인 ] 계좌와 잔고 조회: 응답 받음, 국내 보유 종목 0개 (계좌 번호와 금액은 표시하지 않습니다)
+[ 확인 ] 매매 수수료율 조회: 국내 주식 수수료율 0.00015 (= 0.015%). 검증 도구의 --commission-rate 에 이 값을 넣으십시오
+
+확인하지 않은 것: 주문. ...
+결과: 조회는 모두 됩니다.
+```
+
+안 될 때 보이는 것과 할 일:
+
+| 보이는 것 | 뜻 | 할 일 |
+| --- | --- | --- |
+| `[실패] 키: TOSS_CLIENT_ID, TOSS_CLIENT_SECRET 가 설정되어 있지 않습니다` | 환경 파일에 값이 없거나, 명령에 환경 파일을 넘기지 않았다 | 위 명령 그대로(`-p EnvironmentFile=...`) 돌렸는지, 환경 파일에 값이 있는지 본다 |
+| `[실패] 토큰: HTTP 401 invalid_client` | 키가 틀렸다 | WTS의 복사 버튼으로 다시 복사해 넣는다. 앞뒤 공백, 줄바꿈, 따옴표가 섞이지 않게 한다 |
+| `[실패] 토큰: HTTP 403 access_denied` (설명: `IP address not allowed`) | 이 서버의 IP가 허용 IP 목록에 없다 | WTS의 허용 IP 관리에 서버의 고정 공인 IP를 등록한다. 서버가 밖에서 어떤 IP로 보이는지는 클라우드 콘솔의 인스턴스 정보에서 확인한다 |
+| `[실패] ...: HTTP 403 ip-not-allowed` | 토큰은 있는데 호출한 IP가 목록에 없다 (토큰을 받은 뒤 서버의 IP가 바뀜) | 위와 같다 |
+| `[실패] 토큰 공유: 접근 토큰을 워커와 나눠 쓸 수 없습니다` | 상태 폴더 `/var/lib/stonk-worker`가 없거나 명령을 워커의 계정으로 돌리지 않았다 | 아래 "이미 설치한 서버"의 재설치를 하고, 위 명령 그대로(`--uid=stonk`) 돌린다 |
+| `HTTP 401 token-contention` 또는 `token-revoked`가 되풀이됨 | 같은 키로 토큰을 받는 다른 프로그램이 있다 (다른 PC의 시험, 손으로 돌린 curl) | 그것을 멈춘다. 토스증권은 키 하나에 유효한 토큰이 하나뿐이다 |
+| `[실패] 계좌와 잔고 조회: The Toss client has 2 accounts and none is chosen. Set TOSS_ACCOUNT_SEQ ...` | 계좌가 여럿인데 고르지 않았다 | 환경 파일에 `TOSS_ACCOUNT_SEQ`를 넣는다. 이 명령은 계좌 번호와 `accountSeq`를 화면에 내지 않으므로, 값은 토스증권 쪽에서 확인해야 한다 |
+| `[실패] 계좌와 잔고 조회: HTTP 404 account-not-found` | `TOSS_ACCOUNT_SEQ`가 가리키는 계좌가 없다 | 값을 지우거나 바로잡는다 |
+| `HTTP 429 rate-limit-exceeded` | 호출 한도를 넘었다 | 잠시 뒤 다시 한다. 되풀이되면 같은 키를 쓰는 다른 프로그램이 있는지 본다 |
+
+**통합(SOR) 계좌인지는 이 명령으로 알 수 없다.** 그 설정이 틀리면 주문만 `422 investor-exchange-not-integrated`로 거절되는데, DryRun에서는 주문을 보내지 않으므로 드러나지 않는다. 토스증권 앱에서 직접 확인한다.
+
+### 4. 워커의 로그에 인증 오류가 없는지
+
+```bash
+journalctl -u stonk-worker --since today --no-pager | grep -E "Toss .* failed|token|Exchange calendar|rate limit"
+```
+
+| 보이는 줄 | 뜻 |
+| --- | --- |
+| `Issued a new Toss access token (valid for 1440 minutes). ...` | 워커가 토큰을 받았다. 하루에 한 번쯤 보인다 |
+| `Using the Toss access token another process on this server issued ...` | 다른 프로세스(예: `broker check`)가 받은 토큰을 함께 쓴다. 정상 |
+| `Exchange calendar for 2026-12-18: trading day, regular session 09:00-15:30.` | 장 시간에 들어서 한 번. 정상 |
+| `Exchange calendar for ...: no regular session (holiday).` | 휴장일. 그날은 매매하지 않는다 |
+| `Could not read the exchange calendar for ...: Toss ... failed: HTTP ... Until it is known the day counts as closed: no trading.` | 장 운영 정보를 받지 못했다. 그동안 매매하지 않고 1분 뒤 다시 묻는다 (계속 실패하면 간격을 15분까지 늘린다). `HTTP` 뒤의 코드가 위 표의 것과 같다 |
+| `Balance query failed, so this minute's bars are not taken yet ...` | 잔고 조회가 실패했다. 그 분은 다시 시도한다. 계좌 설정 문제면 매분 되풀이된다 |
+| `Fetching minute bars failed (N in a row): Toss candle query failed: HTTP ...` | 장 밖의 분봉 받기가 실패했다. 물러났다가 다시 한다 |
+| `The Toss access token is NOT shared with other processes on this server ...` | 상태 폴더가 없다. 재설치가 필요하다 |
+
+워커는 장 시간에만 장 운영 정보와 잔고와 분봉을 묻는다. 장 밖에 올린 릴리스라면 처음 보이는 것은 과거 분봉 받기의 토큰 발급과 `Backfill of past minute bars: ...` 줄이다.
+
+### 5. DryRun에서 실제 주문이 나가지 않았는지
+
+```bash
+journalctl -u stonk-worker --since today --no-pager | grep -c "Sending an order to Toss"     # 0 이어야 한다
+journalctl -u stonk-worker --since today --no-pager | grep -E "DRY-RUN|ORDER|refused the order"
+```
+
+- `Sending an order to Toss`는 주문 요청을 실제로 보내기 직전에만 남는 줄이다. DryRun에서는 하나도 없어야 한다.
+- 규칙이 신호를 내면 `[DRY-RUN] Order not sent to the broker: Symbol=..., Side=..., ...` 줄이 남는다. 지금 연결된 규칙(`NoOpIntradayStrategy`)은 신호를 내지 않으므로 이 줄도 없다.
+- 토스증권 앱의 주문 내역에 새 주문이 없는지도 본다.
+
+### 6. 첫 장중에 볼 것
+
+분봉이 제때 오는지, 호출 한도에 걸리지 않는지는 [market-data.md의 "서버에서 처음 돌릴 때 볼 것"](market-data.md#서버에서-처음-돌릴-때-볼-것)에 있다. 장이 끝난 뒤 남는 `Bar timing ...` 한 줄과 16:10 뒤의 `Stored the day's final minute bars ...` 줄을 본다.
 
 ## 말파이트 피드
 
@@ -153,7 +274,8 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 교체 금�
 - 교체는 매매 프로그램(워커)의 재시작이다. `systemctl restart`로 멈추고 새 버전으로 다시 띄운다.
 - 지금의 매매 프로그램은 재시작하면 다음을 잊는다.
   - 중복 주문 방지 기록: 리스크 가드가 종목·방향별 마지막 주문 시각을 메모리에만 둔다(`RiskGuard`). 재시작하면 비어 있으므로, 재시작 직전에 낸 주문과 같은 종목·방향의 주문을 `Risk:DuplicateOrderCooldown`(기본 10초) 안에 다시 낼 수 있다.
-  - 낸 주문: 신호와 주문은 로그(`LoggingTradeJournal`)에만 남고, 재시작 뒤 다시 읽지 않는다. 매매 프로그램은 자기가 낸 주문 목록을 따로 들고 있지 않는다.
+  - 낸 주문: 신호와 주문은 로그(`LoggingTradeJournal`)에만 남고, 재시작 뒤 다시 읽지 않는다. 매매 프로그램은 자기가 낸 주문 목록을 따로 들고 있지 않는다. 다만 주문에는 신호의 분·종목·방향으로 만든 식별값이 붙으므로, 재시작한 프로그램이 같은 봉에서 같은 주문을 또 내도 증권사가 새 주문을 만들지 않는다 (10분 안, 같은 내용일 때).
+  - 그날 주문 경로를 닫아 둔 것: 주문의 결과를 끝내 알 수 없어 그날 주문을 멈춘 상태도 메모리에만 있다. 재시작하면 풀린다. 그 오류(`ORDER OUTCOME UNKNOWN`)를 봤다면 계좌의 미체결 주문을 확인하기 전에 재시작하지 않는다.
   - 지금 연결된 전략(`NoOpIntradayStrategy`)은 신호를 내지 않으므로 지금은 주문이 나가지 않는다. 실제 전략을 붙이면 위의 것이 그대로 문제가 된다.
 - **실전에서 교체 금지를 켜는 법과 승인.** `/etc/stonk-updater/updater.conf`에서 `STONK_BLACKOUT_DAYS=1,2,3,4,5`의 주석을 풀면 평일 08:30~15:40(한국 시간)에는 받아 두기만 하고 장이 끝난 뒤 교체한다. 시각은 `STONK_BLACKOUT_START`, `STONK_BLACKOUT_END`로 바꾼다. 빈 `STONK_BLACKOUT_DAYS=`는 줄이 없는 것과 같다 (교체 금지 없음). 주문이 켜진 상태에서 사람이 직접 교체를 허락하려면 `STONK_APPROVAL=live`를 함께 둔다: 워커가 `DryRun=True`로 돌 때(주문이 나가지 않을 때)는 자동으로 교체하고, 주문이 켜져 있거나(`DryRun=False`) 시작 로그를 읽을 수 없을 때는 받아 두기만 하고 `stonk-update approve`를 기다린다 (아래 "자동 교체 대신 승인"). 설정 파일은 실행할 때마다 읽으므로 재시작은 필요 없다. `sudo stonk-update status`의 `blackout:` 줄로 확인한다.
 
@@ -167,7 +289,7 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 교체 금�
 | --- | --- | --- |
 | 자동 업데이트의 새 기본값 (교체 금지 시간 없음) | `/usr/local/bin/stonk-update` | 예전 스크립트가 평일 08:30~15:40에는 받아 두기만 한다 |
 | Mode가 바뀌는 교체를 받아들이는 규칙 (전후 모두 `DryRun=True`일 때만), `STONK_APPROVAL=live`의 새 뜻 | `/usr/local/bin/stonk-update` | **브로커를 바꾸는 릴리스가 서버에 올라가지 못한다.** 아래 "브로커를 바꾸는 릴리스와 재설치의 순서" |
-| 시세 기록 폴더 (`StateDirectory=stonk-worker`) | `stonk-worker.service` | 워커가 쓸 수 있는 폴더가 없어 시세가 쌓이지 않는다. 워커는 경고를 한 번 남기고 매매는 그대로 돈다 ([market-data.md](market-data.md#서버에서-한-번-해야-하는-일)) |
+| 워커의 상태 폴더 (`StateDirectory=stonk-worker`) | `stonk-worker.service` | 워커가 쓸 수 있는 폴더가 없어 시세가 쌓이지 않고, 토스증권 접근 토큰을 다른 프로세스와 나눠 쓰지 못한다 (`broker check`와 `market-data fetch`가 돌지 않는다). 워커는 경고를 남기고 그대로 돈다 ([market-data.md](market-data.md#서버에서-한-번-해야-하는-일)) |
 
 절차 (장 밖 시간에 하는 것이 좋다):
 
@@ -190,6 +312,26 @@ sudo stonk-update status                                  # blackout: 줄
 - `--no-fetch`를 빼면 끝에 `stonk-update check`를 한 번 돌리므로, 새 릴리스가 있으면 그 자리에서 교체(재시작)한다.
 - 재설치와 새 릴리스의 순서는 상관없다. 시세 기록이 든 릴리스가 먼저 올라가면 워커는 `Market data is NOT being recorded: the parent folder of '/var/lib/stonk-worker/market-data' does not exist. ...` 경고를 한 번 남기고 돌다가, 재설치와 재시작 뒤부터 기록한다. 재설치가 먼저면 폴더만 생기고, 새 릴리스가 올라온 뒤부터 기록한다.
 - `/var/lib/stonk`과 피드 폴더의 소유자와 권한은 바뀌지 않는다. 시세 기록 폴더는 그것과 다른 `/var/lib/stonk-worker`다.
+
+### 환경 파일을 토스증권 설정으로 바꾸기
+
+`install.sh`는 이미 있는 `/etc/stonk/stonk.env`를 건드리지 않는다. 한국투자증권 설정으로 만든 환경 파일은 사람이 고쳐야 한다. **고치기 전에도 워커는 정상으로 뜬다**: 예전 `KIS_*` 줄은 읽지 않고, 토스증권 키가 없으므로 증권사를 부르지 않고, 주문은 막힌 채다 (`KIS_DRY_RUN=false`가 남아 있어도 그렇다).
+
+```bash
+sudo nano /etc/stonk/stonk.env
+```
+
+| 할 일 | 줄 |
+| --- | --- |
+| 지운다 | `KIS_IS_PAPER`, `KIS_DRY_RUN`, `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO`, `KIS_ACCOUNT_PRODUCT_CODE` |
+| 넣는다 | `STONK_DRY_RUN=true`, `TOSS_CLIENT_ID=...`, `TOSS_CLIENT_SECRET=...` (계좌가 여럿이면 `TOSS_ACCOUNT_SEQ=...`도) |
+| 그대로 둔다 | `MALPHITE_FEED_PATH`와 나머지 |
+
+```bash
+sudo systemctl restart stonk-worker        # 환경 파일은 재시작해야 반영된다
+```
+
+그다음 위 "토스증권 연결 확인"을 한다. 새 틀은 저장소의 `deploy/linux/stonk.env.template`에 있다.
 
 ### 브로커를 바꾸는 릴리스와 재설치의 순서
 
@@ -276,10 +418,10 @@ CI에서 확인한 범위는 다음과 같다.
 1. Oracle Linux 9의 SELinux enforcing에서 워커와 자동 업데이트 스크립트가 도는지 (`ausearch -m avc`).
 2. ARM(Ampere) 인스턴스에서 `linux-arm64` 묶음을 고르고 실행하는지.
 3. **실제 워커**를 유닛 보호 옵션 아래에서 띄웠을 때 다음이 되는지 (CI에서는 `--version`만 돌렸다).
-   - KIS 접속(HTTPS, `ws://` 웹소켓)
+   - 토스증권 접속(HTTPS)과 상태 폴더의 토큰 파일 쓰기
    - 피드 파일 읽기
    - 시작 로그 줄이 journal에 그대로 남는지
 4. 실제 GitHub(`api.github.com`, 릴리스 다운로드 리디렉션)에서 받기와 체크섬 확인.
 5. 장 밖 시간에 일부러 버전을 올려 교체와 재시작 뒤 확인이 되는지. 첫 교체는 사람이 지켜본다.
-6. **실제 워커**가 상태 폴더에 시세를 쌓는지, 증권사의 분봉 조회가 가정대로 답하는지. 볼 것과 명령은 [market-data.md의 "서버에서 처음 돌릴 때 볼 것"](market-data.md#서버에서-처음-돌릴-때-볼-것)에 있다.
+6. **실제 워커**가 토스증권에 인증하고 조회하는지, 상태 폴더에 시세를 쌓는지, 분봉이 제때 오는지. 순서와 명령은 위 ["토스증권 연결 확인"](#토스증권-연결-확인)과 [market-data.md의 "서버에서 처음 돌릴 때 볼 것"](market-data.md#서버에서-처음-돌릴-때-볼-것)에 있다. `broker check`와 `market-data fetch`를 `systemd-run`으로 돌리는 명령은 서버에서 돌려 보지 않았다.
 7. `gh attestation verify`를 쓸 경우 root의 `gh` 로그인과 검증.

@@ -24,7 +24,7 @@ public sealed class TossMarketCalendar : IMarketCalendar
     private readonly ILogger<TossMarketCalendar> _logger;
     private readonly TimeProvider _timeProvider;
     private readonly ConcurrentDictionary<DateOnly, TradingDay> _days = new();
-    private readonly ConcurrentDictionary<DateOnly, DateTimeOffset> _lastFailure = new();
+    private readonly ConcurrentDictionary<DateOnly, (DateTimeOffset At, int Count)> _lastFailure = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     internal TossMarketCalendar(
@@ -102,10 +102,11 @@ public sealed class TossMarketCalendar : IMarketCalendar
         }
         catch (Exception ex)
         {
-            _lastFailure[marketDate] = _timeProvider.GetUtcNow();
+            var failures = _lastFailure.TryGetValue(marketDate, out var before) ? before.Count + 1 : 1;
+            _lastFailure[marketDate] = (_timeProvider.GetUtcNow(), failures);
             _logger.LogWarning(
                 "Could not read the exchange calendar for {Date:yyyy-MM-dd}: {Error} Until it is known the day counts as closed: no trading. Trying again in {Seconds}s.",
-                marketDate, ex.Message, (int)_options.CalendarRetryInterval.TotalSeconds);
+                marketDate, ex.Message, (int)RetryInterval(failures).TotalSeconds);
         }
         finally
         {
@@ -114,8 +115,19 @@ public sealed class TossMarketCalendar : IMarketCalendar
     }
 
     private bool IsWaitingAfterFailure(DateOnly date) =>
-        _lastFailure.TryGetValue(date, out var failedAt)
-        && _timeProvider.GetUtcNow() - failedAt < _options.CalendarRetryInterval;
+        _lastFailure.TryGetValue(date, out var failure)
+        && _timeProvider.GetUtcNow() - failure.At < RetryInterval(failure.Count);
+
+    /// <summary>
+    /// One interval after the first failure, then twice as long each time, up to
+    /// fifteen minutes: a server whose key or IP is wrong must not ask all day long.
+    /// </summary>
+    private TimeSpan RetryInterval(int failures)
+    {
+        var interval = _options.CalendarRetryInterval * Math.Pow(2, Math.Min(Math.Max(failures, 1) - 1, 10));
+        var longest = TimeSpan.FromMinutes(15);
+        return interval < longest ? interval : longest;
+    }
 
     /// <summary>One day object of the answer: <c>{ "date": "...", "integrated": { "regularMarket": {...} } | null }</c>.</summary>
     private static TradingDay? ReadDay(JsonElement element, DateOnly? previousBusinessDay)

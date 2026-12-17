@@ -36,7 +36,7 @@ git push origin v0.1.0
 ```text
 stonk-worker-v1.2.3-linux-x64/
 ├── Stonk.Worker       # 자체 포함 단일 실행 파일 (.NET 런타임 설치 불필요)
-├── appsettings.json   # 기본 설정: 모의투자(IsPaper=true), DryRun=true, 키/계좌 빈 값
+├── appsettings.json   # 기본 설정: 주문 미전송(Trading:DryRun=true), 토스증권 키 빈 값
 └── BUILD_INFO         # version=, tag=, commit=, rid=
 ```
 
@@ -65,7 +65,7 @@ stonk-worker-v1.2.3-linux-x64/
    /etc/stonk/stonk.env             # 비밀값과 서버 설정 (권한 600, 묶음 밖)
    ```
 
-   - 비밀값(`KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` 등)은 묶음 밖의 환경 파일로 넣는다 (systemd라면 `EnvironmentFile=/etc/stonk/stonk.env`, `WorkingDirectory=/opt/stonk/current`).
+   - 비밀값(`TOSS_CLIENT_ID`, `TOSS_CLIENT_SECRET`)은 묶음 밖의 환경 파일로 넣는다 (systemd라면 `EnvironmentFile=/etc/stonk/stonk.env`, `WorkingDirectory=/opt/stonk/current`).
    - 서버 설정도 환경 파일에 `Risk__MaxDailyLoss=...`처럼 계층형 이름으로 넣는다. 워커는 작업 폴더(콘텐츠 루트)에서 `appsettings.Local.json`도 읽지만, `deploy/linux`의 자동 업데이트 스크립트는 새 버전 폴더에 그 파일을 만들지 않으므로 쓰지 않는다. 묶음에는 그 이름의 파일이 없으므로 풀기가 서버 설정을 덮어쓰는 일은 없다.
    - `DOTNET_ENVIRONMENT`를 `Development`로 두지 않는다 (개발용 설정과 User Secrets를 읽게 된다).
 6. **되돌리기**: 직전 버전 폴더를 몇 개 남겨 두고 `current` 링크를 되돌린다.

@@ -132,6 +132,35 @@ public sealed class TossMarketCalendarTests
     }
 
     [Fact]
+    public async Task WhenTheLookupKeepsFailing_ItAsksLessAndLessOften()
+    {
+        using var h = new TossHarness();
+        h.Server.On("GET", Path, _ => FakeTossServer.Error(HttpStatusCode.Forbidden, "ip-not-allowed", "허용되지 않은 IP 입니다."));
+        var calendar = h.Calendar();
+        var date = new DateOnly(2026, 12, 16);
+        var start = h.Time.GetUtcNow();
+        var askedAt = new List<int>();
+
+        // The trading loop asks every five seconds for six and a half hours.
+        for (var second = 0; second <= 6 * 3600 + 1800; second += 5)
+        {
+            var before = h.Server.ApiRequests.Count;
+            await calendar.RefreshAsync(date, Ct);
+            if (h.Server.ApiRequests.Count > before)
+            {
+                askedAt.Add((int)(h.Time.GetUtcNow() - start).TotalMinutes);
+            }
+
+            h.Time.Advance(TimeSpan.FromSeconds(5));
+        }
+
+        // After 1, 2, 4 and 8 minutes, then every 15 minutes: about thirty questions, not four hundred.
+        Assert.Equal([0, 1, 3, 7, 15, 30, 45], askedAt.Take(7));
+        Assert.InRange(askedAt.Count, 25, 35);
+        Assert.Equal(TradingDayStatus.Unknown, calendar.GetDay(date).Status);
+    }
+
+    [Fact]
     public async Task WithoutCredentials_NothingIsAsked()
     {
         using var h = new TossHarness();
