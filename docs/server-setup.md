@@ -110,7 +110,8 @@
    - 출력은 로그에 남기지 않는다. 다르면 받지 않고 "다시 시도하지 않음"으로 표시한다.
 8. 교체:
    - `current` 링크를 원자적으로 바꾸고 워커를 재시작한다.
-   - 재시작 뒤 시작 로그의 버전과 커밋이 새 버전인지, **Mode와 DryRun이 교체 전과 같은지**, 20초 동안 살아 있는지 본다.
+   - 재시작 뒤 시작 로그의 버전과 커밋이 새 버전인지, **DryRun이 교체 전과 같은지**, 20초 동안 살아 있는지 본다. 릴리스가 주문을 켜거나 끄는 일은 없어야 한다.
+   - **Mode가 교체 전과 다르면, 교체 전과 후 모두 `DryRun=True`일 때만 받아들인다.** 주문이 나가지 않는 상태에서의 전환이기 때문이다 (예: 브로커가 바뀌어 시작 로그가 `Mode=PAPER (VTS)`에서 `Mode=LIVE`로 바뀌는 릴리스). 주문이 켜져 있을 때(`DryRun=False`)나 DryRun 값이 정확히 `True`가 아닐 때 Mode가 바뀌면 받아들이지 않는다. 받아들인 경우 결과 줄에 `mode changed from ...; accepted because DryRun=True before and after`가 남는다.
    - 하나라도 아니면 직전 버전으로 되돌리고 그 버전을 "다시 시도하지 않음"으로 표시한다.
    - 되돌린 버전도 확인에 실패하면 자동 업데이트를 멈춤 상태로 두고 사람을 기다린다.
    - 자동 되돌리기 전에는 워커의 재시작 횟수 제한을 풀어 둔다 (새 버전이 재시작을 반복해 제한에 걸려도 되돌리기는 시작되게).
@@ -154,17 +155,18 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 교체 금�
   - 중복 주문 방지 기록: 리스크 가드가 종목·방향별 마지막 주문 시각을 메모리에만 둔다(`RiskGuard`). 재시작하면 비어 있으므로, 재시작 직전에 낸 주문과 같은 종목·방향의 주문을 `Risk:DuplicateOrderCooldown`(기본 10초) 안에 다시 낼 수 있다.
   - 낸 주문: 신호와 주문은 로그(`LoggingTradeJournal`)에만 남고, 재시작 뒤 다시 읽지 않는다. 매매 프로그램은 자기가 낸 주문 목록을 따로 들고 있지 않는다.
   - 지금 연결된 전략(`NoOpIntradayStrategy`)은 신호를 내지 않으므로 지금은 주문이 나가지 않는다. 실제 전략을 붙이면 위의 것이 그대로 문제가 된다.
-- **실전에서 교체 금지를 켜는 법과 승인.** `/etc/stonk-updater/updater.conf`에서 `STONK_BLACKOUT_DAYS=1,2,3,4,5`의 주석을 풀면 평일 08:30~15:40(한국 시간)에는 받아 두기만 하고 장이 끝난 뒤 교체한다. 시각은 `STONK_BLACKOUT_START`, `STONK_BLACKOUT_END`로 바꾼다. 빈 `STONK_BLACKOUT_DAYS=`는 줄이 없는 것과 같다 (교체 금지 없음). 실전 계좌로 돌릴 때 사람이 직접 교체를 허락하려면 `STONK_APPROVAL=live`를 함께 둔다: 모의투자로 돌 때는 자동으로 교체하고, 실전으로 돌거나 모드를 읽을 수 없을 때는 받아 두기만 하고 `stonk-update approve`를 기다린다 (아래 "자동 교체 대신 승인"). 설정 파일은 실행할 때마다 읽으므로 재시작은 필요 없다. `sudo stonk-update status`의 `blackout:` 줄로 확인한다.
+- **실전에서 교체 금지를 켜는 법과 승인.** `/etc/stonk-updater/updater.conf`에서 `STONK_BLACKOUT_DAYS=1,2,3,4,5`의 주석을 풀면 평일 08:30~15:40(한국 시간)에는 받아 두기만 하고 장이 끝난 뒤 교체한다. 시각은 `STONK_BLACKOUT_START`, `STONK_BLACKOUT_END`로 바꾼다. 빈 `STONK_BLACKOUT_DAYS=`는 줄이 없는 것과 같다 (교체 금지 없음). 주문이 켜진 상태에서 사람이 직접 교체를 허락하려면 `STONK_APPROVAL=live`를 함께 둔다: 워커가 `DryRun=True`로 돌 때(주문이 나가지 않을 때)는 자동으로 교체하고, 주문이 켜져 있거나(`DryRun=False`) 시작 로그를 읽을 수 없을 때는 받아 두기만 하고 `stonk-update approve`를 기다린다 (아래 "자동 교체 대신 승인"). 설정 파일은 실행할 때마다 읽으므로 재시작은 필요 없다. `sudo stonk-update status`의 `blackout:` 줄로 확인한다.
 
 ## 이미 설치한 서버
 
 자동 업데이트 스크립트(`/usr/local/bin/stonk-update`)와 systemd 유닛은 릴리스 묶음에 들어 있지 않다. 릴리스를 받아 교체해도 이 스크립트와 유닛은 바뀌지 않고, 저장소의 `deploy/linux/install.sh`가 설치할 때만 바뀐다.
 
-**재설치 한 번으로 반영되는 것은 둘이다.**
+**재설치 한 번으로 반영되는 것은 셋이다.**
 
 | 바뀐 것 | 어디에 있나 | 재설치하지 않으면 |
 | --- | --- | --- |
 | 자동 업데이트의 새 기본값 (교체 금지 시간 없음) | `/usr/local/bin/stonk-update` | 예전 스크립트가 평일 08:30~15:40에는 받아 두기만 한다 |
+| Mode가 바뀌는 교체를 받아들이는 규칙 (전후 모두 `DryRun=True`일 때만), `STONK_APPROVAL=live`의 새 뜻 | `/usr/local/bin/stonk-update` | **브로커를 바꾸는 릴리스가 서버에 올라가지 못한다.** 아래 "브로커를 바꾸는 릴리스와 재설치의 순서" |
 | 시세 기록 폴더 (`StateDirectory=stonk-worker`) | `stonk-worker.service` | 워커가 쓸 수 있는 폴더가 없어 시세가 쌓이지 않는다. 워커는 경고를 한 번 남기고 매매는 그대로 돈다 ([market-data.md](market-data.md#서버에서-한-번-해야-하는-일)) |
 
 절차 (장 밖 시간에 하는 것이 좋다):
@@ -188,12 +190,36 @@ sudo stonk-update status                                  # blackout: 줄
 - `--no-fetch`를 빼면 끝에 `stonk-update check`를 한 번 돌리므로, 새 릴리스가 있으면 그 자리에서 교체(재시작)한다.
 - 재설치와 새 릴리스의 순서는 상관없다. 시세 기록이 든 릴리스가 먼저 올라가면 워커는 `Market data is NOT being recorded: the parent folder of '/var/lib/stonk-worker/market-data' does not exist. ...` 경고를 한 번 남기고 돌다가, 재설치와 재시작 뒤부터 기록한다. 재설치가 먼저면 폴더만 생기고, 새 릴리스가 올라온 뒤부터 기록한다.
 - `/var/lib/stonk`과 피드 폴더의 소유자와 권한은 바뀌지 않는다. 시세 기록 폴더는 그것과 다른 `/var/lib/stonk-worker`다.
+
+### 브로커를 바꾸는 릴리스와 재설치의 순서
+
+브로커를 한국투자증권에서 토스증권으로 바꾸는 릴리스부터는 워커의 시작 로그가 `Mode=PAPER (VTS)`가 아니라 `Mode=LIVE`로 찍힌다 (토스증권에는 모의투자 서버가 없다. 주문이 나가지 않게 하는 것은 `DryRun=True`다). **이 릴리스보다 먼저 서버에 새 자동 업데이트 스크립트가 깔려 있어야 한다.** 곧, 위의 재설치를 먼저 하고 그다음에 릴리스를 낸다.
+
+| 순서 | 일어나는 일 |
+| --- | --- |
+| 재설치가 먼저 (맞는 순서) | 새 스크립트가 릴리스를 받아 교체한다. 전후 모두 `DryRun=True`이므로 Mode가 바뀐 것을 받아들이고, 결과 줄에 `result=switched ... Mode=LIVE DryRun=True (mode changed from PAPER (VTS); accepted because DryRun=True before and after)`가 남는다 |
+| 릴리스가 먼저 (어긋난 순서) | 예전 스크립트가 교체한 뒤 Mode가 달라졌다고 보고 **자동으로 직전 버전으로 되돌리고, 그 버전을 "다시 시도하지 않음"으로 표시한다.** 결과 줄은 `result=rolled-back ... reason="service reports Mode=LIVE DryRun=True, expected Mode=PAPER (VTS) DryRun=True"`다. 워커는 직전 버전으로 계속 돌고 주문 설정은 바뀌지 않는다 |
+
+어긋난 순서로 되돌려졌을 때 푸는 법:
+
+```bash
+# 1. 새 스크립트와 유닛을 설치한다 (위의 절차)
+git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk
+sudo /tmp/stonk/deploy/linux/install.sh --no-fetch
+# 2. 되돌려진 버전의 "다시 시도하지 않음" 표시를 푼다 (v1.2.3 자리에 그 버전)
+sudo stonk-update status                  # "do not retry:" 줄에서 되돌려진 버전을 확인
+sudo stonk-update forget-bad v1.2.3
+# 3. 다시 확인시킨다 (타이머를 기다려도 된다)
+sudo stonk-update check
+```
+
+`DryRun`이 `False`인 서버(주문이 켜진 서버)에서는 새 스크립트도 Mode가 바뀌는 교체를 받아들이지 않는다. 그런 서버에서 브로커를 바꾸려면 먼저 `DryRun`을 켜고 워커를 재시작한 뒤에 교체한다.
 - 기존 `updater.conf`는 그대로 남는다. 처음 설치한 틀 그대로(교체 금지 줄이 주석)라면 새 스크립트에서는 교체 금지가 없다. 틀의 주석 설명만 예전 것으로 남는다.
 - 다시 설치하지 않고 예전 스크립트에서 설정만으로 교체 금지를 끄려면 `updater.conf`에 `STONK_BLACKOUT_START=00:00`과 `STONK_BLACKOUT_END=00:00`을 넣는다 (시작과 끝이 같으면 금지 시간이 비어 있다). 예전 스크립트에서는 `STONK_BLACKOUT_DAYS=`처럼 비워 두면 기본값(평일)으로 돌아가므로 쓰지 않는다. 이 두 줄은 새 스크립트에서도 같은 뜻(교체 금지 없음)이다.
 
 ## 되돌리는 법
 
-- 보통: `sudo stonk-update rollback`. 직전 버전으로 링크를 바꾸고 재시작한 뒤 Mode와 DryRun을 확인한다. 장중에도 동작한다 (교체 금지 시간을 켰고 그 안이면 경고만 남긴다).
+- 보통: `sudo stonk-update rollback`. 직전 버전으로 링크를 바꾸고 재시작한 뒤 Mode와 DryRun을 교체 때와 같은 규칙으로 확인한다 (DryRun은 같아야 하고, Mode가 다른 것은 전후 모두 `DryRun=True`일 때만 통과). 장중에도 동작한다 (교체 금지 시간을 켰고 그 안이면 경고만 남긴다).
 - 직전 버전이 없을 때: 원하는 버전을 고른다.
   1. `ls /opt/stonk/releases`로 남아 있는 버전을 본다.
   2. 링크를 바꾼다: `sudo ln -sfn releases/v1.2.3 /opt/stonk/current.new && sudo mv -Tf /opt/stonk/current.new /opt/stonk/current`
@@ -204,7 +230,7 @@ sudo stonk-update status                                  # blackout: 줄
 
 `/etc/stonk-updater/updater.conf`에서 고른다.
 
-- `STONK_APPROVAL=live`: 모의투자로 돌 때는 자동으로 교체한다. 실전으로 돌거나 모드를 읽을 수 없을 때는 받아 두기만 하고 승인을 기다린다.
+- `STONK_APPROVAL=live`: 여기서 live는 "주문이 켜져 있음"을 뜻한다. 워커의 시작 로그가 정확히 `DryRun=True`일 때(주문이 나가지 않을 때)는 Mode가 무엇이든 자동으로 교체한다. `DryRun=False`이거나, 다른 값이거나, 시작 로그를 읽을 수 없을 때는 받아 두기만 하고 승인을 기다린다. (예전에는 Mode가 `PAPER (VTS)`인지로 갈랐다. 모의투자 서버가 없는 브로커에서는 Mode가 언제나 `LIVE`라, 주문이 실제로 나가는지를 말해 주는 DryRun으로 기준을 바꿨다.)
 - `STONK_APPROVAL=always`: 항상 승인을 기다린다.
 
 승인하는 법:
@@ -238,6 +264,7 @@ sudo stonk-update status                                  # blackout: 줄
 
 CI에서 확인한 범위는 다음과 같다.
 - 가짜 systemctl로 자동 업데이트 스크립트의 모든 경우를 돌렸다. 시험은 정해 둔 가짜 시각(`STONK_NOW`)으로 돌아 실행 시각과 상관없이 결과가 같다. 교체 금지 시간이 꺼진 경우(기본)와 켜진 경우를 따로 시험한다.
+- Mode가 바뀌는 교체: 전후 모두 `DryRun=True`면 받아들이고 되돌리지 않는 것, `DryRun=False`끼리면 되돌리는 것, DryRun이 어느 쪽으로든 바뀌면 되돌리는 것, `STONK_APPROVAL=live`가 DryRun으로 갈리는 것(주문이 켜져 있거나 시작 로그를 읽을 수 없으면 승인 전에 새 실행 파일을 실행하지 않음)을 시험한다. 진짜 systemd 시험에서도 Mode가 바뀌는 릴리스 하나를 교체해 본다.
 - 진짜 systemd(우분투 러너)에서 설치, 업데이트, 자동 되돌리기를 가짜 워커로 돌렸다.
 - 실제 .NET 실행 파일의 `--version`을 워커 유닛의 보호 옵션 아래와, 자동 업데이트 스크립트의 검사용 샌드박스 아래에서 돌렸다.
 - 가짜 워커가 `stonk.env`의 `MALPHITE_FEED_PATH`로 `/var/lib/stonk/feeds/...`의 피드를 읽고, 그 폴더에 쓰지 못하고, `/home`을 보지 못하는 것을 확인했다. `stonk-feed` 그룹의 계정은 피드를 쓸 수 있었다.

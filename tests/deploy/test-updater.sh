@@ -92,7 +92,8 @@ reset_env() {
 commit_for() { printf '%s' "$1" | sha1sum | cut -c1-40; }
 
 # make_release <tag> [variant]
-#   variants: ok, crash, live, nodry, extra, traversal, badsum, wrongversion
+#   variants: ok, crash, live, nodry, livenodry, forcedry, extra, traversal,
+#   badsum, wrongversion
 make_release() {
   local tag="$1" variant="${2:-ok}" name dir commit version
   name="stonk-worker-$tag-$RID"
@@ -106,6 +107,11 @@ make_release() {
     crash) exit_code=1 ;;
     live) mode_override="LIVE" ;;
     nodry) dry_override="False" ;;
+    livenodry)
+      mode_override="LIVE"
+      dry_override="False"
+      ;;
+    forcedry) dry_override="True" ;;
     wrongversion) printed="9.9.9+$commit" ;;
     other) printed="$version+$commit" ;; # same version, different bytes (see below)
   esac
@@ -237,6 +243,7 @@ restarts() {
 dir_exists() { [ -d "$ROOT/releases/$1" ]; }
 dir_missing() { [ ! -e "$ROOT/releases/$1" ]; }
 marked_bad() { [ -f "$STATE/bad/$1" ]; }
+not_marked_bad() { [ ! -e "$STATE/bad/$1" ]; }
 downloads_of() {
   if [ -f "$SRV/requests.log" ]; then grep -c "/$1/stonk-worker-$1-$RID.tar.gz\$" "$SRV/requests.log" || true; else echo 0; fi
 }
@@ -519,14 +526,86 @@ t_crash_rolls_back_and_is_not_retried() {
   check "a newer fix still installs" out_has "result=switched installed=v1.1.1 previous=v1.0.0"
 }
 
-t_mode_change_rolls_back() {
+# A release whose worker reports another mode (a broker change: the start log
+# goes from "PAPER (VTS)" to "LIVE"). With DryRun=True before and after no
+# orders are sent on either side, so the switch is accepted and kept.
+t_mode_change_with_dryrun_on_is_accepted() {
+  install_running v1.0.0
+  publish v1.1.0 live
+  run_updater check
+  check "exit 0" rc_is 0
+  check "result=switched" out_has "result=switched installed=v1.1.0 previous=v1.0.0 reason=\"service restarted and reports v1.1.0, Mode=LIVE DryRun=True (mode changed from PAPER (VTS); accepted because DryRun=True before and after)\""
+  check "current -> v1.1.0" link_is v1.1.0
+  check "running v1.1.0" running_version 1.1.0
+  check "exactly one restart (no rollback)" eq "$(restarts)" 1
+  check "not marked bad" not_marked_bad v1.1.0
+  run_updater status
+  check "status shows the new mode" out_has "Mode=LIVE DryRun=True"
+  # The next release in the new mode is an ordinary update.
+  publish v1.2.0 live
+  run_updater check
+  check "next update in the new mode" out_has "result=switched installed=v1.2.0 previous=v1.1.0 reason=\"service restarted and reports v1.2.0, Mode=LIVE DryRun=True\""
+}
+
+# The same mode change while orders are on (DryRun=False on both sides) is
+# not accepted: the new version is rolled back and not retried.
+t_mode_change_with_dryrun_off_rolls_back() {
+  printf 'MODE=PAPER (VTS)\nDRY=False\n' > "$SYSD/server-env"
   install_running v1.0.0
   publish v1.1.0 live
   run_updater check
   check "exit 1" rc_is 1
-  check "rolled back on mode" out_has "reason=\"service reports Mode=LIVE DryRun=True, expected Mode=PAPER (VTS) DryRun=True\""
+  check "rolled back on mode" out_has "result=rolled-back installed=v1.0.0 failed=v1.1.0 reason=\"service reports Mode=LIVE DryRun=False, expected Mode=PAPER (VTS) DryRun=False (a mode change is only accepted while DryRun=True before and after)\""
+  check "current -> v1.0.0" link_is v1.0.0
+  check "running v1.0.0 again" running_version 1.0.0
+  check "marked bad" marked_bad v1.1.0
+  run_updater check
+  check "not retried" out_has "result=noop installed=v1.0.0 latest=v1.1.0 reason=\"v1.1.0 was rolled back before"
+}
+
+# A release that changes the mode and turns orders on at once.
+t_mode_and_dryrun_change_rolls_back() {
+  install_running v1.0.0
+  publish v1.1.0 livenodry
+  run_updater check
+  check "exit 1" rc_is 1
+  check "rolled back on DryRun" out_has "result=rolled-back installed=v1.0.0 failed=v1.1.0 reason=\"service reports Mode=LIVE DryRun=False, expected Mode=PAPER (VTS) DryRun=True\""
   check "current -> v1.0.0" link_is v1.0.0
   check "marked bad" marked_bad v1.1.0
+}
+
+# DryRun must stay what it was in the other direction too: a release cannot
+# turn orders off by itself either (it would hide what the server is set to).
+t_dryrun_turned_on_by_release_rolls_back() {
+  printf 'MODE=LIVE\nDRY=False\n' > "$SYSD/server-env"
+  install_running v1.0.0
+  publish v1.1.0 forcedry
+  run_updater check
+  check "exit 1" rc_is 1
+  check "rolled back on DryRun" out_has "result=rolled-back installed=v1.0.0 failed=v1.1.0 reason=\"service reports Mode=LIVE DryRun=True, expected Mode=LIVE DryRun=False\""
+  check "current -> v1.0.0" link_is v1.0.0
+}
+
+# With orders on and the mode unchanged an update is still an ordinary update.
+t_same_mode_with_dryrun_off_is_accepted() {
+  printf 'MODE=LIVE\nDRY=False\n' > "$SYSD/server-env"
+  install_running v1.0.0
+  publish v1.1.0
+  run_updater check
+  check "switched" out_has "result=switched installed=v1.1.0 previous=v1.0.0 reason=\"service restarted and reports v1.1.0, Mode=LIVE DryRun=False\""
+}
+
+# Rolling back by hand across a mode change follows the same rule.
+t_manual_rollback_across_mode_change() {
+  install_running v1.0.0
+  publish v1.1.0 live
+  run_updater check
+  check "switched to the new mode" out_has "result=switched installed=v1.1.0"
+  run_updater rollback
+  check "exit 0" rc_is 0
+  check "rolled back by hand" out_has "result=rolled-back installed=v1.0.0 failed=v1.1.0 reason=\"rolled back by hand\""
+  check "current -> v1.0.0" link_is v1.0.0
+  check "running v1.0.0" running_version 1.0.0
 }
 
 t_dryrun_change_rolls_back() {
@@ -663,21 +742,67 @@ t_approval_always() {
   check "switched after approval" out_has "result=switched installed=v1.1.0"
 }
 
-t_approval_live_only() {
+# STONK_APPROVAL=live: "live" means orders are on. A worker that reports
+# DryRun=True is switched without approval, whatever its mode.
+t_approval_live_switches_while_dryrun_is_on() {
   EXTRA_ENV=(STONK_APPROVAL=live)
   install_running v1.0.0
   publish v1.1.0
   run_updater check
-  check "paper switches without approval" out_has "result=switched installed=v1.1.0"
-  printf 'MODE=LIVE\nDRY=False\n' > "$SYSD/server-env"
+  check "PAPER with DryRun=True switches without approval" out_has "result=switched installed=v1.1.0"
+  printf 'MODE=LIVE\nDRY=True\n' > "$SYSD/server-env"
   fake_systemctl restart stonk-worker.service
   publish v1.2.0
   run_updater check
-  check "live waits for approval" out_has "result=staged installed=v1.1.0 staged=v1.2.0 sha256="
-  check "live waits for approval (reason)" out_has "waiting for approval (STONK_APPROVAL=live)"
-  run_updater approve v1.2.0
+  check "LIVE with DryRun=True switches without approval" out_has "result=switched installed=v1.2.0 previous=v1.1.0 reason=\"service restarted and reports v1.2.0, Mode=LIVE DryRun=True\""
+  check "the new binaries ran only for their --version check" eq "$(version_runs v1.2.0)" 1
+}
+
+# With orders on (DryRun=False) approval is needed, in either mode, and the
+# new binary is not run before it.
+t_approval_live_waits_while_orders_are_on() {
+  EXTRA_ENV=(STONK_APPROVAL=live)
+  local mode
+  for mode in "LIVE" "PAPER (VTS)"; do
+    reset_env
+    EXTRA_ENV=(STONK_APPROVAL=live)
+    printf 'MODE=%s\nDRY=False\n' "$mode" > "$SYSD/server-env"
+    install_running v1.0.0
+    publish v1.1.0
+    run_updater check
+    check "$mode with DryRun=False waits for approval" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+    check "$mode with DryRun=False waits for approval (reason)" out_has "waiting for approval (STONK_APPROVAL=live)"
+    check "$mode: still v1.0.0" link_is v1.0.0
+    check "$mode: new binary never ran before approval" eq "$(version_runs v1.1.0)" 0
+    run_updater approve v1.1.0
+    run_updater check
+    check "$mode: switched after approval, orders still on" out_has "reason=\"service restarted and reports v1.1.0, Mode=$mode DryRun=False\""
+  done
+}
+
+# When the running worker's start log cannot be read, "live" does not guess:
+# it waits for approval.
+t_approval_live_waits_when_the_start_log_cannot_be_read() {
+  EXTRA_ENV=(STONK_APPROVAL=live)
+  install_running v1.0.0
+  rm -f "$SYSD/journal-$(cat "$SYSD/invocation")"
+  publish v1.1.0
   run_updater check
-  check "live switch keeps LIVE/False" out_has "reason=\"service restarted and reports v1.2.0, Mode=LIVE DryRun=False\""
+  check "waits for approval" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+  check "waits for approval (reason)" out_has "waiting for approval (STONK_APPROVAL=live)"
+  check "still v1.0.0" link_is v1.0.0
+  check "new binary never ran" eq "$(version_runs v1.1.0)" 0
+}
+
+# A DryRun value that is not exactly "True" is not taken as "no orders".
+t_approval_live_waits_on_an_unexpected_dryrun_value() {
+  EXTRA_ENV=(STONK_APPROVAL=live)
+  printf 'MODE=LIVE\nDRY=true\n' > "$SYSD/server-env"
+  install_running v1.0.0
+  publish v1.1.0
+  run_updater check
+  check "waits for approval" out_has "waiting for approval (STONK_APPROVAL=live)"
+  check "still v1.0.0" link_is v1.0.0
 }
 
 t_attestation_required() {
