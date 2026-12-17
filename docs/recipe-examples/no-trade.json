@@ -1,0 +1,14 @@
+{
+  "kind": "stonk-recipe",
+  "formatVersion": 1,
+  "id": "example-no-trade-0001",
+  "createdAt": "2026-12-18T18:00:00+09:00",
+  "validFrom": "2026-12-21",
+  "validTo": "2026-12-31",
+  "rule": {
+    "type": "no-trade"
+  },
+  "evidence": {
+    "note": "EXAMPLE ONLY, made-up: what the search hands over when no candidate beat doing nothing in the check period."
+  }
+}

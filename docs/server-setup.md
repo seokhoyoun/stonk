@@ -180,12 +180,16 @@ journalctl -u stonk-worker --since today --no-pager | grep -E "DRY-RUN|ORDER|ref
 ```
 
 - `Sending an order to Toss`는 주문 요청을 실제로 보내기 직전에만 남는 줄이다. DryRun에서는 하나도 없어야 한다.
-- 규칙이 신호를 내면 `[DRY-RUN] Order not sent to the broker: Symbol=..., Side=..., ...` 줄이 남는다. 지금 연결된 규칙(`NoOpIntradayStrategy`)은 신호를 내지 않으므로 이 줄도 없다.
+- 규칙이 신호를 내면 `[DRY-RUN] Order not sent to the broker: Symbol=..., Side=..., ...` 줄이 남는다. 레시피를 놓지 않았으면 규칙(`RecipeStrategy`)이 신호를 내지 않으므로 이 줄도 없다 ([recipes.md](recipes.md#서버에서-레시피-쓰기-설정)).
 - 토스증권 앱의 주문 내역에 새 주문이 없는지도 본다.
 
 ### 6. 첫 장중에 볼 것
 
 분봉이 제때 오는지, 호출 한도에 걸리지 않는지는 [market-data.md의 "서버에서 처음 돌릴 때 볼 것"](market-data.md#서버에서-처음-돌릴-때-볼-것)에 있다. 장이 끝난 뒤 남는 `Bar timing ...` 한 줄과 16:10 뒤의 `Stored the day's final minute bars ...` 줄을 본다.
+
+## 레시피
+
+매매 규칙은 서버의 레시피 파일이 정한다. 놓는 곳, 환경 파일의 `Recipes__FilePath`, 확인 명령(`Stonk.Worker recipe check`)은 [recipes.md의 "서버에서 레시피 쓰기"](recipes.md#서버에서-레시피-쓰기-설정)에 있다. 레시피는 DryRun이 켜져 있을 때만 쓴다. 레시피를 놓지 않으면 워커는 지금처럼 매매하지 않는다.
 
 ## 말파이트 피드
 
@@ -276,7 +280,7 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 교체 금�
   - 중복 주문 방지 기록: 리스크 가드가 종목·방향별 마지막 주문 시각을 메모리에만 둔다(`RiskGuard`). 재시작하면 비어 있으므로, 재시작 직전에 낸 주문과 같은 종목·방향의 주문을 `Risk:DuplicateOrderCooldown`(기본 10초) 안에 다시 낼 수 있다.
   - 낸 주문: 신호와 주문은 로그(`LoggingTradeJournal`)에만 남고, 재시작 뒤 다시 읽지 않는다. 매매 프로그램은 자기가 낸 주문 목록을 따로 들고 있지 않는다. 다만 주문에는 신호의 분·종목·방향으로 만든 식별값이 붙으므로, 재시작한 프로그램이 같은 봉에서 같은 주문을 또 내도 증권사가 새 주문을 만들지 않는다 (10분 안, 같은 내용일 때).
   - 그날 주문 경로를 닫아 둔 것: 주문의 결과를 끝내 알 수 없어 그날 주문을 멈춘 상태도 메모리에만 있다. 재시작하면 풀린다. 그 오류(`ORDER OUTCOME UNKNOWN`)를 봤다면 계좌의 미체결 주문을 확인하기 전에 재시작하지 않는다.
-  - 지금 연결된 전략(`NoOpIntradayStrategy`)은 신호를 내지 않으므로 지금은 주문이 나가지 않는다. 실제 전략을 붙이면 위의 것이 그대로 문제가 된다.
+  - 연결된 전략(`RecipeStrategy`)은 DryRun이 꺼져 있으면 레시피를 쓰지 않고 신호를 내지 않으므로 지금은 주문이 나가지 않는다. 실제 주문에 레시피를 쓰게 되면 위의 것이 그대로 문제가 된다.
 - **실전에서 교체 금지를 켜는 법과 승인.** `/etc/stonk-updater/updater.conf`에서 `STONK_BLACKOUT_DAYS=1,2,3,4,5`의 주석을 풀면 평일 08:30~15:40(한국 시간)에는 받아 두기만 하고 장이 끝난 뒤 교체한다. 시각은 `STONK_BLACKOUT_START`, `STONK_BLACKOUT_END`로 바꾼다. 빈 `STONK_BLACKOUT_DAYS=`는 줄이 없는 것과 같다 (교체 금지 없음). 주문이 켜진 상태에서 사람이 직접 교체를 허락하려면 `STONK_APPROVAL=live`를 함께 둔다: 워커가 `DryRun=True`로 돌 때(주문이 나가지 않을 때)는 자동으로 교체하고, 주문이 켜져 있거나(`DryRun=False`) 시작 로그를 읽을 수 없을 때는 받아 두기만 하고 `stonk-update approve`를 기다린다 (아래 "자동 교체 대신 승인"). 설정 파일은 실행할 때마다 읽으므로 재시작은 필요 없다. `sudo stonk-update status`의 `blackout:` 줄로 확인한다.
 
 ## 이미 설치한 서버

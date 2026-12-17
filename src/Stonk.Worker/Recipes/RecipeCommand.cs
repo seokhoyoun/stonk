@@ -1,0 +1,90 @@
+using System.Globalization;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
+using Stonk.Core.MarketData;
+using Stonk.Core.Models;
+using Stonk.Core.Rules;
+using Stonk.Core.Trading;
+
+namespace Stonk.Worker.Recipes;
+
+/// <summary>
+/// <c>Stonk.Worker recipe check [&lt;file&gt;]</c>: reads a recipe with the worker's own
+/// checks and says whether the worker would trade by it today, and if not, why.
+/// Without a file it reads the one the worker is set to (<c>Recipes:FilePath</c>).
+/// It never starts the trading loop and has no order code path.
+/// </summary>
+public static class RecipeCommand
+{
+    public const string Name = "recipe";
+
+    public const int ExitOk = 0;
+    public const int ExitNotUsable = 1;
+    public const int ExitUsage = 2;
+
+    public static int Run(string[] args, TextWriter output, TextWriter error, IServiceProvider? services = null)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(error);
+
+        if (args.Length == 0 || args[0] != "check" || args.Length > 2)
+        {
+            error.WriteLine("사용법 오류: 쓸 수 있는 명령은 'recipe check [<레시피 파일>]' 입니다.");
+            return ExitUsage;
+        }
+
+        IHost? ownHost = null;
+        try
+        {
+            if (services is null)
+            {
+                ownHost = WorkerCommandHost.Build();
+                services = ownHost.Services;
+            }
+
+            var path = args.Length == 2 ? args[1] : services.GetRequiredService<IOptions<RecipeOptions>>().Value.FilePath;
+            var gate = services.GetRequiredService<OrderSubmissionGate>();
+            var risk = services.GetRequiredService<IOptions<RiskConfig>>().Value;
+            var time = services.GetRequiredService<TimeProvider>();
+            var today = DateOnly.FromDateTime(
+                TimeZoneInfo.ConvertTime(time.GetUtcNow(), MarketTimeZone.Resolve(risk.MarketSession.TimeZoneId)).DateTime);
+
+            output.WriteLine($"레시피 파일: {(string.IsNullOrWhiteSpace(path) ? "(설정 없음: Recipes__FilePath)" : path)}");
+            var read = RecipeFile.Read(path);
+            if (read.Recipe is not { } recipe)
+            {
+                output.WriteLine($"쓸 수 없음: {read.Problem}");
+                output.WriteLine("워커는 매매하지 않습니다.");
+                return ExitNotUsable;
+            }
+
+            output.WriteLine($"읽음: {recipe.Describe()}");
+            var buy = RuleSettings.FromRisk(risk).BudgetPerBuy.ToString("N0", CultureInfo.InvariantCulture);
+            output.WriteLine($"매수 한 번의 크기: Risk:MaxSingleOrderAmount ({buy}원)와 주문 가능 현금 가운데 작은 쪽. 레시피가 정하지 않습니다.");
+
+            var ok = true;
+            if (recipe.CheckDate(today) is { } outside)
+            {
+                output.WriteLine($"오늘({today:yyyy-MM-dd}) 쓸 수 없음: {outside}");
+                ok = false;
+            }
+
+            if (!gate.IsDryRun)
+            {
+                output.WriteLine("DryRun이 꺼져 있습니다: 레시피는 가상 체결(DryRun 켜짐)에서만 씁니다. 워커는 이 레시피로 매매하지 않습니다.");
+                ok = false;
+            }
+
+            output.WriteLine(ok
+                ? "워커는 오늘 이 레시피의 규칙으로 가상 매매합니다 (DryRun, 주문을 보내지 않음)."
+                : "워커는 매매하지 않습니다.");
+            return ok ? ExitOk : ExitNotUsable;
+        }
+        finally
+        {
+            ownHost?.Dispose();
+        }
+    }
+}

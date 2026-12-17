@@ -6,6 +6,7 @@ using Stonk.Backtest.Synthetic;
 using Stonk.Core.Feeds;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
+using Stonk.Core.Rules;
 
 namespace Stonk.Backtest.Cli;
 
@@ -91,7 +92,8 @@ public static class BacktestCommandLine
     {
         var dataPath = options.Required("data");
         var outDirectory = options.Required("out");
-        var strategyName = options.Required("strategy");
+        var strategyName = options.Value("strategy");
+        var recipePath = options.Value("recipe");
         var cash = options.RequiredDecimal("cash");
         var from = options.Date("from");
         var to = options.Date("to");
@@ -133,7 +135,13 @@ public static class BacktestCommandLine
             throw new UsageException("--top-n 은 1 이상이어야 합니다.");
         }
 
-        if (!registry.TryGet(strategyName, out var registration))
+        if ((strategyName is null) == (recipePath is null))
+        {
+            throw new UsageException("--strategy <이름> 과 --recipe <레시피 파일> 가운데 하나만 주십시오.");
+        }
+
+        StrategyRegistration? registration = null;
+        if (strategyName is not null && !registry.TryGet(strategyName, out registration))
         {
             throw new UsageException(
                 $"규칙 '{strategyName}'을(를) 모릅니다. 쓸 수 있는 이름: {string.Join(", ", registry.All.Select(r => r.Name))}");
@@ -145,6 +153,19 @@ public static class BacktestCommandLine
         }
 
         var risk = riskSettingsPath is null ? new RiskConfig() : LoadRiskConfig(riskSettingsPath);
+
+        // A recipe is read with the worker's own checks; one the worker would refuse is refused here too.
+        Recipe? recipe = null;
+        if (recipePath is not null)
+        {
+            if (parameters.Count > 0)
+            {
+                throw new UsageException("--param 은 --recipe 와 함께 쓸 수 없습니다. 규칙의 숫자는 레시피에서만 옵니다.");
+            }
+
+            var read = RecipeFile.Read(recipePath);
+            recipe = read.Recipe ?? throw new InvalidOperationException($"레시피를 쓸 수 없습니다: {read.Problem}");
+        }
 
         // The flatten time is one of the settings the live worker and the backtest share
         // (Risk:MarketSession:FlattenBeforeClose and FlattenTime). --flatten-at overrides it for one run.
@@ -168,7 +189,9 @@ public static class BacktestCommandLine
                 To = to
             };
             settings.Validate();
-            strategy = registration.Create(parameters);
+            strategy = recipe is not null
+                ? recipe.CreateRule(RuleSettings.FromRisk(risk))
+                : registration!.Create(parameters);
         }
         catch (ArgumentException ex)
         {
@@ -190,11 +213,20 @@ public static class BacktestCommandLine
         }
 
         // A bundle (or an unpacked bundle) is checked against its manifest before anything runs.
+        if (recipe is not null)
+        {
+            output.WriteLine($"레시피: {recipe.Describe()}");
+            output.WriteLine(
+                $"  매수 한 번의 크기는 Risk:MaxSingleOrderAmount ({risk.MaxSingleOrderAmount.ToString("N0", Invariant)}원)와 주문 가능 현금 가운데 작은 쪽입니다. " +
+                "레시피의 유효 기간은 서버에서만 봅니다. 여기서는 --from/--to 의 기간을 돌립니다.");
+            output.WriteLine();
+        }
+
         using var data = OpenedData.Open(dataPath, output);
         var engine = new BacktestEngine(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings);
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
 
-        var summaryText = ReportWriter.WriteAll(outDirectory, result, registration.IsFrameworkCheck);
+        var summaryText = ReportWriter.WriteAll(outDirectory, result, registration?.IsFrameworkCheck ?? false);
         output.Write(summaryText);
         output.WriteLine();
         output.WriteLine($"보고서 폴더: {outDirectory}");
@@ -536,7 +568,9 @@ public static class BacktestCommandLine
                                      또는 시세 폴더(<폴더>/YYYY-MM-DD/<종목>.csv).
                                      묶음은 목록(manifest.json)과 해시를 먼저 확인합니다.
           --out <폴더>               보고서를 쓸 폴더. 필수.
-          --strategy <이름>          규칙 이름 (strategies 명령으로 확인). 필수.
+          --strategy <이름>          규칙 이름 (strategies 명령으로 확인). --recipe 와 둘 중 하나.
+          --recipe <파일>            레시피 파일 (docs/recipes.md). 워커와 같은 검사로 읽고 같은 규칙
+                                     클래스를 돌립니다. 레시피의 유효 기간은 보지 않습니다.
           --cash <원>                시작 금액. 필수.
           --from, --to <YYYY-MM-DD>  돌릴 기간 (없으면 시세가 있는 모든 날).
           --symbols <a,b,c>          고정 감시 종목.
@@ -556,7 +590,7 @@ public static class BacktestCommandLine
           --target-daily-return <비율>  견줄 하루 수익률 잣대 (기본 0.01 = 1%).
           --risk-settings <파일>     "Risk" 항목이 든 JSON (워커의 appsettings.json 과 같은 꼴).
                                      없으면 워커의 코드 기본값을 씁니다.
-          --param <이름=값>          규칙에 넘길 값 (여러 번 쓸 수 있음).
+          --param <이름=값>          규칙에 넘길 값 (여러 번 쓸 수 있음). --recipe 와 함께 쓰지 않습니다.
 
         generate-synthetic 의 옵션 (모두 필수):
           --out <폴더> --symbols <a,b,c> --from <YYYY-MM-DD> --days <거래일 수> --seed <정수>

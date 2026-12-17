@@ -6,8 +6,8 @@ using Stonk.Worker;
 using Stonk.Worker.Broker;
 using Stonk.Worker.Journal;
 using Stonk.Worker.MarketData;
+using Stonk.Worker.Recipes;
 using Stonk.Worker.Services;
-using Stonk.Worker.Strategies;
 
 // "--version" prints the stamped build version and exits without starting the host,
 // so deploy scripts can compare the installed build with the latest release.
@@ -33,6 +33,14 @@ if (args.Length >= 1 && args[0] == BrokerCommand.Name)
     return await BrokerCommand.RunAsync(args[1..], Console.Out, Console.Error);
 }
 
+// "recipe check [<file>]" reads a recipe with the worker's checks and says whether
+// the worker would trade by it today. It never starts the trading loop.
+if (args.Length >= 1 && args[0] == RecipeCommand.Name)
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    return RecipeCommand.Run(args[1..], Console.Out, Console.Error);
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 builder.Configuration
@@ -44,7 +52,9 @@ builder.Services.AddStonkWorkerCore(builder.Configuration);
 
 builder.Services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
 builder.Services.AddStonkOrderPath();
-builder.Services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
+// The rule comes from a recipe file, and only while DryRun is on (docs/recipes.md).
+// No usable recipe: it trades nothing.
+builder.Services.AddSingleton<ITradingStrategy, RecipeStrategy>();
 builder.Services.AddHostedService<TradingHostedService>();
 builder.Services.AddHostedService<MarketDataHostedService>();
 
