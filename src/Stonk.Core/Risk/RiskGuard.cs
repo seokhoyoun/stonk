@@ -81,9 +81,11 @@ public sealed class RiskGuard : IRiskGuard
                 $"(current time: {localNow:HH:mm:ss}).");
         }
 
-        // 4. Max single-order amount cap
+        // 4. Max single-order amount cap. It stops large buys only: a sell is split
+        // under the cap before it gets here (SellSplitter), and a position must stay
+        // closable even when its value has grown past the cap.
         var orderAmount = effectivePrice * request.Quantity;
-        if (_config.MaxSingleOrderAmount > 0m && orderAmount > _config.MaxSingleOrderAmount)
+        if (request.Side == OrderSide.Buy && _config.MaxSingleOrderAmount > 0m && orderAmount > _config.MaxSingleOrderAmount)
         {
             return RiskCheckResult.Reject(
                 $"Single order amount {orderAmount:N0} KRW exceeds cap {_config.MaxSingleOrderAmount:N0} KRW.");
@@ -116,8 +118,9 @@ public sealed class RiskGuard : IRiskGuard
             }
         }
 
-        // 7. Duplicate order prevention (cooldown window per symbol/side)
-        if (_config.DuplicateOrderCooldown > TimeSpan.Zero)
+        // 7. Duplicate order prevention (cooldown window per symbol/side). The second
+        // and later parts of one split sell are not duplicates of the first.
+        if (_config.DuplicateOrderCooldown > TimeSpan.Zero && !(request.Side == OrderSide.Sell && request.Part > 1))
         {
             var key = (NormalizeSymbol(request.Symbol), request.Side);
             if (_lastOrderTimes.TryGetValue(key, out var lastSubmitted))

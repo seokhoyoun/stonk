@@ -449,8 +449,9 @@ public sealed class TradingHostedService : BackgroundService
             await _tradeJournal.RecordSignalAsync(signal, cancellationToken).ConfigureAwait(false);
 
             // Every order takes the one road: RiskGuard, order records, DryRun gate, broker.
+            // A sell over the single-order limit goes as several orders under it.
             await _executor
-                .SubmitAsync(signal.ToOrderRequest(), OrderPurpose.Signal, context.LastPrice, balance, cancellationToken)
+                .SubmitSplitAsync(signal.ToOrderRequest(), OrderPurpose.Signal, context.LastPrice, balance, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -478,7 +479,7 @@ public sealed class TradingHostedService : BackgroundService
         _ledgerDay = today;
         _ledger.OpenDay(today);
         var orders = _ledger.Orders;
-        foreach (var order in orders)
+        foreach (var order in orders.Where(o => o.CarriedFrom is null))
         {
             _riskGuard.RecordOrderSubmission(order.Symbol, order.Side, order.DecidedAt);
         }

@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
+using Stonk.Core.Risk;
 using Stonk.Core.Trading;
 
 namespace Stonk.Worker.Orders;
@@ -53,6 +55,7 @@ public sealed class OrderExecutor
     private readonly OrderLedger _ledger;
     private readonly OrderSubmissionGate _gate;
     private readonly ITradeJournal _journal;
+    private readonly RiskConfig _riskConfig;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<OrderExecutor> _logger;
     private string? _lastLoggedRefusal;
@@ -63,6 +66,7 @@ public sealed class OrderExecutor
         OrderLedger ledger,
         OrderSubmissionGate gate,
         ITradeJournal journal,
+        IOptions<RiskConfig> riskConfig,
         TimeProvider timeProvider,
         ILogger<OrderExecutor> logger)
     {
@@ -71,8 +75,45 @@ public sealed class OrderExecutor
         _ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
         _gate = gate ?? throw new ArgumentNullException(nameof(gate));
         _journal = journal ?? throw new ArgumentNullException(nameof(journal));
+        _riskConfig = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value;
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    }
+
+    /// <summary>
+    /// A rule's order. A sell worth more than the single-order limit is sent as
+    /// several orders under the limit (<see cref="SellSplitter"/>), each one on
+    /// this same road; a buy keeps the limit. When a part is not sent (refused,
+    /// outcome unknown), the parts after it are not tried.
+    /// </summary>
+    public async Task<IReadOnlyList<OrderOutcome>> SubmitSplitAsync(
+        OrderRequest request,
+        OrderPurpose purpose,
+        decimal referencePrice,
+        AccountBalance balance,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var parts = SellSplitter.Split(request, referencePrice, _riskConfig.MaxSingleOrderAmount);
+        if (parts.Count > 1)
+        {
+            _logger.LogInformation(
+                "Sell {ClientOrderId} ({Quantity} {Symbol}) is over the single-order limit; it is sent as {Parts} orders under it.",
+                request.ClientOrderId, request.Quantity, request.Symbol, parts.Count);
+        }
+
+        var outcomes = new List<OrderOutcome>(parts.Count);
+        foreach (var part in parts)
+        {
+            var outcome = await SubmitAsync(part, purpose, referencePrice, balance, cancellationToken).ConfigureAwait(false);
+            outcomes.Add(outcome);
+            if (outcome.Record?.State is not (LedgerOrderState.Open or LedgerOrderState.NotSent))
+            {
+                break;
+            }
+        }
+
+        return outcomes;
     }
 
     /// <param name="referencePrice">The price RiskGuard values a market order at.</param>

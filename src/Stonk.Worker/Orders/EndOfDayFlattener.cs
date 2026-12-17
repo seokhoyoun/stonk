@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
+using Stonk.Core.Risk;
 using Stonk.Core.Trading;
 
 namespace Stonk.Worker.Orders;
@@ -114,9 +115,7 @@ public sealed class EndOfDayFlattener
             }
 
             // Not more in one order than the single-order limit allows.
-            var cap = _riskConfig.MaxSingleOrderAmount;
-            var quantity = cap > 0m ? (int)Math.Min(toSell, Math.Floor(cap / held.CurrentPrice)) : toSell;
-            quantity = Math.Max(1, quantity);
+            var quantity = Math.Min(toSell, SellSplitter.MaxQuantityUnderCap(held.CurrentPrice, _riskConfig.MaxSingleOrderAmount));
 
             var sequence = _ledger.Orders.Count(o => o.Purpose == OrderPurpose.Flatten && string.Equals(o.Symbol, position.Symbol, StringComparison.Ordinal)) + 1;
             var request = new OrderRequest(
