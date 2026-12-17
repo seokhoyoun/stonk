@@ -1,0 +1,771 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Stonk.Core.MarketData;
+using Stonk.Core.Models;
+using Stonk.Core.Trading;
+using Stonk.Core.Trading.Simulation;
+
+namespace Stonk.Worker.Virtual;
+
+/// <summary>What the virtual account made of an order that DryRun did not send.</summary>
+public sealed record VirtualSubmission(bool Accepted, string? Reason);
+
+/// <summary>One order the virtual account was given, and what became of it.</summary>
+/// <param name="SignalTime">Market time from which a bar may fill it (the minute it was decided in).</param>
+/// <param name="Outcome"><c>refused</c>, <c>waiting</c>, <c>filled</c> or <c>lapsed</c>.</param>
+public sealed record VirtualOrderRecord(
+    string ClientOrderId,
+    string Symbol,
+    OrderSide Side,
+    OrderType Type,
+    int Quantity,
+    decimal Price,
+    OrderPurpose Purpose,
+    DateTimeOffset DecidedAt,
+    TimeOnly SignalTime,
+    string Outcome,
+    string? Reason);
+
+/// <summary>One virtual fill. The fields mean what the backtest's <c>fills.csv</c> columns mean.</summary>
+/// <param name="Time">Start of the bar it filled on.</param>
+/// <param name="NetPnL">For a sell: what it realized after all costs. <c>null</c> for a buy.</param>
+public sealed record VirtualFillRecord(
+    string ClientOrderId,
+    string Symbol,
+    OrderSide Side,
+    OrderType Type,
+    SimulatedFillKind Kind,
+    TimeOnly Time,
+    TimeOnly SignalTime,
+    int RequestedQuantity,
+    int Quantity,
+    decimal ReferencePrice,
+    decimal Price,
+    decimal Amount,
+    decimal Commission,
+    decimal Tax,
+    decimal SpreadSlippageCost,
+    decimal CashAfter,
+    decimal? NetPnL);
+
+/// <summary>A position the virtual account still holds.</summary>
+public sealed record VirtualPositionRecord(string Symbol, int Quantity, decimal AveragePrice, decimal? LastPrice);
+
+/// <summary>Order counts of a virtual day.</summary>
+public sealed record VirtualOrderCounts(int Submitted, int Refused, int Filled, int Lapsed);
+
+/// <summary>The assumptions a virtual day ran under, to compare it with a backtest run.</summary>
+public sealed record VirtualSettingsRecord(
+    decimal CommissionRate,
+    decimal SellTaxRate,
+    CostRounding Rounding,
+    int SpreadTicks,
+    int SlippageTicks,
+    SaleProceedsUse ProceedsUse,
+    TimeOnly? FlattenAt);
+
+/// <summary>
+/// The day's virtual result, as written to <c>virtual-result-YYYY-MM-DD.json</c>.
+/// <see cref="Virtual"/> is always true: nothing in it happened in the real account.
+/// </summary>
+/// <param name="RealizedPnL">Net profit or loss of the day's virtual sales after commission and tax (the backtest's definition).</param>
+public sealed record VirtualDayResult(
+    string Kind,
+    int SchemaVersion,
+    bool Virtual,
+    DateOnly Date,
+    decimal InitialCash,
+    decimal StartEquity,
+    decimal EndEquity,
+    decimal EndCash,
+    decimal RealizedPnL,
+    decimal Commission,
+    decimal Tax,
+    decimal SpreadSlippageCost,
+    VirtualOrderCounts Orders,
+    IReadOnlyList<VirtualOrderRecord> OrderList,
+    IReadOnlyList<VirtualFillRecord> Fills,
+    IReadOnlyList<VirtualPositionRecord> PositionsLeft,
+    VirtualSettingsRecord Settings);
+
+/// <summary>
+/// The virtual account of the live worker: what would have happened to the orders
+/// DryRun did not send. It replaces a paper-trading server, which the broker does
+/// not have.
+///
+/// It works only while DryRun is on (<see cref="IsActive"/>). Then the order road
+/// (<c>OrderExecutor</c>) hands it every order the DryRun gate kept back, the
+/// trading loop hands it every finished minute bar it takes from the broker, and
+/// the orders fill with the backtest's own code (<see cref="SimulatedAccount"/>):
+/// on the symbol's first bar that starts in or after the minute the order was
+/// decided in, at that bar's open moved against the order, with the backtest's
+/// commission, tax and ticks; an order not filled by the end of the day lapses.
+/// While DryRun is on, the trading rule and RiskGuard see this account (cash,
+/// positions, realized profit and loss), and the end-of-day flatten sells its
+/// positions.
+///
+/// It is kept apart from the real account: its own folder and file names
+/// (<c>virtual-*</c>), <c>"virtual": true</c> in every file, <c>[VIRTUAL]</c> on
+/// every log line. The real order records never hold a virtual fill or position.
+/// With DryRun off it is never read: nothing virtual reaches real trading.
+/// </summary>
+public sealed class VirtualAccount
+{
+    public const string StateFileName = "virtual-state.json";
+    public const string ResultFilePrefix = "virtual-result-";
+    public const string ResultKind = "stonk-virtual-day";
+    public const int SchemaVersion = 1;
+
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly object _lock = new();
+    private readonly VirtualTradingOptions _options;
+    private readonly MarketSessionConfig _session;
+    private readonly OrderSubmissionGate _gate;
+    private readonly TimeProvider _timeProvider;
+    private readonly ILogger<VirtualAccount> _logger;
+    private readonly TimeZoneInfo _zone;
+    private readonly string? _directory;
+
+    private bool _loaded;
+    private bool _folderReady;
+    private string? _problem;
+    private StateFile? _state;
+    private SimulatedAccount? _account;
+
+    public VirtualAccount(
+        IOptions<VirtualTradingOptions> options,
+        IOptions<RiskConfig> riskConfig,
+        OrderSubmissionGate gate,
+        TimeProvider timeProvider,
+        ILogger<VirtualAccount> logger)
+    {
+        _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
+        _session = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value.MarketSession;
+        _gate = gate ?? throw new ArgumentNullException(nameof(gate));
+        _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _zone = MarketTimeZone.Resolve(_session.TimeZoneId);
+        _directory = string.IsNullOrWhiteSpace(_options.RecordsDirectory) ? null : _options.RecordsDirectory;
+        _problem = _directory is null ? "no folder is configured for virtual records." : null;
+    }
+
+    /// <summary>True only while DryRun is on. With DryRun off nothing here is read or written.</summary>
+    public bool IsActive => _gate.IsDryRun;
+
+    /// <summary>Why the virtual account is not kept on disk, or <c>null</c> when it is.</summary>
+    public string? Problem
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _problem;
+            }
+        }
+    }
+
+    public string? RecordsDirectory => _directory;
+
+    /// <summary>The trading day the virtual account is on, or <c>null</c> before its first day.</summary>
+    public DateOnly? Day
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _state?.Day;
+            }
+        }
+    }
+
+    public decimal Cash
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _account?.Cash ?? _options.InitialCash;
+            }
+        }
+    }
+
+    public decimal RealizedToday
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _account?.RealizedToday ?? 0m;
+            }
+        }
+    }
+
+    public IReadOnlyList<BookPosition> Positions
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _account?.Positions ?? [];
+            }
+        }
+    }
+
+    public IReadOnlyList<SimulatedOrder> Pending
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _account?.Pending ?? [];
+            }
+        }
+    }
+
+    public IReadOnlyList<VirtualOrderRecord> OrdersToday
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _state?.Orders.ToList() ?? [];
+            }
+        }
+    }
+
+    public IReadOnlyList<VirtualFillRecord> FillsToday
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _state?.Fills.ToList() ?? [];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Moves the virtual account to <paramref name="marketDate"/>, a trading day:
+    /// an earlier day that was not closed is closed first (its result is written),
+    /// then yesterday's sale proceeds become usable and today's realized profit
+    /// and loss starts at zero. Calling it again for the same day does nothing.
+    /// </summary>
+    public void OpenDay(DateOnly marketDate)
+    {
+        lock (_lock)
+        {
+            if (!IsActive)
+            {
+                return;
+            }
+
+            EnsureLoaded();
+            if (_state is not null && _state.Day >= marketDate)
+            {
+                return;
+            }
+
+            if (_state is not null && !_state.DayClosed)
+            {
+                CloseDayCore();
+            }
+
+            if (_account is null)
+            {
+                _account = new SimulatedAccount(_options.InitialCash, _options.Costs, _options.Fills, _options.ProceedsUse);
+                _logger.LogInformation(
+                    "[VIRTUAL] A new virtual account starts with {Cash} won of virtual cash (VirtualTrading:InitialCash). Records: {Folder}.",
+                    Money(_options.InitialCash), _directory ?? "(none)");
+            }
+
+            _account.StartDay();
+            _state = new StateFile
+            {
+                Day = marketDate,
+                StartEquity = _account.Equity
+            };
+            Save();
+
+            var positions = _account.Positions;
+            if (positions.Count > 0)
+            {
+                _logger.LogWarning(
+                    "[VIRTUAL] Virtual positions carried into {Date:yyyy-MM-dd}: [{Positions}]. Today's flatten sells them.",
+                    marketDate, Describe(positions));
+            }
+        }
+    }
+
+    /// <summary>The virtual account as the trading rule and RiskGuard see it while DryRun is on.</summary>
+    public AccountBalance Balance()
+    {
+        lock (_lock)
+        {
+            RequireActive();
+            EnsureLoaded();
+            var now = _timeProvider.GetUtcNow();
+            return _account?.BuildBalance(now)
+                   ?? new AccountBalance(_options.InitialCash, _options.InitialCash, _options.InitialCash, 0m, 0m, [], now);
+        }
+    }
+
+    /// <summary>
+    /// Finished minute bars the loop took from the broker (each one once; after a
+    /// restart the day's bars come again and only fill orders decided before them).
+    /// Waiting orders fill on them, then they become the symbols' last prices.
+    /// </summary>
+    public void OnBars(IEnumerable<MinuteBar> bars)
+    {
+        ArgumentNullException.ThrowIfNull(bars);
+        lock (_lock)
+        {
+            if (!IsActive)
+            {
+                return;
+            }
+
+            EnsureLoaded();
+            if (_state is null || _account is null || _state.DayClosed)
+            {
+                return;
+            }
+
+            var changed = false;
+            foreach (var minute in bars.Where(b => b.Date == _state.Day).GroupBy(b => b.Time).OrderBy(g => g.Key))
+            {
+                var current = new Dictionary<string, MinuteBar>(StringComparer.Ordinal);
+                foreach (var bar in minute)
+                {
+                    current[bar.Symbol] = bar;
+                }
+
+                var outcomes = _account.FillOn(_state.Day, minute.Key, current);
+                changed |= outcomes.Count > 0;
+                Record(outcomes);
+                foreach (var bar in current.Values)
+                {
+                    changed |= _account.QuantityOf(bar.Symbol) > 0;
+                    _account.MarkBar(bar);
+                }
+            }
+
+            if (changed)
+            {
+                Save();
+            }
+        }
+    }
+
+    /// <summary>
+    /// An order DryRun did not send. It waits for the bar of its symbol that starts
+    /// in the minute it was decided in (the bar after the one the rule decided on),
+    /// or is refused the way a broker refuses a cash account's order.
+    /// </summary>
+    public VirtualSubmission Submit(OrderRequest request, OrderPurpose purpose, DateTimeOffset decidedAt)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        lock (_lock)
+        {
+            RequireActive();
+            EnsureLoaded();
+            var local = TimeZoneInfo.ConvertTime(decidedAt, _zone).DateTime;
+            var date = DateOnly.FromDateTime(local);
+            var signalTime = new TimeOnly(local.Hour, local.Minute);
+            var id = request.ClientOrderId ?? string.Empty;
+
+            string? refusal;
+            if (_state is null || _account is null || _state.Day != date || _state.DayClosed)
+            {
+                refusal = $"The virtual account is not open for {date:yyyy-MM-dd}.";
+            }
+            else
+            {
+                refusal = _account.Submit(request, date, signalTime, out _, isFlatten: purpose == OrderPurpose.Flatten);
+            }
+
+            if (_state is not null && _state.Day == date)
+            {
+                _state.Orders.Add(new VirtualOrderRecord(
+                    id, request.Symbol, request.Side, request.Type, request.Quantity, request.Price, purpose, decidedAt, signalTime,
+                    refusal is null ? "waiting" : "refused", refusal));
+                Save();
+            }
+
+            if (refusal is null)
+            {
+                _logger.LogInformation(
+                    "[VIRTUAL] Order {ClientOrderId} waits for a virtual fill on the {Symbol} bar of {Minute:HH\\:mm}: {Side} {Type} x{Quantity}.",
+                    id, request.Symbol, signalTime, request.Side, request.Type, request.Quantity);
+            }
+            else
+            {
+                _logger.LogWarning("[VIRTUAL] Order {ClientOrderId} refused by the virtual account: {Reason}", id, refusal);
+            }
+
+            return new VirtualSubmission(refusal is null, refusal);
+        }
+    }
+
+    /// <summary>The end-of-day flatten starts: the rule's waiting orders are cancelled (the flatten's own sells stay).</summary>
+    public void CancelPendingForFlatten()
+    {
+        lock (_lock)
+        {
+            if (!IsActive)
+            {
+                return;
+            }
+
+            EnsureLoaded();
+            if (_state is null || _account is null || _state.DayClosed)
+            {
+                return;
+            }
+
+            var now = TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), _zone).DateTime;
+            var cancelled = _account.CancelPending(_state.Day, new TimeOnly(now.Hour, now.Minute), "Cancelled by the end-of-day flatten.", includeFlatten: false);
+            if (cancelled.Count > 0)
+            {
+                Record(cancelled);
+                Save();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Once the day is over (an earlier day, or today after the close): orders that
+    /// did not fill lapse, what is still held is sold at its last close when the
+    /// flatten is on (as the backtest does), and the day's result is logged and
+    /// written. Returns the result, or <c>null</c> when there was nothing to close.
+    /// </summary>
+    public VirtualDayResult? CloseDayIfOver()
+    {
+        lock (_lock)
+        {
+            if (!IsActive)
+            {
+                return null;
+            }
+
+            EnsureLoaded();
+            if (_state is null || _state.DayClosed)
+            {
+                return null;
+            }
+
+            var local = TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), _zone).DateTime;
+            var today = DateOnly.FromDateTime(local);
+            var over = _state.Day < today || (_state.Day == today && TimeOnly.FromDateTime(local) > _session.MarketCloseTime);
+            return over ? CloseDayCore() : null;
+        }
+    }
+
+    /// <summary>Path of the result file of <paramref name="marketDate"/>, or <c>null</c> without a records folder.</summary>
+    public string? ResultPath(DateOnly marketDate) =>
+        _directory is null ? null : Path.Combine(_directory, $"{ResultFilePrefix}{marketDate:yyyy-MM-dd}.json");
+
+    /// <summary>Reads a result file written by this class.</summary>
+    public static VirtualDayResult ReadResult(string path) =>
+        JsonSerializer.Deserialize<VirtualDayResult>(File.ReadAllText(path, Utf8NoBom), JsonOptions)
+        ?? throw new JsonException($"'{path}' holds no virtual day result.");
+
+    private VirtualDayResult CloseDayCore()
+    {
+        var state = _state!;
+        var account = _account!;
+        Record(account.CloseDay(state.Day, _session.MarketCloseTime, _session.FlattenBeforeClose));
+        state.DayClosed = true;
+
+        var orders = state.Orders;
+        var fills = state.Fills;
+        var result = new VirtualDayResult(
+            Kind: ResultKind,
+            SchemaVersion: SchemaVersion,
+            Virtual: true,
+            Date: state.Day,
+            InitialCash: account.InitialCash,
+            StartEquity: state.StartEquity,
+            EndEquity: account.Equity,
+            EndCash: account.Cash + account.UnsettledProceeds,
+            RealizedPnL: account.RealizedToday,
+            Commission: fills.Sum(f => f.Commission),
+            Tax: fills.Sum(f => f.Tax),
+            SpreadSlippageCost: fills.Sum(f => f.SpreadSlippageCost),
+            Orders: new VirtualOrderCounts(
+                Submitted: orders.Count,
+                Refused: orders.Count(o => o.Outcome == "refused"),
+                Filled: orders.Count(o => o.Outcome == "filled"),
+                Lapsed: orders.Count(o => o.Outcome == "lapsed")),
+            OrderList: orders.ToList(),
+            Fills: fills.ToList(),
+            PositionsLeft: account.Positions
+                .Select(p => new VirtualPositionRecord(p.Symbol, p.Quantity, p.AveragePrice, account.LastPriceOf(p.Symbol)))
+                .ToList(),
+            Settings: new VirtualSettingsRecord(
+                _options.Costs.CommissionRate,
+                _options.Costs.SellTaxRate,
+                _options.Costs.Rounding,
+                _options.Fills.SpreadTicks,
+                _options.Fills.SlippageTicks,
+                _options.ProceedsUse,
+                _session.EffectiveFlattenTime));
+
+        Save();
+        var path = WriteResult(result);
+
+        _logger.LogInformation(
+            "[VIRTUAL] Virtual result {Date:yyyy-MM-dd} (not real trades): orders={Orders} (refused {Refused}, filled {Filled}, lapsed {Lapsed}), fills={Fills}, " +
+            "realized net of costs={Realized}, commission={Commission}, tax={Tax}, end cash={Cash}, positions left=[{Positions}], file={File}",
+            result.Date,
+            result.Orders.Submitted,
+            result.Orders.Refused,
+            result.Orders.Filled,
+            result.Orders.Lapsed,
+            result.Fills.Count,
+            Money(result.RealizedPnL),
+            Money(result.Commission),
+            Money(result.Tax),
+            Money(result.EndCash),
+            Describe(account.Positions),
+            path ?? "(not written)");
+        return result;
+    }
+
+    private void Record(IEnumerable<SimulatedOutcome> outcomes)
+    {
+        var state = _state!;
+        foreach (var outcome in outcomes)
+        {
+            var request = outcome.Order.Request;
+            var id = request.ClientOrderId ?? $"virtual-close-{request.Symbol}";
+            var index = state.Orders.FindIndex(o => o.ClientOrderId == id && o.Outcome == "waiting");
+            if (outcome is SimulatedFill fill)
+            {
+                state.Fills.Add(new VirtualFillRecord(
+                    id, request.Symbol, request.Side, request.Type, fill.Kind, fill.Time, fill.Order.SignalTime,
+                    request.Quantity, fill.Quantity, fill.ReferencePrice, fill.Price, fill.Amount, fill.Commission, fill.Tax,
+                    fill.SpreadSlippageCost, fill.CashAfter, fill.Sale?.Net));
+                if (index >= 0)
+                {
+                    state.Orders[index] = state.Orders[index] with { Outcome = "filled" };
+                }
+
+                _logger.LogInformation(
+                    "[VIRTUAL] Filled {ClientOrderId}: {Side} {Symbol} x{Quantity} at {Price} on the {Time:HH\\:mm} bar, commission {Commission}, tax {Tax}{Net}.",
+                    id, request.Side, request.Symbol, fill.Quantity, Money(fill.Price), fill.Time, Money(fill.Commission), Money(fill.Tax),
+                    fill.Sale is { } sale ? $", realized net {Money(sale.Net)}" : string.Empty);
+            }
+            else if (outcome is SimulatedLapse lapse)
+            {
+                if (index >= 0)
+                {
+                    state.Orders[index] = state.Orders[index] with { Outcome = "lapsed", Reason = lapse.Reason };
+                }
+
+                _logger.LogInformation("[VIRTUAL] Order {ClientOrderId} ended without a fill: {Reason}", id, lapse.Reason);
+            }
+        }
+    }
+
+    private void RequireActive()
+    {
+        if (!IsActive)
+        {
+            throw new InvalidOperationException("The virtual account is used only while DryRun is on.");
+        }
+    }
+
+    private void EnsureLoaded()
+    {
+        if (_loaded || !IsActive)
+        {
+            return; // with DryRun off the virtual records are not even read
+        }
+
+        _loaded = true;
+        if (!PrepareFolder())
+        {
+            return;
+        }
+
+        var path = Path.Combine(_directory!, StateFileName);
+        if (!File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            var file = JsonSerializer.Deserialize<StateFile>(File.ReadAllText(path, Utf8NoBom), JsonOptions)
+                       ?? throw new JsonException("empty file");
+            if (!file.Virtual || file.Account is null)
+            {
+                throw new JsonException("not a virtual account file");
+            }
+
+            _state = file;
+            _account = new SimulatedAccount(file.Account, _options.Costs, _options.Fills, _options.ProceedsUse);
+            if (_account.InitialCash != _options.InitialCash)
+            {
+                _logger.LogWarning(
+                    "[VIRTUAL] VirtualTrading:InitialCash is {Configured} but the virtual account on record started with {Recorded}. The account on record is kept; " +
+                    "move {Folder} away to start over with the configured amount.",
+                    Money(_options.InitialCash), Money(_account.InitialCash), _directory);
+            }
+
+            _logger.LogInformation(
+                "[VIRTUAL] Virtual account read back: day {Date:yyyy-MM-dd}, cash {Cash}, realized today {Realized}, positions [{Positions}], waiting orders {Pending}.",
+                file.Day, Money(_account.Cash), Money(_account.RealizedToday), Describe(_account.Positions), _account.Pending.Count);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        {
+            // The file is left as it is for a person to look at; the account runs in memory.
+            _problem = $"the virtual account in '{path}' could not be read ({ex.GetType().Name}: {ex.Message}). It is not overwritten.";
+            _logger.LogError("[VIRTUAL] {Problem} A new virtual account is kept in memory only until this is fixed.", _problem);
+        }
+    }
+
+    private bool PrepareFolder()
+    {
+        if (_directory is null)
+        {
+            return false;
+        }
+
+        if (_folderReady)
+        {
+            return _problem is null;
+        }
+
+        _folderReady = true;
+        try
+        {
+            var full = Path.GetFullPath(_directory);
+            var parent = Path.GetDirectoryName(full);
+            if (parent is null || !Directory.Exists(parent))
+            {
+                _problem = $"the parent folder of '{_directory}' does not exist.";
+            }
+            else if (!Directory.Exists(full))
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    Directory.CreateDirectory(full);
+                }
+                else
+                {
+                    Directory.CreateDirectory(full, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            _problem = $"the folder '{_directory}' could not be used ({ex.GetType().Name}: {ex.Message}).";
+        }
+
+        if (_problem is not null)
+        {
+            _logger.LogWarning("[VIRTUAL] Virtual records are NOT kept on disk: {Problem} The virtual account is forgotten at a restart.", _problem);
+        }
+
+        return _problem is null;
+    }
+
+    private void Save()
+    {
+        if (_problem is not null || _directory is null || _state is null || _account is null)
+        {
+            return;
+        }
+
+        _state.Account = _account.ToState();
+        try
+        {
+            WriteAtomically(Path.Combine(_directory, StateFileName), JsonSerializer.Serialize(_state, JsonOptions));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _problem = $"the virtual account could not be written ({ex.GetType().Name}: {ex.Message}).";
+            _logger.LogError("[VIRTUAL] {Problem} It is kept in memory only from now on.", _problem);
+        }
+    }
+
+    private string? WriteResult(VirtualDayResult result)
+    {
+        var path = ResultPath(result.Date);
+        if (_problem is not null || path is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            WriteAtomically(path, JsonSerializer.Serialize(result, JsonOptions));
+            return path;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogError("[VIRTUAL] The virtual result of {Date:yyyy-MM-dd} could not be written: {Error}", result.Date, ex.Message);
+            return null;
+        }
+    }
+
+    private static void WriteAtomically(string path, string content)
+    {
+        var temporary = path + ".tmp";
+        using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            var bytes = Utf8NoBom.GetBytes(content);
+            stream.Write(bytes);
+            stream.Flush(flushToDisk: true);
+        }
+
+        File.Move(temporary, path, overwrite: true);
+    }
+
+    private static string Money(decimal value) => value.ToString("0.##", CultureInfo.InvariantCulture);
+
+    private static string Describe(IReadOnlyList<BookPosition> positions) =>
+        positions.Count == 0 ? "none" : string.Join(", ", positions.Select(p => $"{p.Symbol} x{p.Quantity}"));
+
+    private sealed class StateFile
+    {
+        public string Kind { get; set; } = "stonk-virtual-account";
+
+        public int SchemaVersion { get; set; } = VirtualAccount.SchemaVersion;
+
+        /// <summary>Always true: this file never describes the real account.</summary>
+        public bool Virtual { get; set; } = true;
+
+        public DateOnly Day { get; set; }
+
+        public bool DayClosed { get; set; }
+
+        public decimal StartEquity { get; set; }
+
+        public SimulatedAccountState? Account { get; set; }
+
+        public List<VirtualOrderRecord> Orders { get; set; } = [];
+
+        public List<VirtualFillRecord> Fills { get; set; } = [];
+    }
+}

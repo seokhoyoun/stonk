@@ -14,6 +14,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="Stonk.Core.Trading.Simulation" />
   </ItemGroup>
 
   <ItemGroup>

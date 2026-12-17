@@ -12,4 +12,9 @@
     <ProjectReference Include="..\Stonk.Core\Stonk.Core.csproj" />
   </ItemGroup>
 
+  <!-- Costs and fills are shared with the live worker's virtual fills (Stonk.Core). -->
+  <ItemGroup>
+    <Using Include="Stonk.Core.Trading.Simulation" />
+  </ItemGroup>
+
 </Project>

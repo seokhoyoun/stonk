@@ -4,6 +4,7 @@ using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Core.Trading;
+using Stonk.Worker.Virtual;
 
 namespace Stonk.Worker.Orders;
 
@@ -15,6 +16,12 @@ public sealed record OrderOutcome(RiskCheckResult Risk, OrderResult Result, Ledg
 {
     /// <summary>The order was handed to the broker client (which, in DryRun, did not send it).</summary>
     public bool ReachedBroker => Risk.IsAllowed;
+
+    /// <summary>
+    /// What the virtual account made of it, when DryRun kept it back and virtual
+    /// fills are on; otherwise <c>null</c>. Nothing virtual is ever real.
+    /// </summary>
+    public VirtualSubmission? Virtual { get; init; }
 }
 
 /// <summary>
@@ -30,6 +37,9 @@ public sealed record OrderOutcome(RiskCheckResult Risk, OrderResult Result, Ledg
 ///   3. The order is written down, then handed to the broker client. In front
 ///      of the broker adapter stands the DryRun gate (DryRunBrokerClient).
 ///   4. The answer is written down and journaled.
+///   5. Only while DryRun is on: an order the DryRun gate kept back goes to the
+///      virtual account, which fills it against the real minute bars with the
+///      backtest's rules (<see cref="VirtualAccount"/>). Nothing there is sent.
 ///
 /// There is no other call to <see cref="IBrokerClient.PlaceOrderAsync"/> in the worker.
 /// </summary>
@@ -43,6 +53,7 @@ public sealed class OrderExecutor
     public const string UnknownOutcomeTodayCode = "unknown-outcome-today";
     public const string RealizedPnLUnknownCode = "realized-pnl-unknown";
     public const string DuplicateOrderCode = "duplicate-order";
+    public const string VirtualOnlyCode = "virtual-only";
 
     // Answers of the broker adapter that mean "never left this program".
     private static readonly HashSet<string> NeverSentCodes = new(StringComparer.Ordinal)
@@ -58,6 +69,7 @@ public sealed class OrderExecutor
     private readonly RiskConfig _riskConfig;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<OrderExecutor> _logger;
+    private readonly VirtualAccount? _virtual;
     private string? _lastLoggedRefusal;
 
     public OrderExecutor(
@@ -68,7 +80,8 @@ public sealed class OrderExecutor
         ITradeJournal journal,
         IOptions<RiskConfig> riskConfig,
         TimeProvider timeProvider,
-        ILogger<OrderExecutor> logger)
+        ILogger<OrderExecutor> logger,
+        VirtualAccount? virtualAccount = null)
     {
         _broker = broker ?? throw new ArgumentNullException(nameof(broker));
         _riskGuard = riskGuard ?? throw new ArgumentNullException(nameof(riskGuard));
@@ -78,6 +91,7 @@ public sealed class OrderExecutor
         _riskConfig = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value;
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _virtual = virtualAccount;
     }
 
     /// <summary>
@@ -127,6 +141,19 @@ public sealed class OrderExecutor
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(balance);
+
+        // 0. An order for a virtual position never becomes a real order.
+        if (request.VirtualOnly && !(_gate.IsDryRun && _virtual is { IsActive: true }))
+        {
+            _logger.LogError(
+                "Order {ClientOrderId} sells a virtual position, but DryRun is off: it is refused and nothing is sent.",
+                request.ClientOrderId);
+            return await RefuseAsync(
+                request,
+                RiskCheckResult.Reject("The order is for a virtual position and DryRun is off; a virtual position is never sold with a real order."),
+                VirtualOnlyCode,
+                cancellationToken).ConfigureAwait(false);
+        }
 
         // 1. RiskGuard, exactly as the backtest calls it.
         var risk = _riskGuard.EvaluateOrder(request, referencePrice, balance.RealizedPnL ?? 0m, balance.UnrealizedPnL);
@@ -212,7 +239,19 @@ public sealed class OrderExecutor
 
         _riskGuard.RecordOrderSubmission(request.Symbol, request.Side);
         await _journal.RecordOrderAsync(request, result, risk, cancellationToken).ConfigureAwait(false);
-        return new OrderOutcome(risk, result, record);
+
+        // 5. Kept back by DryRun: filled virtually, if at all.
+        VirtualSubmission? virtualSubmission = null;
+        if (state == LedgerOrderState.NotSent
+            && result.IsDryRun
+            && result.BrokerReturnCode == DryRunBrokerClient.DryRunReturnCode
+            && _gate.IsDryRun
+            && _virtual is { IsActive: true })
+        {
+            virtualSubmission = _virtual.Submit(request, purpose, record.DecidedAt);
+        }
+
+        return new OrderOutcome(risk, result, record) { Virtual = virtualSubmission };
     }
 
     /// <summary>Why a real order must not be sent right now, or <c>null</c>.</summary>

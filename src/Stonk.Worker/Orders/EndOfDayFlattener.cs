@@ -5,6 +5,7 @@ using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Core.Trading;
+using Stonk.Worker.Virtual;
 
 namespace Stonk.Worker.Orders;
 
@@ -25,6 +26,12 @@ namespace Stonk.Worker.Orders;
 /// with the kill switch and the limits, the order records, the DryRun gate. A
 /// position larger than the single-order limit is sold in several orders.
 ///
+/// While DryRun is on and virtual fills are on, it does the same to the virtual
+/// account instead (<see cref="VirtualAccount"/>): the rule's waiting virtual
+/// orders are cancelled and the virtual positions are sold with orders marked
+/// <see cref="OrderRequest.VirtualOnly"/>, which the order road never sends.
+/// Real positions are not looked at then: DryRun could not sell them anyway.
+///
 /// What is still held when the market closes is reported as an error
 /// (<see cref="ReportAfterClose"/>). It stays in the records: the rule sees it the
 /// next trading day and that day's flatten sells it.
@@ -41,6 +48,7 @@ public sealed class EndOfDayFlattener
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<EndOfDayFlattener> _logger;
     private readonly TimeZoneInfo _zone;
+    private readonly VirtualAccount? _virtual;
     private readonly Dictionary<string, DateTimeOffset> _nextAttempt = new(StringComparer.Ordinal);
     private DateOnly? _startedOn;
     private DateOnly? _reportedOn;
@@ -51,7 +59,8 @@ public sealed class EndOfDayFlattener
         OrderLedger ledger,
         IOptions<RiskConfig> riskConfig,
         TimeProvider timeProvider,
-        ILogger<EndOfDayFlattener> logger)
+        ILogger<EndOfDayFlattener> logger,
+        VirtualAccount? virtualAccount = null)
     {
         _executor = executor ?? throw new ArgumentNullException(nameof(executor));
         _monitor = monitor ?? throw new ArgumentNullException(nameof(monitor));
@@ -60,7 +69,11 @@ public sealed class EndOfDayFlattener
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _zone = MarketTimeZone.Resolve(_riskConfig.MarketSession.TimeZoneId);
+        _virtual = virtualAccount;
     }
+
+    /// <summary>True while DryRun is on and the virtual account is wired: the flatten works on it.</summary>
+    public bool IsVirtual => _virtual is { IsActive: true };
 
     /// <summary>Whether the flatten time of the day has come (and flattening is on).</summary>
     public bool IsFlattenTime(DateTimeOffset now) =>
@@ -74,6 +87,12 @@ public sealed class EndOfDayFlattener
         ArgumentNullException.ThrowIfNull(balance);
         var now = _timeProvider.GetUtcNow();
         var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, _zone).DateTime);
+        if (IsVirtual)
+        {
+            await RunVirtualAsync(balance, now, today, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         if (_startedOn != today)
         {
             _startedOn = today;
@@ -135,6 +154,69 @@ public sealed class EndOfDayFlattener
                 _logger.LogWarning(
                     "End-of-day flatten could not sell {Quantity} {Symbol}: {Reason} Trying again in {Seconds}s.",
                     quantity, position.Symbol, outcome.Result.Message, (int)RetryAfterRefusal.TotalSeconds);
+            }
+        }
+    }
+
+    /// <summary>The flatten of the virtual account: the same steps, on virtual orders and positions.</summary>
+    private async Task RunVirtualAsync(AccountBalance balance, DateTimeOffset now, DateOnly today, CancellationToken cancellationToken)
+    {
+        var virtualAccount = _virtual!;
+        if (_startedOn != today)
+        {
+            _startedOn = today;
+            _nextAttempt.Clear();
+            _logger.LogInformation(
+                "[VIRTUAL] End-of-day flatten started ({Time:HH\\:mm}): the trading rule is not asked any more today. Waiting virtual orders: {Pending}. Virtual positions: [{Positions}].",
+                _riskConfig.MarketSession.FlattenTime,
+                virtualAccount.Pending.Count(o => !o.IsFlatten),
+                Describe(virtualAccount.Positions));
+        }
+
+        // 1. The rule's waiting virtual orders are cancelled (the backtest does the same).
+        virtualAccount.CancelPendingForFlatten();
+
+        // 2. Sell the virtual positions, under the single-order limit, on the one road.
+        var pending = virtualAccount.Pending;
+        foreach (var position in virtualAccount.Positions)
+        {
+            if (_nextAttempt.TryGetValue(position.Symbol, out var notBefore) && now < notBefore)
+            {
+                continue;
+            }
+
+            var held = balance.Positions.FirstOrDefault(p => string.Equals(p.Symbol, position.Symbol, StringComparison.Ordinal));
+            var alreadySelling = pending
+                .Where(o => o.Request.Side == OrderSide.Sell && string.Equals(o.Request.Symbol, position.Symbol, StringComparison.Ordinal))
+                .Sum(o => o.Request.Quantity);
+            var toSell = position.Quantity - alreadySelling;
+            if (toSell <= 0 || held is null || held.CurrentPrice <= 0m)
+            {
+                continue;
+            }
+
+            var quantity = Math.Min(toSell, SellSplitter.MaxQuantityUnderCap(held.CurrentPrice, _riskConfig.MaxSingleOrderAmount));
+            var sequence = _ledger.Orders.Count(o => o.Purpose == OrderPurpose.Flatten && string.Equals(o.Symbol, position.Symbol, StringComparison.Ordinal)) + 1;
+            var request = new OrderRequest(
+                position.Symbol,
+                OrderSide.Sell,
+                OrderType.Market,
+                quantity,
+                Price: 0m,
+                ClientOrderId: string.Create(CultureInfo.InvariantCulture, $"stonk-{now.UtcDateTime:yyyyMMddHHmm}-{position.Symbol}-F{sequence}"),
+                Reason: "End-of-day flatten (virtual)")
+            {
+                VirtualOnly = true
+            };
+
+            var outcome = await _executor.SubmitAsync(request, OrderPurpose.Flatten, held.CurrentPrice, balance, cancellationToken).ConfigureAwait(false);
+            var accepted = outcome.Virtual?.Accepted == true;
+            _nextAttempt[position.Symbol] = now + (accepted ? RetryAfterSent : RetryAfterRefusal);
+            if (!accepted)
+            {
+                _logger.LogWarning(
+                    "[VIRTUAL] End-of-day flatten could not sell {Quantity} {Symbol} virtually: {Reason} Trying again in {Seconds}s.",
+                    quantity, position.Symbol, outcome.Virtual?.Reason ?? outcome.Result.Message, (int)RetryAfterRefusal.TotalSeconds);
             }
         }
     }

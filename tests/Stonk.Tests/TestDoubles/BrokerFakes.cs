@@ -6,6 +6,7 @@ using Stonk.Core.Risk;
 using Stonk.Core.Trading;
 using Stonk.Worker;
 using Stonk.Worker.Orders;
+using Stonk.Worker.Virtual;
 
 namespace Stonk.Tests.TestDoubles;
 
@@ -184,7 +185,8 @@ internal sealed class OrderPathKit : IDisposable
         WorkerOptions? workerOptions = null,
         IMarketCalendar? calendar = null,
         bool persistent = true,
-        string? folder = null)
+        string? folder = null,
+        VirtualTradingOptions? virtualTrading = null)
     {
         Time = time;
         Gate = gate ?? OrderSubmissionGate.DryRun;
@@ -206,12 +208,18 @@ internal sealed class OrderPathKit : IDisposable
         Ledger = new OrderLedger(persistent ? folder : null, time, Logs.For<OrderLedger>());
         Ledger.OpenDay(DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(time.GetUtcNow(), MarketTimeZone.Seoul).DateTime));
 
+        // The virtual account, when a test asks for it (the worker always wires it; it acts only in DryRun).
+        if (virtualTrading is not null)
+        {
+            Virtual = new VirtualAccount(Options.Create(virtualTrading), Options.Create(RiskConfig), Gate, time, Logs.For<VirtualAccount>());
+        }
+
         // As in the worker: every order and every cancel goes through the DryRun gate first.
         GatedBroker = new DryRunBrokerClient(Broker, Gate, Logs.For<DryRunBrokerClient>(), time);
         GatedManagement = new DryRunOrderManagementClient(Management, Gate, Logs.For<DryRunOrderManagementClient>());
-        Executor = new OrderExecutor(GatedBroker, RiskGuard, Ledger, Gate, Journal, Options.Create(RiskConfig), time, Logs.For<OrderExecutor>());
+        Executor = new OrderExecutor(GatedBroker, RiskGuard, Ledger, Gate, Journal, Options.Create(RiskConfig), time, Logs.For<OrderExecutor>(), Virtual);
         Monitor = new OrderMonitor(GatedManagement, Ledger, Options.Create(WorkerOptions), time, Logs.For<OrderMonitor>());
-        Flattener = new EndOfDayFlattener(Executor, Monitor, Ledger, Options.Create(RiskConfig), time, Logs.For<EndOfDayFlattener>());
+        Flattener = new EndOfDayFlattener(Executor, Monitor, Ledger, Options.Create(RiskConfig), time, Logs.For<EndOfDayFlattener>(), Virtual);
     }
 
     public TimeProvider Time { get; }
@@ -245,6 +253,9 @@ internal sealed class OrderPathKit : IDisposable
     public OrderMonitor Monitor { get; }
 
     public EndOfDayFlattener Flattener { get; }
+
+    /// <summary>The virtual account, or <c>null</c> when the test did not ask for one.</summary>
+    public VirtualAccount? Virtual { get; }
 
     public LogCollector Logs { get; } = new();
 

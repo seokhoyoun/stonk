@@ -1,0 +1,520 @@
+using System.Globalization;
+using Stonk.Core.MarketData;
+using Stonk.Core.Models;
+
+namespace Stonk.Core.Trading.Simulation;
+
+/// <summary>How a simulated order came to fill.</summary>
+public enum SimulatedFillKind
+{
+    /// <summary>An order filled on the bar after its decision.</summary>
+    Signal = 0,
+
+    /// <summary>An end-of-day sell, filled on the bar after the flatten time.</summary>
+    Flatten = 1,
+
+    /// <summary>
+    /// An end-of-day sell when the symbol had no later bar that day: filled at the
+    /// day's last close, moved against the order by the configured ticks.
+    /// </summary>
+    FlattenAtLastClose = 2
+}
+
+/// <summary>Why a simulated order ended without a fill.</summary>
+public enum SimulatedLapseKind
+{
+    /// <summary>Never filled: limit not traded through, no later bar, or cancelled by the flatten.</summary>
+    Expired = 0,
+
+    /// <summary>Its bar came, but the account could not pay for one share at the fill price.</summary>
+    Unfillable = 1
+}
+
+/// <summary>An order waiting in a <see cref="SimulatedAccount"/> for its fill bar.</summary>
+/// <param name="Date">Trading day of the order. It can fill on that day only.</param>
+/// <param name="SignalTime">
+/// Market time from which a bar may fill it: the close of the bar it was decided on.
+/// A bar that started before this never fills it.
+/// </param>
+/// <param name="ReservedCash">Cash set aside for a buy until it fills or lapses.</param>
+public sealed record SimulatedOrder(
+    long Sequence,
+    OrderRequest Request,
+    DateOnly Date,
+    TimeOnly SignalTime,
+    decimal ReservedCash,
+    bool IsFlatten);
+
+/// <summary>Something that happened to a <see cref="SimulatedOrder"/>.</summary>
+/// <param name="Time">Start of the bar it happened on (or the time it was cancelled).</param>
+public abstract record SimulatedOutcome(SimulatedOrder Order, DateOnly Date, TimeOnly Time);
+
+/// <summary>One simulated execution.</summary>
+/// <param name="ReferencePrice">The open of the fill bar (or the last close for <see cref="SimulatedFillKind.FlattenAtLastClose"/>).</param>
+/// <param name="SpreadSlippageCost">|Price - reference| x Quantity for orders that crossed at the open; zero for a limit filled at its limit.</param>
+/// <param name="CashAfter">Cash usable today after the fill.</param>
+/// <param name="Sale">For a sell: what it realized. <c>null</c> for a buy.</param>
+public sealed record SimulatedFill(
+    SimulatedOrder Order,
+    DateOnly Date,
+    TimeOnly Time,
+    SimulatedFillKind Kind,
+    int Quantity,
+    decimal ReferencePrice,
+    decimal Price,
+    decimal Amount,
+    decimal Commission,
+    decimal Tax,
+    decimal SpreadSlippageCost,
+    decimal CashAfter,
+    long BarVolume,
+    PositionSale? Sale) : SimulatedOutcome(Order, Date, Time);
+
+/// <summary>A simulated order that ended without a fill.</summary>
+public sealed record SimulatedLapse(
+    SimulatedOrder Order,
+    DateOnly Date,
+    TimeOnly Time,
+    SimulatedLapseKind Kind,
+    string Reason) : SimulatedOutcome(Order, Date, Time);
+
+/// <summary>Everything a <see cref="SimulatedAccount"/> holds, to save it and load it back.</summary>
+public sealed record SimulatedAccountState
+{
+    public decimal InitialCash { get; init; }
+
+    public decimal Cash { get; init; }
+
+    public decimal UnsettledProceeds { get; init; }
+
+    public decimal RealizedToday { get; init; }
+
+    public decimal MinimumCash { get; init; }
+
+    public long Sequence { get; init; }
+
+    public List<BookPosition> Positions { get; init; } = [];
+
+    public List<SimulatedOrder> Pending { get; init; } = [];
+
+    public Dictionary<string, decimal> LastPrices { get; init; } = [];
+
+    public Dictionary<string, TimeOnly> LastBarTimesToday { get; init; } = [];
+}
+
+/// <summary>
+/// A cash account that fills orders against minute bars. The backtest engine and
+/// the live worker's virtual fills (DryRun) both use this one class, so an order
+/// fills at the same price, with the same costs, in both:
+///
+///   - an order fills on the first bar of its symbol that starts at or after the
+///     close of the bar it was decided on, at that bar's open moved against the
+///     order by the configured ticks (a limit order: see <see cref="FillPrice"/>);
+///   - commission on buys and sells, tax on sells, rounded per order (<see cref="CostModel"/>);
+///   - never more cash than there is (a gap up shrinks a buy), never a share that
+///     is not held, no margin, no short selling;
+///   - an order that has not filled by the end of its day lapses.
+///
+/// Positions and realized profit and loss are kept by <see cref="PositionBook"/>,
+/// the class the live order records use too. It is not thread-safe.
+/// </summary>
+public sealed class SimulatedAccount
+{
+    private readonly CostModel _costs;
+    private readonly FillSettings _fills;
+    private readonly SaleProceedsUse _proceedsUse;
+    private readonly PositionBook _book;
+    private readonly List<SimulatedOrder> _pending;
+    private readonly Dictionary<string, decimal> _lastPrice;
+    private readonly Dictionary<string, TimeOnly> _lastBarTimeToday;
+
+    private decimal _cash;
+    private decimal _unsettledProceeds;
+    private decimal _realizedToday;
+    private decimal _minimumCash;
+    private long _sequence;
+
+    public SimulatedAccount(decimal initialCash, CostSettings costs, FillSettings fills, SaleProceedsUse proceedsUse)
+        : this(new SimulatedAccountState { InitialCash = initialCash, Cash = initialCash, MinimumCash = initialCash }, costs, fills, proceedsUse)
+    {
+    }
+
+    /// <summary>An account as it was saved by <see cref="ToState"/>.</summary>
+    public SimulatedAccount(SimulatedAccountState state, CostSettings costs, FillSettings fills, SaleProceedsUse proceedsUse)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        _costs = new CostModel(costs ?? throw new ArgumentNullException(nameof(costs)));
+        _fills = fills ?? throw new ArgumentNullException(nameof(fills));
+        _proceedsUse = proceedsUse;
+
+        InitialCash = state.InitialCash;
+        _cash = state.Cash;
+        _unsettledProceeds = state.UnsettledProceeds;
+        _realizedToday = state.RealizedToday;
+        _minimumCash = state.MinimumCash;
+        _sequence = state.Sequence;
+        _book = new PositionBook(state.Positions ?? []);
+        _pending = [.. state.Pending ?? []];
+        _lastPrice = new Dictionary<string, decimal>(state.LastPrices ?? [], StringComparer.Ordinal);
+        _lastBarTimeToday = new Dictionary<string, TimeOnly>(state.LastBarTimesToday ?? [], StringComparer.Ordinal);
+    }
+
+    public decimal InitialCash { get; }
+
+    /// <summary>Cash usable now (sale proceeds held back under <see cref="SaleProceedsUse.NextTradingDay"/> are not in it).</summary>
+    public decimal Cash => _cash;
+
+    /// <summary>Proceeds of today's sales that may be used from the next trading day.</summary>
+    public decimal UnsettledProceeds => _unsettledProceeds;
+
+    /// <summary>Net profit or loss realized since <see cref="StartDay"/>, after costs.</summary>
+    public decimal RealizedToday => _realizedToday;
+
+    /// <summary>The lowest cash ever seen after a buy.</summary>
+    public decimal MinimumCash => _minimumCash;
+
+    public CostModel Costs => _costs;
+
+    public IReadOnlyList<BookPosition> Positions => _book.Positions;
+
+    public IReadOnlyList<SimulatedOrder> Pending => _pending.ToList();
+
+    public int QuantityOf(string symbol) => _book.QuantityOf(symbol);
+
+    public decimal? LastPriceOf(string symbol) => _lastPrice.TryGetValue(symbol, out var price) ? price : null;
+
+    /// <summary>Cash not already set aside for buy orders that have not filled yet.</summary>
+    public decimal OrderableCash => Math.Max(0m, _cash - _pending.Sum(p => p.ReservedCash));
+
+    /// <summary>Cash plus the holdings at their last known price.</summary>
+    public decimal Equity =>
+        _cash + _unsettledProceeds + _book.Positions.Sum(p => p.Quantity * _lastPrice.GetValueOrDefault(p.Symbol, p.AveragePrice));
+
+    public SimulatedAccountState ToState() => new()
+    {
+        InitialCash = InitialCash,
+        Cash = _cash,
+        UnsettledProceeds = _unsettledProceeds,
+        RealizedToday = _realizedToday,
+        MinimumCash = _minimumCash,
+        Sequence = _sequence,
+        Positions = [.. _book.Positions],
+        Pending = [.. _pending],
+        LastPrices = new Dictionary<string, decimal>(_lastPrice, StringComparer.Ordinal),
+        LastBarTimesToday = new Dictionary<string, TimeOnly>(_lastBarTimeToday, StringComparer.Ordinal)
+    };
+
+    /// <summary>A new trading day: yesterday's sale proceeds become usable, today's realized profit and loss starts at zero.</summary>
+    public void StartDay()
+    {
+        _cash += _unsettledProceeds;
+        _unsettledProceeds = 0m;
+        _realizedToday = 0m;
+        _lastBarTimeToday.Clear();
+    }
+
+    /// <summary>A bar has closed: its close is now the symbol's last price.</summary>
+    public void MarkBar(MinuteBar bar)
+    {
+        ArgumentNullException.ThrowIfNull(bar);
+        _lastPrice[bar.Symbol] = bar.Close;
+        _lastBarTimeToday[bar.Symbol] = bar.Time;
+    }
+
+    /// <summary>
+    /// What a broker does with a cash account's order: refuses a limit off the tick
+    /// grid, a sell of shares that are not free to sell, a buy the orderable cash
+    /// does not pay for (estimated at the limit, or at the last close for a market
+    /// order). Otherwise the order waits for its fill bar.
+    /// </summary>
+    /// <returns>The reason it was refused, or <c>null</c> when it was accepted.</returns>
+    public string? Submit(OrderRequest request, DateOnly date, TimeOnly signalTime, out SimulatedOrder? order, bool isFlatten = false)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        order = null;
+        if (request.Quantity <= 0)
+        {
+            return $"Quantity {request.Quantity} is not a positive number of shares.";
+        }
+
+        if (!_lastPrice.TryGetValue(request.Symbol, out var lastPrice))
+        {
+            return "No price is known for this symbol.";
+        }
+
+        if (request.Type == OrderType.Limit && !KrxTickSize.IsAligned(request.Price))
+        {
+            return $"Limit price {Format(request.Price)} is not on the KRX tick grid.";
+        }
+
+        var reserved = 0m;
+        if (request.Side == OrderSide.Sell)
+        {
+            var heldQuantity = _book.QuantityOf(request.Symbol);
+            var alreadySelling = _pending
+                .Where(p => p.Request.Side == OrderSide.Sell && p.Request.Symbol == request.Symbol)
+                .Sum(p => p.Request.Quantity);
+            if (request.Quantity > heldQuantity - alreadySelling)
+            {
+                return $"Sell quantity {request.Quantity} exceeds the {heldQuantity - alreadySelling} shares free to sell (no short selling).";
+            }
+        }
+        else
+        {
+            var estimatePrice = request.Type == OrderType.Limit ? request.Price : lastPrice;
+            reserved = _costs.BuyCost(estimatePrice, request.Quantity);
+            var orderable = OrderableCash;
+            if (reserved > orderable)
+            {
+                return $"Estimated cost {Format(reserved)} exceeds orderable cash {Format(orderable)}.";
+            }
+        }
+
+        order = new SimulatedOrder(++_sequence, request, date, signalTime, reserved, isFlatten);
+        _pending.Add(order);
+        return null;
+    }
+
+    /// <summary>
+    /// Fills the waiting orders whose symbol has a bar in <paramref name="current"/>
+    /// (bars that all start at <paramref name="minute"/>), oldest order first. Call
+    /// it before the bars are marked with <see cref="MarkBar"/>.
+    /// </summary>
+    public IReadOnlyList<SimulatedOutcome> FillOn(DateOnly date, TimeOnly minute, IReadOnlyDictionary<string, MinuteBar> current)
+    {
+        ArgumentNullException.ThrowIfNull(current);
+        if (_pending.Count == 0)
+        {
+            return [];
+        }
+
+        var outcomes = new List<SimulatedOutcome>();
+        foreach (var order in _pending.ToList())
+        {
+            if (order.Date != date || minute < order.SignalTime || !current.TryGetValue(order.Request.Symbol, out var bar))
+            {
+                continue; // waits for the symbol's next bar
+            }
+
+            _pending.Remove(order);
+            var price = FillPrice(order.Request, bar, _fills.AdverseTicks, out var crossedAtOpen);
+            if (price is null)
+            {
+                outcomes.Add(new SimulatedLapse(order, date, minute, SimulatedLapseKind.Expired,
+                    $"Limit {Format(order.Request.Price)} was not traded through on the next bar; the order lapsed."));
+                continue;
+            }
+
+            var kind = order.IsFlatten ? SimulatedFillKind.Flatten : SimulatedFillKind.Signal;
+            var spreadReference = crossedAtOpen ? bar.Open : price.Value;
+            outcomes.Add(Execute(order, date, minute, bar.Open, spreadReference, price.Value, kind, bar.Volume));
+        }
+
+        return outcomes;
+    }
+
+    /// <summary>Cancels every waiting order (the end-of-day flatten starts with this).</summary>
+    public IReadOnlyList<SimulatedLapse> CancelPending(DateOnly date, TimeOnly time, string reason, bool includeFlatten = true)
+    {
+        var cancelled = _pending.Where(o => includeFlatten || !o.IsFlatten).ToList();
+        foreach (var order in cancelled)
+        {
+            _pending.Remove(order);
+        }
+
+        return cancelled.Select(o => new SimulatedLapse(o, date, time, SimulatedLapseKind.Expired, reason)).ToList();
+    }
+
+    /// <summary>A market sell of everything held, waiting for the bar after <paramref name="signalTime"/>.</summary>
+    public IReadOnlyList<SimulatedOrder> AddFlattenOrders(DateOnly date, TimeOnly signalTime)
+    {
+        var added = new List<SimulatedOrder>();
+        foreach (var position in _book.Positions)
+        {
+            var order = new SimulatedOrder(
+                ++_sequence,
+                new OrderRequest(position.Symbol, OrderSide.Sell, OrderType.Market, position.Quantity, Reason: "End-of-day flatten"),
+                date,
+                signalTime,
+                ReservedCash: 0m,
+                IsFlatten: true);
+            _pending.Add(order);
+            added.Add(order);
+        }
+
+        return added;
+    }
+
+    /// <summary>
+    /// The end of a trading day: orders that have not filled lapse, and when
+    /// <paramref name="flatten"/> is on, whatever is still held is sold at the
+    /// day's last close moved against the sale (the symbol had no bar after the
+    /// flatten time).
+    /// </summary>
+    public IReadOnlyList<SimulatedOutcome> CloseDay(DateOnly date, TimeOnly marketClose, bool flatten)
+    {
+        var outcomes = new List<SimulatedOutcome>();
+        foreach (var order in _pending.Where(o => !o.IsFlatten))
+        {
+            outcomes.Add(new SimulatedLapse(order, date, marketClose, SimulatedLapseKind.Expired,
+                "No later bar for the symbol on this day; the order lapsed."));
+        }
+
+        _pending.Clear();
+        if (!flatten)
+        {
+            return outcomes;
+        }
+
+        foreach (var holding in _book.Positions)
+        {
+            var symbol = holding.Symbol;
+            var reference = _lastPrice.TryGetValue(symbol, out var last) ? last : holding.AveragePrice;
+            var price = KrxTickSize.StepDown(reference, _fills.AdverseTicks);
+            var time = _lastBarTimeToday.TryGetValue(symbol, out var lastBarTime) ? lastBarTime : marketClose;
+            var order = new SimulatedOrder(
+                ++_sequence,
+                new OrderRequest(symbol, OrderSide.Sell, OrderType.Market, holding.Quantity, Reason: "End-of-day flatten (no later bar)"),
+                date,
+                time.AddMinutes(1),
+                ReservedCash: 0m,
+                IsFlatten: true);
+            outcomes.Add(Execute(order, date, time, reference, reference, price, SimulatedFillKind.FlattenAtLastClose, barVolume: 0));
+        }
+
+        return outcomes;
+    }
+
+    /// <summary>The account as a rule sees it: cash, holdings at their last price, today's realized profit and loss.</summary>
+    public AccountBalance BuildBalance(DateTimeOffset retrievedAt)
+    {
+        var positions = new List<Position>();
+        var unrealized = 0m;
+        foreach (var holding in _book.Positions)
+        {
+            var symbol = holding.Symbol;
+            var average = holding.AveragePrice;
+            var price = _lastPrice.TryGetValue(symbol, out var last) ? last : average;
+            var pnl = (price - average) * holding.Quantity;
+            unrealized += pnl;
+            positions.Add(new Position(
+                Symbol: symbol,
+                Name: string.Empty,
+                Quantity: holding.Quantity,
+                AveragePurchasePrice: average,
+                CurrentPrice: price,
+                EvaluationAmount: price * holding.Quantity,
+                UnrealizedPnL: pnl,
+                ProfitRate: average == 0m ? 0m : (price / average - 1m) * 100m));
+        }
+
+        return new AccountBalance(
+            TotalCash: _cash + _unsettledProceeds,
+            OrderableCash: OrderableCash,
+            TotalEvaluationAmount: Equity,
+            RealizedPnL: _realizedToday,
+            UnrealizedPnL: unrealized,
+            Positions: positions.AsReadOnly(),
+            RetrievedAt: retrievedAt);
+    }
+
+    /// <summary>
+    /// The price an order gets on the bar after its decision, or <c>null</c> when a
+    /// limit order does not fill.
+    /// Market: the bar's open moved against the order by <paramref name="adverseTicks"/>.
+    /// Limit: when the open is already at or through the limit, as a market order
+    /// but never worse than the limit; otherwise at the limit, and only when the
+    /// bar traded strictly through it (a touch is not counted as a fill).
+    /// </summary>
+    public static decimal? FillPrice(OrderRequest request, MinuteBar bar, int adverseTicks, out bool crossedAtOpen)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(bar);
+        var isBuy = request.Side == OrderSide.Buy;
+        var marketable = isBuy ? KrxTickSize.StepUp(bar.Open, adverseTicks) : KrxTickSize.StepDown(bar.Open, adverseTicks);
+
+        if (request.Type == OrderType.Market)
+        {
+            crossedAtOpen = true;
+            return marketable;
+        }
+
+        var limit = request.Price;
+        if (isBuy ? bar.Open <= limit : bar.Open >= limit)
+        {
+            crossedAtOpen = true;
+            return isBuy ? Math.Min(limit, marketable) : Math.Max(limit, marketable);
+        }
+
+        crossedAtOpen = false;
+        return (isBuy ? bar.Low < limit : bar.High > limit) ? limit : null;
+    }
+
+    private SimulatedOutcome Execute(
+        SimulatedOrder order,
+        DateOnly date,
+        TimeOnly time,
+        decimal referencePrice,
+        decimal spreadReference,
+        decimal price,
+        SimulatedFillKind kind,
+        long barVolume)
+    {
+        var request = order.Request;
+
+        if (request.Side == OrderSide.Buy)
+        {
+            // Never spend cash that is not there: a gap up shrinks the order.
+            var quantity = request.Quantity;
+            if (_costs.BuyCost(price, quantity) > _cash)
+            {
+                quantity = _costs.MaxAffordableQuantity(_cash, price);
+            }
+
+            if (quantity <= 0)
+            {
+                return new SimulatedLapse(order, date, time, SimulatedLapseKind.Unfillable,
+                    $"Cash {Format(_cash)} does not pay for one share at {Format(price)}.");
+            }
+
+            var amount = price * quantity;
+            var commission = _costs.Commission(amount);
+            _cash -= amount + commission;
+            _minimumCash = Math.Min(_minimumCash, _cash);
+            _book.ApplyBuy(request.Symbol, quantity, amount, commission);
+
+            return new SimulatedFill(order, date, time, kind, quantity, referencePrice, price, amount, commission, 0m,
+                Math.Abs(price - spreadReference) * quantity, _cash, barVolume, Sale: null);
+        }
+
+        var sellQuantity = Math.Min(request.Quantity, _book.QuantityOf(request.Symbol));
+        if (sellQuantity <= 0)
+        {
+            return new SimulatedLapse(order, date, time, SimulatedLapseKind.Unfillable, "Nothing is held to sell.");
+        }
+
+        var sellAmount = price * sellQuantity;
+        var sellCommission = _costs.Commission(sellAmount);
+        var tax = _costs.SellTax(sellAmount);
+
+        // Average cost: the sold shares take their share of the cost and of the buy commission.
+        var sale = _book.ApplySell(request.Symbol, sellQuantity, sellAmount, sellCommission, tax);
+
+        var proceeds = sellAmount - sellCommission - tax;
+        if (_proceedsUse == SaleProceedsUse.SameDay)
+        {
+            _cash += proceeds;
+        }
+        else
+        {
+            _unsettledProceeds += proceeds;
+        }
+
+        _realizedToday += sale.Net;
+
+        return new SimulatedFill(order, date, time, kind, sellQuantity, referencePrice, price, sellAmount, sellCommission, tax,
+            Math.Abs(price - spreadReference) * sellQuantity, _cash, barVolume, sale);
+    }
+
+    private static string Format(decimal value) => value.ToString("0.####", CultureInfo.InvariantCulture);
+}
