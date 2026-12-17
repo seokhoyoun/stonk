@@ -1,0 +1,164 @@
+using System.Globalization;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Stonk.Core.Feeds;
+using Stonk.Core.MarketData;
+
+namespace Stonk.Backtest;
+
+/// <summary>The symbols watched on one trading day and where the list came from.</summary>
+/// <param name="Origin">Short text for the reports, e.g. <c>fixed</c> or <c>feed 2026-12-16</c>.</param>
+public sealed record WatchlistSelection(IReadOnlyList<string> Symbols, string Origin);
+
+/// <summary>Chooses the watched symbols for a trading day using only what was known that morning.</summary>
+public interface IWatchlistSource
+{
+    /// <param name="symbolsWithData">Symbols that have bars on <paramref name="tradingDate"/>.</param>
+    WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData);
+
+    /// <summary>One line for the report on how the watchlist is chosen, with its caveats.</summary>
+    string Describe();
+}
+
+/// <summary>The same symbols every day.</summary>
+public sealed class FixedWatchlist : IWatchlistSource
+{
+    private readonly IReadOnlyList<string> _symbols;
+
+    public FixedWatchlist(IEnumerable<string> symbols)
+    {
+        ArgumentNullException.ThrowIfNull(symbols);
+        _symbols = symbols.Select(s => s.Trim()).Where(s => s.Length > 0).Distinct(StringComparer.Ordinal).ToList().AsReadOnly();
+        var invalid = _symbols.FirstOrDefault(s => !MinuteBarFile.IsValidSymbol(s));
+        if (invalid is not null)
+        {
+            throw new ArgumentException($"'{invalid}' is not a 6-character KRX stock code.", nameof(symbols));
+        }
+    }
+
+    public WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData) =>
+        new(_symbols, "fixed");
+
+    public string Describe() =>
+        $"고정 목록 {_symbols.Count}종목. 이 목록이 돌리는 기간보다 나중에 정해진 것이면 결과가 실제보다 좋게 보일 수 있습니다.";
+}
+
+/// <summary>Every symbol that has data on the day.</summary>
+public sealed class AllDataSymbolsWatchlist : IWatchlistSource
+{
+    public WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData) =>
+        new(symbolsWithData, "all-data");
+
+    public string Describe() =>
+        "그날 시세 파일이 있는 모든 종목. 어떤 종목의 시세를 모을지를 나중에 정했다면 결과가 실제보다 좋게 보일 수 있습니다.";
+}
+
+/// <summary>
+/// The Malphite feed as it stood on the morning of each trading day: of the feed
+/// files in a folder, the newest one generated before that day's market open.
+/// A feed generated later is never used for an earlier day.
+/// </summary>
+public sealed class DatedFeedWatchlist : IWatchlistSource
+{
+    private readonly IReadOnlyList<MagicFormulaFeed> _feeds;
+    private readonly int _topN;
+    private readonly IWatchlistSource? _fallback;
+    private readonly TimeZoneInfo _marketTimeZone;
+    private readonly TimeOnly _marketOpen;
+    private readonly string _directory;
+
+    private DatedFeedWatchlist(
+        string directory,
+        IReadOnlyList<MagicFormulaFeed> feeds,
+        int topN,
+        IWatchlistSource? fallback,
+        TimeZoneInfo marketTimeZone,
+        TimeOnly marketOpen)
+    {
+        _directory = directory;
+        _feeds = feeds;
+        _topN = topN;
+        _fallback = fallback;
+        _marketTimeZone = marketTimeZone;
+        _marketOpen = marketOpen;
+    }
+
+    public int FeedCount => _feeds.Count;
+
+    /// <summary>
+    /// Loads every <c>*.json</c> feed file in <paramref name="directory"/> with the same
+    /// loader and validation the live worker uses. A file that fails validation stops the load.
+    /// </summary>
+    public static async Task<DatedFeedWatchlist> LoadAsync(
+        string directory,
+        int topN,
+        IWatchlistSource? fallback,
+        TimeZoneInfo marketTimeZone,
+        TimeOnly marketOpen,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(topN);
+        ArgumentNullException.ThrowIfNull(marketTimeZone);
+        if (!Directory.Exists(directory))
+        {
+            throw new DirectoryNotFoundException($"Feed history folder '{directory}' does not exist.");
+        }
+
+        var feeds = new List<MagicFormulaFeed>();
+        foreach (var file in Directory.EnumerateFiles(directory, "*.json").OrderBy(f => f, StringComparer.Ordinal))
+        {
+            var provider = new JsonMagicFormulaFeedProvider(
+                Options.Create(new MagicFormulaFeedOptions { FeedFilePath = file, MaxStaleDays = -1 }),
+                NullLogger<JsonMagicFormulaFeedProvider>.Instance);
+            var feed = await provider.LoadLatestAsync(cancellationToken).ConfigureAwait(false);
+            if (feed is not null)
+            {
+                feeds.Add(feed);
+            }
+        }
+
+        feeds.Sort((a, b) => a.GeneratedAt.CompareTo(b.GeneratedAt));
+        return new DatedFeedWatchlist(directory, feeds.AsReadOnly(), topN, fallback, marketTimeZone, marketOpen);
+    }
+
+    public WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData)
+    {
+        var open = MarketTimeZone.ToInstant(_marketTimeZone, tradingDate, _marketOpen);
+
+        // Newest feed that already existed when the market opened that day.
+        MagicFormulaFeed? chosen = null;
+        foreach (var feed in _feeds)
+        {
+            if (feed.GeneratedAt < open && feed.AsOfDate <= tradingDate)
+            {
+                chosen = feed;
+            }
+        }
+
+        if (chosen is null)
+        {
+            if (_fallback is null)
+            {
+                return new WatchlistSelection([], "no-feed");
+            }
+
+            var fallback = _fallback.GetWatchlist(tradingDate, symbolsWithData);
+            return fallback with { Origin = $"no-feed/{fallback.Origin}" };
+        }
+
+        var symbols = chosen.Items.Take(_topN).Select(i => i.Symbol).ToList().AsReadOnly();
+        return new WatchlistSelection(
+            symbols,
+            "feed " + chosen.AsOfDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+    }
+
+    public string Describe()
+    {
+        var fallback = _fallback is null
+            ? "그날 아침까지 나온 피드가 없는 날은 감시 종목이 없습니다."
+            : "그날 아침까지 나온 피드가 없는 날은 다음을 씁니다: " + _fallback.Describe();
+        return $"날짜별 피드 {_feeds.Count}개 ('{Path.GetFileName(Path.TrimEndingDirectorySeparator(_directory))}' 폴더), " +
+               $"그날 장 시작 전에 만들어진 가장 새 피드의 상위 {_topN}종목. {fallback}";
+    }
+}

@@ -5,7 +5,7 @@ using Stonk.Core.Models;
 namespace Stonk.Worker.Strategies;
 
 /// <summary>
-/// Placeholder intraday strategy that observes quotes without generating trade signals.
+/// Placeholder intraday strategy that observes completed minute bars without generating trade signals.
 /// Replace or supplement with concrete strategy implementations.
 /// </summary>
 public sealed class NoOpIntradayStrategy : ITradingStrategy
@@ -20,18 +20,21 @@ public sealed class NoOpIntradayStrategy : ITradingStrategy
     public string Name => nameof(NoOpIntradayStrategy);
 
     public Task<TradeSignal?> EvaluateAsync(
-        StockQuote quote,
-        AccountBalance balance,
+        StrategyContext context,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(context);
+
         _logger.LogDebug(
-            "Strategy {StrategyName} observed {Symbol}: Price={CurrentPrice:N0}, ChangeRate={ChangeRate:F2}%, Volume={Volume:N0}, OrderableCash={OrderableCash:N0}",
+            "Strategy {StrategyName} observed {Symbol} bar {BarTime}: Close={Close:N0}, BarVolume={BarVolume:N0}, DayVolume={DayVolume:N0}, Bars={BarCount}, OrderableCash={OrderableCash:N0}",
             Name,
-            quote.Symbol,
-            quote.CurrentPrice,
-            quote.ChangeRate,
-            quote.AccumulatedVolume,
-            balance.OrderableCash);
+            context.Symbol,
+            context.LastBar.Time,
+            context.LastPrice,
+            context.LastBar.Volume,
+            context.Session.Volume,
+            context.Bars.Count,
+            context.Balance.OrderableCash);
 
         return Task.FromResult<TradeSignal?>(null);
     }

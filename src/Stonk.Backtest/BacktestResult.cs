@@ -1,0 +1,133 @@
+using Stonk.Core.Models;
+
+namespace Stonk.Backtest;
+
+public enum FillKind
+{
+    /// <summary>An order from the rule, filled on the bar after its signal.</summary>
+    Signal = 0,
+
+    /// <summary>The engine's end-of-day sell, filled on the bar after the flatten time.</summary>
+    Flatten = 1,
+
+    /// <summary>
+    /// The engine's end-of-day sell when the symbol had no later bar: filled at the
+    /// day's last close, moved against the order by the configured ticks.
+    /// </summary>
+    FlattenAtLastClose = 2
+}
+
+/// <summary>A signal the rule returned, before any check.</summary>
+public sealed record SignalRecord(
+    DateOnly Date,
+    TimeOnly Time,
+    string EvaluatedSymbol,
+    string Symbol,
+    OrderSide Side,
+    OrderType Type,
+    int Quantity,
+    decimal? LimitPrice,
+    string Reason);
+
+/// <summary>One execution.</summary>
+/// <param name="Time">Start of the bar the order filled on.</param>
+/// <param name="SignalTime">Close of the bar the order was decided on.</param>
+/// <param name="ReferencePrice">The open of the fill bar (or the last close for <see cref="FillKind.FlattenAtLastClose"/>).</param>
+/// <param name="SpreadSlippageCost">|Price - ReferencePrice| x Quantity for market orders; zero for limit orders.</param>
+/// <param name="BarVolume">Volume of the fill bar, to judge whether the fill is believable.</param>
+public sealed record FillRecord(
+    DateOnly Date,
+    TimeOnly Time,
+    TimeOnly SignalTime,
+    string Symbol,
+    OrderSide Side,
+    OrderType Type,
+    FillKind Kind,
+    int RequestedQuantity,
+    int Quantity,
+    decimal ReferencePrice,
+    decimal Price,
+    decimal Amount,
+    decimal Commission,
+    decimal Tax,
+    decimal SpreadSlippageCost,
+    decimal CashAfter,
+    long BarVolume,
+    string Reason);
+
+/// <summary>Shares sold, matched against their average purchase cost.</summary>
+/// <param name="NetPnL">GrossPnL minus the buy commission of the sold shares, the sell commission and the tax.</param>
+public sealed record ClosedTrade(
+    DateOnly Date,
+    TimeOnly Time,
+    string Symbol,
+    int Quantity,
+    decimal AverageBuyPrice,
+    decimal SellPrice,
+    decimal GrossPnL,
+    decimal BuyCommission,
+    decimal SellCommission,
+    decimal Tax,
+    decimal NetPnL);
+
+public enum RejectionStage
+{
+    /// <summary>Refused by RiskGuard, the same class the live worker uses.</summary>
+    RiskGuard = 0,
+
+    /// <summary>Refused when placed: a cash-account rule (cash, holdings, tick grid).</summary>
+    Submission = 1,
+
+    /// <summary>Could not fill: no cash left at the fill price.</summary>
+    Fill = 2,
+
+    /// <summary>Never filled: limit not reached, no later bar, or cancelled by the end-of-day flatten.</summary>
+    Expired = 3
+}
+
+public sealed record RejectedOrder(
+    DateOnly Date,
+    TimeOnly Time,
+    string Symbol,
+    OrderSide Side,
+    OrderType Type,
+    int Quantity,
+    decimal Price,
+    RejectionStage Stage,
+    string Reason);
+
+public sealed record DayResult(
+    DateOnly Date,
+    decimal StartEquity,
+    decimal EndEquity,
+    decimal NetPnL,
+    decimal ReturnRate,
+    decimal CumulativeReturnRate,
+    int FillCount,
+    int ClosedTradeCount,
+    decimal TradedAmount,
+    decimal Commission,
+    decimal Tax,
+    decimal SpreadSlippageCost,
+    decimal EndCash,
+    int OpenPositions,
+    int WatchedSymbols,
+    int WatchedSymbolsWithData,
+    string WatchlistOrigin);
+
+public sealed record BacktestResult(
+    string StrategyName,
+    BacktestSettings Settings,
+    string WatchlistDescription,
+    IReadOnlyList<string> DataSources,
+    IReadOnlyList<DayResult> Days,
+    IReadOnlyList<SignalRecord> Signals,
+    IReadOnlyList<FillRecord> Fills,
+    IReadOnlyList<ClosedTrade> Trades,
+    IReadOnlyList<RejectedOrder> RejectedOrders,
+    IReadOnlyList<string> Notes,
+    decimal MinimumCash)
+{
+    /// <summary>True when any bar that was read came from the synthetic generator.</summary>
+    public bool UsesSyntheticData => DataSources.Contains(Stonk.Core.MarketData.MinuteBarFile.SourceSynthetic);
+}
