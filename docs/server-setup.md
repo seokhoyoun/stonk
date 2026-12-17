@@ -2,7 +2,7 @@
 
 서버는 GitHub Release를 주기적으로 확인해 새 버전을 스스로 받아 교체한다 (pull 방식, [release.md](release.md)). 이 문서는 새 리눅스 서버(예: Oracle Cloud)에서 처음부터 따라 하는 절차와 평소 쓰는 명령이다.
 
-> **주의: 자동 교체의 뜻.** 기본 설정(`STONK_APPROVAL=none`)에서는 GitHub에 새 정식 릴리스가 올라오면 서버가 사람 없이 그것을 실계좌 키와 함께 실행한다. GitHub 계정이나 저장소가 탈취되면 공격자의 릴리스도 똑같이 실행된다. 체크섬과 출처 증명은 이것을 막지 못한다 (공격자의 릴리스도 이 저장소의 워크플로가 만든다). 실전 계좌로 돌리기 전에 아래 "자동 교체 대신 승인"을 검토한다. 승인 모드가 막는 것과 못 막는 것도 거기에 적었다.
+> **주의: 자동 교체의 뜻.** 기본 설정(`STONK_APPROVAL=none`, 교체 금지 시간 없음)에서는 GitHub에 새 정식 릴리스가 올라오면 서버가 장중이든 아니든 사람 없이 그것을 실계좌 키와 함께 실행한다. 장중 교체가 무엇을 잃는지는 아래 "장중 교체와 교체 금지 시간"에 적었다. GitHub 계정이나 저장소가 탈취되면 공격자의 릴리스도 똑같이 실행된다. 체크섬과 출처 증명은 이것을 막지 못한다 (공격자의 릴리스도 이 저장소의 워크플로가 만든다). 실전 계좌로 돌리기 전에 아래 "자동 교체 대신 승인"을 검토한다. 승인 모드가 막는 것과 못 막는 것도 거기에 적었다.
 
 ## 구성
 
@@ -11,15 +11,15 @@
 | `/opt/stonk/releases/<tag>/` | 버전별 묶음 (`Stonk.Worker`, `appsettings.json`, `BUILD_INFO`) | stonk-update |
 | `/opt/stonk/current` | 지금 쓰는 버전으로 가는 링크 | stonk-update |
 | `/etc/stonk/stonk.env` | 비밀값과 서버 설정 (root, 0600) | 사람. systemd가 워커에 넘김. **stonk-update는 읽지 못한다** (유닛에서 막음) |
-| `/etc/stonk-updater/updater.conf` | 갱신기 설정 (비밀값 없음) | 사람 |
+| `/etc/stonk-updater/updater.conf` | 자동 업데이트 스크립트 설정 (비밀값 없음) | 사람 |
 | `/var/lib/stonk/feeds/magic-formula/` | 말파이트 피드 (`latest.json`). root:stonk-feed 2775 | 쓰기: `stonk-feed` 그룹(앞으로 피드를 가져다 놓는 쪽). 워커는 읽기만 |
-| `/var/lib/stonk-updater/` | 갱신기 상태 (멈춤 표시, 직전 버전, 재시도 금지 목록, 승인) | stonk-update |
+| `/var/lib/stonk-updater/` | 자동 업데이트 스크립트 상태 (멈춤 표시, 직전 버전, 재시도 금지 목록, 승인) | stonk-update |
 | `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
-| `stonk-update.timer` / `.service` | 15분마다 갱신기 한 번 실행 | systemd |
+| `stonk-update.timer` / `.service` | 15분마다 자동 업데이트 스크립트 한 번 실행 | systemd |
 
 ## 처음 설치 (Oracle Cloud, x64와 ARM 공통)
 
-인스턴스 모양은 상관없다. AMD/Intel은 `linux-x64`, Ampere A1(ARM)은 `linux-arm64` 묶음을 갱신기가 `uname -m`으로 골라 받는다.
+인스턴스 모양은 상관없다. AMD/Intel은 `linux-x64`, Ampere A1(ARM)은 `linux-arm64` 묶음을 자동 업데이트 스크립트가 `uname -m`으로 골라 받는다.
 
 1. 패키지 설치
 
@@ -30,7 +30,7 @@
    sudo apt-get update && sudo apt-get install -y git curl tar gzip python3 util-linux tzdata libicu74
    ```
 
-   .NET 런타임은 필요 없다 (묶음이 자체 포함). 서버의 시간대는 바꾸지 않아도 된다 (장중 판단은 `Asia/Seoul`로 따로 계산한다).
+   .NET 런타임은 필요 없다 (묶음이 자체 포함). 서버의 시간대는 바꾸지 않아도 된다 (교체 금지 시간을 켜면 그 시각은 `STONK_TIMEZONE`, 기본 `Asia/Seoul`로 따로 계산한다).
 
 2. 저장소의 설치 파일을 받아 설치
 
@@ -47,7 +47,7 @@
    sudo nano /etc/stonk/stonk.env     # KIS_APP_KEY, KIS_APP_SECRET, KIS_ACCOUNT_NO
    ```
 
-   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 다른 설정(리스크 한도 등)도 이 파일에 `Risk__MaxDailyLoss=100000`처럼 넣는다. `appsettings.Local.json`은 쓰지 않는다 (갱신기가 새 버전 폴더에 만들지 않는다). 피드 경로는 틀에 이미 `MALPHITE_FEED_PATH=/var/lib/stonk/feeds/magic-formula/latest.json`으로 들어 있다 (아래 "말파이트 피드").
+   처음에는 `KIS_IS_PAPER=true`, `KIS_DRY_RUN=true`를 그대로 둔다. 다른 설정(리스크 한도 등)도 이 파일에 `Risk__MaxDailyLoss=100000`처럼 넣는다. `appsettings.Local.json`은 쓰지 않는다 (자동 업데이트 스크립트가 새 버전 폴더에 만들지 않는다). 피드 경로는 틀에 이미 `MALPHITE_FEED_PATH=/var/lib/stonk/feeds/magic-formula/latest.json`으로 들어 있다 (아래 "말파이트 피드").
 
 4. 워커 시작과 확인
 
@@ -58,7 +58,7 @@
 
    `Stonk TradingHostedService started. Version=..., Commit=..., Mode=PAPER (VTS), DryRun=True` 줄이 보여야 한다.
 
-5. 자동 갱신 켜기
+5. 자동 업데이트 켜기
 
    ```bash
    sudo systemctl enable --now stonk-update.timer
@@ -76,7 +76,7 @@
 - 감시 종목을 바꾸려면 `stonk.env`에 `Worker__WatchSymbols__0=005930`, `Worker__WatchSymbols__1=...`처럼 넣는다.
 - **남은 일: 피드를 서버로 옮기는 동기화는 아직 없다.** 그전까지 서버의 워커는 폴백 종목만 본다.
 
-## 갱신기가 하는 일 (15분마다)
+## 자동 업데이트 스크립트가 하는 일 (15분마다)
 
 1. 멈춤 표시가 있으면 아무것도 하지 않는다.
 2. 최신 **정식** 릴리스를 확인한다 (프리릴리스는 `STONK_ALLOW_PRERELEASE=true`일 때만).
@@ -90,8 +90,8 @@
    - 묶음 구조: 최상위 폴더 하나와 파일 3개만 있어야 한다.
    - `BUILD_INFO`가 태그, 대상과 맞아야 한다.
 5. 승인이 필요한 설정이면(`STONK_APPROVAL`), 받아 둔 묶음의 SHA-256에 대한 승인을 기다린다.
-6. 한국 시간 평일 08:30~15:40에는 받아 두기만 하고, 장이 끝난 뒤 실행에서 교체한다. 휴장일은 모르므로 평일 기준으로 막는다.
-7. 승인과 시간 조건을 통과한 뒤에야 새 실행 파일의 `--version`을 처음 실행해 릴리스와 같은지 본다.
+6. 교체 금지 시간: **기본은 없다.** 장중이든 아니든 바로 다음 단계로 간다. 운영자가 `STONK_BLACKOUT_DAYS`를 정했을 때만, 그 요일의 `STONK_BLACKOUT_START`~`STONK_BLACKOUT_END`(기본 08:30~15:40, `STONK_TIMEZONE`)에는 받아 두기만 하고 그 시간이 끝난 뒤 실행에서 교체한다. 휴장일은 모른다.
+7. 승인(설정한 경우)과 교체 금지 시간(설정한 경우)을 통과한 뒤에야 새 실행 파일의 `--version`을 처음 실행해 릴리스와 같은지 본다. 교체 금지 시간이 없으면 이 실행도 장중에 일어날 수 있다. 승인 전에는 실행하지 않는다는 규칙과 아래 샌드박스는 그대로다.
    - 이 실행은 워커 계정이 아니라 `systemd-run`으로 만든 일회용 샌드박스에서 돈다: 매번 새로 생기는 권한 없는 계정(DynamicUser), 네트워크 없음, 다른 사용자의 프로세스는 보이지도 않음, 읽기 전용 시스템.
    - 그래서 이 검사 중에는 워커의 환경변수(키)를 읽거나 워커에 신호를 보낼 수 없다. CI의 진짜 systemd 시험에서 확인했다.
    - 출력은 로그에 남기지 않는다. 다르면 받지 않고 "다시 시도하지 않음"으로 표시한다.
@@ -99,7 +99,7 @@
    - `current` 링크를 원자적으로 바꾸고 워커를 재시작한다.
    - 재시작 뒤 시작 로그의 버전과 커밋이 새 버전인지, **Mode와 DryRun이 교체 전과 같은지**, 20초 동안 살아 있는지 본다.
    - 하나라도 아니면 직전 버전으로 되돌리고 그 버전을 "다시 시도하지 않음"으로 표시한다.
-   - 되돌린 버전도 확인에 실패하면 갱신을 멈춤 상태로 두고 사람을 기다린다.
+   - 되돌린 버전도 확인에 실패하면 자동 업데이트를 멈춤 상태로 두고 사람을 기다린다.
    - 자동 되돌리기 전에는 워커의 재시작 횟수 제한을 풀어 둔다 (새 버전이 재시작을 반복해 제한에 걸려도 되돌리기는 시작되게).
 9. 워커가 꺼져 있으면 링크만 바꾸고 시작하지 않는다.
 10. 직전 몇 개 버전만 남기고 정리한다 (`STONK_KEEP_RELEASES`, 기본 3). 지금 버전과 직전 버전은 지우지 않는다.
@@ -110,7 +110,7 @@
 | --- | --- |
 | `noop` | 할 일 없음 (이유가 `reason=`에) |
 | `installed` | 첫 설치 |
-| `staged` | 받아 두었으나 교체하지 않음 (장중, 승인 대기 등) |
+| `staged` | 받아 두었으나 교체하지 않음 (승인 대기, 교체 금지 시간 등) |
 | `switched` | 교체함 |
 | `refused` | 확인 실패로 받지 않음 |
 | `rolled-back` | 교체 뒤 확인 실패로 되돌림 |
@@ -119,26 +119,44 @@
 ## 평소 쓰는 명령
 
 ```bash
-sudo stonk-update status                  # 설치·직전·대기 버전, 멈춤, 장중 여부, 실행 중인 Mode/DryRun
+sudo stonk-update status                  # 설치·직전·대기 버전, 멈춤, 교체 금지 시간(설정과 지금 그 안인지), 실행 중인 Mode/DryRun
 sudo stonk-update check                   # 지금 바로 확인 (타이머와 같은 일)
-journalctl -u stonk-update -n 30 --no-pager   # 갱신기 기록
+journalctl -u stonk-update -n 30 --no-pager   # 자동 업데이트 스크립트 기록
 journalctl -u stonk-worker -f             # 워커 로그
-sudo stonk-update pause "사유"            # 자동 갱신 멈춤 (타이머가 돌아도 아무것도 안 함)
+sudo stonk-update pause "사유"            # 자동 업데이트 멈춤 (타이머가 돌아도 아무것도 안 함)
 sudo stonk-update resume                  # 다시 허용
 sudo stonk-update rollback                # 직전 버전으로 되돌리기 (지금 버전은 재시도 금지로 표시)
 sudo stonk-update forget-bad v1.2.3       # 재시도 금지 해제
 sudo stonk-update approve v1.2.3 <sha256> # 승인 (STONK_APPROVAL이 live나 always일 때, 받아 둔 묶음의 SHA-256에 묶임)
-sudo stonk-update check --i-accept-replacing-during-market-hours   # 장중 강제 교체
+sudo stonk-update check --i-accept-replacing-during-market-hours   # 교체 금지 시간 안에서 강제 교체 (교체 금지 시간을 켰을 때만 뜻이 있다)
 ```
+
+## 장중 교체와 교체 금지 시간
+
+- **기본은 장중에도 교체한다** (소유자 결정). 새 정식 릴리스를 찾으면 다음 확인(15분마다) 때 교체한다.
+- 교체는 매매 프로그램(워커)의 재시작이다. `systemctl restart`로 멈추고 새 버전으로 다시 띄운다.
+- 지금의 매매 프로그램은 재시작하면 다음을 잊는다.
+  - 중복 주문 방지 기록: 리스크 가드가 종목·방향별 마지막 주문 시각을 메모리에만 둔다(`RiskGuard`). 재시작하면 비어 있으므로, 재시작 직전에 낸 주문과 같은 종목·방향의 주문을 `Risk:DuplicateOrderCooldown`(기본 10초) 안에 다시 낼 수 있다.
+  - 낸 주문: 신호와 주문은 로그(`LoggingTradeJournal`)에만 남고, 재시작 뒤 다시 읽지 않는다. 매매 프로그램은 자기가 낸 주문 목록을 따로 들고 있지 않는다.
+  - 지금 연결된 전략(`NoOpIntradayStrategy`)은 신호를 내지 않으므로 지금은 주문이 나가지 않는다. 실제 전략을 붙이면 위의 것이 그대로 문제가 된다.
+- **실전에서 교체 금지를 켜는 법과 승인.** `/etc/stonk-updater/updater.conf`에서 `STONK_BLACKOUT_DAYS=1,2,3,4,5`의 주석을 풀면 평일 08:30~15:40(한국 시간)에는 받아 두기만 하고 장이 끝난 뒤 교체한다. 시각은 `STONK_BLACKOUT_START`, `STONK_BLACKOUT_END`로 바꾼다. 빈 `STONK_BLACKOUT_DAYS=`는 줄이 없는 것과 같다 (교체 금지 없음). 실전 계좌로 돌릴 때 사람이 직접 교체를 허락하려면 `STONK_APPROVAL=live`를 함께 둔다: 모의투자로 돌 때는 자동으로 교체하고, 실전으로 돌거나 모드를 읽을 수 없을 때는 받아 두기만 하고 `stonk-update approve`를 기다린다 (아래 "자동 교체 대신 승인"). 설정 파일은 실행할 때마다 읽으므로 재시작은 필요 없다. `sudo stonk-update status`의 `blackout:` 줄로 확인한다.
+
+## 이미 설치한 서버
+
+자동 업데이트 스크립트(`/usr/local/bin/stonk-update`)와 systemd 유닛은 릴리스 묶음에 들어 있지 않다. 릴리스를 받아 교체해도 이 스크립트는 바뀌지 않고, 저장소의 `deploy/linux/install.sh`가 설치할 때만 바뀐다.
+
+- 새 기본값(교체 금지 없음)을 쓰려면 저장소를 새로 받아 `install.sh`를 다시 실행한다: `git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk && sudo /tmp/stonk/deploy/linux/install.sh --no-fetch`. 스크립트와 유닛을 덮어쓰고 `daemon-reload`를 하지만 `stonk.env`, `updater.conf`, 설치된 버전은 건드리지 않고, 아무것도 재시작하지 않는다. `--no-fetch`를 빼면 끝에 `stonk-update check`를 한 번 돌리므로, 새 릴리스가 있으면 그 자리에서 교체(재시작)한다.
+- 기존 `updater.conf`는 그대로 남는다. 처음 설치한 틀 그대로(교체 금지 줄이 주석)라면 새 스크립트에서는 교체 금지가 없다. 틀의 주석 설명만 예전 것으로 남는다.
+- 다시 설치하지 않고 예전 스크립트에서 설정만으로 교체 금지를 끄려면 `updater.conf`에 `STONK_BLACKOUT_START=00:00`과 `STONK_BLACKOUT_END=00:00`을 넣는다 (시작과 끝이 같으면 금지 시간이 비어 있다). 예전 스크립트에서는 `STONK_BLACKOUT_DAYS=`처럼 비워 두면 기본값(평일)으로 돌아가므로 쓰지 않는다. 이 두 줄은 새 스크립트에서도 같은 뜻(교체 금지 없음)이다.
 
 ## 되돌리는 법
 
-- 보통: `sudo stonk-update rollback`. 직전 버전으로 링크를 바꾸고 재시작한 뒤 Mode와 DryRun을 확인한다. 장중에도 동작한다 (경고만 남긴다).
+- 보통: `sudo stonk-update rollback`. 직전 버전으로 링크를 바꾸고 재시작한 뒤 Mode와 DryRun을 확인한다. 장중에도 동작한다 (교체 금지 시간을 켰고 그 안이면 경고만 남긴다).
 - 직전 버전이 없을 때: 원하는 버전을 고른다.
   1. `ls /opt/stonk/releases`로 남아 있는 버전을 본다.
   2. 링크를 바꾼다: `sudo ln -sfn releases/v1.2.3 /opt/stonk/current.new && sudo mv -Tf /opt/stonk/current.new /opt/stonk/current`
   3. `sudo systemctl restart stonk-worker`로 재시작한다.
-  4. 이 경우는 `sudo stonk-update pause "수동 고정"`으로 자동 갱신도 멈춘다.
+  4. 이 경우는 `sudo stonk-update pause "수동 고정"`으로 자동 업데이트도 멈춘다.
 
 ## 자동 교체 대신 승인
 
@@ -148,14 +166,14 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 장중 강�
 - `STONK_APPROVAL=always`: 항상 승인을 기다린다.
 
 승인하는 법:
-1. `sudo stonk-update status`(또는 갱신기 로그의 `staged=... sha256=...`)에서 받아 둔 묶음의 SHA-256을 본다.
+1. `sudo stonk-update status`(또는 자동 업데이트 스크립트 로그의 `staged=... sha256=...`)에서 받아 둔 묶음의 SHA-256을 본다.
 2. GitHub 릴리스 페이지의 `SHA256SUMS`와 대조한다.
 3. 같으면 `sudo stonk-update approve v1.2.3 <sha256>`으로 승인한다. SHA-256을 생략하면 지금 받아 둔 것을 그대로 승인한다.
 
 승인은 태그 이름이 아니라 **그 SHA-256에** 묶인다. 같은 태그의 자산이 바뀌어 다시 받으면 승인이 풀리고, 다시 승인해야 한다.
 
 승인 모드가 막는 것:
-- 사람이 승인하기 전에는 새 실행 파일이 서버에서 한 번도 실행되지 않는다. 장중에 받아 두는 동안에도 실행되지 않는다.
+- 사람이 승인하기 전에는 새 실행 파일이 서버에서 한 번도 실행되지 않는다. 교체 금지 시간에 받아 두는 동안에도 실행되지 않는다.
 - 승인한 뒤의 `--version` 검사도 워커와 다른 일회용 계정, 네트워크 없는 샌드박스에서 돈다.
 
 승인 모드가 못 막는 것:
@@ -168,24 +186,24 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 장중 강�
 - **`result=error ... updates paused`**: 자동 되돌리기마저 확인에 실패했다. 다음 순서로 본다.
   1. `journalctl -u stonk-worker -n 100`으로 워커 로그를 본다.
   2. 원인을 고친다.
-  3. `sudo stonk-update resume`으로 갱신을 다시 허용한다.
+  3. `sudo stonk-update resume`으로 자동 업데이트를 다시 허용한다.
 - **워커가 `failed`로 멈춤**: 10분 안에 5번 넘게 재시작했다. 원인을 고친 뒤 `sudo systemctl reset-failed stonk-worker && sudo systemctl start stonk-worker`.
 - **`staged ... cannot read the running mode`**: 워커의 시작 로그 줄이 journal에 없다. journal이 오래되어 지워진 경우 등이다. 워커를 장 밖 시간에 한 번 재시작하면 다음 실행에서 교체한다.
 - **`refused`**: 이유가 `reason=`에 있다 (체크섬, 묶음 구조, `--version` 불일치, 다운로드 실패). 지금 버전은 그대로 돈다.
-- **SELinux(Oracle Linux 기본 enforcing)**: 워커나 갱신기가 권한 오류로 실패하면 `sudo ausearch -m avc -ts recent`로 거부 기록을 본다.
+- **SELinux(Oracle Linux 기본 enforcing)**: 워커나 자동 업데이트 스크립트가 권한 오류로 실패하면 `sudo ausearch -m avc -ts recent`로 거부 기록을 본다.
 
 ## 진짜 서버에서 처음 확인할 것
 
 CI에서 확인한 범위는 다음과 같다.
-- 가짜 systemctl로 갱신기의 모든 경우를 돌렸다.
-- 진짜 systemd(우분투 러너)에서 설치, 갱신, 자동 되돌리기를 가짜 워커로 돌렸다.
-- 실제 .NET 실행 파일의 `--version`을 워커 유닛의 보호 옵션 아래와, 갱신기의 검사용 샌드박스 아래에서 돌렸다.
+- 가짜 systemctl로 자동 업데이트 스크립트의 모든 경우를 돌렸다. 시험은 정해 둔 가짜 시각(`STONK_NOW`)으로 돌아 실행 시각과 상관없이 결과가 같다. 교체 금지 시간이 꺼진 경우(기본)와 켜진 경우를 따로 시험한다.
+- 진짜 systemd(우분투 러너)에서 설치, 업데이트, 자동 되돌리기를 가짜 워커로 돌렸다.
+- 실제 .NET 실행 파일의 `--version`을 워커 유닛의 보호 옵션 아래와, 자동 업데이트 스크립트의 검사용 샌드박스 아래에서 돌렸다.
 - 가짜 워커가 `stonk.env`의 `MALPHITE_FEED_PATH`로 `/var/lib/stonk/feeds/...`의 피드를 읽고, 그 폴더에 쓰지 못하고, `/home`을 보지 못하는 것을 확인했다. `stonk-feed` 그룹의 계정은 피드를 쓸 수 있었다.
 - 워커의 환경값을 찾아 밖으로 보내려는 적대적 릴리스를 승인 모드로 받게 했다: 승인 전에는 실행되지 않았고, 승인 뒤 샌드박스 실행에서도 키를 읽지 못했다.
 
 아래는 아직 확인하지 못했다.
 
-1. Oracle Linux 9의 SELinux enforcing에서 워커와 갱신기가 도는지 (`ausearch -m avc`).
+1. Oracle Linux 9의 SELinux enforcing에서 워커와 자동 업데이트 스크립트가 도는지 (`ausearch -m avc`).
 2. ARM(Ampere) 인스턴스에서 `linux-arm64` 묶음을 고르고 실행하는지.
 3. **실제 워커**를 유닛 보호 옵션 아래에서 띄웠을 때 다음이 되는지 (CI에서는 `--version`만 돌렸다).
    - KIS 접속(HTTPS, `ws://` 웹소켓)
