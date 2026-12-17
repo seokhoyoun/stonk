@@ -261,6 +261,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 
 워커의 `RiskGuard` 클래스를 그대로 씁니다. 1회 주문 한도, 일일 손실 한도, 매수 마감(기본 15:10), 장 시간, 주말, 킬 스위치, 같은 종목·방향의 연속 주문 간격이 검증에서도 같은 코드로 걸립니다. `--risk-settings`로 워커의 `appsettings.json`을 주면 같은 값으로 돕니다.
 
+- **1회 주문 한도는 매수만 막습니다.** 규칙의 매도가 한도를 넘으면 실전과 같은 코드(`SellSplitter`)로 한도 아래의 주문 여러 개로 나눠, 하나씩 RiskGuard에 넣고 다음 봉에 체결합니다. 실전도 같은 매도를 같은 크기로 나눠 냅니다 (`OrderExecutor`).
 - RiskGuard가 보는 시각은 봉이 끝난 시각입니다. 15:09 봉은 15:10:00에 끝나므로 그 봉에서 난 매수 신호는 매수 마감에 걸립니다.
 - 일일 손실 한도에는 그날 실현 손익(비용 포함)과 보유의 평가 손익을 넘깁니다.
 - **지금의 RiskGuard는 일일 손실 한도를 넘으면 매도 주문도 막습니다.** 손실이 난 보유를 규칙이 팔려고 해도 거절된다는 뜻입니다. 실전에서도 같습니다. 검증에서는 장 마감 전 정리가 RiskGuard를 거치지 않고 팔아 줍니다. 이 동작을 그대로 둘지는 정해야 할 일입니다 (시험 `UnrealizedLossCountsTowardTheDailyLossLimit_AndBlocksEvenTheExit`가 지금의 동작을 고정해 둡니다).

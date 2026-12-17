@@ -79,6 +79,9 @@ internal sealed class FakeOrderManagement(TimeProvider time) : IOrderManagementC
 
     public int ClosedListCalls { get; private set; }
 
+    /// <summary>The trading days the closed-order list was asked for, in order.</summary>
+    public List<DateOnly> ClosedListDays { get; } = [];
+
     public int DetailCalls { get; private set; }
 
     public int FailuresToThrow { get; set; }
@@ -122,8 +125,14 @@ internal sealed class FakeOrderManagement(TimeProvider time) : IOrderManagementC
     public Task<IReadOnlyList<OrderStatusReport>> GetClosedOrdersAsync(DateOnly marketDate, CancellationToken cancellationToken = default)
     {
         ClosedListCalls++;
+        ClosedListDays.Add(marketDate);
         ThrowIfAsked();
-        return Task.FromResult<IReadOnlyList<OrderStatusReport>>(Orders.Values.Where(o => o.Status != BrokerOrderStatus.Working).ToList());
+
+        // Like the broker's list: the ended orders created on that trading day only.
+        return Task.FromResult<IReadOnlyList<OrderStatusReport>>(Orders.Values
+            .Where(o => o.Status != BrokerOrderStatus.Working
+                        && DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(o.OrderedAt, MarketTimeZone.Seoul).DateTime) == marketDate)
+            .ToList());
     }
 
     public Task<OrderStatusReport> GetOrderAsync(string orderId, CancellationToken cancellationToken = default)
@@ -200,7 +209,7 @@ internal sealed class OrderPathKit : IDisposable
         // As in the worker: every order and every cancel goes through the DryRun gate first.
         GatedBroker = new DryRunBrokerClient(Broker, Gate, Logs.For<DryRunBrokerClient>(), time);
         GatedManagement = new DryRunOrderManagementClient(Management, Gate, Logs.For<DryRunOrderManagementClient>());
-        Executor = new OrderExecutor(GatedBroker, RiskGuard, Ledger, Gate, Journal, time, Logs.For<OrderExecutor>());
+        Executor = new OrderExecutor(GatedBroker, RiskGuard, Ledger, Gate, Journal, Options.Create(RiskConfig), time, Logs.For<OrderExecutor>());
         Monitor = new OrderMonitor(GatedManagement, Ledger, Options.Create(WorkerOptions), time, Logs.For<OrderMonitor>());
         Flattener = new EndOfDayFlattener(Executor, Monitor, Ledger, Options.Create(RiskConfig), time, Logs.For<EndOfDayFlattener>());
     }

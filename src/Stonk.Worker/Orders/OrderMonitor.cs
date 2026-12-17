@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Core.Interfaces;
@@ -18,8 +19,10 @@ namespace Stonk.Worker.Orders;
 ///      ours that is no longer among them, for that order itself;
 ///   2. cancels what is left of a rule's order that has waited longer than
 ///      <c>Worker:UnfilledOrderLifetimeSeconds</c>;
-///   3. looks for orders whose fate is unknown in the broker's open and closed
-///      orders, and settles them: found, or shown not to exist.
+///   3. looks for orders whose fate is unknown in the broker's open orders and
+///      in the closed orders of the day each was decided on (an order carried
+///      over from an earlier day is looked for in that day's list, never only
+///      in today's), and settles them: found, or shown not to exist.
 ///
 /// It never places an order. Nothing here can stop the trading loop: a failed
 /// query is logged and tried again on the next pass.
@@ -248,11 +251,20 @@ public sealed class OrderMonitor
         }
 
         _nextResolveAt = now + ResolveInterval;
-        var closed = await _orders.GetClosedOrdersAsync(marketDate, cancellationToken).ConfigureAwait(false);
-        var all = open.Concat(closed).GroupBy(o => o.OrderId, StringComparer.Ordinal).Select(g => g.First()).ToList();
+        var unknown = _ledger.Orders.Where(o => !o.IsDryRun && o.State == LedgerOrderState.Unknown).ToList();
 
-        foreach (var order in _ledger.Orders.Where(o => !o.IsDryRun && o.State == LedgerOrderState.Unknown))
+        // The closed orders of each day an unknown order was decided on: today, and
+        // the day of an order carried over from an earlier day.
+        var closedByDay = new Dictionary<DateOnly, IReadOnlyList<OrderStatusReport>>();
+        foreach (var day in unknown.Select(o => o.CarriedFrom ?? marketDate).Distinct())
         {
+            closedByDay[day] = await _orders.GetClosedOrdersAsync(day, cancellationToken).ConfigureAwait(false);
+        }
+
+        foreach (var order in unknown)
+        {
+            var day = order.CarriedFrom ?? marketDate;
+            var all = open.Concat(closedByDay[day]).GroupBy(o => o.OrderId, StringComparer.Ordinal).Select(g => g.First()).ToList();
             var linked = _ledger.Orders.Where(o => o.OrderId is not null).Select(o => o.OrderId!).ToHashSet(StringComparer.Ordinal);
             var candidates = all
                 .Where(o => !linked.Contains(o.OrderId)
@@ -276,7 +288,9 @@ public sealed class OrderMonitor
             }
             else if (candidates.Count == 0 && now - order.DecidedAt >= NotCreatedAfter)
             {
-                _ledger.RecordNotCreated(order.ClientOrderId, "Not among the broker's open or closed orders of the day.");
+                _ledger.RecordNotCreated(
+                    order.ClientOrderId,
+                    string.Create(CultureInfo.InvariantCulture, $"Not among the broker's open orders or its closed orders of {day:yyyy-MM-dd}, the day it was decided on."));
                 _logger.LogWarning(
                     "Order {ClientOrderId}, whose outcome was unknown, is not among the broker's orders {Minutes} minutes later: it was never created.",
                     order.ClientOrderId, (int)(now - order.DecidedAt).TotalMinutes);

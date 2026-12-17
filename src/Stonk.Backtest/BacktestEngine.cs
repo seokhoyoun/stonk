@@ -265,7 +265,11 @@ public sealed class BacktestEngine
                         date, closeTime, symbol, signal.Symbol, signal.Side, signal.OrderType,
                         signal.Quantity, signal.LimitPrice, signal.Reason));
 
-                    SubmitSignalOrder(signal.ToOrderRequest(), context.LastPrice, balance, date, closeTime);
+                    // As in the live worker: a sell over the single-order limit goes as several orders under it.
+                    foreach (var part in SellSplitter.Split(signal.ToOrderRequest(), context.LastPrice, _settings.Risk.MaxSingleOrderAmount))
+                    {
+                        SubmitSignalOrder(part, context.LastPrice, balance, date, closeTime);
+                    }
                 }
             }
 

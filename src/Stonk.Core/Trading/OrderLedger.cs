@@ -84,6 +84,13 @@ public sealed record LedgerOrder(
         or LedgerOrderState.Canceled or LedgerOrderState.Rejected or LedgerOrderState.NotCreated;
 
     public int RemainingQuantity => Math.Max(0, Quantity - FilledQuantity);
+
+    /// <summary>
+    /// The trading day this order was decided on, when that is an earlier day: it
+    /// had not ended when the day changed, so it was carried over. <c>null</c> for
+    /// an order of the ledger's own day.
+    /// </summary>
+    public DateOnly? CarriedFrom { get; init; }
 }
 
 /// <summary>Thrown when an order could not be written down. An order that is not on record is not sent.</summary>
@@ -107,7 +114,9 @@ public sealed class OrderLedgerException : IOException
 /// loss. A half-written last line (the process died while writing) is dropped.
 ///
 /// The positions carry over to the next day: each day's file starts with the
-/// positions the day before ended with.
+/// positions the day before ended with. So do the real orders that had not
+/// ended (open, outcome unknown, or cut off mid-send): they stay on record, are
+/// still followed, and still block orders while their outcome is unknown.
 ///
 /// Without a usable folder the ledger works in memory only and says so in
 /// <see cref="Problem"/>; the caller decides what that means (real orders are
@@ -243,7 +252,8 @@ public sealed class OrderLedger
         {
             lock (_gate)
             {
-                return _ordered.Any(e => e.WasEverUnknown);
+                // An earlier day's order blocks while it is unresolved (HasUnresolvedOrders), not for the whole new day.
+                return _ordered.Any(e => e.WasEverUnknown && e.CarriedFrom is null);
             }
         }
     }
@@ -259,7 +269,8 @@ public sealed class OrderLedger
     /// <summary>
     /// Moves the ledger to <paramref name="marketDate"/>: reads that day's file
     /// when there is one (a restart), or starts it with the positions the last
-    /// recorded day ended with. Calling it again for the same day does nothing.
+    /// recorded day ended with and that day's real orders that had not ended.
+    /// Calling it again for the same day does nothing.
     /// </summary>
     public void OpenDay(DateOnly marketDate)
     {
@@ -271,6 +282,8 @@ public sealed class OrderLedger
             }
 
             var carried = _day is null ? null : _book.Positions;
+            var carriedOrders = _day is null ? null : UnfinishedOrders(_ordered, _day.Value);
+            var fromDisk = carriedOrders is null;
             _orders.Clear();
             _ordered.Clear();
             _realizedToday = 0m;
@@ -280,6 +293,12 @@ public sealed class OrderLedger
             if (!PrepareFolder())
             {
                 _book = new PositionBook(carried ?? []);
+                foreach (var order in carriedOrders ?? [])
+                {
+                    Apply(order);
+                }
+
+                ReportCarriedOrders(marketDate);
                 return;
             }
 
@@ -295,7 +314,11 @@ public sealed class OrderLedger
                 }
 
                 // A new day: start from what the last recorded day ended with.
-                carried ??= ClosingPositionsOfTheLastRecordedDay(marketDate);
+                if (carried is null || carriedOrders is null)
+                {
+                    (carried, carriedOrders) = ClosingStateOfTheLastRecordedDay(marketDate);
+                }
+
                 _book = new PositionBook(carried);
                 Append(new Event
                 {
@@ -303,6 +326,19 @@ public sealed class OrderLedger
                     At = _timeProvider.GetUtcNow(),
                     Positions = carried.Select(p => new PositionDto(p.Symbol, p.Quantity, p.Cost, p.BuyCommission)).ToList()
                 });
+                foreach (var order in carriedOrders)
+                {
+                    Append(order);
+                    Apply(order);
+                }
+
+                if (fromDisk)
+                {
+                    // Read back from a file: one still "Intended" there was cut off mid-send.
+                    MarkInterruptedOrders();
+                }
+
+                ReportCarriedOrders(marketDate);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
@@ -495,6 +531,44 @@ public sealed class OrderLedger
                 _orders[e.Id] = created;
                 _ordered.Add(created);
                 return;
+
+            case EventType.Carried:
+                // An earlier day's order, as it stood: its fills so far are already in the carried positions.
+                if (e.Id is null || _orders.ContainsKey(e.Id))
+                {
+                    return;
+                }
+
+                var carried = new Entry
+                {
+                    ClientOrderId = e.Id,
+                    Symbol = e.Symbol ?? string.Empty,
+                    Side = e.Side ?? OrderSide.Buy,
+                    Type = e.OrderType ?? OrderType.Market,
+                    Quantity = e.Quantity ?? 0,
+                    Price = e.Price ?? 0m,
+                    Purpose = e.Purpose ?? OrderPurpose.Signal,
+                    Reason = e.Reason,
+                    DecidedAt = e.DecidedAt ?? e.At,
+                    IsDryRun = false,
+                    CostBasisPrice = e.CostBasisPrice,
+                    State = e.State ?? LedgerOrderState.Unknown,
+                    OrderId = e.OrderId,
+                    Code = e.Code,
+                    Message = e.Message,
+                    BrokerStatus = e.BrokerStatus,
+                    FilledQuantity = e.FilledQuantity ?? 0,
+                    FilledAmount = e.FilledAmount ?? 0m,
+                    Commission = e.Commission ?? 0m,
+                    Tax = e.Tax ?? 0m,
+                    FilledAt = e.FilledAt,
+                    CancelRequestedAt = e.CancelRequestedAt,
+                    WasEverUnknown = e.State == LedgerOrderState.Unknown,
+                    CarriedFrom = e.FromDay
+                };
+                _orders[e.Id] = carried;
+                _ordered.Add(carried);
+                return;
         }
 
         if (e.Id is null || !_orders.TryGetValue(e.Id, out var entry))
@@ -616,6 +690,56 @@ public sealed class OrderLedger
         }
     }
 
+    /// <summary>The real orders of <paramref name="day"/> that had not ended, as "carried" records for the next day.</summary>
+    private List<Event> UnfinishedOrders(IEnumerable<Entry> orders, DateOnly day) =>
+        orders
+            .Where(e => !e.IsDryRun && e.State is LedgerOrderState.Open or LedgerOrderState.Unknown or LedgerOrderState.Intended)
+            .Select(e => new Event
+            {
+                Type = EventType.Carried,
+                At = _timeProvider.GetUtcNow(),
+                Id = e.ClientOrderId,
+                FromDay = e.CarriedFrom ?? day,
+                Symbol = e.Symbol,
+                Side = e.Side,
+                OrderType = e.Type,
+                Quantity = e.Quantity,
+                Price = e.Price,
+                Purpose = e.Purpose,
+                Reason = e.Reason,
+                CostBasisPrice = e.CostBasisPrice,
+                DecidedAt = e.DecidedAt,
+                State = e.State,
+                OrderId = e.OrderId,
+                Code = e.Code,
+                Message = e.Message,
+                BrokerStatus = e.BrokerStatus,
+                FilledQuantity = e.FilledQuantity,
+                FilledAmount = e.FilledAmount,
+                Commission = e.Commission,
+                Tax = e.Tax,
+                FilledAt = e.FilledAt,
+                CancelRequestedAt = e.CancelRequestedAt
+            })
+            .ToList();
+
+    private void ReportCarriedOrders(DateOnly marketDate)
+    {
+        var carried = _ordered.Where(e => e.CarriedFrom is not null).ToList();
+        if (carried.Count == 0)
+        {
+            return;
+        }
+
+        _logger.LogError(
+            "ORDERS CARRIED OVER to {Date:yyyy-MM-dd}: {Count} real order(s) of an earlier day had not ended: [{Orders}]. " +
+            "They stay on record and are followed until they end; no order is sent while one's outcome is unknown. Check the account.",
+            marketDate,
+            carried.Count,
+            string.Join(", ", carried.Select(e =>
+                $"{e.ClientOrderId} ({e.CarriedFrom:yyyy-MM-dd}, {e.Side} {e.Quantity} {e.Symbol}, {e.State}, filled {e.FilledQuantity})")));
+    }
+
     // ---- files
 
     private bool PrepareFolder()
@@ -668,7 +792,7 @@ public sealed class OrderLedger
 
     private string PathFor(DateOnly date) => Path.Combine(_directory!, $"{FilePrefix}{date:yyyy-MM-dd}{FileSuffix}");
 
-    private IReadOnlyList<BookPosition> ClosingPositionsOfTheLastRecordedDay(DateOnly before)
+    private (IReadOnlyList<BookPosition> Positions, List<Event> Orders) ClosingStateOfTheLastRecordedDay(DateOnly before)
     {
         var last = Directory
             .EnumerateFiles(_directory!, FilePrefix + "*" + FileSuffix)
@@ -680,13 +804,13 @@ public sealed class OrderLedger
             .LastOrDefault();
         if (last.Path is null)
         {
-            return [];
+            return ([], []);
         }
 
-        // Read that day into a scratch ledger: only its closing positions are wanted.
+        // Read that day into a scratch ledger: its closing positions and its orders that had not ended are wanted.
         var scratch = new OrderLedger(_directory, _timeProvider, _logger) { _day = last.Date, _folderReady = true, _problem = null };
         scratch.Replay(last.Path, apply: true);
-        return scratch._book.Positions;
+        return (scratch._book.Positions, UnfinishedOrders(scratch._ordered, last.Date!.Value));
     }
 
     /// <summary>Reads a day's file from the top. A half-written last line is cut off the file.</summary>
@@ -773,7 +897,8 @@ public sealed class OrderLedger
         Result,
         Status,
         Cancel,
-        Resolved
+        Resolved,
+        Carried
     }
 
     private sealed record PositionDto(string Symbol, int Quantity, decimal Cost, decimal BuyCommission);
@@ -827,6 +952,12 @@ public sealed class OrderLedger
         public decimal? Tax { get; set; }
 
         public DateTimeOffset? FilledAt { get; set; }
+
+        /// <summary>A carried order: the day it was decided on.</summary>
+        public DateOnly? FromDay { get; set; }
+
+        /// <summary>A carried order: when a cancel was asked for, if it was.</summary>
+        public DateTimeOffset? CancelRequestedAt { get; set; }
     }
 
     private sealed class Entry
@@ -854,10 +985,14 @@ public sealed class OrderLedger
         public DateTimeOffset? FilledAt;
         public DateTimeOffset? CancelRequestedAt;
         public bool WasEverUnknown;
+        public DateOnly? CarriedFrom;
 
         public LedgerOrder Snapshot() => new(
             ClientOrderId, Symbol, Side, Type, Quantity, Price, Purpose, Reason, DecidedAt, IsDryRun, CostBasisPrice,
             State, OrderId, Code, Message, BrokerStatus, FilledQuantity, FilledAmount, Commission, Tax, FilledAt,
-            CancelRequestedAt, WasEverUnknown);
+            CancelRequestedAt, WasEverUnknown)
+        {
+            CarriedFrom = CarriedFrom
+        };
     }
 }
