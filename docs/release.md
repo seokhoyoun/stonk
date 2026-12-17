@@ -1,6 +1,6 @@
 # 릴리스와 배포 (pull 방식)
 
-GitHub Actions(`.github/workflows/release.yml`)는 **빌드해서 GitHub Release에 올리는 것까지만** 한다. 서버에 접속하지 않고, 서버의 비밀값을 GitHub에 두지 않는다. 서버는 주기적으로 최신 릴리스를 확인해 스스로 내려받아 교체한다. 그래서 **릴리스를 내는 것이 곧 배포**다.
+GitHub Actions(`.github/workflows/release.yml`)는 **빌드해서 GitHub Release에 올리는 것까지만** 한다. 서버에 접속하지 않고, 서버의 비밀값을 GitHub에 두지 않는다. 서버는 주기적으로 최신 릴리스를 확인해 스스로 내려받아 교체한다. 그래서 **릴리스를 내는 것이 곧 배포**다. 기본 설정에서는 장중에도 교체한다 (교체는 매매 프로그램의 재시작이다. [server-setup.md](server-setup.md)의 "장중 교체와 교체 금지 시간").
 
 ## 릴리스 내는 법
 
@@ -66,9 +66,9 @@ stonk-worker-v1.2.3-linux-x64/
    ```
 
    - 비밀값(`KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` 등)은 묶음 밖의 환경 파일로 넣는다 (systemd라면 `EnvironmentFile=/etc/stonk/stonk.env`, `WorkingDirectory=/opt/stonk/current`).
-   - 서버 설정도 환경 파일에 `Risk__MaxDailyLoss=...`처럼 계층형 이름으로 넣는다. 워커는 작업 폴더(콘텐츠 루트)에서 `appsettings.Local.json`도 읽지만, `deploy/linux`의 갱신기는 새 버전 폴더에 그 파일을 만들지 않으므로 쓰지 않는다. 묶음에는 그 이름의 파일이 없으므로 풀기가 서버 설정을 덮어쓰는 일은 없다.
+   - 서버 설정도 환경 파일에 `Risk__MaxDailyLoss=...`처럼 계층형 이름으로 넣는다. 워커는 작업 폴더(콘텐츠 루트)에서 `appsettings.Local.json`도 읽지만, `deploy/linux`의 자동 업데이트 스크립트는 새 버전 폴더에 그 파일을 만들지 않으므로 쓰지 않는다. 묶음에는 그 이름의 파일이 없으므로 풀기가 서버 설정을 덮어쓰는 일은 없다.
    - `DOTNET_ENVIRONMENT`를 `Development`로 두지 않는다 (개발용 설정과 User Secrets를 읽게 된다).
 6. **되돌리기**: 직전 버전 폴더를 몇 개 남겨 두고 `current` 링크를 되돌린다.
 7. **서버 요구 사항**: glibc 기반 리눅스, ICU(`libicu`), 시간대 데이터(`tzdata`, `Asia/Seoul`).
 
-이 순서를 그대로 하는 갱신기(15분마다 확인, 장중 교체 금지, 재시작 뒤 확인과 자동 되돌리기)와 systemd 유닛, 설치 스크립트가 `deploy/linux/`에 있다. 설치와 운영은 [server-setup.md](server-setup.md)를 따른다.
+이 순서를 그대로 하는 자동 업데이트 스크립트(15분마다 확인, 기본은 장중에도 바로 교체하고 원하면 교체 금지 시간을 켤 수 있음, 재시작 뒤 확인과 자동 되돌리기)와 systemd 유닛, 설치 스크립트가 `deploy/linux/`에 있다. 설치와 운영은 [server-setup.md](server-setup.md)를 따른다.

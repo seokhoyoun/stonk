@@ -55,6 +55,12 @@ WED_0830="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-16 08:30' +%s)"
 WED_1539="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-16 15:39' +%s)"
 WED_1540="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-16 15:40' +%s)"
 SAT_1000="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-19 10:00' +%s)"
+WED_0000="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-16 00:00' +%s)"
+WED_2359="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-16 23:59' +%s)"
+# Every test sets the clock with STONK_NOW; none depends on when it runs.
+ALL_TIMES=("$WED_0000" "$WED_0829" "$WED_0830" "$WED_1000" "$WED_1539" "$WED_1540" "$WED_1600" "$WED_2359" "$SAT_1000")
+# The optional blackout window, switched on explicitly (the default is off).
+KRX_BLACKOUT=("STONK_BLACKOUT_DAYS=1,2,3,4,5" "STONK_BLACKOUT_START=08:30" "STONK_BLACKOUT_END=15:40")
 
 PASSED=0
 FAILED=0
@@ -365,19 +371,94 @@ t_prerelease_ignored_by_default() {
   check "switched to rc when allowed" out_has "result=switched installed=v1.1.0-rc.1"
 }
 
-t_market_hours_stage_then_switch() {
+t_default_switches_at_any_time() {
+  # No blackout settings at all: every new release is switched in at once,
+  # whatever the (fake) time of day or day of the week.
+  install_running v1.0.0
+  local t minor=0
+  for t in "${ALL_TIMES[@]}"; do
+    minor=$((minor + 1))
+    publish "v1.$minor.0"
+    NOW="$t"
+    run_updater check
+    check "switched at $(TZ=Asia/Seoul date -d "@$t" '+%a %H:%M')" out_has "result=switched installed=v1.$minor.0"
+    check "--version ran in the sandbox at $(TZ=Asia/Seoul date -d "@$t" '+%a %H:%M')" eq "$(version_runs "v1.$minor.0")" 1
+  done
+  check "current -> last" link_is "v1.$minor.0"
+  NOW="$WED_1000"
+  run_updater status
+  check "status says no blackout" out_has "blackout:       none, switching at any time"
+}
+
+t_blackout_off_when_empty_or_missing() {
+  # In the config file an empty STONK_BLACKOUT_DAYS and a missing line both
+  # mean "no blackout", even with start and end times given.
+  install_running v1.0.0
+  NOW="$WED_1000"
+  publish v1.1.0
+  printf 'STONK_BLACKOUT_DAYS=\nSTONK_BLACKOUT_START=08:30\nSTONK_BLACKOUT_END=15:40\n' > "$WORK/case/updater.conf"
+  run_updater_with_conf check
+  check "empty days: switched during market hours" out_has "result=switched installed=v1.1.0"
+  publish v1.2.0
+  printf 'STONK_BLACKOUT_START=08:30\nSTONK_BLACKOUT_END=15:40\n' > "$WORK/case/updater.conf"
+  run_updater_with_conf check
+  check "missing days: switched during market hours" out_has "result=switched installed=v1.2.0"
+  publish v1.3.0
+  printf 'STONK_BLACKOUT_DAYS=1,2,3,4,5\n' > "$WORK/case/updater.conf"
+  run_updater_with_conf check
+  check "days set in the file: blackout with the default times" out_has "result=staged installed=v1.2.0 staged=v1.3.0"
+  # Start equal to end is an empty window (also how older versions of this
+  # script can be told not to block).
+  printf 'STONK_BLACKOUT_DAYS=1,2,3,4,5\nSTONK_BLACKOUT_START=00:00\nSTONK_BLACKOUT_END=00:00\n' > "$WORK/case/updater.conf"
+  run_updater_with_conf check
+  check "start == end: no blackout" out_has "result=switched installed=v1.3.0"
+}
+
+t_blackout_follows_the_fake_clock() {
+  # With the window on, the outcome depends only on STONK_NOW.
+  EXTRA_ENV=("${KRX_BLACKOUT[@]}")
+  install_running v1.0.0
+  publish v1.1.0
+  local t want hm
+  for t in "${ALL_TIMES[@]}"; do
+    hm="$(TZ=Asia/Seoul date -d "@$t" '+%a %H:%M')"
+    case "$hm" in
+      "Wed 08:30" | "Wed 10:00" | "Wed 15:39") want="result=staged installed=v1.0.0 staged=v1.1.0" ;;
+      *) continue ;;
+    esac
+    NOW="$t"
+    run_updater check
+    check "blocked at $hm" out_has "$want"
+    check "--version not run at $hm" eq "$(version_runs v1.1.0)" 0
+  done
+  check "still v1.0.0" link_is v1.0.0
+  local minor=1
+  for t in "${ALL_TIMES[@]}"; do
+    hm="$(TZ=Asia/Seoul date -d "@$t" '+%a %H:%M')"
+    case "$hm" in "Wed 08:30" | "Wed 10:00" | "Wed 15:39") continue ;; esac
+    NOW="$t"
+    run_updater check
+    check "switched at $hm" out_has "result=switched installed=v1.$minor.0"
+    minor=$((minor + 1))
+    publish "v1.$minor.0"
+  done
+}
+
+t_blackout_stage_then_switch() {
+  EXTRA_ENV=("${KRX_BLACKOUT[@]}")
   install_running v1.0.0
   publish v1.1.0
   NOW="$WED_1000"
   run_updater check
   check "exit 0" rc_is 0
-  check "staged during market hours" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
-  check "staged during market hours (reason)" out_has "reason=\"market hours (Wed 2026-12-16 10:00 KST)"
+  check "staged in the blackout window" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+  check "staged in the blackout window (reason)" out_has "reason=\"blackout window (Wed 2026-12-16 10:00 KST; days 1,2,3,4,5, 08:30-15:40 Asia/Seoul); will switch after 15:40\""
   check "still v1.0.0" link_is v1.0.0
   check "downloaded and unpacked" dir_exists v1.1.0
   check "no restart" eq "$(restarts)" 0
   run_updater status
   check "status shows staged" out_has "staged:         v1.1.0 sha256="
+  check "status shows the window" out_has "blackout:       days 1,2,3,4,5, 08:30-15:40 Asia/Seoul; now inside, switching is blocked"
   NOW="$WED_1600"
   run_updater check
   check "switched after hours" out_has "result=switched installed=v1.1.0"
@@ -385,7 +466,8 @@ t_market_hours_stage_then_switch() {
   check "downloaded only once" eq "$(downloads_of v1.1.0)" 1
 }
 
-t_market_hours_boundaries() {
+t_blackout_boundaries() {
+  EXTRA_ENV=("${KRX_BLACKOUT[@]}")
   install_running v1.0.0
   publish v1.1.0
   for t in "$WED_0830" "$WED_1539"; do
@@ -406,7 +488,8 @@ t_market_hours_boundaries() {
   check "Saturday 10:00 is outside the window" out_has "result=switched installed=v1.3.0"
 }
 
-t_force_during_market_hours() {
+t_force_inside_blackout() {
+  EXTRA_ENV=("${KRX_BLACKOUT[@]}")
   install_running v1.0.0
   publish v1.1.0
   NOW="$WED_1000"
@@ -622,6 +705,23 @@ t_bad_config_refuses() {
   check "invalid time rejected" out_has "STONK_BLACKOUT_START must be HH:MM"
 }
 
+# Like run_updater, but reads $WORK/case/updater.conf instead of no file.
+run_updater_with_conf() {
+  set +e
+  OUT="$(env -i PATH="$UPDATER_PATH" HOME="$WORK/home" TZ=America/New_York LANG=C.UTF-8 \
+    FAKE_SYSTEMD_DIR="$SYSD" FAKE_STONK_ROOT="$ROOT" \
+    STONK_UPDATER_CONF="$WORK/case/updater.conf" \
+    STONK_ROOT="$ROOT" STONK_STATE_DIR="$STATE" \
+    STONK_API_URL="http://127.0.0.1:$PORT/api" STONK_DOWNLOAD_URL="http://127.0.0.1:$PORT/dl" \
+    STONK_ALLOWED_PROTOCOLS=http STONK_RID="$RID" STONK_NOW="$NOW" \
+    STONK_HEALTH_TIMEOUT=3 STONK_HEALTH_SETTLE=0 STONK_POLL_INTERVAL=0.1 \
+    STONK_ATTESTATION=off \
+    bash "$UPDATER" "$@" 2>&1)"
+  RC=$?
+  set -e
+  printf '%s\n' "$OUT" | sed 's/^/      | /'
+}
+
 t_config_file() {
   install_running v1.0.0
   publish v1.1.0
@@ -657,8 +757,8 @@ version_runs() {
   if [ -f "$SYSD/version-runs" ]; then grep -cx "$1" "$SYSD/version-runs" || true; else echo 0; fi
 }
 
-t_no_execution_before_approval_or_during_market_hours() {
-  EXTRA_ENV=(STONK_APPROVAL=always)
+t_no_execution_before_approval_or_inside_blackout() {
+  EXTRA_ENV=(STONK_APPROVAL=always "${KRX_BLACKOUT[@]}")
   install_running v1.0.0
   publish v1.1.0
   run_updater check
@@ -669,12 +769,33 @@ t_no_execution_before_approval_or_during_market_hours() {
   run_updater approve v1.1.0
   NOW="$WED_1000"
   run_updater check
-  check "staged during market hours" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
-  check "new binary never ran during market hours" eq "$(version_runs v1.1.0)" 0
+  check "staged in the blackout window" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+  check "new binary never ran inside the blackout window" eq "$(version_runs v1.1.0)" 0
   NOW="$WED_1600"
   run_updater check
   check "switched after hours" out_has "result=switched installed=v1.1.0"
   check "ran exactly once, right before the switch" eq "$(version_runs v1.1.0)" 1
+}
+
+t_no_execution_before_approval_without_blackout() {
+  # Default (no blackout) at 10:00 on a weekday: approval still comes first,
+  # and the --version check then runs once, in the sandbox, not as the worker.
+  EXTRA_ENV=(STONK_APPROVAL=always)
+  NOW="$WED_1000"
+  install_running v1.0.0
+  publish v1.1.0
+  run_updater check
+  check "waits for approval" out_has "result=staged installed=v1.0.0 staged=v1.1.0 sha256="
+  run_updater check
+  check "new binary never ran before approval" eq "$(version_runs v1.1.0)" 0
+  run_updater approve v1.1.0
+  run_updater check
+  check "switched during market hours after approval" out_has "result=switched installed=v1.1.0"
+  check "ran exactly once, right before the switch" eq "$(version_runs v1.1.0)" 1
+  check "--version ran through systemd-run" grep -q -- "-- $ROOT/releases/v1.1.0/Stonk.Worker --version" "$SYSD/run-calls"
+  check "sandbox has no network" grep -q -- "-p PrivateNetwork=yes" "$SYSD/run-calls"
+  check "sandbox uses a dynamic user" grep -q -- "-p DynamicUser=yes" "$SYSD/run-calls"
+  check "not run as the worker account" run_calls_lack_user
 }
 
 t_version_check_runs_in_sandbox() {
