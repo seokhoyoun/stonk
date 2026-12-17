@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging;
+using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
+using Stonk.Core.Models;
 using Stonk.Worker.MarketData;
 using static Stonk.Tests.MarketData.MarketDataHarness;
 
@@ -30,7 +32,7 @@ public sealed class MarketDataServiceTests
         Assert.Empty(h.Client.Requests);
         Assert.False(Directory.Exists(h.Options.DataDirectory));
         Assert.Equal(0, h.Recorder.QueuedCount);
-        Assert.Single(h.Log.Entries, e => e.Message.Contains("KIS credentials are not configured", StringComparison.Ordinal));
+        Assert.Single(h.Log.Entries, e => e.Message.Contains("Toss credentials are not configured", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -83,7 +85,7 @@ public sealed class MarketDataServiceTests
     }
 
     [Fact]
-    public async Task DuringMarketHours_PolledBarsAreWritten_AndTheBrokerIsNotAsked()
+    public async Task DuringMarketHours_TheLoopsBarsAreWritten_AndTheServiceAsksTheBrokerNothing()
     {
         using var h = new MarketDataHarness();
         h.Client.Bars[(A, Tuesday)] = Day(A, Tuesday);
@@ -93,14 +95,14 @@ public sealed class MarketDataServiceTests
         Assert.False(await h.Service.TickAsync(Ct));
 
         var file = h.Store.TryRead(Wednesday, A)!;
-        Assert.Equal(MinuteBarFile.SourcePollAggregate, file.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandlesLive, file.Source);
         Assert.Equal(2, file.Bars.Count);
         Assert.Empty(h.Client.Requests);
         Assert.True(Directory.Exists(h.Storage.StateDirectory));
     }
 
     [Fact]
-    public async Task AfterTheClose_TodaysPolledBarsAreReplacedByExactOnes_OneSymbolPerTick()
+    public async Task AfterTheClose_TodaysBarsAreReplacedByTheFinalOnes_OneSymbolPerTick()
     {
         using var h = new MarketDataHarness(o => o.BackfillEnabled = false, symbols: [A, B]);
         h.Recorder.Offer(Bar(A, Wednesday, 9, 0, 70_050m));
@@ -108,23 +110,23 @@ public sealed class MarketDataServiceTests
         h.Client.Bars[(A, Wednesday)] = Day(A, Wednesday, 5);
         h.Client.Bars[(B, Wednesday)] = Day(B, Wednesday, 4, 150_000m);
 
-        // 15:35: closed, but not yet ten minutes after the close.
-        h.Time.SetKst(2026, 12, 16, 15, 35);
+        // 16:05: closed, but the closing bar can still change until 16:00 and the default wait is 40 minutes.
+        h.Time.SetKst(2026, 12, 16, 16, 5);
         Assert.False(await h.Service.TickAsync(Ct));
         Assert.Empty(h.Client.Requests);
 
-        h.Time.SetKst(2026, 12, 16, 15, 40);
+        h.Time.SetKst(2026, 12, 16, 16, 10);
         Assert.True(await h.Service.TickAsync(Ct));
         Assert.Single(h.Client.Requests);
         Assert.True(await h.Service.TickAsync(Ct));
         Assert.False(await h.Service.TickAsync(Ct));
 
-        Assert.Equal([(A, Wednesday, Wednesday), (B, Wednesday, Wednesday)], h.Client.Requests);
+        Assert.Equal([(A, Wednesday), (B, Wednesday)], h.Client.Requests);
         var a = h.Store.TryRead(Wednesday, A)!;
-        Assert.Equal(MinuteBarFile.SourceKisMinuteApi, a.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandles, a.Source);
         Assert.Equal(5, a.Bars.Count);
-        Assert.Equal(MinuteBarFile.SourceKisMinuteApi, h.Store.TryRead(Wednesday, B)!.Source);
-        Assert.Contains(h.Log.Entries, e => e.Message.Contains("Against the poll-sampled bars: polled=1 exact=5", StringComparison.Ordinal));
+        Assert.Equal(MinuteBarFile.SourceTossCandles, h.Store.TryRead(Wednesday, B)!.Source);
+        Assert.Contains(h.Log.Entries, e => e.Message.Contains("Against the bars collected during the session: live=1 final=5 missedLive=4 changedAfterwards=1", StringComparison.Ordinal));
 
         // Asked once: later ticks, and a restart, do not ask again.
         await h.TickUntilIdleAsync();
@@ -133,18 +135,99 @@ public sealed class MarketDataServiceTests
         Assert.Equal(2, h.Client.Requests.Count);
     }
 
+    /// <summary>
+    /// The closing bar as it was seen during the session is not final: for a symbol
+    /// that does not trade on NXT it keeps growing until 16:00. The fetch after the
+    /// close overwrites it with the final values.
+    /// </summary>
     [Fact]
-    public async Task ADayWithNoExactBars_KeepsThePolledFile()
+    public async Task TheClosingBarCollectedDuringTheSession_IsOverwrittenWithItsFinalValues()
+    {
+        using var h = new MarketDataHarness(o => o.BackfillEnabled = false);
+        var early = new MinuteBar(A, Wednesday, new TimeOnly(15, 29), 70_000m, 70_000m, 70_000m, 70_000m, 0);
+        var final = new MinuteBar(A, Wednesday, new TimeOnly(15, 29), 70_000m, 70_400m, 70_000m, 70_400m, 123_456);
+        h.Recorder.Offer(Bar(A, Wednesday, 15, 28));
+        h.Recorder.Offer(early);
+        await h.Service.TickAsync(Ct);
+        Assert.Equal(early, h.Store.TryRead(Wednesday, A)!.Bars[^1]);
+        h.Client.Bars[(A, Wednesday)] = [Bar(A, Wednesday, 15, 28), final];
+
+        h.Time.SetKst(2026, 12, 16, 16, 10);
+        await h.TickUntilIdleAsync();
+
+        var file = h.Store.TryRead(Wednesday, A)!;
+        Assert.Equal(MinuteBarFile.SourceTossCandles, file.Source);
+        Assert.Equal(final, file.Bars[^1]);
+        Assert.Contains(h.Log.Entries, e => e.Message.Contains("changedAfterwards=1 onlyInLive=0 changedBars=[15:29]", StringComparison.Ordinal));
+
+        // Bars the loop still hands over afterwards do not touch the final file.
+        h.Recorder.Offer(early);
+        await h.Service.TickAsync(Ct);
+        Assert.Equal(final, h.Store.TryRead(Wednesday, A)!.Bars[^1]);
+    }
+
+    [Fact]
+    public async Task OnAHoliday_NothingIsFetchedForToday_AndTheBackfillRunsDuringTheDay()
+    {
+        using var h = new MarketDataHarness(o => o.BackfillDays = 1);
+        h.Calendar.Days[Wednesday] = new TradingDay(Wednesday, TradingDayStatus.Closed);
+        h.Client.Bars[(A, Tuesday)] = Day(A, Tuesday);
+
+        // 10:00 on a weekday the exchange is closed: the session-hours clock says open, the calendar says holiday.
+        Assert.True(await h.Service.TickAsync(Ct));
+        h.Time.SetKst(2026, 12, 16, 16, 30);
+        await h.TickUntilIdleAsync();
+
+        Assert.Equal([(A, Tuesday)], h.Client.Requests); // never (A, Wednesday)
+        Assert.Empty(h.Store.ListSymbols(Wednesday));
+    }
+
+    [Fact]
+    public async Task WhileTheCalendarDoesNotKnowTheDay_NothingIsFetchedDuringSessionHours_NorMarkedFinalAfterIt()
+    {
+        using var h = new MarketDataHarness(o => o.BackfillDays = 1);
+        h.Calendar.Default = TradingDayStatus.Unknown;
+        h.Client.Bars[(A, Tuesday)] = Day(A, Tuesday);
+        h.Client.Bars[(A, Wednesday)] = Day(A, Wednesday);
+
+        Assert.False(await h.Service.TickAsync(Ct)); // 10:00: may be open
+        Assert.Empty(h.Client.Requests);
+
+        h.Time.SetKst(2026, 12, 16, 16, 30);
+        await h.TickUntilIdleAsync();
+
+        // The calendar was asked; without an answer today is not fetched. The past still is.
+        Assert.Contains(Wednesday, h.Calendar.Refreshes);
+        Assert.Equal([(A, Tuesday)], h.Client.Requests);
+    }
+
+    [Fact]
+    public async Task OnADayTheExchangeClosesLater_TheFinalFetchWaitsForThatClose()
+    {
+        using var h = new MarketDataHarness(o => o.BackfillEnabled = false);
+        h.Calendar.Days[Wednesday] = new TradingDay(Wednesday, TradingDayStatus.Open, new TimeOnly(10, 0), new TimeOnly(16, 30));
+        h.Client.Bars[(A, Wednesday)] = Day(A, Wednesday);
+
+        h.Time.SetKst(2026, 12, 16, 16, 40);
+        Assert.False(await h.Service.TickAsync(Ct));
+        Assert.Empty(h.Client.Requests);
+
+        h.Time.SetKst(2026, 12, 16, 17, 10);
+        Assert.True(await h.Service.TickAsync(Ct));
+    }
+
+    [Fact]
+    public async Task ADayWithNoFinalBars_KeepsTheFileCollectedDuringTheSession()
     {
         using var h = new MarketDataHarness(o => o.BackfillEnabled = false);
         h.Recorder.Offer(Bar(A, Wednesday, 9, 0));
         await h.Service.TickAsync(Ct);
-        h.Time.SetKst(2026, 12, 16, 16, 0);
+        h.Time.SetKst(2026, 12, 16, 16, 30);
 
         await h.TickUntilIdleAsync();
 
         Assert.Single(h.Client.Requests);
-        Assert.Equal(MinuteBarFile.SourcePollAggregate, h.Store.TryRead(Wednesday, A)!.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandlesLive, h.Store.TryRead(Wednesday, A)!.Source);
     }
 
     [Fact]
@@ -168,9 +251,9 @@ public sealed class MarketDataServiceTests
         Assert.Equal(3, await h.TickUntilIdleAsync());
 
         // Saturday 12-13 and Sunday 12-12 are skipped without a query.
-        Assert.Equal([(A, Tuesday, Wednesday), (A, Monday, Wednesday), (A, Friday, Wednesday)], h.Client.Requests);
+        Assert.Equal([(A, Tuesday), (A, Monday), (A, Friday)], h.Client.Requests);
         Assert.Equal([Friday, Monday, Tuesday], h.Store.ListDates());
-        Assert.All(h.Store.ListDates(), d => Assert.Equal(MinuteBarFile.SourceKisMinuteApi, h.Store.TryRead(d, A)!.Source));
+        Assert.All(h.Store.ListDates(), d => Assert.Equal(MinuteBarFile.SourceTossCandles, h.Store.TryRead(d, A)!.Source));
         Assert.Contains(h.Log.Entries, e => e.Message.Contains("3 symbol-day(s) to fetch", StringComparison.Ordinal));
         Assert.Contains(h.Log.Entries, e => e.Message.Contains("Backfill of past minute bars is complete", StringComparison.Ordinal));
     }
@@ -192,7 +275,7 @@ public sealed class MarketDataServiceTests
         h.Restart();                                // the worker is replaced in the middle
         await h.TickUntilIdleAsync();
 
-        Assert.Equal([(A, Tuesday, Wednesday), (A, Monday, Wednesday), (A, Friday, Wednesday)], h.Client.Requests);
+        Assert.Equal([(A, Tuesday), (A, Monday), (A, Friday)], h.Client.Requests);
 
         // Another restart: Tuesday and Friday have files, and Monday is remembered as empty.
         h.Restart();
@@ -203,21 +286,21 @@ public sealed class MarketDataServiceTests
     }
 
     [Fact]
-    public async Task Backfill_ReplacesAPolledFileOfAPastDay_WithExactBars()
+    public async Task Backfill_ReplacesAFileCollectedDuringASession_WithTheFinalBars()
     {
         using var h = new MarketDataHarness(o =>
         {
             o.BackfillDays = 1;
             o.ExactBarsAfterClose = false;
         });
-        h.Store.Write(Tuesday, A, MinuteBarFile.SourcePollAggregate, [Bar(A, Tuesday, 9, 0)]);
+        h.Store.Write(Tuesday, A, MinuteBarFile.SourceTossCandlesLive, [Bar(A, Tuesday, 9, 0)]);
         h.Client.Bars[(A, Tuesday)] = Day(A, Tuesday, 4);
         h.Time.SetKst(2026, 12, 16, 20, 0);
 
         await h.TickUntilIdleAsync();
 
         var file = h.Store.TryRead(Tuesday, A)!;
-        Assert.Equal(MinuteBarFile.SourceKisMinuteApi, file.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandles, file.Source);
         Assert.Equal(4, file.Bars.Count);
     }
 
@@ -230,6 +313,22 @@ public sealed class MarketDataServiceTests
             o.RetentionDays = 2; // keeps 12-14 and later
             o.ExactBarsAfterClose = false;
         });
+        h.Time.SetKst(2026, 12, 16, 20, 0);
+
+        await h.TickUntilIdleAsync();
+
+        Assert.Equal([Tuesday, Monday], h.Client.Requests.Select(r => r.Date));
+    }
+
+    [Fact]
+    public async Task Backfill_DoesNotGoBackFurtherThanTheBrokerHasBarsFor()
+    {
+        using var h = new MarketDataHarness(o =>
+        {
+            o.BackfillDays = 30;
+            o.ExactBarsAfterClose = false;
+        });
+        h.Client.EarliestAvailableDate = Monday;
         h.Time.SetKst(2026, 12, 16, 20, 0);
 
         await h.TickUntilIdleAsync();
@@ -277,7 +376,7 @@ public sealed class MarketDataServiceTests
             o.BackfillDays = 5;
             o.ExactBarsAfterClose = false;
         });
-        h.Client.FailWhen = (_, _) => true; // e.g. the past-date query is not available to this account
+        h.Client.FailWhen = (_, _) => true;
         h.Time.SetKst(2026, 12, 14, 18, 0); // Monday evening: a long night ahead, still closed
 
         // Nine tries, 61 minutes apart: Monday 18:00 to Tuesday 02:08, closed all the while.
@@ -300,7 +399,7 @@ public sealed class MarketDataServiceTests
         using var h = new MarketDataHarness(o => o.BackfillEnabled = false, symbols: [A, B]);
         h.Client.FailWhen = (symbol, _) => symbol == A;
         h.Client.Bars[(B, Wednesday)] = Day(B, Wednesday);
-        h.Time.SetKst(2026, 12, 16, 16, 0);
+        h.Time.SetKst(2026, 12, 16, 16, 30);
 
         for (var i = 0; i < 10; i++)
         {
@@ -309,7 +408,7 @@ public sealed class MarketDataServiceTests
         }
 
         Assert.Equal(3, h.Client.Requests.Count(r => r.Symbol == A));
-        Assert.Equal(MinuteBarFile.SourceKisMinuteApi, h.Store.TryRead(Wednesday, B)!.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandles, h.Store.TryRead(Wednesday, B)!.Source);
     }
 
     [Fact]
@@ -322,8 +421,8 @@ public sealed class MarketDataServiceTests
         });
         await h.Service.TickAsync(Ct); // makes the folders
         var old = Wednesday.AddDays(-45);
-        h.Store.Write(old, A, MinuteBarFile.SourceKisMinuteApi, Day(A, old));
-        h.Store.Write(Tuesday, A, MinuteBarFile.SourceKisMinuteApi, Day(A, Tuesday));
+        h.Store.Write(old, A, MinuteBarFile.SourceTossCandles, Day(A, old));
+        h.Store.Write(Tuesday, A, MinuteBarFile.SourceTossCandles, Day(A, Tuesday));
 
         await h.Service.TickAsync(Ct); // same day: retention already ran
         Assert.Contains(old, h.Store.ListDates());
@@ -353,13 +452,13 @@ public sealed class MarketDataServiceTests
     }
 
     [Fact]
-    public async Task FetchRange_ForTheManualCommand_WritesExactBars_AndSkipsWhatIsThere()
+    public async Task FetchRange_ForTheManualCommand_WritesFinalBars_AndSkipsWhatIsThere()
     {
         using var h = new MarketDataHarness(symbols: [A, B]);
         h.Client.Bars[(A, Tuesday)] = Day(A, Tuesday);
         h.Client.Bars[(B, Tuesday)] = Day(B, Tuesday);
         h.Client.Bars[(A, Monday)] = Day(A, Monday);
-        h.Store.Write(Tuesday, A, MinuteBarFile.SourceKisMinuteApi, Day(A, Tuesday, 1));
+        h.Store.Write(Tuesday, A, MinuteBarFile.SourceTossCandles, Day(A, Tuesday, 1));
         var lines = new List<string>();
 
         var (written, empty, skipped) = await h.Service.FetchRangeAsync([A, B], Friday.AddDays(1), Tuesday, overwrite: false, lines.Add, Ct);

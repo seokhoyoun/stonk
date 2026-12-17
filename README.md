@@ -1,6 +1,8 @@
 # stonk
 
-한국투자증권(KIS Developers) 오픈 API 기반 국내 주식 데이트레이딩(단타) 자동매매 시스템의 C# (.NET 10) 초기 스켈레톤입니다.
+토스증권 Open API 기반 국내 주식 데이트레이딩(단타) 자동매매 시스템입니다 (C#, .NET 10). 아직 매매 규칙이 없고, 기본 설정에서는 주문을 보내지 않습니다 (DryRun).
+
+> **토스증권에는 모의투자 서버가 없습니다.** 모든 호출이 실전 계좌의 API로 갑니다. 주문이 나가지 않게 막는 것은 DryRun 하나이고 기본으로 켜져 있습니다. 실전에 필요한 기능(체결 확인, 주문 기록의 보존, 실현손익 계산, 장 마감 전 정리)이 아직 없으므로 **지금은 DryRun을 끄지 않습니다.** 자세한 것은 [docs/architecture.md](docs/architecture.md)의 "주문이 나가기까지"와 "아직 없는 것".
 
 ## 저장소 구조
 
@@ -10,21 +12,21 @@
 Stonk.sln
 ├── deploy/linux/            # 서버 쪽: systemd 유닛, 자동 업데이트 스크립트(stonk-update), 설치 스크립트
 ├── docs/
-│   ├── architecture.md      # 전체 흐름도 (개발 PC → 릴리스 → 서버, 말파이트 피드, 매매 주기)
+│   ├── architecture.md      # 전체 흐름도 (개발 PC → 릴리스 → 서버, 말파이트 피드, 매매 주기, 주문이 나가기까지)
 │   ├── backtest.md          # 매매 규칙 검증 틀: 돌리는 법, 전략 인터페이스, 체결과 비용의 가정
 │   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
 │   ├── market-data.md       # 서버의 시세 기록(분봉), 과거 분봉 받기, 묶음으로 내보내고 가져오기
 │   ├── minute-bar-format.md # 분 단위 시세 파일 형식 (v1)
 │   ├── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
-│   └── server-setup.md      # 리눅스 서버 설치, 자동 업데이트 스크립트 운영, 되돌리기
+│   └── server-setup.md      # 리눅스 서버 설치, 토스증권 연결 확인, 자동 업데이트 스크립트 운영, 되돌리기
 ├── src/
-│   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 마법공식 피드 로더(Feeds), 분봉과 시세 파일 형식(MarketData)
-│   ├── Stonk.Broker.Kis/    # KIS REST/WebSocket 클라이언트, OAuth2 토큰 관리자, TR ID/엔드포인트 설정
-│   ├── Stonk.Worker/        # .NET Generic Host 백그라운드 워커, DI 구성, 장중 루프 스켈레톤
+│   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 주문을 막는 문(DryRun), 마법공식 피드 로더(Feeds), 분봉과 시세 파일 형식(MarketData)
+│   ├── Stonk.Broker.Toss/   # 토스증권 Open API 어댑터: 토큰, 시세·분봉·장 운영 정보, 잔고, 주문, 호출 한도
+│   ├── Stonk.Worker/        # .NET Generic Host 백그라운드 워커, DI 구성, 장중 루프, 시세 기록, 서버에서 돌리는 확인 명령
 │   ├── Stonk.Backtest/      # 매매 규칙 검증 엔진, 비용·체결 모델, 보고서, 가짜 시세 생성기 (증권사 접속 없음)
 │   └── Stonk.Backtest.Cli/  # 검증 도구의 실행 파일
 ├── tests/
-│   ├── Stonk.Tests/         # xUnit 단위 테스트 (RiskGuard, KisOptions, KisTokenManager, KisBrokerClient, 검증 틀 등)
+│   ├── Stonk.Tests/         # xUnit 단위 테스트 (RiskGuard, 토스증권 어댑터, 매매 루프, 시세 기록, 검증 틀 등). 증권사에 접속하지 않습니다
 │   └── deploy/              # 자동 업데이트 스크립트 시험 (가짜 릴리스 서버와 가짜/진짜 systemd, CI의 "Updater tests")
 ├── .env.example             # 환경변수 템플릿 (실제 키/계좌번호는 .env 또는 OS 환경변수에만 보관)
 └── .gitignore               # 빌드 산출물 및 비밀정보(.env, Local appsettings, 키 파일 등) 차단
@@ -34,22 +36,25 @@ Stonk.sln
 
 - **`Stonk.Core`**
   - 도메인 모델: `StockQuote`, `OrderRequest`, `OrderSide`, `OrderType`, `OrderResult`, `Position`, `AccountBalance`, `TradeSignal`, `MarketSessionConfig`, `RiskConfig`, `MinuteBar`, `StrategyContext`
-  - 인터페이스: `IBrokerClient`, `IMarketDataStream`, `ITradingStrategy`, `IRiskGuard`, `ITradeJournal`
+  - 인터페이스: `IBrokerClient`, `IMinuteBarClient`, `IMarketCalendar`, `IBrokerInfo`, `ITradingStrategy`, `IRiskGuard`, `ITradeJournal` (`IMarketDataStream`은 계약만 있고 구현이 없습니다)
   - `RiskGuard`:
     - 전역 킬 스위치 (`TradingEnabled`)
     - 단일 주문 최대 금액 한도 (`MaxSingleOrderAmount`)
     - 일일 실현 + 평가 손실 한도 (`MaxDailyLoss`)
     - 동일 종목/방향 중복 주문 방지 쿨다운 (`DuplicateOrderCooldown`)
-    - KRX 정규장 시간(09:00~15:30 KST) 및 신규 매수 컷오프(기본 15:10 KST) 가드 (`TimeProvider` 주입으로 결정적 테스트 지원)
-- **`Stonk.Broker.Kis`**
-  - `KisOptions`: 모의투자(VTS) / 실전투자 엔드포인트 및 TR ID 자동 전환
-  - `KisTokenManager`: `/oauth2/tokenP` OAuth2 토큰 발급, 스레드 안전한 메모리 캐싱, 만료 전 선제 갱신
-  - `KisBrokerClient`: 현재가 조회(`FHKST01010100`), 계좌 잔고 조회(`VTTC8434R`/`TTTC8434R`), 현금 매수/매도 주문(`VTTC0802U`/`VTTC0801U`, `TTTC0802U`/`TTTC0801U`) 및 엄격한 `DryRun` 차단
-  - `KisWebSocketClient`: `/oauth2/Approval` 접속키 발급 및 국내주식 실시간 체결(`H0STCNT0`) 프레임 파싱 스캐폴드
-  - `KisMinuteBarClient`: 당일 분봉 조회(`FHKST03010200`)와 과거 분봉 조회(`FHKST03010230`). 시세 조회만 하며 계좌와 주문을 건드리지 않습니다
+    - KRX 정규장 시간(09:00~15:30 KST)과 거래일(증권사의 장 운영 정보. 모르는 날은 닫힌 날), 신규 매수 컷오프(기본 15:10 KST) 가드 (`TimeProvider` 주입으로 결정적 테스트 지원)
+  - `OrderSubmissionGate`, `DryRunBrokerClient`: 증권사와 무관한 DryRun. 켜져 있으면 주문이 증권사 어댑터에 닿지 않습니다
+  - `LiveBarTracker`: 끝난 1분봉 가운데 규칙에 물을 봉을 고릅니다 (봉 하나에 한 번, 방금 끝난 봉만)
+- **`Stonk.Broker.Toss`**
+  - `TossTokenManager`, `TossTokenStore`: OAuth2 토큰 발급(`POST /oauth2/token`), 만료 전 갱신, 서버의 모든 프로세스가 파일 하나로 같은 토큰을 씀 (클라이언트당 유효한 토큰이 하나이기 때문)
+  - `TossBrokerClient`: 현재가(여러 종목 한 번에), 잔고와 보유, 수수료율, 주문. 주문에는 언제나 식별값(`clientOrderId`)을 붙이고, 답을 받지 못한 주문은 같은 요청만 다시 보냅니다
+  - `TossMinuteBarClient`: 1분봉 조회. 끝난 봉만, 정규장의 봉만, 수정주가 미적용으로 돌려줍니다
+  - `TossMarketCalendar`: 장 운영 정보(거래일, 휴장일, 정규장 시간)
+  - `TossRateLimiter`: 호출 한도 묶음별 간격, 429의 `Retry-After`
 - **`Stonk.Worker`**
-  - `TradingHostedService`: 장중 루프 스켈레톤, 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), 구조화 로깅, `NoOpIntradayStrategy` 플레이스홀더 연결. 전략은 감시 종목의 분봉이 하나 완성될 때마다 한 번 불립니다
+  - `TradingHostedService`: 장중 루프. 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), `NoOpIntradayStrategy` 플레이스홀더 연결. 전략은 감시 종목의 1분봉이 하나 끝날 때마다 한 번 불립니다
   - `MarketDataHostedService`: 감시 종목의 분봉을 서버에 쌓는 시세 기록 (기본 켜짐, 증권사 키가 없으면 기록하지 않음). 아래 "서버의 시세 기록" 참고
+  - `Stonk.Worker broker check`: 서버에서 토스증권 연결을 확인하는 명령 (조회만, 주문 없음). [docs/server-setup.md](docs/server-setup.md#토스증권-연결-확인)
 - **`Stonk.Backtest`**, **`Stonk.Backtest.Cli`**
   - 분 단위 시세 파일로 매매 규칙을 돌려 세후 결과를 내는 검증 도구. 실전과 같은 전략 인터페이스와 같은 `RiskGuard`를 씁니다. 아래 "매매 규칙 검증" 참고
 
@@ -67,41 +72,31 @@ Stonk.sln
 
 | 설정 | 기본값 | 설명 |
 | --- | --- | --- |
-| `Kis:IsPaper` (`KIS_IS_PAPER`) | `true` | 모의투자(VTS: `https://openapivts.koreainvestment.com:29443`) 사용 |
-| `Kis:DryRun` (`KIS_DRY_RUN`) | `true` | 주문 API HTTP 요청을 보내지 않고 로컬에서 시뮬레이션 결과만 반환 |
+| `Trading:DryRun` (`STONK_DRY_RUN`) | `true` | 주문 요청을 증권사에 보내지 않고 주문 내용만 로그에 남깁니다. **정확히 `false`일 때만** 주문을 보냅니다. 값이 없거나 참/거짓이 아니면 `true`로 봅니다 |
 | `Risk:TradingEnabled` | `true` | `false` 설정 시 모든 주문 즉시 차단 (킬 스위치) |
 | `Risk:MaxSingleOrderAmount` | `1,000,000` | 단일 주문 최대 금액 제한 (KRW) |
 | `Risk:MaxDailyLoss` | `100,000` | 일일 실현+평가 손실 한도 (KRW) |
 | `Risk:DuplicateOrderCooldown` | `00:00:10` | 동일 종목/매수·매도 방향 중복 주문 방지 시간 |
 
+- 토스증권에는 모의투자 서버가 없으므로 워커의 시작 로그는 언제나 `Mode=LIVE`입니다. 주문이 나가는지는 같은 줄의 `DryRun=True/False`가 말합니다.
+- 예전 한국투자증권 설정(`KIS_DRY_RUN`, `KIS_IS_PAPER` 등)은 더 읽지 않습니다. 남아 있어도 주문을 열지 못합니다.
+- DryRun을 끄더라도, 오늘의 실현손익을 알 수 없는 지금의 빌드는 모든 주문을 거부합니다 (일일 손실 한도가 실현 손실을 볼 수 없기 때문입니다).
+
 > **보안 주의사항 (공개 저장소)**
-> 이 저장소는 공개(Public) 저장소입니다. **절대** 실제 `AppKey`, `AppSecret`, 접근 토큰, 계좌번호를 코드나 `appsettings.json`에 하드코딩하거나 커밋하지 마세요. `.env`, `appsettings.Development.json`, `appsettings.Local.json` 등은 `.gitignore`에 의해 차단됩니다.
+> 이 저장소는 공개(Public) 저장소입니다. **절대** 실제 클라이언트 아이디, 시크릿, 접근 토큰, 계좌번호를 코드나 `appsettings.json`에 하드코딩하거나 커밋하지 마세요. `.env`, `appsettings.Development.json`, `appsettings.Local.json` 등은 `.gitignore`에 의해 차단됩니다.
 
-## KIS 모의투자 환경변수 설정
+## 토스증권 환경변수 설정
 
-1. [한국투자증권 KIS Developers](https://apiportal.koreainvestment.com/)에서 **모의투자용** App Key와 App Secret을 발급받습니다.
-2. `.env.example`을 참고하여 로컬 환경변수를 설정합니다 (예: `.env` 복사 후 셸에 로드).
-
-```bash
-cp .env.example .env
-# .env 파일에 모의투자용 키와 계좌번호 입력 후 로드
-set -a
-source .env
-set +a
-```
-
-주요 환경변수 목록:
+토스증권 Open API는 **허용 IP로 등록한 고정 공인 IP에서만** 응답합니다. 그래서 개발 PC에서는 보통 부를 수 없고, 키는 서버의 환경 파일(`/etc/stonk/stonk.env`)에만 둡니다. 서버에서의 준비와 확인은 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.
 
 ```bash
-export KIS_IS_PAPER=true
-export KIS_DRY_RUN=true
-export KIS_APP_KEY="발급받은_모의투자_APP_KEY"
-export KIS_APP_SECRET="발급받은_모의투자_APP_SECRET"
-export KIS_ACCOUNT_NO="8자리_계좌번호"
-export KIS_ACCOUNT_PRODUCT_CODE="01"
+export STONK_DRY_RUN=true                      # 그대로 둡니다
+export TOSS_CLIENT_ID="발급받은_client_id"
+export TOSS_CLIENT_SECRET="발급받은_client_secret"
+# export TOSS_ACCOUNT_SEQ=1                    # 계좌가 여럿일 때만
 ```
 
-`.NET` 표준 계층형 환경변수(`Kis__AppKey`, `Risk__MaxSingleOrderAmount` 등)도 함께 지원합니다.
+`.NET` 표준 계층형 환경변수(`Risk__MaxSingleOrderAmount` 등)도 함께 지원합니다. 키가 없으면 워커는 뜨지만 증권사를 부르지 않습니다. 이 저장소의 시험은 증권사에 접속하지 않습니다 (공식 문서의 예시 응답으로 시험합니다).
 
 ## 빌드, 테스트 및 실행
 
@@ -112,9 +107,9 @@ export KIS_ACCOUNT_PRODUCT_CODE="01"
 dotnet build Stonk.sln
 
 # 전체 단위 테스트 실행
-dotnet test Stonk.sln
+dotnet test --solution Stonk.sln
 
-# 워커 실행 (기본값: 모의투자 + DryRun + NoOp 전략)
+# 워커 실행 (기본값: DryRun + NoOp 전략. 키가 없으면 증권사를 부르지 않음)
 dotnet run --project src/Stonk.Worker
 
 # 빌드의 버전과 커밋만 출력하고 종료 (호스트를 띄우지 않음)
@@ -146,9 +141,9 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 검증에 쓸 분 단위 시세는 서버의 매매 프로그램이 스스로 쌓습니다. 자세한 내용은 [docs/market-data.md](docs/market-data.md)를 참고하세요.
 
 - **기본으로 켜져 있고, 증권사 키가 없으면 아무것도 기록하지 않습니다.** 개발 PC에서는 증권사를 부르지 않고 폴더도 만들지 않습니다.
-- 장중에는 이미 조회한 현재가로 분봉을 만들어 적고(증권사 호출을 더하지 않음), 장이 끝난 뒤 그날의 정확한 분봉을, 장 밖 시간에 과거의 분봉을 증권사에서 천천히 받습니다.
+- 장중에는 매매 루프가 증권사에서 받은 끝난 1분봉을 그대로 적고(규칙이 본 봉과 같은 봉), 장이 끝난 뒤 그날을 다시 받아 최종 값으로 바꾸고, 장 밖 시간에 과거의 분봉(2022-11-23부터 있음)을 천천히 받습니다.
 - 기록 위치는 `/var/lib/stonk-worker/market-data`입니다. 이 폴더는 systemd 유닛이 만들므로 **이미 설치한 서버는 `install.sh`를 한 번 다시 돌려야 쌓이기 시작합니다** ([docs/server-setup.md](docs/server-setup.md#이미-설치한-서버)). 그 전에는 경고를 한 번 남기고 매매는 그대로 돕니다.
-- 기록에 문제가 생겨도 매매 루프는 멈추지 않습니다. 보관 기간(기본 400일)과 용량 한도(기본 1,024MB)가 있습니다.
+- 기록에 문제가 생겨도 매매 루프는 멈추지 않습니다. 보관 기간(기본 1,500일)과 용량 한도(기본 2,048MB)가 있습니다.
 - 쌓인 시세는 서버에서 묶음 파일 하나로 만들고, 검증 도구가 그 묶음을 확인한 뒤 읽습니다.
 
 ```bash

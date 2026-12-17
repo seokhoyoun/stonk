@@ -1,6 +1,5 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Stonk.Broker.Kis;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
@@ -10,25 +9,27 @@ namespace Stonk.Worker.MarketData;
 /// <summary>
 /// Records minute bars on the server (docs/market-data.md). One call to
 /// <see cref="TickAsync"/> does, in this order:
-///   1. writes the bars the trading loop completed since the last call (poll-sampled);
+///   1. writes the finished bars the trading loop got from the broker since the last call;
 ///   2. once a day, deletes what is past the retention period or above the size cap;
-///   3. only while the market is closed, one fetch from the broker: first the exact
-///      bars of today (after the close), then the next missing symbol-day of the past.
-/// It makes no broker call during market hours, none without credentials, and none
-/// that is not a read-only price query. Every failure ends in a log line; nothing
-/// here can stop the trading loop.
+///   3. only while the market is closed, one fetch from the broker: first the whole
+///      of today once more (after the close, for the final values), then the next
+///      missing symbol-day of the past.
+/// It makes no broker call of its own while the market is or may be open, none
+/// without credentials, and none that is not a read-only candle or calendar
+/// query. Every failure ends in a log line; nothing here can stop the trading loop.
 /// </summary>
 public sealed class MarketDataService
 {
     private const int FailuresBeforeGivingUpOnASymbolToday = 3;
 
     private readonly MarketDataOptions _options;
-    private readonly KisOptions _kisOptions;
+    private readonly IBrokerInfo _brokerInfo;
     private readonly RiskConfig _riskConfig;
     private readonly MarketDataStorage _storage;
     private readonly MinuteBarRecorder _recorder;
     private readonly MarketDataWatchlist _watchlist;
-    private readonly IMinuteBarHistoryClient _client;
+    private readonly IMinuteBarClient _client;
+    private readonly IMarketCalendar _calendar;
     private readonly IRiskGuard _riskGuard;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<MarketDataService> _logger;
@@ -56,23 +57,25 @@ public sealed class MarketDataService
 
     public MarketDataService(
         IOptions<MarketDataOptions> options,
-        IOptions<KisOptions> kisOptions,
+        IBrokerInfo brokerInfo,
         IOptions<RiskConfig> riskConfig,
         MarketDataStorage storage,
         MinuteBarRecorder recorder,
         MarketDataWatchlist watchlist,
-        IMinuteBarHistoryClient client,
+        IMinuteBarClient client,
+        IMarketCalendar calendar,
         IRiskGuard riskGuard,
         TimeProvider timeProvider,
         ILogger<MarketDataService> logger)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
-        _kisOptions = (kisOptions ?? throw new ArgumentNullException(nameof(kisOptions))).Value;
+        _brokerInfo = brokerInfo ?? throw new ArgumentNullException(nameof(brokerInfo));
         _riskConfig = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value;
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
         _recorder = recorder ?? throw new ArgumentNullException(nameof(recorder));
         _watchlist = watchlist ?? throw new ArgumentNullException(nameof(watchlist));
         _client = client ?? throw new ArgumentNullException(nameof(client));
+        _calendar = calendar ?? throw new ArgumentNullException(nameof(calendar));
         _riskGuard = riskGuard ?? throw new ArgumentNullException(nameof(riskGuard));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -81,6 +84,15 @@ public sealed class MarketDataService
 
     /// <summary>The market date right now.</summary>
     public DateOnly Today => DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), _zone).DateTime);
+
+    /// <summary>
+    /// Whether the market is, or may be, in its regular session right now: the clock
+    /// says session hours and the exchange calendar does not say "holiday". A day the
+    /// calendar knows nothing about counts as "may be open": no fetch is made then.
+    /// </summary>
+    public bool MarketMayBeOpen(DateTimeOffset now) =>
+        _riskGuard.IsWithinSessionHours(now)
+        && _calendar.GetDay(DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, _zone).DateTime)).Status != TradingDayStatus.Closed;
 
     /// <summary>
     /// Does one round of work. Returns true when it fetched something from the broker
@@ -94,12 +106,13 @@ public sealed class MarketDataService
         }
 
         // Without keys the trading loop makes no broker call either: nothing to record.
-        if (!_kisOptions.HasApiCredentials)
+        if (!_brokerInfo.HasCredentials)
         {
             if (!_loggedNoCredentials)
             {
                 _logger.LogInformation(
-                    "Market data recording is idle: KIS credentials are not configured, so nothing is recorded.");
+                    "Market data recording is idle: {Broker} credentials are not configured, so nothing is recorded.",
+                    _brokerInfo.Name);
                 _loggedNoCredentials = true;
             }
 
@@ -132,8 +145,9 @@ public sealed class MarketDataService
             _retentionDoneOn = today;
         }
 
-        // Broker fetches only outside market hours: the trading loop keeps its call budget.
-        if (_riskGuard.IsMarketOpen(now) || now < _pausedUntil)
+        // Fetches of its own only while the market is closed: during the session the
+        // candle queries belong to the trading loop.
+        if (MarketMayBeOpen(now) || now < _pausedUntil)
         {
             return false;
         }
@@ -168,8 +182,8 @@ public sealed class MarketDataService
     }
 
     /// <summary>
-    /// Fetches exact bars for every symbol and weekday in a range, for the manual
-    /// command. Days that already hold exact bars are skipped unless <paramref name="overwrite"/>.
+    /// Fetches the final bars for every symbol and weekday in a range, for the manual
+    /// command. Days that already hold final bars are skipped unless <paramref name="overwrite"/>.
     /// </summary>
     public async Task<(int Written, int Empty, int Skipped)> FetchRangeAsync(
         IReadOnlyList<string> symbols,
@@ -200,13 +214,13 @@ public sealed class MarketDataService
             foreach (var symbol in symbols)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!overwrite && MinuteBarFile.TryReadSource(store.GetPath(date, symbol)) == MinuteBarFile.SourceKisMinuteApi)
+                if (!overwrite && MinuteBarFile.TryReadSource(store.GetPath(date, symbol)) == MinuteBarFile.SourceTossCandles)
                 {
                     skipped++;
                     continue;
                 }
 
-                var bars = await _client.GetMinuteBarsAsync(symbol, date, today, cancellationToken).ConfigureAwait(false);
+                var bars = await _client.GetMinuteBarsAsync(symbol, date, cancellationToken).ConfigureAwait(false);
                 if (bars.Count == 0)
                 {
                     empty++;
@@ -214,7 +228,11 @@ public sealed class MarketDataService
                     continue;
                 }
 
-                store.Write(date, symbol, MinuteBarFile.SourceKisMinuteApi, bars);
+                // A day that is still trading is not final: it keeps the "live" mark.
+                var source = date == today && MarketMayBeOpen(_timeProvider.GetUtcNow())
+                    ? MinuteBarFile.SourceTossCandlesLive
+                    : MinuteBarFile.SourceTossCandles;
+                store.Write(date, symbol, source, bars);
                 written++;
                 report($"{date:yyyy-MM-dd} {symbol}: {bars.Count} ({bars[0].Time:HH\\:mm}~{bars[^1].Time:HH\\:mm})");
             }
@@ -250,7 +268,7 @@ public sealed class MarketDataService
         _storageReady = true;
         _loggedStorageProblem = null;
         _logger.LogInformation(
-            "Recording minute bars under {Directory} (retention {RetentionDays} days, cap {CapMegabytes} MB, exact bars after close: {Exact}, backfill: {Backfill} for {BackfillDays} days).",
+            "Recording minute bars under {Directory} (retention {RetentionDays} days, cap {CapMegabytes} MB, final bars after close: {Final}, backfill: {Backfill} for {BackfillDays} days).",
             _storage.DataDirectory, _options.RetentionDays, _options.MaxTotalMegabytes,
             _options.ExactBarsAfterClose, _options.BackfillEnabled, _options.BackfillDays);
         return true;
@@ -305,7 +323,7 @@ public sealed class MarketDataService
             }
 
             _logger.LogInformation(
-                "Market data retention deleted {Count} day(s) ({First} to {Last}); {BeforeMegabytes} MB -> {AfterMegabytes} MB.",
+                "Market data retention deleted {Count} day(s) ({First:yyyy-MM-dd} to {Last:yyyy-MM-dd}); {BeforeMegabytes} MB -> {AfterMegabytes} MB.",
                 result.DeletedDates.Count, result.DeletedDates[0], result.DeletedDates[^1],
                 result.BytesBefore / (1024 * 1024), result.BytesAfter / (1024 * 1024));
         }
@@ -315,7 +333,11 @@ public sealed class MarketDataService
         }
     }
 
-    /// <summary>After the close: one symbol's exact bars of today, replacing the poll-sampled file.</summary>
+    /// <summary>
+    /// After the close: one symbol's whole day once more, replacing the file collected
+    /// during the session. This fills the minutes the program missed and gives the
+    /// closing bar its final values.
+    /// </summary>
     private async Task<bool> FetchTodayStepAsync(
         MinuteBarStore store,
         IReadOnlyList<string> symbols,
@@ -325,8 +347,23 @@ public sealed class MarketDataService
     {
         var session = _riskConfig.MarketSession;
         if (!_options.ExactBarsAfterClose
-            || (!session.AllowWeekends && IsWeekend(today))
+            || IsWeekend(today)
             || local.TimeOfDay < session.MarketCloseTime.ToTimeSpan() + TimeSpan.FromMinutes(Math.Max(0, _options.AfterCloseDelayMinutes)))
+        {
+            return false;
+        }
+
+        // A known holiday needs no query at all. An unknown day is asked about first.
+        await _calendar.RefreshAsync(today, cancellationToken).ConfigureAwait(false);
+        var day = _calendar.GetDay(today);
+        if (day.Status != TradingDayStatus.Open)
+        {
+            return false;
+        }
+
+        // On a day the exchange closes later than usual, wait for that close as well.
+        if (day.RegularClose is { } exchangeClose
+            && local.TimeOfDay < exchangeClose.ToTimeSpan() + TimeSpan.FromMinutes(Math.Max(0, _options.AfterCloseDelayMinutes)))
         {
             return false;
         }
@@ -346,15 +383,15 @@ public sealed class MarketDataService
             }
 
             if (!MinuteBarFile.IsValidSymbol(symbol)
-                || MinuteBarFile.TryReadSource(store.GetPath(today, symbol)) == MinuteBarFile.SourceKisMinuteApi)
+                || MinuteBarFile.TryReadSource(store.GetPath(today, symbol)) == MinuteBarFile.SourceTossCandles)
             {
                 continue;
             }
 
-            IReadOnlyList<MinuteBar> exact;
+            IReadOnlyList<MinuteBar> final;
             try
             {
-                exact = await _client.GetMinuteBarsAsync(symbol, today, today, cancellationToken).ConfigureAwait(false);
+                final = await _client.GetMinuteBarsAsync(symbol, today, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception) when (!cancellationToken.IsCancellationRequested)
             {
@@ -369,28 +406,27 @@ public sealed class MarketDataService
                 throw;
             }
 
-            if (exact.Count == 0)
+            if (final.Count == 0)
             {
-                _logger.LogInformation(
-                    "No exact minute bars for {Symbol} on {Date} (a market holiday, or the broker has none).", symbol, today);
+                _logger.LogInformation("No minute bars for {Symbol} on {Date:yyyy-MM-dd} (the broker has none).", symbol, today);
                 return true;
             }
 
-            IReadOnlyList<MinuteBar> polled = [];
+            IReadOnlyList<MinuteBar> live = [];
             try
             {
-                polled = store.TryRead(today, symbol)?.Bars ?? [];
+                live = store.TryRead(today, symbol)?.Bars ?? [];
             }
             catch (MinuteBarFormatException)
             {
-                // The poll-sampled file is being replaced anyway.
+                // The file collected during the session is being replaced anyway.
             }
 
-            store.Write(today, symbol, MinuteBarFile.SourceKisMinuteApi, exact);
+            store.Write(today, symbol, MinuteBarFile.SourceTossCandles, final);
             _logger.LogInformation(
-                "Stored exact minute bars for {Symbol} on {Date}: {Count} bars ({First}-{Last}). Against the poll-sampled bars: {Comparison}",
-                symbol, today, exact.Count, exact[0].Time, exact[^1].Time,
-                polled.Count == 0 ? "none recorded" : MinuteBarComparison.Describe(polled, exact));
+                "Stored the day's final minute bars for {Symbol} on {Date:yyyy-MM-dd}: {Count} bars ({First:HH\\:mm}-{Last:HH\\:mm}). Against the bars collected during the session: {Comparison}",
+                symbol, today, final.Count, final[0].Time, final[^1].Time,
+                live.Count == 0 ? "none collected" : MinuteBarComparison.Describe(live, final));
             return true;
         }
 
@@ -425,7 +461,7 @@ public sealed class MarketDataService
         IReadOnlyList<MinuteBar> bars;
         try
         {
-            bars = await _client.GetMinuteBarsAsync(symbol, date, today, cancellationToken).ConfigureAwait(false);
+            bars = await _client.GetMinuteBarsAsync(symbol, date, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -440,7 +476,7 @@ public sealed class MarketDataService
         }
         else
         {
-            store.Write(date, symbol, MinuteBarFile.SourceKisMinuteApi, bars);
+            store.Write(date, symbol, MinuteBarFile.SourceTossCandles, bars);
         }
 
         _backfillFetched++;
@@ -450,10 +486,10 @@ public sealed class MarketDataService
                 "Backfill of past minute bars is complete: {Fetched} symbol-day(s) asked for in this run.", _backfillFetched);
             _backfillCompleteLogged = true;
         }
-        else if (_backfillFetched % 100 == 0)
+        else if (_backfillFetched % 500 == 0)
         {
             _logger.LogInformation(
-                "Backfill of past minute bars: {Fetched} symbol-day(s) asked for, {Remaining} to go (now at {Date}).",
+                "Backfill of past minute bars: {Fetched} symbol-day(s) asked for, {Remaining} to go (now at {Date:yyyy-MM-dd}).",
                 _backfillFetched, _backfillQueue.Count, date);
         }
 
@@ -465,8 +501,14 @@ public sealed class MarketDataService
         _backfillQueue.Clear();
         _backfillState = BackfillState.Load(_storage.StateDirectory);
 
-        // Nothing that retention would delete again.
+        // Not further back than asked for, than the broker has bars for, or than
+        // retention would keep: nothing is fetched only to be deleted again.
         var oldest = today.AddDays(-_options.BackfillDays);
+        if (_client.EarliestAvailableDate is { } earliest && earliest > oldest)
+        {
+            oldest = earliest;
+        }
+
         if (_options.RetentionDays > 0 && today.AddDays(-_options.RetentionDays) > oldest)
         {
             oldest = today.AddDays(-_options.RetentionDays);
@@ -488,7 +530,7 @@ public sealed class MarketDataService
             foreach (var symbol in valid)
             {
                 if (_backfillState.IsKnownEmpty(symbol, date)
-                    || MinuteBarFile.TryReadSource(store.GetPath(date, symbol)) == MinuteBarFile.SourceKisMinuteApi)
+                    || MinuteBarFile.TryReadSource(store.GetPath(date, symbol)) == MinuteBarFile.SourceTossCandles)
                 {
                     continue;
                 }
@@ -501,9 +543,9 @@ public sealed class MarketDataService
         {
             _backfillCompleteLogged = false;
             _logger.LogInformation(
-                "Backfill of past minute bars: {Count} symbol-day(s) to fetch for {Symbols} symbol(s) back to {Oldest}. " +
-                "It runs only while the market is closed, one query per {Interval} ms, and continues after a restart.",
-                _backfillQueue.Count, valid.Count, oldest, (int)_kisOptions.MinuteBarRequestInterval.TotalMilliseconds);
+                "Backfill of past minute bars: {Count} symbol-day(s) to fetch for {Symbols} symbol(s) back to {Oldest:yyyy-MM-dd}. " +
+                "It runs only while the market is closed and continues after a restart.",
+                _backfillQueue.Count, valid.Count, oldest);
         }
         else if (!_backfillCompleteLogged)
         {

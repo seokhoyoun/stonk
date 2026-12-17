@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
-  <!-- Stonk.Core only. This project must never reference Stonk.Broker.Kis or
+  <!-- Stonk.Core only. This project must never reference a broker adapter (Stonk.Broker.*) or
        make network calls: the backtest runs on files and nothing else. -->
   <ItemGroup>
     <ProjectReference Include="..\Stonk.Core\Stonk.Core.csproj" />

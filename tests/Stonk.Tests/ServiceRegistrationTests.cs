@@ -1,109 +1,174 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Stonk.Broker.Kis;
+using Stonk.Broker.Toss;
 using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
-using Stonk.Core.Models;
-using Stonk.Core.Risk;
+using Stonk.Core.Trading;
 using Stonk.Worker;
 using Stonk.Worker.Journal;
+using Stonk.Worker.MarketData;
 using Stonk.Worker.Services;
 using Stonk.Worker.Strategies;
 
 namespace Stonk.Tests;
 
+/// <summary>The worker's services as the worker itself wires them, on in-memory settings.</summary>
 public sealed class ServiceRegistrationTests
 {
-    [Fact]
-    public async Task AddKisBroker_ResolvesAllServicesAndAppliesSafeDefaults()
+    private static ServiceProvider Build(Dictionary<string, string?> settings, bool withAppSettingsFile = false)
     {
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["KIS_APP_KEY"] = "env-key",
-                ["KIS_APP_SECRET"] = "env-secret",
-                ["KIS_ACCOUNT_NO"] = "12345678"
-            })
-            .Build();
+        var builder = new ConfigurationBuilder();
+        if (withAppSettingsFile)
+        {
+            // The settings file that ships in the release, copied next to the tests by the Worker reference.
+            builder.AddJsonFile(Path.Combine(AppContext.BaseDirectory, "appsettings.json"), optional: false);
+        }
 
+        var configuration = builder.AddInMemoryCollection(settings).Build();
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(TimeProvider.System);
-        services.AddOptions<RiskConfig>().Bind(configuration.GetSection(RiskConfig.SectionName));
-        services.AddOptions<WorkerOptions>().Bind(configuration.GetSection(WorkerOptions.SectionName));
-        services.AddKisBroker(configuration);
-        services.AddMalphiteFeed(configuration);
-        services.AddSingleton<IRiskGuard>(sp =>
-            new RiskGuard(sp.GetRequiredService<IOptions<RiskConfig>>().Value, sp.GetRequiredService<TimeProvider>()));
+        services.AddStonkWorkerCore(configuration);
         services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
         services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
+        services.AddSingleton<TradingHostedService>();
+        return services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true });
+    }
 
-        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+    [Fact]
+    public async Task TheWorkerServices_AllResolve_AndOrdersAreOffByDefault()
+    {
+        await using var provider = Build(new Dictionary<string, string?>
         {
-            ValidateOnBuild = true,
-            ValidateScopes = true
+            ["TOSS_CLIENT_ID"] = "test-client-id",
+            ["TOSS_CLIENT_SECRET"] = "test-client-secret",
+            ["TOSS_ACCOUNT_SEQ"] = "1"
         });
 
-        var options = provider.GetRequiredService<IOptions<KisOptions>>().Value;
-        Assert.True(options.IsPaper);
-        Assert.True(options.DryRun);
-        Assert.Equal("env-key", options.AppKey);
-        Assert.Equal("env-secret", options.AppSecret);
-        Assert.Equal("12345678", options.AccountNo);
+        var options = provider.GetRequiredService<IOptions<TossOptions>>().Value;
+        Assert.Equal("test-client-id", options.ClientId);
+        Assert.Equal("test-client-secret", options.ClientSecret);
+        Assert.Equal(1, options.AccountSeq);
+        Assert.Null(options.AccountSeqProblem);
+        Assert.Equal("https://openapi.tossinvest.com", options.BaseUrl);
+
+        var gate = provider.GetRequiredService<OrderSubmissionGate>();
+        Assert.True(gate.IsDryRun);
+        Assert.Empty(gate.Warnings);
+
+        var info = provider.GetRequiredService<IBrokerInfo>();
+        Assert.Equal("Toss", info.Name);
+        Assert.Equal("LIVE", info.Mode); // there is no paper-trading server
+        Assert.True(info.HasCredentials);
+
+        // What the program sees as the broker is the adapter behind the DryRun gate.
+        Assert.IsType<DryRunBrokerClient>(provider.GetRequiredService<IBrokerClient>());
+        Assert.IsType<TossMinuteBarClient>(provider.GetRequiredService<IMinuteBarClient>());
+        Assert.IsType<TossMarketCalendar>(provider.GetRequiredService<IMarketCalendar>());
+        Assert.Same(provider.GetRequiredService<ITossTokenManager>(), provider.GetRequiredService<ITossTokenManager>());
+        Assert.IsType<RecordedPreviousCloseProvider>(provider.GetRequiredService<IPreviousCloseProvider>());
+        Assert.NotNull(provider.GetRequiredService<IRiskGuard>());
+        Assert.NotNull(provider.GetRequiredService<MarketDataService>());
+        Assert.NotNull(provider.GetRequiredService<TradingHostedService>());
 
         var feedOptions = provider.GetRequiredService<IOptions<MagicFormulaFeedOptions>>().Value;
         Assert.True(feedOptions.Enabled);
         Assert.Equal(MagicFormulaFeedOptions.DefaultFeedFilePath, feedOptions.FeedFilePath);
         Assert.Equal(30, feedOptions.TopN);
         Assert.Equal(5, feedOptions.MaxStaleDays);
-
-        var tokenManager1 = provider.GetRequiredService<IKisTokenManager>();
-        var tokenManager2 = provider.GetRequiredService<IKisTokenManager>();
-        Assert.Same(tokenManager1, tokenManager2);
-
-        var feedProvider = provider.GetRequiredService<IMagicFormulaFeedProvider>();
-        Assert.IsType<JsonMagicFormulaFeedProvider>(feedProvider);
-
-        Assert.NotNull(provider.GetRequiredService<IBrokerClient>());
-        Assert.NotNull(provider.GetRequiredService<IMarketDataStream>());
-        Assert.NotNull(provider.GetRequiredService<IRiskGuard>());
-        Assert.NotNull(provider.GetRequiredService<ITradingStrategy>());
-        Assert.NotNull(provider.GetRequiredService<ITradeJournal>());
+        Assert.IsType<JsonMagicFormulaFeedProvider>(provider.GetRequiredService<IMagicFormulaFeedProvider>());
     }
 
     [Fact]
-    public async Task AddMalphiteFeed_ResolvesProviderAndAppliesEnvironmentPathOverride()
+    public async Task TheShippedSettingsFile_HasNoCredentials_AndKeepsOrdersOff()
     {
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["MalphiteFeed:Enabled"] = "true",
-                ["MalphiteFeed:FeedFilePath"] = "/configured/path.json",
-                ["MalphiteFeed:TopN"] = "15",
-                ["MalphiteFeed:MaxStaleDays"] = "7",
-                ["MALPHITE_FEED_PATH"] = "/override/env/latest.json"
-            })
-            .Build();
+        await using var provider = Build([], withAppSettingsFile: true);
 
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton(TimeProvider.System);
-        services.AddOptions<RiskConfig>().Bind(configuration.GetSection(RiskConfig.SectionName));
-        services.AddOptions<WorkerOptions>().Bind(configuration.GetSection(WorkerOptions.SectionName));
-        services.AddKisBroker(configuration);
-        services.AddMalphiteFeed(configuration);
-        services.AddSingleton<IRiskGuard>(sp =>
-            new RiskGuard(sp.GetRequiredService<IOptions<RiskConfig>>().Value, sp.GetRequiredService<TimeProvider>()));
-        services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
-        services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
-        services.AddSingleton<TradingHostedService>();
+        var options = provider.GetRequiredService<IOptions<TossOptions>>().Value;
+        Assert.Equal(string.Empty, options.ClientId);
+        Assert.Equal(string.Empty, options.ClientSecret);
+        Assert.Null(options.AccountSeq);
+        Assert.False(provider.GetRequiredService<IBrokerInfo>().HasCredentials);
 
-        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+        var gate = provider.GetRequiredService<OrderSubmissionGate>();
+        Assert.True(gate.IsDryRun);
+        Assert.Equal("Trading:DryRun=true", gate.DecidedBy);
+    }
+
+    /// <summary>
+    /// A server whose environment file was written for the removed KIS adapter: the
+    /// worker must start as usual, without credentials for the new broker, and the
+    /// old "send orders" switch must open nothing.
+    /// </summary>
+    [Fact]
+    public async Task LeftoverKisSettings_AreIgnored_TheWorkerStillStarts_AndOrdersStayOff()
+    {
+        await using var provider = Build(new Dictionary<string, string?>
         {
-            ValidateOnBuild = true,
-            ValidateScopes = true
+            ["KIS_APP_KEY"] = "leftover-key",
+            ["KIS_APP_SECRET"] = "leftover-secret",
+            ["KIS_ACCOUNT_NO"] = "00000000",
+            ["KIS_ACCOUNT_PRODUCT_CODE"] = "01",
+            ["KIS_IS_PAPER"] = "false",
+            ["KIS_DRY_RUN"] = "false",
+            ["Kis:DryRun"] = "false",
+            ["Kis:IsPaper"] = "false"
+        });
+
+        var gate = provider.GetRequiredService<OrderSubmissionGate>();
+        Assert.True(gate.IsDryRun);
+        Assert.Contains("KIS_DRY_RUN is set but no longer read", Assert.Single(gate.Warnings), StringComparison.Ordinal);
+
+        var options = provider.GetRequiredService<IOptions<TossOptions>>().Value;
+        Assert.False(options.HasCredentials); // the KIS key is not taken for a Toss key
+        Assert.False(provider.GetRequiredService<IBrokerInfo>().HasCredentials);
+        Assert.NotNull(provider.GetRequiredService<TradingHostedService>());
+        Assert.NotNull(provider.GetRequiredService<MarketDataService>());
+    }
+
+    [Theory]
+    [InlineData("false", false)]
+    [InlineData("False", false)]
+    [InlineData("true", true)]
+    [InlineData("0", true)]
+    [InlineData("no", true)]
+    [InlineData("off", true)]
+    [InlineData("", true)]
+    [InlineData(null, true)]
+    public async Task OnlyTheWordFalse_InStonkDryRun_TurnsOrdersOn(string? value, bool expectedDryRun)
+    {
+        await using var provider = Build(new Dictionary<string, string?> { ["STONK_DRY_RUN"] = value });
+
+        Assert.Equal(expectedDryRun, provider.GetRequiredService<OrderSubmissionGate>().IsDryRun);
+    }
+
+    [Fact]
+    public async Task AnAccountSettingThatIsNotANumber_IsNotEchoed_AndBlocksAccountCalls()
+    {
+        await using var provider = Build(new Dictionary<string, string?>
+        {
+            ["TOSS_CLIENT_ID"] = "test-client-id",
+            ["TOSS_CLIENT_SECRET"] = "test-client-secret",
+            ["TOSS_ACCOUNT_SEQ"] = "000-00-000000" // an account number typed into the wrong setting
+        });
+
+        var options = provider.GetRequiredService<IOptions<TossOptions>>().Value;
+        Assert.Null(options.AccountSeq);
+        Assert.NotNull(options.AccountSeqProblem);
+        Assert.DoesNotContain("000-00-000000", options.AccountSeqProblem, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AddMalphiteFeed_AppliesEnvironmentPathOverride()
+    {
+        await using var provider = Build(new Dictionary<string, string?>
+        {
+            ["MalphiteFeed:Enabled"] = "true",
+            ["MalphiteFeed:FeedFilePath"] = "/configured/path.json",
+            ["MalphiteFeed:TopN"] = "15",
+            ["MalphiteFeed:MaxStaleDays"] = "7",
+            ["MALPHITE_FEED_PATH"] = "/override/env/latest.json"
         });
 
         var options = provider.GetRequiredService<IOptions<MagicFormulaFeedOptions>>().Value;
@@ -111,9 +176,6 @@ public sealed class ServiceRegistrationTests
         Assert.Equal("/override/env/latest.json", options.FeedFilePath);
         Assert.Equal(15, options.TopN);
         Assert.Equal(7, options.MaxStaleDays);
-
-        var feedProvider = provider.GetRequiredService<IMagicFormulaFeedProvider>();
-        Assert.IsType<JsonMagicFormulaFeedProvider>(feedProvider);
         Assert.NotNull(provider.GetRequiredService<TradingHostedService>());
     }
 }

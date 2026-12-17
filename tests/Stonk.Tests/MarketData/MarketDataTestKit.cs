@@ -1,6 +1,5 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Stonk.Broker.Kis;
 using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
@@ -11,35 +10,6 @@ using Stonk.Worker;
 using Stonk.Worker.MarketData;
 
 namespace Stonk.Tests.MarketData;
-
-/// <summary>A broker stub for minute bars: answers from a table and writes down what was asked.</summary>
-internal sealed class FakeHistoryClient : IMinuteBarHistoryClient
-{
-    public Dictionary<(string Symbol, DateOnly Date), IReadOnlyList<MinuteBar>> Bars { get; } = [];
-
-    public List<(string Symbol, DateOnly Date, DateOnly Today)> Requests { get; } = [];
-
-    /// <summary>When set, the next calls throw this many times.</summary>
-    public int FailuresToThrow { get; set; }
-
-    public Func<string, DateOnly, bool>? FailWhen { get; set; }
-
-    public Task<IReadOnlyList<MinuteBar>> GetMinuteBarsAsync(
-        string symbol,
-        DateOnly date,
-        DateOnly today,
-        CancellationToken cancellationToken = default)
-    {
-        Requests.Add((symbol, date, today));
-        if (FailuresToThrow > 0 || FailWhen?.Invoke(symbol, date) == true)
-        {
-            FailuresToThrow = Math.Max(0, FailuresToThrow - 1);
-            throw new InvalidOperationException("KIS inquire-time-dailychartprice failed (rt_cd=1, msg_cd=TEST): stub failure");
-        }
-
-        return Task.FromResult(Bars.TryGetValue((symbol, date), out var bars) ? bars : []);
-    }
-}
 
 /// <summary>Everything a <see cref="MarketDataService"/> needs, on a temporary folder and a fake clock.</summary>
 internal sealed class MarketDataHarness : IDisposable
@@ -62,11 +32,10 @@ internal sealed class MarketDataHarness : IDisposable
 
         Options = new MarketDataOptions { DataDirectory = Path.Combine(parent, "market-data"), MinFreeMegabytes = 0 };
         configure?.Invoke(Options);
-        Kis = withCredentials
-            ? new KisOptions { AppKey = "test-key", AppSecret = "test-secret", MinuteBarRequestInterval = TimeSpan.Zero }
-            : new KisOptions();
+        Broker = new FakeBrokerInfo(withCredentials);
         Symbols = symbols.Length == 0 ? [A] : [.. symbols];
         Time = FakeTimeProvider.FromKst(2026, 12, 16, 10, 0); // a Wednesday, market open
+        Client = new FakeBarClient(Time);
         Service = CreateService();
     }
 
@@ -74,7 +43,9 @@ internal sealed class MarketDataHarness : IDisposable
 
     public MarketDataOptions Options { get; }
 
-    public KisOptions Kis { get; }
+    public FakeBrokerInfo Broker { get; }
+
+    public FakeCalendar Calendar { get; } = new();
 
     public RiskConfig Risk { get; } = new();
 
@@ -82,7 +53,7 @@ internal sealed class MarketDataHarness : IDisposable
 
     public FakeTimeProvider Time { get; }
 
-    public FakeHistoryClient Client { get; } = new();
+    public FakeBarClient Client { get; }
 
     public CapturingLogger<MarketDataService> Log { get; private set; } = new();
 
@@ -142,13 +113,14 @@ internal sealed class MarketDataHarness : IDisposable
             Time);
         return new MarketDataService(
             options,
-            Microsoft.Extensions.Options.Options.Create(Kis),
+            Broker,
             Microsoft.Extensions.Options.Options.Create(Risk),
             Storage,
             Recorder,
             watchlist,
             Client,
-            new RiskGuard(Risk, Time),
+            Calendar,
+            new RiskGuard(Risk, Time, Calendar),
             Time,
             Log);
     }

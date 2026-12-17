@@ -33,7 +33,7 @@ public sealed class MinuteBarRecorderAndRetentionTests : IDisposable
         new CapturingLogger<MinuteBarRecorder>());
 
     [Fact]
-    public void OfferedBars_AreWrittenOnFlush_AsPollAggregate()
+    public void OfferedBars_AreWrittenOnFlush_MarkedAsCollectedDuringTheSession()
     {
         var recorder = Recorder();
         recorder.Offer(Bar(A, Wednesday, 9, 0));
@@ -45,23 +45,23 @@ public sealed class MinuteBarRecorderAndRetentionTests : IDisposable
 
         Assert.Equal(2, written);
         var file = _store.TryRead(Wednesday, A)!;
-        Assert.Equal(MinuteBarFile.SourcePollAggregate, file.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandlesLive, file.Source);
         Assert.Equal([new TimeOnly(9, 0), new TimeOnly(9, 1)], file.Bars.Select(b => b.Time));
         Assert.Single(_store.TryRead(Wednesday, B)!.Bars);
         Assert.Equal(0, recorder.Flush(_store)); // nothing new
     }
 
     [Fact]
-    public void MinutesWithoutATrade_AreNotRecorded_SoAHolidayLeavesNoFile()
+    public void MinutesWithoutATrade_AreRecordedToo_AsTheBrokerReportsThem()
     {
+        // The broker fills a minute without a trade with the previous close and a
+        // volume of 0. The backtest must see the same bars the live rule saw.
         var recorder = Recorder();
-        for (var minute = 0; minute < 30; minute++)
-        {
-            recorder.Offer(Bar(A, Wednesday, 9, minute, volume: 0));
-        }
+        recorder.Offer(Bar(A, Wednesday, 9, 0));
+        recorder.Offer(Bar(A, Wednesday, 9, 1, volume: 0));
 
-        Assert.Equal(0, recorder.Flush(_store));
-        Assert.Empty(_store.ListDates());
+        Assert.Equal(1, recorder.Flush(_store));
+        Assert.Equal([100L, 0L], _store.TryRead(Wednesday, A)!.Bars.Select(b => b.Volume));
     }
 
     [Fact]
@@ -82,9 +82,9 @@ public sealed class MinuteBarRecorderAndRetentionTests : IDisposable
     }
 
     [Fact]
-    public void ExactBarsAlreadyOnDisk_AreNeverOverwrittenByPolledBars()
+    public void FinalBarsAlreadyOnDisk_AreNeverOverwrittenByBarsCollectedDuringTheSession()
     {
-        _store.Write(Wednesday, A, MinuteBarFile.SourceKisMinuteApi, [Bar(A, Wednesday, 9, 0, 71_000m)]);
+        _store.Write(Wednesday, A, MinuteBarFile.SourceTossCandles, [Bar(A, Wednesday, 9, 0, 71_000m)]);
         var recorder = Recorder();
         recorder.Offer(Bar(A, Wednesday, 9, 0, 99_000m));
         recorder.Offer(Bar(A, Wednesday, 9, 1, 99_000m));
@@ -92,7 +92,7 @@ public sealed class MinuteBarRecorderAndRetentionTests : IDisposable
         Assert.Equal(0, recorder.Flush(_store));
 
         var file = _store.TryRead(Wednesday, A)!;
-        Assert.Equal(MinuteBarFile.SourceKisMinuteApi, file.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandles, file.Source);
         Assert.Equal(71_000m, Assert.Single(file.Bars).Close);
     }
 
@@ -162,7 +162,7 @@ public sealed class MinuteBarRecorderAndRetentionTests : IDisposable
 
     // ---- retention ----
 
-    private void WriteDay(DateOnly date, int bars = 3) => _store.Write(date, A, MinuteBarFile.SourceKisMinuteApi, Day(A, date, bars));
+    private void WriteDay(DateOnly date, int bars = 3) => _store.Write(date, A, MinuteBarFile.SourceTossCandles, Day(A, date, bars));
 
     [Fact]
     public void Retention_DeletesDaysOlderThanThePeriod_AndKeepsTheRest()
@@ -247,31 +247,26 @@ public sealed class MinuteBarRecorderAndRetentionTests : IDisposable
     }
 
     [Fact]
-    public void Comparison_ReportsHowFarPolledBarsAreFromExactOnes_AndWhetherAShiftFitsBetter()
+    public void Comparison_SaysWhichMinutesWereMissed_AndWhichBarsChangedAfterwards()
     {
-        MinuteBar[] exact =
+        MinuteBar[] final =
         [
             new(A, Wednesday, new TimeOnly(9, 0), 100m, 110m, 95m, 105m, 1_000),
             new(A, Wednesday, new TimeOnly(9, 1), 105m, 120m, 105m, 118m, 2_000),
-            new(A, Wednesday, new TimeOnly(9, 2), 118m, 119m, 110m, 111m, 500)
+            new(A, Wednesday, new TimeOnly(15, 29), 118m, 119m, 110m, 111m, 9_500)
         ];
-        MinuteBar[] polled =
+        MinuteBar[] live =
         [
-            new(A, Wednesday, new TimeOnly(9, 0), 100m, 108m, 97m, 105m, 900),   // close matches, range narrower
-            new(A, Wednesday, new TimeOnly(9, 1), 105m, 120m, 105m, 117m, 2_050) // range matches, close off by 1
+            new(A, Wednesday, new TimeOnly(9, 0), 100m, 110m, 95m, 105m, 1_000),   // the same
+            new(A, Wednesday, new TimeOnly(15, 29), 118m, 119m, 110m, 111m, 500),  // the closing bar grew afterwards
+            new(A, Wednesday, new TimeOnly(15, 31), 111m, 111m, 111m, 111m, 1)     // not in the final answer
         ];
-
-        var text = MinuteBarComparison.Describe(polled, exact);
 
         Assert.Equal(
-            "polled=2 exact=3 common=2 sameClose=1 sameHighLow=1 largestCloseGap=1 polledVolume=2950 exactVolume=3500 " +
-            "sameCloseIfExactOneMinuteEarlier=0 sameCloseIfExactOneMinuteLater=0",
-            text);
-
-        // If the broker stamped each bar with its end instead of its start, the polled
-        // bars would line up with the exact ones moved one minute earlier.
-        var stampedAtEnd = exact.Select(b => b with { Time = b.Time.AddMinutes(1) }).ToArray();
-        Assert.Contains("sameCloseIfExactOneMinuteEarlier=3", MinuteBarComparison.Describe(exact, stampedAtEnd), StringComparison.Ordinal);
-        Assert.Contains("sameClose=0 ", MinuteBarComparison.Describe(exact, stampedAtEnd), StringComparison.Ordinal);
+            "live=3 final=3 missedLive=1 changedAfterwards=1 onlyInLive=1 changedBars=[15:29]",
+            MinuteBarComparison.Describe(live, final));
+        Assert.Equal(
+            "live=3 final=3 missedLive=0 changedAfterwards=0 onlyInLive=0",
+            MinuteBarComparison.Describe(final, final));
     }
 }
