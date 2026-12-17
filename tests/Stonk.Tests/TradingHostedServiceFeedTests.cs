@@ -1,10 +1,10 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Stonk.Broker.Kis;
 using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
+using Stonk.Core.Trading;
 using Stonk.Tests.TestDoubles;
 using Stonk.Worker;
 using Stonk.Worker.Journal;
@@ -159,7 +159,7 @@ public sealed class TradingHostedServiceFeedTests : IDisposable
     }
 
     [Fact]
-    public async Task StartupLog_IncludesVersionAndCommit()
+    public async Task StartupLog_HasTheFieldsTheUpdateScriptReads_AndSaysLiveModeWithDryRunOn()
     {
         var ct = TestContext.Current.CancellationToken;
         // Saturday evening KST: the market is closed, so the loop only waits.
@@ -188,8 +188,14 @@ public sealed class TradingHostedServiceFeedTests : IDisposable
 
         var started = Assert.Single(logger.Entries, IsStartedEntry);
         Assert.Equal(LogLevel.Information, started.Level);
-        Assert.Contains($"Version={BuildInfo.Current.Version}, Commit={BuildInfo.Current.Commit},", started.Message);
-        Assert.Contains("Mode=PAPER (VTS), DryRun=True", started.Message);
+
+        // The server's update script reads exactly this much of the line (deploy/linux/stonk-update, start_line).
+        Assert.Matches(
+            @"Version=([^,\s]+), Commit=([^,\s]+), Mode=([^,]+), DryRun=([^,\s]+),",
+            started.Message);
+        Assert.Contains($"Version={BuildInfo.Current.Version}, Commit={BuildInfo.Current.Commit}, Mode=LIVE, DryRun=True,", started.Message);
+        Assert.Contains("Broker=Toss", started.Message);
+        Assert.Contains(logger.Entries, e => e.Message.StartsWith("DryRun is ON", StringComparison.Ordinal));
     }
 
     private static bool IsStartedEntry(CapturedLogEntry entry) =>
@@ -204,12 +210,15 @@ public sealed class TradingHostedServiceFeedTests : IDisposable
     {
         var riskConfig = new RiskConfig();
         return new TradingHostedService(
-            brokerClient: new StubBrokerClient(),
+            brokerClient: new FakeBroker(timeProvider),
+            barClient: new FakeBarClient(timeProvider),
+            calendar: new FakeCalendar(),
+            brokerInfo: new FakeBrokerInfo(hasCredentials: false),
+            orderGate: OrderSubmissionGate.DryRun,
             strategy: new NoOpIntradayStrategy(new CapturingLogger<NoOpIntradayStrategy>()),
             riskGuard: new RiskGuard(riskConfig, timeProvider),
             tradeJournal: new LoggingTradeJournal(new CapturingLogger<LoggingTradeJournal>()),
             feedProvider: feedProvider,
-            kisOptions: Options.Create(new KisOptions()),
             riskConfig: Options.Create(riskConfig),
             workerOptions: Options.Create(new WorkerOptions { WatchSymbols = fallbackSymbols }),
             feedOptions: Options.Create(feedOptions),
@@ -249,17 +258,5 @@ public sealed class TradingHostedServiceFeedTests : IDisposable
               ]
             }
             """;
-    }
-
-    private sealed class StubBrokerClient : IBrokerClient
-    {
-        public Task<StockQuote> GetCurrentPriceAsync(string symbol, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<AccountBalance> GetAccountBalanceAsync(CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public Task<OrderResult> PlaceOrderAsync(OrderRequest request, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
     }
 }

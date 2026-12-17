@@ -1,12 +1,9 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Options;
-using Stonk.Broker.Kis;
 using Stonk.Core.Interfaces;
-using Stonk.Core.Models;
-using Stonk.Core.Risk;
 using Stonk.Worker;
+using Stonk.Worker.Broker;
 using Stonk.Worker.Journal;
 using Stonk.Worker.MarketData;
 using Stonk.Worker.Services;
@@ -28,6 +25,14 @@ if (args.Length >= 1 && args[0] == MarketDataCommand.Name)
     return await MarketDataCommand.RunAsync(args[1..], Console.Out, Console.Error);
 }
 
+// "broker check" asks the broker a few read-only questions and says what works.
+// It never starts the trading loop and never sends an order.
+if (args.Length >= 1 && args[0] == BrokerCommand.Name)
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    return await BrokerCommand.RunAsync(args[1..], Console.Out, Console.Error);
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 builder.Configuration
@@ -35,25 +40,7 @@ builder.Configuration
     .AddEnvironmentVariables();
 
 builder.Services.AddSingleton(TimeProvider.System);
-
-builder.Services
-    .AddOptions<RiskConfig>()
-    .Bind(builder.Configuration.GetSection(RiskConfig.SectionName));
-
-builder.Services
-    .AddOptions<WorkerOptions>()
-    .Bind(builder.Configuration.GetSection(WorkerOptions.SectionName));
-
-builder.Services.AddKisBroker(builder.Configuration);
-builder.Services.AddMalphiteFeed(builder.Configuration);
-builder.Services.AddMarketData(builder.Configuration);
-
-builder.Services.AddSingleton<IRiskGuard>(sp =>
-{
-    var riskConfig = sp.GetRequiredService<IOptions<RiskConfig>>().Value;
-    var timeProvider = sp.GetRequiredService<TimeProvider>();
-    return new RiskGuard(riskConfig, timeProvider);
-});
+builder.Services.AddStonkWorkerCore(builder.Configuration);
 
 builder.Services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
 builder.Services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();

@@ -3,11 +3,10 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Stonk.Broker.Kis;
+using Stonk.Broker.Toss;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
-using Stonk.Core.Risk;
 
 namespace Stonk.Worker.MarketData;
 
@@ -50,7 +49,7 @@ public static class MarketDataCommand
             var options = Arguments.Parse(args.Skip(1));
             if (services is null)
             {
-                ownHost = BuildHost();
+                ownHost = WorkerCommandHost.Build();
                 services = ownHost.Services;
             }
 
@@ -95,37 +94,17 @@ public static class MarketDataCommand
         }
     }
 
-    /// <summary>The worker's settings and services, built the way the worker builds them, but nothing is started.</summary>
-    private static IHost BuildHost()
-    {
-        var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
-        {
-            ContentRootPath = AppContext.BaseDirectory
-        });
-        builder.Logging.SetMinimumLevel(LogLevel.Warning);
-        builder.Services.AddSingleton(TimeProvider.System);
-        builder.Services.AddOptions<RiskConfig>().Bind(builder.Configuration.GetSection(RiskConfig.SectionName));
-        builder.Services.AddOptions<WorkerOptions>().Bind(builder.Configuration.GetSection(WorkerOptions.SectionName));
-        builder.Services.AddKisBroker(builder.Configuration);
-        builder.Services.AddMalphiteFeed(builder.Configuration);
-        builder.Services.AddSingleton<IRiskGuard>(sp => new RiskGuard(
-            sp.GetRequiredService<IOptions<RiskConfig>>().Value,
-            sp.GetRequiredService<TimeProvider>()));
-        builder.Services.AddMarketData(builder.Configuration);
-        return builder.Build();
-    }
-
     private static int Status(IServiceProvider services, TextWriter output)
     {
         var options = services.GetRequiredService<IOptions<MarketDataOptions>>().Value;
-        var kis = services.GetRequiredService<IOptions<KisOptions>>().Value;
+        var broker = services.GetRequiredService<IBrokerInfo>();
         var storage = services.GetRequiredService<MarketDataStorage>();
 
         output.WriteLine($"시세 기록 폴더: {storage.DataDirectory}");
         output.WriteLine($"기록 설정: {(options.Enabled ? "켜짐" : "꺼짐")}, 보관 {options.RetentionDays}일, 용량 한도 {options.MaxTotalMegabytes}MB, " +
-                         $"장 마감 뒤 정확한 분봉 {(options.ExactBarsAfterClose ? "받음" : "받지 않음")}, " +
+                         $"장 마감 뒤 그날 분봉 다시 받기 {(options.ExactBarsAfterClose ? "함" : "안 함")}, " +
                          $"과거 분봉 {(options.BackfillEnabled ? $"{options.BackfillDays}일 전까지 받음" : "받지 않음")}");
-        output.WriteLine($"증권사 키: {(kis.HasApiCredentials ? "설정됨" : "없음 (키가 없으면 아무것도 기록하지 않습니다)")}");
+        output.WriteLine($"증권사 키({broker.Name}): {(broker.HasCredentials ? "설정됨" : "없음 (키가 없으면 아무것도 기록하지 않습니다)")}");
 
         if (!Directory.Exists(storage.MinuteDirectory))
         {
@@ -211,22 +190,32 @@ public static class MarketDataCommand
         var symbolsText = options.Value("symbols");
         var overwrite = options.Flag("overwrite");
         var allowMarketHours = options.Flag("allow-market-hours");
+        var allowSeparateToken = options.Flag("allow-separate-token");
         options.RejectUnknown();
         if (from > to)
         {
             throw new UsageException("--from 이 --to 보다 뒤입니다.");
         }
 
-        var kis = services.GetRequiredService<IOptions<KisOptions>>().Value;
-        if (!kis.HasApiCredentials)
+        var broker = services.GetRequiredService<IBrokerInfo>();
+        if (!broker.HasCredentials)
         {
-            error.WriteLine("실패: 증권사 키가 설정되어 있지 않습니다 (KIS_APP_KEY, KIS_APP_SECRET). 이 명령은 워커와 같은 환경 변수로 돌려야 합니다.");
+            error.WriteLine($"실패: 증권사 키가 설정되어 있지 않습니다 ({TossOptions.ClientIdEnvironmentVariable}, {TossOptions.ClientSecretEnvironmentVariable}). 이 명령은 워커와 같은 계정, 같은 환경 파일로 돌려야 합니다.");
             return ExitFailed;
         }
 
-        if (services.GetRequiredService<IRiskGuard>().IsMarketOpen() && !allowMarketHours)
+        // One valid token per client: a command that cannot share the worker's token
+        // would get its own and revoke the worker's.
+        var tokenProblem = new TossTokenStore(services.GetRequiredService<IOptions<TossOptions>>().Value.TokenFilePath).TryPrepare();
+        if (tokenProblem is not null && !allowSeparateToken)
         {
-            error.WriteLine("실패: 지금은 장 시간입니다. 분봉 조회는 매매 루프와 호출 한도를 나눠 쓰므로 장 밖에서 돌리십시오. 그래도 돌리려면 --allow-market-hours 를 붙이십시오.");
+            error.WriteLine($"실패: 접근 토큰을 워커와 나눠 쓸 수 없습니다 ({tokenProblem}). 토스증권은 클라이언트당 유효한 토큰이 하나라, 이 명령이 토큰을 새로 받으면 워커의 토큰이 바로 무효가 됩니다. 서버를 재설치해 상태 폴더를 만든 뒤 워커와 같은 계정으로 돌리십시오 (docs/server-setup.md). 워커가 멈춰 있을 때 그래도 돌리려면 --allow-separate-token 을 붙이십시오.");
+            return ExitFailed;
+        }
+
+        if (service.MarketMayBeOpen(services.GetRequiredService<TimeProvider>().GetUtcNow()) && !allowMarketHours)
+        {
+            error.WriteLine("실패: 지금은 장 시간일 수 있습니다 (평일 정규장 시간이고 휴장일로 확인되지 않음). 장중의 캔들 조회는 매매 루프의 몫이므로 장 밖에서 돌리십시오. 그래도 돌리려면 --allow-market-hours 를 붙이십시오.");
             return ExitFailed;
         }
 
@@ -246,7 +235,7 @@ public static class MarketDataCommand
             throw new UsageException($"종목 코드 '{invalid}'가 6자리 코드가 아니거나 종목이 없습니다.");
         }
 
-        output.WriteLine($"{Format(from)} ~ {Format(to)}, 종목 {symbols.Count}개의 분봉을 받습니다 ({(kis.IsPaper ? "모의투자" : "실전")} 키, 조회 간격 {(int)kis.MinuteBarRequestInterval.TotalMilliseconds}ms).");
+        output.WriteLine($"{Format(from)} ~ {Format(to)}, 종목 {symbols.Count}개의 분봉을 받습니다 ({broker.Name}, 정규장의 봉, 수정주가 미적용).");
         var (written, empty, skipped) = await service
             .FetchRangeAsync(symbols, from, to, overwrite, line => output.WriteLine("  " + line), cancellationToken)
             .ConfigureAwait(false);
@@ -262,7 +251,7 @@ public static class MarketDataCommand
 
     private sealed class Arguments
     {
-        private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "overwrite", "allow-market-hours" };
+        private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "overwrite", "allow-market-hours", "allow-separate-token" };
 
         private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
         private readonly HashSet<string> _flags = new(StringComparer.Ordinal);
@@ -350,11 +339,12 @@ public static class MarketDataCommand
                      --out 이 없으면 지금 폴더에 stonk-bars-<from>_<to>.tar.gz 로 씁니다.
           fetch    증권사에서 분봉을 받아 기록 폴더에 씁니다 (가격 조회만 합니다).
                      [--from <YYYY-MM-DD>] [--to <YYYY-MM-DD>] [--symbols <a,b,c>]
-                     [--overwrite] [--allow-market-hours]
-                     기본은 오늘까지 7일, 감시 종목 전체. 이미 정확한 분봉이 있는 날은 건너뜁니다.
+                     [--overwrite] [--allow-market-hours] [--allow-separate-token]
+                     기본은 오늘까지 7일, 감시 종목 전체. 이미 그날의 최종 분봉이 있는 날은 건너뜁니다.
                      장 시간에는 돌지 않습니다 (--allow-market-hours 로 풀 수 있음).
+                     접근 토큰을 워커와 나눠 쓸 수 없으면 돌지 않습니다 (워커의 토큰을 끊기 때문).
 
-        워커는 이 일을 스스로 합니다 (장 마감 뒤 그날 분봉, 장 밖에서 과거 분봉).
+        워커는 이 일을 스스로 합니다 (장중에 끝난 봉을 적고, 장 마감 뒤 그날을 다시 받고, 장 밖에서 과거 분봉을 받음).
         이 명령은 사람이 직접 확인하거나 다시 받을 때 씁니다.
         끝 코드: 0 성공, 1 실패, 2 사용법 오류.
 

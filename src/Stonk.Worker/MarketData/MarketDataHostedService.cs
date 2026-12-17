@@ -40,6 +40,7 @@ public sealed class MarketDataHostedService : BackgroundService
         }
 
         var idle = TimeSpan.FromSeconds(Math.Max(1, _options.IdleSeconds));
+        var betweenFetches = TimeSpan.FromMilliseconds(Math.Max(0, _options.FetchPauseMilliseconds));
         while (!stoppingToken.IsCancellationRequested)
         {
             var worked = false;
@@ -58,8 +59,8 @@ public sealed class MarketDataHostedService : BackgroundService
 
             try
             {
-                // After a fetch the next one may follow at once; the client spaces the queries itself.
-                await Task.Delay(worked ? TimeSpan.FromMilliseconds(50) : idle, _timeProvider, stoppingToken).ConfigureAwait(false);
+                // After a fetch the next one follows after a short pause: these are never urgent.
+                await Task.Delay(worked ? betweenFetches : idle, _timeProvider, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

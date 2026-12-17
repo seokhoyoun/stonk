@@ -6,7 +6,7 @@ name: Release
 # packaging steps without creating a release, so a broken bundle shows up
 # before merge.
 #
-# This workflow never contacts the KIS API or any server and uses no
+# This workflow never contacts a broker API or any server and uses no
 # repository secrets; it only needs the automatic GITHUB_TOKEN.
 on:
   push:

@@ -363,8 +363,9 @@ public sealed class BacktestEngine
             DateOnly date,
             TimeOnly closeTime)
         {
-            // Same call, same arguments as the live loop.
-            var risk = _riskGuard.EvaluateOrder(request, riskReferencePrice, balance.RealizedPnL, balance.UnrealizedPnL);
+            // Same call, same arguments as the live loop. The simulated account always
+            // knows its realized profit and loss, so the fallback never applies here.
+            var risk = _riskGuard.EvaluateOrder(request, riskReferencePrice, balance.RealizedPnL ?? 0m, balance.UnrealizedPnL);
             if (!risk.IsAllowed)
             {
                 Reject(date, closeTime, request, RejectionStage.RiskGuard, risk.RejectionReason ?? "Rejected by RiskGuard.");

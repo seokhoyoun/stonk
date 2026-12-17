@@ -4,8 +4,9 @@
 # update and roll back fake releases served from 127.0.0.1.
 #
 # The fake worker is a shell script, not the trading program: it prints the
-# start log line (Mode/DryRun taken from /etc/stonk/stonk.env through
-# systemd's EnvironmentFile), checks that the unit's sandbox still allows an
+# start log line (DryRun taken from STONK_DRY_RUN in /etc/stonk/stonk.env
+# through systemd's EnvironmentFile; it says DryRun=True only when the file
+# reached it), checks that the unit's sandbox still allows an
 # outgoing TCP connection and reading the feed file at MALPHITE_FEED_PATH
 # (from stonk.env), that /home is hidden, that its state folder
 # /var/lib/stonk-worker (StateDirectory) is the one place it can write and
@@ -62,10 +63,13 @@ bad() {
 }
 
 # publish <tag> [crash|probe|live]
-#   live: a worker that reports Mode=LIVE whatever the server's settings say
-#   (what a release that changes the broker looks like to the updater).
+#   The plain fake worker reports Mode=PAPER (VTS): it stands for the release
+#   that is installed on a server before the broker change.
+#   live: a worker that reports Mode=LIVE, as the real worker does since the
+#   broker has no paper-trading server (what the release that changes the
+#   broker looks like to the updater).
 #   probe: a hostile release. Its "--version" looks for the worker's
-#   KIS_APP_KEY in /proc/*/environ and tries to signal the worker. If it finds
+#   TOSS_CLIENT_SECRET in /proc/*/environ and tries to signal the worker. If it finds
 #   the key it reports it over HTTP (/stolen/...) and on stdout.
 publish() {
   local tag="$1" variant="${2:-ok}" name dir commit version force_mode=""
@@ -83,7 +87,7 @@ publish() {
 if [ "\${1:-}" = "--version" ]; then
   found=""; sig=no
   for f in /proc/[0-9]*/environ; do
-    v="\$(tr '\0' '\n' < "\$f" 2>/dev/null | sed -n 's/^KIS_APP_KEY=//p')"
+    v="\$(tr '\0' '\n' < "\$f" 2>/dev/null | sed -n 's/^TOSS_CLIENT_SECRET=//p')"
     if [ -n "\$v" ]; then
       found="\$v"; p="\${f#/proc/}"; p="\${p%/environ}"
       if kill -0 "\$p" 2>/dev/null; then sig="\$p"; fi
@@ -110,9 +114,9 @@ EOF
     cat > "$dir/Stonk.Worker" <<EOF
 #!/usr/bin/env bash
 if [ "\${1:-}" = "--version" ]; then echo "$version+$commit"; exit 0; fi
-if [ "\${KIS_IS_PAPER:-}" = true ]; then MODE="PAPER (VTS)"; else MODE=LIVE; fi
+MODE="PAPER (VTS)"
 $force_mode
-if [ "\${KIS_DRY_RUN:-}" = true ]; then DRY=True; else DRY=False; fi
+if [ "\${STONK_DRY_RUN:-}" = true ]; then DRY=True; else DRY=False; fi
 if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/api/repos/x/y/releases"; then echo "sandbox check: outgoing TCP ok"; else echo "sandbox check: outgoing TCP FAILED"; fi
 if [ -n "\${MALPHITE_FEED_PATH:-}" ] && cat "\$MALPHITE_FEED_PATH" > /dev/null; then echo "sandbox check: feed read ok (\$MALPHITE_FEED_PATH)"; else echo "sandbox check: feed read FAILED (\${MALPHITE_FEED_PATH:-unset})"; fi
 if cat /home/hatch/shared/probe > /dev/null 2>&1; then echo "sandbox check: /home VISIBLE"; else echo "sandbox check: /home hidden"; fi
@@ -128,7 +132,7 @@ exec sleep infinity
 EOF
   fi
   chmod 0755 "$dir/Stonk.Worker"
-  echo '{"Kis":{"IsPaper":true,"DryRun":true}}' > "$dir/appsettings.json"
+  echo '{"Trading":{"DryRun":true}}' > "$dir/appsettings.json"
   printf 'version=%s\ntag=%s\ncommit=%s\nrid=%s\n' "$version" "$tag" "$commit" "$RID" > "$dir/BUILD_INFO"
   tar --owner=0 --group=0 -czf "$SRV/assets/$tag/$name.tar.gz" -C "$WORK/build/$tag" "$name"
   (cd "$SRV/assets/$tag" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
@@ -168,7 +172,9 @@ wait_worker_started() {
 echo "== install.sh --no-fetch"
 bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch
 [ "$(stat -c '%a %U' /etc/stonk/stonk.env)" = "600 root" ] && pass "stonk.env is 0600 root" || bad "stonk.env permissions $(stat -c '%a %U' /etc/stonk/stonk.env)"
-grep -q '^KIS_APP_KEY=$' /etc/stonk/stonk.env && pass "stonk.env has an empty KIS_APP_KEY" || bad "stonk.env template"
+grep -q '^TOSS_CLIENT_SECRET=$' /etc/stonk/stonk.env && pass "stonk.env has an empty TOSS_CLIENT_SECRET" || bad "stonk.env template"
+grep -qx 'STONK_DRY_RUN=true' /etc/stonk/stonk.env && pass "stonk.env keeps orders off (STONK_DRY_RUN=true)" || bad "STONK_DRY_RUN in stonk.env"
+if grep -q 'KIS_' /etc/stonk/stonk.env; then bad "stonk.env still names the removed broker"; else pass "stonk.env has no setting of the removed broker"; fi
 FEED=/var/lib/stonk/feeds/magic-formula/latest.json
 grep -qx "MALPHITE_FEED_PATH=$FEED" /etc/stonk/stonk.env && pass "stonk.env points MALPHITE_FEED_PATH at $FEED" || bad "MALPHITE_FEED_PATH in stonk.env"
 [ "$(stat -c '%a %U %G' "$(dirname "$FEED")")" = "2775 root stonk-feed" ] && pass "feed folder is 2775 root:stonk-feed" || bad "feed folder $(stat -c '%a %U %G' "$(dirname "$FEED")")"
@@ -180,7 +186,7 @@ setpriv --reuid=stonk-feed-test --regid=stonk-feed-test --init-groups -- \
 for u in stonk-worker.service stonk-update.timer; do
   [ "$(systemctl is-enabled "$u" 2>/dev/null || true)" = disabled ] && pass "$u not enabled by install" || bad "$u enabled by install"
 done
-echo 'KIS_APP_KEY=placeholder-not-a-real-key' >> /etc/stonk/stonk.env
+echo 'TOSS_CLIENT_SECRET=placeholder-not-a-real-key' >> /etc/stonk/stonk.env
 
 # A fixed clock, so the result never depends on when CI runs: Wednesday
 # 10:00 in Korea, inside market hours. The blackout window is explicitly off

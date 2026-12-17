@@ -24,8 +24,8 @@ public sealed class MinuteBarBundleTests : IDisposable
         _store = new MinuteBarStore(Path.Combine(_root, "server", "minute"));
         foreach (var date in new[] { Day1, Day2, Day3 })
         {
-            _store.Write(date, A, MinuteBarFile.SourceKisMinuteApi, Bars(A, date, 70_000m, 3));
-            _store.Write(date, B, date == Day3 ? MinuteBarFile.SourcePollAggregate : MinuteBarFile.SourceKisMinuteApi, Bars(B, date, 150_000m, 2));
+            _store.Write(date, A, MinuteBarFile.SourceTossCandles, Bars(A, date, 70_000m, 3));
+            _store.Write(date, B, date == Day3 ? MinuteBarFile.SourceTossCandlesLive : MinuteBarFile.SourceTossCandles, Bars(B, date, 150_000m, 2));
         }
     }
 
@@ -66,7 +66,7 @@ public sealed class MinuteBarBundleTests : IDisposable
         Assert.Equal(2, manifest.SymbolCount);
         Assert.Equal(6, manifest.FileCount);
         Assert.Equal(15, manifest.BarCount); // 3 days x (3 + 2)
-        Assert.Equal([MinuteBarFile.SourceKisMinuteApi, MinuteBarFile.SourcePollAggregate], manifest.Sources);
+        Assert.Equal([MinuteBarFile.SourceTossCandles, MinuteBarFile.SourceTossCandlesLive], manifest.Sources);
         Assert.Equal(exported.Files, manifest.Files);
         Assert.All(manifest.Files, f => Assert.Matches("^[0-9a-f]{64}$", f.Sha256));
 
@@ -74,7 +74,7 @@ public sealed class MinuteBarBundleTests : IDisposable
         var unpacked = new MinuteBarStore(Path.Combine(Target("unpacked"), MinuteBarBundle.BarsFolder));
         Assert.Equal([Day1, Day2, Day3], unpacked.ListDates());
         Assert.Equal(_store.TryRead(Day2, A)!.Bars, unpacked.TryRead(Day2, A)!.Bars);
-        Assert.Equal(MinuteBarFile.SourcePollAggregate, unpacked.TryRead(Day3, B)!.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandlesLive, unpacked.TryRead(Day3, B)!.Source);
         Assert.False(File.Exists(BundlePath + ".tmp"));
         Assert.Equal(["bundle.tar.gz"], Directory.GetFiles(Path.GetDirectoryName(BundlePath)!).Select(Path.GetFileName));
     }
@@ -105,12 +105,12 @@ public sealed class MinuteBarBundleTests : IDisposable
     {
         // Things that sit near the bars on a server and must never travel.
         var serverRoot = Path.Combine(_root, "server");
-        File.WriteAllText(Path.Combine(serverRoot, "stonk.env"), "KIS_APP_KEY=do-not-export");
+        File.WriteAllText(Path.Combine(serverRoot, "stonk.env"), "TOSS_CLIENT_SECRET=do-not-export");
         Directory.CreateDirectory(Path.Combine(serverRoot, "state"));
         File.WriteAllText(Path.Combine(serverRoot, "state", "backfill.json"), "{}");
         File.WriteAllText(Path.Combine(_store.RootDirectory, "orders.log"), "order journal");
         File.WriteAllText(Path.Combine(_store.GetDateDirectory(Day2), "notes.txt"), "not a bar file");
-        File.WriteAllText(Path.Combine(_store.GetDateDirectory(Day2), "secrets.csv"), "KIS_APP_SECRET=do-not-export");
+        File.WriteAllText(Path.Combine(_store.GetDateDirectory(Day2), "secrets.csv"), "TOSS_CLIENT_SECRET=do-not-export");
         Directory.CreateDirectory(Path.Combine(_store.RootDirectory, "not-a-date"));
         File.WriteAllText(Path.Combine(_store.RootDirectory, "not-a-date", A + ".csv"), "x");
 
@@ -230,7 +230,7 @@ public sealed class MinuteBarBundleTests : IDisposable
         {
             tar.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, entryName)
             {
-                DataStream = new MemoryStream(Encoding.UTF8.GetBytes("KIS_APP_KEY=x"))
+                DataStream = new MemoryStream(Encoding.UTF8.GetBytes("TOSS_CLIENT_SECRET=x"))
             });
         }
 

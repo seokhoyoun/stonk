@@ -16,8 +16,8 @@
 # top-level folder named like the archive. It never holds server
 # configuration (appsettings.Local.json, .env, user secrets): the script fails
 # if the publish output contains any file that is not on the allow list, or if
-# appsettings.json does not carry the safe defaults (paper trading, DryRun,
-# empty credentials).
+# appsettings.json does not carry the safe defaults (DryRun on, empty
+# credentials).
 set -euo pipefail
 
 if [ "$#" -ne 4 ]; then
@@ -131,15 +131,20 @@ path = sys.argv[1]
 with open(path, encoding="utf-8-sig") as f:
     cfg = json.load(f)
 
-kis = cfg.get("Kis", {})
 problems = []
-if kis.get("IsPaper") is not True:
-    problems.append("Kis:IsPaper must be true")
-if kis.get("DryRun") is not True:
-    problems.append("Kis:DryRun must be true")
-for key in ("AppKey", "AppSecret", "AccountNo"):
-    if kis.get(key, "") != "":
-        problems.append(f"Kis:{key} must be empty")
+# Orders stay off: DryRun must be the JSON value true (the worker also treats a
+# missing or unreadable value as true, but the shipped file must say it).
+if cfg.get("Trading", {}).get("DryRun") is not True:
+    problems.append("Trading:DryRun must be true")
+toss = cfg.get("Toss", {})
+for key in ("ClientId", "ClientSecret"):
+    if toss.get(key, "") != "":
+        problems.append(f"Toss:{key} must be empty")
+if "AccountSeq" in toss:
+    problems.append("Toss:AccountSeq must not be shipped")
+# Nothing of the removed KIS adapter may come back.
+if "Kis" in cfg:
+    problems.append("the Kis section must not be shipped")
 for section in ("ConnectionStrings",):
     if section in cfg:
         problems.append(f"{section} must not be shipped")
@@ -147,7 +152,7 @@ if problems:
     for p in problems:
         print(f"error: appsettings.json: {p}", file=sys.stderr)
     sys.exit(1)
-print("appsettings.json: safe defaults confirmed (IsPaper=true, DryRun=true, empty credentials)")
+print("appsettings.json: safe defaults confirmed (Trading:DryRun=true, empty Toss credentials)")
 PY
 
 # 3. Pack. GNU tar options keep the archive free of local user/group names.

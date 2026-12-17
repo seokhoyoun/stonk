@@ -406,7 +406,7 @@ build_info_value() { sed -n "s/^$2=//p" "$1/BUILD_INFO" | head -n 1; }
 # Properties of the throwaway sandbox that runs a new binary's --version.
 # The binary is not trusted yet, so it runs in its own transient unit:
 #   - DynamicUser: a fresh unprivileged UID, never the worker's account, so it
-#     cannot read /proc/<worker>/environ (the KIS keys) or signal the worker;
+#     cannot read /proc/<worker>/environ (the broker keys) or signal the worker;
 #   - ProtectProc=invisible + ProcSubset=pid: it cannot even see other
 #     users' processes;
 #   - PrivateNetwork + AF_UNIX only: it cannot send anything anywhere;

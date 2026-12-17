@@ -1,6 +1,6 @@
 name: CI
 
-# Build and unit tests only. This workflow never talks to the KIS API and
+# Build and unit tests only. This workflow never talks to a broker API and
 # never receives any broker credentials (real or paper).
 on:
   pull_request:

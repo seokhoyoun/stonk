@@ -3,11 +3,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 using Stonk.Backtest.Cli;
-using Stonk.Broker.Kis;
+using Stonk.Broker.Toss;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
-using Stonk.Core.Risk;
+using Stonk.Core.Trading;
 using Stonk.Tests.TestDoubles;
 using Stonk.Worker;
 using Stonk.Worker.Journal;
@@ -30,13 +30,15 @@ public sealed class MarketDataCommandTests : IDisposable
     private readonly string _root;
     private readonly string _dataDirectory;
     private readonly FakeTimeProvider _time = FakeTimeProvider.FromKst(2026, 12, 16, 20, 0);
-    private readonly FakeHistoryClient _client = new();
+    private readonly FakeBarClient _client;
+    private readonly FakeCalendar _calendar = new();
 
     public MarketDataCommandTests()
     {
         _root = Path.Combine(Path.GetTempPath(), $"stonk-market-data-command-tests-{Guid.NewGuid():N}");
         Directory.CreateDirectory(Path.Combine(_root, "stonk-worker"));
         _dataDirectory = Path.Combine(_root, "stonk-worker", "market-data");
+        _client = new FakeBarClient(_time);
     }
 
     public void Dispose()
@@ -47,7 +49,7 @@ public sealed class MarketDataCommandTests : IDisposable
         }
     }
 
-    private ServiceProvider Services(bool withCredentials = true)
+    private ServiceProvider Services(bool withCredentials = true, bool tokenFolderUsable = true)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -56,25 +58,25 @@ public sealed class MarketDataCommandTests : IDisposable
             ["Worker:WatchSymbols:0"] = A,
             ["Worker:WatchSymbols:1"] = B,
             ["MalphiteFeed:Enabled"] = "false",
-            ["Kis:MinuteBarRequestInterval"] = "00:00:00"
+            ["Toss:TokenFilePath"] = tokenFolderUsable
+                ? Path.Combine(_root, "stonk-worker", "toss", "token.json")
+                : Path.Combine(_root, "not-installed", "toss", "token.json")
         };
         if (withCredentials)
         {
-            settings["KIS_APP_KEY"] = "test-key";
-            settings["KIS_APP_SECRET"] = "test-secret";
+            settings["TOSS_CLIENT_ID"] = "test-client-id";
+            settings["TOSS_CLIENT_SECRET"] = "test-client-secret";
         }
 
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(settings).Build();
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<TimeProvider>(_time);
-        services.AddOptions<RiskConfig>().Bind(configuration.GetSection(RiskConfig.SectionName));
-        services.AddOptions<WorkerOptions>().Bind(configuration.GetSection(WorkerOptions.SectionName));
-        services.AddKisBroker(configuration);
-        services.AddMalphiteFeed(configuration);
-        services.AddSingleton<IRiskGuard>(sp => new RiskGuard(sp.GetRequiredService<IOptions<RiskConfig>>().Value, _time));
-        services.AddMarketData(configuration);
-        services.AddSingleton<IMinuteBarHistoryClient>(_client); // the stub wins over the KIS client
+        services.AddStonkWorkerCore(configuration);
+
+        // The stubs win over the Toss clients: no test reaches the network.
+        services.AddSingleton<IMinuteBarClient>(_client);
+        services.AddSingleton<IMarketCalendar>(_calendar);
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true });
     }
 
@@ -90,9 +92,9 @@ public sealed class MarketDataCommandTests : IDisposable
 
     private void Seed()
     {
-        Store.Write(Tuesday, A, MinuteBarFile.SourceKisMinuteApi, Day(A, Tuesday, 4));
-        Store.Write(Tuesday, B, MinuteBarFile.SourceKisMinuteApi, Day(B, Tuesday, 4, 150_000m));
-        Store.Write(Wednesday, A, MinuteBarFile.SourcePollAggregate, Day(A, Wednesday, 2));
+        Store.Write(Tuesday, A, MinuteBarFile.SourceTossCandles, Day(A, Tuesday, 4));
+        Store.Write(Tuesday, B, MinuteBarFile.SourceTossCandles, Day(B, Tuesday, 4, 150_000m));
+        Store.Write(Wednesday, A, MinuteBarFile.SourceTossCandlesLive, Day(A, Wednesday, 2));
     }
 
     [Fact]
@@ -104,11 +106,12 @@ public sealed class MarketDataCommandTests : IDisposable
         var (exitCode, output, _) = await RunAsync(services, "status");
 
         Assert.Equal(MarketDataCommand.ExitOk, exitCode);
-        Assert.Contains("기록 설정: 켜짐, 보관 400일, 용량 한도 1024MB", output, StringComparison.Ordinal);
-        Assert.Contains("증권사 키: 설정됨", output, StringComparison.Ordinal);
+        Assert.Contains("기록 설정: 켜짐, 보관 1500일, 용량 한도 2048MB", output, StringComparison.Ordinal);
+        Assert.Contains("증권사 키(Toss): 설정됨", output, StringComparison.Ordinal);
         Assert.Contains("기록된 날: 2일 (2026-12-15 ~ 2026-12-16), 파일 3개", output, StringComparison.Ordinal);
-        Assert.Contains("출처별 파일 수: kis-minute-api 2, poll-aggregate 1", output, StringComparison.Ordinal);
-        Assert.DoesNotContain("test-secret", output, StringComparison.Ordinal);
+        Assert.Contains("출처별 파일 수: toss-candles 2, toss-candles-live 1", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("test-client-secret", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("test-client-id", output, StringComparison.Ordinal);
         Assert.Empty(_client.Requests);
     }
 
@@ -120,7 +123,7 @@ public sealed class MarketDataCommandTests : IDisposable
         var (exitCode, output, _) = await RunAsync(services, "status");
 
         Assert.Equal(MarketDataCommand.ExitOk, exitCode);
-        Assert.Contains("증권사 키: 없음", output, StringComparison.Ordinal);
+        Assert.Contains("증권사 키(Toss): 없음", output, StringComparison.Ordinal);
         Assert.Contains("기록된 시세: 없음", output, StringComparison.Ordinal);
     }
 
@@ -158,7 +161,7 @@ public sealed class MarketDataCommandTests : IDisposable
         Assert.Equal(string.Empty, cliError.ToString());
         Assert.Equal(BacktestCommandLine.ExitOk, run);
         Assert.Contains("기간: 2026-12-15 ~ 2026-12-16 (거래일 2일)", cliOut.ToString(), StringComparison.Ordinal);
-        Assert.Contains("시세 출처: kis-minute-api, poll-aggregate", cliOut.ToString(), StringComparison.Ordinal);
+        Assert.Contains("시세 출처: toss-candles, toss-candles-live", cliOut.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -222,7 +225,7 @@ public sealed class MarketDataCommandTests : IDisposable
     }
 
     [Fact]
-    public async Task Fetch_GetsExactBarsForTheWatchlist_OutsideMarketHours()
+    public async Task Fetch_GetsFinalBarsForTheWatchlist_OutsideMarketHours()
     {
         _client.Bars[(A, Tuesday)] = Day(A, Tuesday, 5);
         _client.Bars[(B, Tuesday)] = Day(B, Tuesday, 5, 150_000m);
@@ -232,10 +235,10 @@ public sealed class MarketDataCommandTests : IDisposable
 
         Assert.Equal(string.Empty, error);
         Assert.Equal(MarketDataCommand.ExitOk, exitCode);
-        Assert.Contains("종목 2개의 분봉을 받습니다 (모의투자 키", output, StringComparison.Ordinal);
+        Assert.Contains("종목 2개의 분봉을 받습니다 (Toss, 정규장의 봉, 수정주가 미적용)", output, StringComparison.Ordinal);
         Assert.Contains("2026-12-15 005930: 5 (09:00~09:04)", output, StringComparison.Ordinal);
         Assert.Contains("끝: 쓴 파일 2개, 봉이 없던 종목-일 0개, 이미 있어 건너뛴 것 0개.", output, StringComparison.Ordinal);
-        Assert.Equal(MinuteBarFile.SourceKisMinuteApi, Store.TryRead(Tuesday, B)!.Source);
+        Assert.Equal(MinuteBarFile.SourceTossCandles, Store.TryRead(Tuesday, B)!.Source);
     }
 
     [Fact]
@@ -247,12 +250,45 @@ public sealed class MarketDataCommandTests : IDisposable
 
         var refused = await RunAsync(services, "fetch", "--from", "2026-12-15", "--to", "2026-12-15", "--symbols", A);
         Assert.Equal(MarketDataCommand.ExitFailed, refused.ExitCode);
-        Assert.Contains("지금은 장 시간입니다", refused.Error, StringComparison.Ordinal);
+        Assert.Contains("지금은 장 시간일 수 있습니다", refused.Error, StringComparison.Ordinal);
         Assert.Empty(_client.Requests);
 
         var allowed = await RunAsync(services, "fetch", "--from", "2026-12-15", "--to", "2026-12-15", "--symbols", A, "--allow-market-hours");
         Assert.Equal(MarketDataCommand.ExitOk, allowed.ExitCode);
         Assert.Single(_client.Requests);
+    }
+
+    [Fact]
+    public async Task Fetch_OnAHoliday_RunsDuringTheDay()
+    {
+        _time.SetKst(2026, 12, 16, 10, 0);
+        _calendar.Days[Wednesday] = new TradingDay(Wednesday, TradingDayStatus.Closed);
+        _client.Bars[(A, Tuesday)] = Day(A, Tuesday);
+        await using var services = Services();
+
+        var result = await RunAsync(services, "fetch", "--from", "2026-12-15", "--to", "2026-12-15", "--symbols", A);
+
+        Assert.Equal(MarketDataCommand.ExitOk, result.ExitCode);
+    }
+
+    /// <summary>
+    /// One valid token per client: a command that cannot share the worker's token
+    /// file would get a token of its own and cut the worker's off.
+    /// </summary>
+    [Fact]
+    public async Task Fetch_RefusesWhenItCannotShareTheWorkersToken_UnlessToldOtherwise()
+    {
+        _client.Bars[(A, Tuesday)] = Day(A, Tuesday);
+        await using var services = Services(tokenFolderUsable: false);
+
+        var refused = await RunAsync(services, "fetch", "--from", "2026-12-15", "--to", "2026-12-15", "--symbols", A);
+        Assert.Equal(MarketDataCommand.ExitFailed, refused.ExitCode);
+        Assert.Contains("접근 토큰을 워커와 나눠 쓸 수 없습니다", refused.Error, StringComparison.Ordinal);
+        Assert.Empty(_client.Requests);
+        Assert.False(Directory.Exists(Path.Combine(_root, "not-installed"))); // nothing was created
+
+        var allowed = await RunAsync(services, "fetch", "--from", "2026-12-15", "--to", "2026-12-15", "--symbols", A, "--allow-separate-token");
+        Assert.Equal(MarketDataCommand.ExitOk, allowed.ExitCode);
     }
 
     [Fact]
@@ -305,12 +341,7 @@ public sealed class MarketDataCommandTests : IDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(TimeProvider.System);
-        services.AddOptions<RiskConfig>().Bind(configuration.GetSection(RiskConfig.SectionName));
-        services.AddOptions<WorkerOptions>().Bind(configuration.GetSection(WorkerOptions.SectionName));
-        services.AddKisBroker(configuration);
-        services.AddMalphiteFeed(configuration);
-        services.AddMarketData(configuration);
-        services.AddSingleton<IRiskGuard>(sp => new RiskGuard(sp.GetRequiredService<IOptions<RiskConfig>>().Value, sp.GetRequiredService<TimeProvider>()));
+        services.AddStonkWorkerCore(configuration);
         services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
         services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
         services.AddHostedService<TradingHostedService>();
@@ -318,23 +349,23 @@ public sealed class MarketDataCommandTests : IDisposable
 
         await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true });
 
+        // Korean one-minute candles go back to 2022-11-23: the defaults keep and fetch about four years.
         var options = provider.GetRequiredService<IOptions<MarketDataOptions>>().Value;
         Assert.True(options.Enabled);
         Assert.Equal("/var/lib/stonk-worker/market-data", options.DataDirectory);
-        Assert.Equal(400, options.RetentionDays);
-        Assert.Equal(1024, options.MaxTotalMegabytes);
-        Assert.Equal(365, options.BackfillDays);
+        Assert.Equal(1500, options.RetentionDays);
+        Assert.Equal(2048, options.MaxTotalMegabytes);
+        Assert.Equal(1500, options.BackfillDays);
+        Assert.Equal(40, options.AfterCloseDelayMinutes);
         Assert.True(options.ExactBarsAfterClose);
-        Assert.Equal(TimeSpan.FromSeconds(1), provider.GetRequiredService<IOptions<KisOptions>>().Value.MinuteBarRequestInterval);
 
-        // Safety defaults are untouched.
-        var kis = provider.GetRequiredService<IOptions<KisOptions>>().Value;
-        Assert.True(kis.IsPaper);
-        Assert.True(kis.DryRun);
-        Assert.False(kis.HasApiCredentials);
+        // Safety defaults are untouched: orders off, no credentials.
+        Assert.True(provider.GetRequiredService<OrderSubmissionGate>().IsDryRun);
+        Assert.False(provider.GetRequiredService<IBrokerInfo>().HasCredentials);
 
         Assert.IsType<MinuteBarRecorder>(provider.GetRequiredService<IMinuteBarSink>());
-        Assert.IsType<KisMinuteBarClient>(provider.GetRequiredService<IMinuteBarHistoryClient>());
+        Assert.IsType<TossMinuteBarClient>(provider.GetRequiredService<IMinuteBarClient>());
+        Assert.Equal(new DateOnly(2022, 11, 23), provider.GetRequiredService<IMinuteBarClient>().EarliestAvailableDate);
         Assert.Equal(2, provider.GetServices<IHostedService>().Count());
 
         // With no keys (as here, and on a development machine) a tick records nothing and creates nothing.

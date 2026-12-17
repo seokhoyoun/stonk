@@ -18,7 +18,7 @@ public sealed class BacktestIsolationTests
             .ToList();
 
         Assert.Contains("Stonk.Core", references);
-        Assert.DoesNotContain("Stonk.Broker.Kis", references);
+        Assert.DoesNotContain(references, r => r.StartsWith("Stonk.Broker", StringComparison.Ordinal));
         Assert.DoesNotContain("Stonk.Worker", references);
         Assert.DoesNotContain(references, r => r.StartsWith("System.Net", StringComparison.Ordinal));
     }

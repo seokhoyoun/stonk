@@ -1,12 +1,12 @@
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Backtest;
 using Stonk.Backtest.Data;
-using Stonk.Broker.Kis;
 using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
-using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
+using Stonk.Core.Trading;
 using Stonk.Tests.Backtest;
 using Stonk.Tests.TestDoubles;
 using Stonk.Worker;
@@ -16,115 +16,227 @@ using Stonk.Worker.Strategies;
 namespace Stonk.Tests;
 
 /// <summary>
-/// The live loop after the strategy input was widened: the rule runs once per
-/// completed minute bar, the placeholder still never trades, and a signal still
-/// goes through RiskGuard and the broker exactly as before.
+/// The live loop on the broker's finished minute bars: the rule runs once per
+/// bar, only on a bar that just finished, the placeholder still never trades,
+/// and a signal still goes through RiskGuard and the broker.
 /// </summary>
 public sealed class TradingHostedServiceStrategyTests
 {
     private const string Symbol = "005930";
+    private const string Other = "000660";
+    private const string Third = "035420";
 
-    private static (TradingHostedService Service, FakeBroker Broker, FakeTimeProvider Time, RecordingJournal Journal) Create(
+    private sealed class Loop
+    {
+        public required TradingHostedService Service { get; init; }
+        public required FakeBroker Broker { get; init; }
+        public required FakeBarClient Bars { get; init; }
+        public required FakeTimeProvider Time { get; init; }
+        public required RecordingJournal Journal { get; init; }
+        public required CapturingLogger<TradingHostedService> Log { get; init; }
+        public required FakeCalendar Calendar { get; init; }
+
+        /// <summary>Runs the loop every 5 seconds, as the worker does, until the given market time.</summary>
+        public async Task RunUntilAsync(int hour, int minute, int second = 0)
+        {
+            var until = new DateTimeOffset(2026, 12, 16, hour, minute, second, TimeSpan.FromHours(9));
+            while (Time.GetUtcNow() <= until)
+            {
+                await Service.RunMarketCycleAsync(TestContext.Current.CancellationToken);
+                Time.Advance(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
+
+    private static Loop Create(
         ITradingStrategy strategy,
-        RiskConfig? riskConfig = null,
+        OrderSubmissionGate? gate = null,
         IMinuteBarSink? barSink = null,
+        bool withCredentials = true,
+        IPreviousCloseProvider? previousClose = null,
         params string[] symbols)
     {
-        var time = FakeTimeProvider.FromKst(2026, 12, 16, 9, 0, 5);
+        // 2026-12-16 is a Wednesday. The loop's passes fall on :00, :05, :10 ...
+        var time = FakeTimeProvider.FromKst(2026, 12, 16, 9, 0, 0);
         var broker = new FakeBroker(time);
+        var bars = new FakeBarClient(time) { VisibleAfter = TimeSpan.FromSeconds(1) };
         var journal = new RecordingJournal();
-        riskConfig ??= new RiskConfig();
+        var log = new CapturingLogger<TradingHostedService>();
+        var calendar = new FakeCalendar();
+        var riskConfig = new RiskConfig();
         var feedOptions = new MagicFormulaFeedOptions { Enabled = false };
         var service = new TradingHostedService(
             brokerClient: broker,
+            barClient: bars,
+            calendar: calendar,
+            brokerInfo: new FakeBrokerInfo(withCredentials),
+            orderGate: gate ?? OrderSubmissionGate.DryRun,
             strategy: strategy,
-            riskGuard: new RiskGuard(riskConfig, time),
+            riskGuard: new RiskGuard(riskConfig, time, calendar),
             tradeJournal: journal,
             feedProvider: new JsonMagicFormulaFeedProvider(
                 Options.Create(feedOptions), new CapturingLogger<JsonMagicFormulaFeedProvider>(), time),
-            kisOptions: Options.Create(new KisOptions { AppKey = "test-key", AppSecret = "test-secret", AccountNo = "00000000" }),
             riskConfig: Options.Create(riskConfig),
             workerOptions: Options.Create(new WorkerOptions { WatchSymbols = symbols.Length == 0 ? [Symbol] : [.. symbols] }),
             feedOptions: Options.Create(feedOptions),
             timeProvider: time,
-            logger: new CapturingLogger<TradingHostedService>(),
-            barSink: barSink);
-        return (service, broker, time, journal);
+            logger: log,
+            barSink: barSink,
+            previousClose: previousClose);
+        return new Loop { Service = service, Broker = broker, Bars = bars, Time = time, Journal = journal, Log = log, Calendar = calendar };
     }
 
+    private static DateTimeOffset Kst(int hour, int minute, int second = 0) =>
+        new(2026, 12, 16, hour, minute, second, TimeSpan.FromHours(9));
+
     [Fact]
-    public async Task TheRuleIsCalledOncePerCompletedMinuteBar_NotOnEveryPoll()
+    public async Task TheRuleIsCalledOncePerFinishedMinuteBar_NotOnEveryPass()
     {
-        var ct = TestContext.Current.CancellationToken;
         var strategy = new ScriptedStrategy(_ => null);
-        var (service, broker, time, _) = Create(strategy);
+        var loop = Create(strategy);
 
-        // Polls every 5 seconds from 09:00:05 to 09:02:00 (24 polls).
-        for (var i = 0; i < 24; i++)
-        {
-            broker.Price = 70_000m + i * 100m;
-            await service.RunMarketCycleAsync(ct);
-            time.Advance(TimeSpan.FromSeconds(5));
-        }
+        await loop.RunUntilAsync(9, 2, 55); // 36 passes
 
-        Assert.Equal(24, broker.PriceCalls);
-        Assert.Equal(2, strategy.Contexts.Count); // bars 09:00 and 09:01
+        Assert.Equal(2, strategy.Contexts.Count); // the bars of 09:00 and 09:01
 
         var first = strategy.Contexts[0];
         Assert.Equal(Symbol, first.Symbol);
         Assert.Equal(new TimeOnly(9, 0), Assert.Single(first.Bars).Time);
-        Assert.Equal(new DateTimeOffset(2026, 12, 16, 9, 1, 0, TimeSpan.FromHours(9)), first.AsOf);
-
-        // 09:00 was sampled at :05 ... :55 -> prices 70,000 ... 71,000.
-        Assert.Equal(70_000m, first.LastBar.Open);
-        Assert.Equal(71_000m, first.LastBar.Close);
-        Assert.Equal(71_000m, first.LastPrice);
+        Assert.Equal(Kst(9, 1), first.AsOf);
+        Assert.Equal(FakeBarClient.Generated(Symbol, new DateOnly(2026, 12, 16), new TimeOnly(9, 0)), first.LastBar);
 
         var second = strategy.Contexts[1];
         Assert.Equal(2, second.Bars.Count);
-        Assert.Equal(new DateTimeOffset(2026, 12, 16, 9, 2, 0, TimeSpan.FromHours(9)), second.AsOf);
+        Assert.Equal(Kst(9, 2), second.AsOf);
+
+        // The broker is asked for bars once per minute, a few seconds after the minute
+        // ends, and never in the first minute of the session (there is no bar yet).
+        Assert.Equal([Kst(9, 1, 5), Kst(9, 2, 5)], loop.Bars.RecentRequests.Select(r => r.At));
+        Assert.Equal(2, loop.Broker.BalanceCalls);
+        Assert.Equal(0, loop.Broker.PriceCalls);
+    }
+
+    [Fact]
+    public async Task ABarThatIsNotVisibleYet_IsAskedForAgain_AndDecidedOnceItShows()
+    {
+        var strategy = new ScriptedStrategy(_ => null);
+        var loop = Create(strategy);
+        loop.Bars.VisibleAfter = TimeSpan.FromSeconds(12); // the broker shows a finished bar 12 seconds late
+
+        await loop.RunUntilAsync(9, 1, 55);
+
+        // Asked at :05 and :10 (nothing yet), then at :15 the 09:00 bar is there. Not asked again after that.
+        Assert.Equal([Kst(9, 1, 5), Kst(9, 1, 10), Kst(9, 1, 15)], loop.Bars.RecentRequests.Select(r => r.At));
+        Assert.Single(strategy.Contexts);
+        Assert.Equal(1, loop.Broker.BalanceCalls); // one balance for the minute, not one per pass
+    }
+
+    [Fact]
+    public async Task ABarThatComesTooLate_IsRecordedButTheRuleIsNotAskedAboutIt()
+    {
+        var sink = new ListSink();
+        var strategy = new ScriptedStrategy(_ => null);
+        var loop = Create(strategy, barSink: sink);
+        loop.Bars.VisibleAfter = TimeSpan.FromSeconds(41); // later than Worker:MaxBarEvaluationDelaySeconds (30)
+
+        await loop.RunUntilAsync(9, 3, 55);
+
+        // 09:00 shows at 09:01:45, 09:01 at 09:02:45, 09:02 at 09:03:45: each more than 30 seconds old.
+        Assert.Empty(strategy.Contexts);
+        Assert.Equal([new TimeOnly(9, 0), new TimeOnly(9, 1), new TimeOnly(9, 2)], sink.Bars.Select(b => b.Time));
+        Assert.Empty(loop.Broker.Orders);
+    }
+
+    [Fact]
+    public async Task AfterAGap_OnlyTheBarThatJustFinishedGoesToTheRule_AndTheMissedOnesAreRecorded()
+    {
+        var sink = new ListSink();
+        var strategy = new ScriptedStrategy(_ => null);
+        var loop = Create(strategy, barSink: sink);
+
+        await loop.RunUntilAsync(9, 1, 55);           // decides the 09:00 bar
+        loop.Bars.FailRecentFor.Add(Symbol);          // the broker stops answering for three minutes
+        await loop.RunUntilAsync(9, 4, 55);
+        loop.Bars.FailRecentFor.Clear();
+        await loop.RunUntilAsync(9, 5, 55);
+
+        // The rule saw 09:00, then 09:04 with the whole day behind it. It was never asked about 09:01-09:03.
+        Assert.Equal([new TimeOnly(9, 0), new TimeOnly(9, 4)], strategy.Contexts.Select(c => c.LastBar.Time));
+        Assert.Equal(5, strategy.Contexts[1].Bars.Count);
+        Assert.Equal(
+            [new TimeOnly(9, 0), new TimeOnly(9, 1), new TimeOnly(9, 2), new TimeOnly(9, 3), new TimeOnly(9, 4)],
+            sink.Bars.Select(b => b.Time));
+    }
+
+    [Fact]
+    public async Task ASymbolWhoseQueryFails_DoesNotHoldUpTheOthers()
+    {
+        var strategy = new ScriptedStrategy(c => c.Symbol == Third
+            ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Limit, 1, 70_000m, "test", c.AsOf)
+            : null);
+        var loop = Create(strategy, symbols: [Symbol, Other, Third]);
+        loop.Bars.FailRecentFor.Add(Other);
+
+        await loop.RunUntilAsync(9, 1, 55);
+
+        Assert.Equal([Symbol, Third], strategy.Contexts.Select(c => c.Symbol));
+        Assert.Single(loop.Journal.Orders); // the order of the symbol after the failing one went out
+        Assert.Contains(loop.Log.Entries, e =>
+            e.Level == LogLevel.Warning
+            && e.Message.StartsWith("Minute-bar query failed for 1 of", StringComparison.Ordinal)
+            && e.Message.Contains(Other, StringComparison.Ordinal));
+
+        // Only the failing symbol is asked for again in the same minute.
+        Assert.Equal(1, loop.Bars.RecentRequests.Count(r => r.Symbol == Symbol));
+        Assert.Equal(1, loop.Bars.RecentRequests.Count(r => r.Symbol == Third));
+        Assert.True(loop.Bars.RecentRequests.Count(r => r.Symbol == Other) > 1);
+    }
+
+    [Fact]
+    public async Task WhenTheBalanceQueryFails_TheMinuteIsTriedAgain_AndItIsSaidOnce()
+    {
+        var strategy = new ScriptedStrategy(_ => null);
+        var loop = Create(strategy);
+        loop.Broker.BalanceFailuresToThrow = 2;
+
+        await loop.RunUntilAsync(9, 1, 55);
+
+        Assert.Single(strategy.Contexts); // decided on the third pass, still fresh
+        Assert.Single(loop.Log.Entries, e => e.Message.StartsWith("Balance query failed", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task ThePlaceholderStrategy_StillNeverSignals_SoNoOrderIsPlaced()
     {
-        var ct = TestContext.Current.CancellationToken;
         var strategy = new NoOpIntradayStrategy(new CapturingLogger<NoOpIntradayStrategy>());
-        var (service, broker, time, journal) = Create(strategy);
+        var loop = Create(strategy);
 
-        // A whole hour of polls with a moving price.
-        for (var i = 0; i < 720; i++)
-        {
-            broker.Price = 70_000m + (i % 37) * 100m;
-            await service.RunMarketCycleAsync(ct);
-            time.Advance(TimeSpan.FromSeconds(5));
-        }
+        await loop.RunUntilAsync(10, 0); // a whole hour
 
-        Assert.Equal(720, broker.PriceCalls);
-        Assert.Empty(broker.Orders);
-        Assert.Empty(journal.Signals);
-        Assert.Empty(journal.Orders);
+        Assert.Equal(59, loop.Bars.RecentRequests.Count);
+        Assert.Empty(loop.Broker.Orders);
+        Assert.Empty(loop.Journal.Signals);
+        Assert.Empty(loop.Journal.Orders);
     }
 
     [Fact]
     public async Task ASignal_GoesThroughRiskGuardAndTheBroker_OnceForTheBarItWasDecidedOn()
     {
-        var ct = TestContext.Current.CancellationToken;
         var strategy = new ScriptedStrategy(c => c.Bars.Count == 1
             ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Limit, 3, 70_500m, "test", c.AsOf)
             : null);
-        var (service, broker, time, journal) = Create(strategy);
+        var loop = Create(strategy);
 
-        for (var i = 0; i < 30; i++)
-        {
-            await service.RunMarketCycleAsync(ct);
-            time.Advance(TimeSpan.FromSeconds(5));
-        }
+        await loop.RunUntilAsync(9, 3, 0);
 
-        var order = Assert.Single(broker.Orders);
-        Assert.Equal(new OrderRequest(Symbol, OrderSide.Buy, OrderType.Limit, 3, 70_500m, null, "test"), order);
-        Assert.Single(journal.Signals);
-        var journaled = Assert.Single(journal.Orders);
+        var order = Assert.Single(loop.Broker.Orders);
+
+        // 09:01 KST is 00:01 UTC: the identifier names the minute, the symbol and the side.
+        Assert.Equal(
+            new OrderRequest(Symbol, OrderSide.Buy, OrderType.Limit, 3, 70_500m, "stonk-202612160001-005930-B", "test"),
+            order);
+        Assert.Single(loop.Journal.Signals);
+        var journaled = Assert.Single(loop.Journal.Orders);
         Assert.True(journaled.Result.Success);
         Assert.True(journaled.RiskCheck!.IsAllowed);
     }
@@ -132,96 +244,107 @@ public sealed class TradingHostedServiceStrategyTests
     [Fact]
     public async Task ASignalRiskGuardRefuses_IsJournaledAndNotSentToTheBroker()
     {
-        var ct = TestContext.Current.CancellationToken;
         var strategy = new ScriptedStrategy(c => c.Bars.Count == 1
             ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Market, 100, null, "too large", c.AsOf)
             : null);
-        var (service, broker, time, journal) = Create(strategy);
+        var loop = Create(strategy);
 
-        for (var i = 0; i < 13; i++)
-        {
-            await service.RunMarketCycleAsync(ct);
-            time.Advance(TimeSpan.FromSeconds(5));
-        }
+        await loop.RunUntilAsync(9, 1, 55);
 
         // 100 x 70,000 = 7,000,000 is over the 1,000,000 cap.
-        Assert.Empty(broker.Orders);
-        var journaled = Assert.Single(journal.Orders);
+        Assert.Empty(loop.Broker.Orders);
+        var journaled = Assert.Single(loop.Journal.Orders);
         Assert.False(journaled.Result.Success);
         Assert.False(journaled.RiskCheck!.IsAllowed);
         Assert.Contains("exceeds cap", journaled.RiskCheck.RejectionReason, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task WithoutCredentials_TheLoopStillMakesNoBrokerCalls()
+    public async Task WithOrdersOn_AndRealizedProfitAndLossUnknown_ARealOrderIsRefused_NotSent()
     {
-        var time = FakeTimeProvider.FromKst(2026, 12, 16, 9, 0, 5);
-        var broker = new FakeBroker(time);
-        var riskConfig = new RiskConfig();
-        var feedOptions = new MagicFormulaFeedOptions { Enabled = false };
-        var strategy = new ScriptedStrategy(_ => null);
-        var service = new TradingHostedService(
-            broker, strategy, new RiskGuard(riskConfig, time), new RecordingJournal(),
-            new JsonMagicFormulaFeedProvider(Options.Create(feedOptions), new CapturingLogger<JsonMagicFormulaFeedProvider>(), time),
-            Options.Create(new KisOptions()), Options.Create(riskConfig),
-            Options.Create(new WorkerOptions { WatchSymbols = [Symbol] }), Options.Create(feedOptions),
-            time, new CapturingLogger<TradingHostedService>());
+        // What the Toss adapter reports until the program computes realized profit and
+        // loss itself: the daily loss limit could not see realized losses.
+        var strategy = new ScriptedStrategy(c => new TradeSignal(c.Symbol, OrderSide.Sell, OrderType.Market, 1, null, "test", c.AsOf));
+        var loop = Create(strategy, gate: OrderSubmissionGate.LiveForTests());
+        loop.Broker.RealizedPnL = null;
 
-        await service.RunMarketCycleAsync(TestContext.Current.CancellationToken);
+        await loop.RunUntilAsync(9, 3, 55);
 
-        Assert.Equal(0, broker.PriceCalls);
-        Assert.Equal(0, broker.BalanceCalls);
-        Assert.Empty(strategy.Contexts);
+        Assert.Empty(loop.Broker.Orders);
+        Assert.Equal(3, loop.Journal.Orders.Count);
+        Assert.All(loop.Journal.Orders, o =>
+        {
+            Assert.False(o.Result.Success);
+            Assert.Contains("daily loss limit cannot be enforced", o.RiskCheck!.RejectionReason, StringComparison.Ordinal);
+        });
+        Assert.Single(loop.Log.Entries, e => e.Level == LogLevel.Error && e.Message.StartsWith("ORDERS ARE REFUSED", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task EveryCompletedBar_IsOfferedToTheRecorder_AndTheStrategyStillRuns()
+    public async Task WithOrdersOn_AndRealizedProfitAndLossKnown_TheOrderGoesOut()
     {
-        var ct = TestContext.Current.CancellationToken;
+        var strategy = new ScriptedStrategy(c => c.Bars.Count == 1
+            ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Limit, 1, 70_000m, "test", c.AsOf)
+            : null);
+        var loop = Create(strategy, gate: OrderSubmissionGate.LiveForTests());
+
+        await loop.RunUntilAsync(9, 1, 55);
+
+        Assert.Single(loop.Broker.Orders);
+    }
+
+    [Fact]
+    public async Task WithoutCredentials_TheLoopMakesNoBrokerCalls()
+    {
+        var strategy = new ScriptedStrategy(_ => null);
+        var loop = Create(strategy, withCredentials: false);
+
+        await loop.RunUntilAsync(9, 5, 0);
+        await loop.Service.RefreshCalendarAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(0, loop.Broker.PriceCalls);
+        Assert.Equal(0, loop.Broker.BalanceCalls);
+        Assert.Empty(loop.Bars.RecentRequests);
+        Assert.Empty(loop.Calendar.Refreshes);
+        Assert.Empty(strategy.Contexts);
+        Assert.Single(loop.Log.Entries, e => e.Message.Contains("credentials are not configured", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task EveryFinishedBar_IsOfferedToTheRecorder_AndIsTheBarTheRuleSaw()
+    {
         var sink = new ListSink();
         var strategy = new ScriptedStrategy(_ => null);
-        var (service, broker, time, _) = Create(strategy, barSink: sink);
+        var loop = Create(strategy, barSink: sink);
 
-        // Polls from 09:00:05 to 09:03:00: the last one shows the 09:02 bar to be complete.
-        for (var i = 0; i < 36; i++)
-        {
-            broker.AccumulatedVolume += 10;
-            await service.RunMarketCycleAsync(ct);
-            time.Advance(TimeSpan.FromSeconds(5));
-        }
+        await loop.RunUntilAsync(9, 3, 55);
 
         Assert.Equal([new TimeOnly(9, 0), new TimeOnly(9, 1), new TimeOnly(9, 2)], sink.Bars.Select(b => b.Time));
-        Assert.All(sink.Bars, b => Assert.True(b.Volume > 0));
         Assert.All(sink.Bars, b => Assert.Equal(Symbol, b.Symbol));
         Assert.Equal(sink.Bars, strategy.Contexts.Select(c => c.LastBar));
-        Assert.Empty(broker.Orders);
+        Assert.Empty(loop.Broker.Orders);
     }
 
     [Fact]
-    public async Task WithNoRecorder_TheLoopRunsAsBefore()
+    public async Task AfterARestartInTheMiddleOfTheDay_TheRuleGetsTheWholeDaySoFar()
     {
-        var ct = TestContext.Current.CancellationToken;
+        var sink = new ListSink();
         var strategy = new ScriptedStrategy(_ => null);
-        var (service, _, time, _) = Create(strategy); // barSink: null, as in older tests
+        var loop = Create(strategy, barSink: sink);
+        loop.Time.SetKst(2026, 12, 16, 10, 30, 0); // the worker starts at 10:30
 
-        for (var i = 0; i < 13; i++)
-        {
-            await service.RunMarketCycleAsync(ct);
-            time.Advance(TimeSpan.FromSeconds(5));
-        }
+        await loop.RunUntilAsync(10, 30, 55);
 
-        Assert.Single(strategy.Contexts);
-    }
-
-    private sealed class ListSink : IMinuteBarSink
-    {
-        public List<MinuteBar> Bars { get; } = [];
-
-        public void Offer(MinuteBar bar) => Bars.Add(bar);
+        // The bar that finished at 10:30 is five seconds old: the rule is asked about it, with the day behind it.
+        var context = Assert.Single(strategy.Contexts);
+        Assert.Equal(new TimeOnly(10, 29), context.LastBar.Time);
+        Assert.Equal(90, context.Bars.Count);     // 09:00 to 10:29
+        Assert.Equal(90, sink.Bars.Count);        // offered to the recorder, which keeps what is new
+        Assert.Equal(93, Assert.Single(loop.Bars.RecentRequests).Count); // the minutes since the open, plus a little
     }
 
     /// <summary>
-    /// The point of sharing the rule code: fed the same bars, the live loop and the
+    /// The point of sharing the rule code: for the same bars, the live loop and the
     /// backtest hand a rule the same symbol, time, bars and day summary.
     /// </summary>
     [Fact]
@@ -234,7 +357,7 @@ public sealed class TradingHostedServiceStrategyTests
             new(Symbol, date, new TimeOnly(9, 0), 70_000m, 70_300m, 69_900m, 70_100m, 1_500),
             new(Symbol, date, new TimeOnly(9, 1), 70_100m, 70_500m, 70_100m, 70_400m, 800),
             new(Symbol, date, new TimeOnly(9, 2), 70_400m, 70_400m, 69_800m, 69_900m, 2_200),
-            // 09:03 has no bar
+            new(Symbol, date, new TimeOnly(9, 3), 69_900m, 69_900m, 69_900m, 69_900m, 0), // a minute without a trade
             new(Symbol, date, new TimeOnly(9, 4), 69_900m, 70_000m, 69_700m, 70_000m, 400)
         ];
         const decimal previousClose = 69_500m;
@@ -247,40 +370,13 @@ public sealed class TradingHostedServiceStrategyTests
         await new BacktestEngine(data, new FixedWatchlist([Symbol]), new BacktestSettings { InitialCash = 5_000_000m, From = date })
             .RunAsync(backtestRule, ct);
 
-        // Live: the same bars as polled quotes. Each bar is sampled at its open, high, low and close.
+        // Live: the same bars, as the broker shows them minute by minute.
         var liveRule = new ScriptedStrategy(_ => null);
-        var (service, broker, time, _) = Create(liveRule);
-        broker.OpenPrice = bars[0].Open;
-        broker.PreviousClose = previousClose;
-        var dayHigh = bars[0].Open;
-        var dayLow = bars[0].Open;
-        long runningVolume = 0;
-        foreach (var bar in bars)
-        {
-            var samples = new[] { bar.Open, bar.High, bar.Low, bar.Close };
-            for (var i = 0; i < samples.Length; i++)
-            {
-                dayHigh = Math.Max(dayHigh, samples[i]);
-                dayLow = Math.Min(dayLow, samples[i]);
-                if (i == samples.Length - 1)
-                {
-                    runningVolume += bar.Volume; // the minute's trades are all in by its last sample
-                }
+        var loop = Create(liveRule, previousClose: new FixedPreviousClose(previousClose));
+        loop.Bars.Today[Symbol] = [.. bars];
+        await loop.RunUntilAsync(9, 5, 55);
 
-                time.SetKst(2026, 12, 16, bar.Time.Hour, bar.Time.Minute, 5 + i * 15);
-                broker.Price = samples[i];
-                broker.DayHigh = dayHigh;
-                broker.DayLow = dayLow;
-                broker.AccumulatedVolume = runningVolume;
-                await service.RunMarketCycleAsync(ct);
-            }
-        }
-
-        // One more poll in the next minute completes the last bar.
-        time.SetKst(2026, 12, 16, 9, 5, 5);
-        await service.RunMarketCycleAsync(ct);
-
-        Assert.Equal(4, backtestRule.Snapshots.Count);
+        Assert.Equal(5, backtestRule.Snapshots.Count);
         Assert.Equal(backtestRule.Snapshots.Count, liveRule.Snapshots.Count);
         for (var i = 0; i < backtestRule.Snapshots.Count; i++)
         {
@@ -295,68 +391,50 @@ public sealed class TradingHostedServiceStrategyTests
         Assert.Equal(new SessionSummary(70_000m, 70_500m, 69_700m, 4_900, previousClose), liveRule.Snapshots[^1].Session);
     }
 
-    private sealed class FakeBroker(FakeTimeProvider time) : IBrokerClient
+    [Fact]
+    public async Task OnceTheDayIsOver_OneLineSaysHowLateTheBarsWere()
     {
-        public decimal Price { get; set; } = 70_000m;
+        var ct = TestContext.Current.CancellationToken;
+        var time = AutoAdvanceTimeProvider.FromKst(2026, 12, 16, 15, 27, 0);
+        var broker = new FakeBroker(time);
+        var bars = new FakeBarClient(time) { VisibleAfter = TimeSpan.FromSeconds(1) };
+        var log = new CapturingLogger<TradingHostedService>();
+        var calendar = new FakeCalendar();
+        var riskConfig = new RiskConfig();
+        var feedOptions = new MagicFormulaFeedOptions { Enabled = false };
+        var service = new TradingHostedService(
+            broker, bars, calendar, new FakeBrokerInfo(), OrderSubmissionGate.DryRun,
+            new ScriptedStrategy(_ => null), new RiskGuard(riskConfig, time, calendar), new RecordingJournal(),
+            new JsonMagicFormulaFeedProvider(Options.Create(feedOptions), new CapturingLogger<JsonMagicFormulaFeedProvider>(), time),
+            Options.Create(riskConfig), Options.Create(new WorkerOptions { WatchSymbols = [Symbol] }), Options.Create(feedOptions),
+            time, log);
 
-        public decimal OpenPrice { get; set; } = 70_000m;
-
-        public decimal DayHigh { get; set; }
-
-        public decimal DayLow { get; set; }
-
-        public decimal PreviousClose { get; set; } = 69_500m;
-
-        public long AccumulatedVolume { get; set; }
-
-        public int PriceCalls { get; private set; }
-
-        public int BalanceCalls { get; private set; }
-
-        public List<OrderRequest> Orders { get; } = [];
-
-        public Task<StockQuote> GetCurrentPriceAsync(string symbol, CancellationToken cancellationToken = default)
+        // The clock moves by itself with every wait of the loop: 15:27 to past the close.
+        await service.StartAsync(ct);
+        try
         {
-            PriceCalls++;
-            return Task.FromResult(new StockQuote(
-                symbol, Price, OpenPrice, DayHigh, DayLow, PreviousClose, 0m, AccumulatedVolume, time.GetUtcNow()));
+            var deadline = DateTime.UtcNow.AddSeconds(20);
+            while (!log.Entries.ToArray().Any(e => e.Message.StartsWith("Bar timing", StringComparison.Ordinal)) && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10, ct);
+            }
+        }
+        finally
+        {
+            await service.StopAsync(ct);
         }
 
-        public Task<AccountBalance> GetAccountBalanceAsync(CancellationToken cancellationToken = default)
-        {
-            BalanceCalls++;
-            return Task.FromResult(new AccountBalance(5_000_000m, 5_000_000m, 5_000_000m, 0m, 0m, [], time.GetUtcNow()));
-        }
-
-        public Task<OrderResult> PlaceOrderAsync(OrderRequest request, CancellationToken cancellationToken = default)
-        {
-            Orders.Add(request);
-            return Task.FromResult(new OrderResult(
-                true, "TEST-1", request.Symbol, request.Side, request.Type, request.Quantity, request.Price,
-                IsDryRun: true, time.GetUtcNow()));
-        }
+        // The test clock runs on into the next days until the service stops; the first line is this day's.
+        var line = log.Entries.First(e => e.Message.StartsWith("Bar timing", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Information, line.Level);
+        Assert.Matches(
+            @"^Bar timing 2026-12-16: bars decided=3, typical delay=5\.0s, slowest=5\.0s, bars too late to decide on=0, failed queries=0\.",
+            line.Message);
+        Assert.Contains(calendar.Refreshes, d => d == new DateOnly(2026, 12, 16));
     }
 
-    private sealed class RecordingJournal : ITradeJournal
+    private sealed class FixedPreviousClose(decimal close) : IPreviousCloseProvider
     {
-        public List<TradeSignal> Signals { get; } = [];
-
-        public List<(OrderRequest Request, OrderResult Result, RiskCheckResult? RiskCheck)> Orders { get; } = [];
-
-        public Task RecordSignalAsync(TradeSignal signal, CancellationToken cancellationToken = default)
-        {
-            Signals.Add(signal);
-            return Task.CompletedTask;
-        }
-
-        public Task RecordOrderAsync(
-            OrderRequest request,
-            OrderResult result,
-            RiskCheckResult? riskCheck = null,
-            CancellationToken cancellationToken = default)
-        {
-            Orders.Add((request, result, riskCheck));
-            return Task.CompletedTask;
-        }
+        public decimal? GetPreviousClose(string symbol, DateOnly marketDate) => close;
     }
 }

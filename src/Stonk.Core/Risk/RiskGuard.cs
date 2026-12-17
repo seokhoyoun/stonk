@@ -9,13 +9,21 @@ public sealed class RiskGuard : IRiskGuard
     private readonly RiskConfig _config;
     private readonly TimeProvider _timeProvider;
     private readonly TimeZoneInfo _marketTimeZone;
+    private readonly IMarketCalendar? _calendar;
     private readonly ConcurrentDictionary<(string Symbol, OrderSide Side), DateTimeOffset> _lastOrderTimes = new();
 
-    public RiskGuard(RiskConfig config, TimeProvider? timeProvider = null)
+    /// <param name="calendar">
+    /// The exchange calendar, when there is one (the live worker). With a calendar
+    /// the market counts as open only on a date it reports as a trading day and
+    /// inside that day's regular session; a date it knows nothing about counts as
+    /// closed. Without one (the backtest) only the configured hours and weekdays apply.
+    /// </param>
+    public RiskGuard(RiskConfig config, TimeProvider? timeProvider = null, IMarketCalendar? calendar = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _timeProvider = timeProvider ?? TimeProvider.System;
         _marketTimeZone = ResolveTimeZone(_config.MarketSession.TimeZoneId);
+        _calendar = calendar;
     }
 
     public RiskCheckResult EvaluateOrder(
@@ -56,7 +64,8 @@ public sealed class RiskGuard : IRiskGuard
             var localNow = TimeZoneInfo.ConvertTime(nowUtc, _marketTimeZone);
             return RiskCheckResult.Reject(
                 $"Market is closed ({localNow:yyyy-MM-dd HH:mm:ss} {_marketTimeZone.Id}). " +
-                $"Regular session is {_config.MarketSession.MarketOpenTime:HH:mm}-{_config.MarketSession.MarketCloseTime:HH:mm}.");
+                $"Regular session is {_config.MarketSession.MarketOpenTime:HH:mm}-{_config.MarketSession.MarketCloseTime:HH:mm}" +
+                (_calendar is null ? "." : " on trading days the exchange calendar confirms."));
         }
 
         if (request.Side == OrderSide.Buy && !IsNewEntryAllowed(nowUtc))
@@ -116,6 +125,34 @@ public sealed class RiskGuard : IRiskGuard
     }
 
     public bool IsMarketOpen(DateTimeOffset? utcNow = null)
+    {
+        var now = utcNow ?? _timeProvider.GetUtcNow();
+        if (!IsWithinSessionHours(now))
+        {
+            return false;
+        }
+
+        if (_calendar is null)
+        {
+            return true;
+        }
+
+        // A holiday, or a day the calendar could not be read for: not open.
+        var localNow = TimeZoneInfo.ConvertTime(now, _marketTimeZone);
+        var day = _calendar.GetDay(DateOnly.FromDateTime(localNow.DateTime));
+        if (day.Status != TradingDayStatus.Open)
+        {
+            return false;
+        }
+
+        // The exchange's own hours for the day (a late open, an early close) narrow
+        // the configured hours; they never widen them.
+        var localTime = TimeOnly.FromDateTime(localNow.DateTime);
+        return (day.RegularOpen is null || localTime >= day.RegularOpen)
+               && (day.RegularClose is null || localTime <= day.RegularClose);
+    }
+
+    public bool IsWithinSessionHours(DateTimeOffset? utcNow = null)
     {
         var session = _config.MarketSession;
         var localNow = TimeZoneInfo.ConvertTime(utcNow ?? _timeProvider.GetUtcNow(), _marketTimeZone);

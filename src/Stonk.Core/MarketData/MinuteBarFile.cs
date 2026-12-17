@@ -33,11 +33,18 @@ public static partial class MinuteBarFile
     /// <summary>Bars made up by the synthetic generator. Results on them mean nothing.</summary>
     public const string SourceSynthetic = "synthetic";
 
-    /// <summary>Bars the worker built from its polled quotes during the session: an approximation.</summary>
-    public const string SourcePollAggregate = "poll-aggregate";
+    /// <summary>
+    /// Bars the worker collected minute by minute during the session from the
+    /// broker's candle query. Each bar is exact, but the file may miss minutes
+    /// (the program was not running) and its closing bar may not be final yet.
+    /// </summary>
+    public const string SourceTossCandlesLive = "toss-candles-live";
 
-    /// <summary>Bars from the broker's minute-bar queries: exact open, high, low, close and volume.</summary>
-    public const string SourceKisMinuteApi = "kis-minute-api";
+    /// <summary>
+    /// Bars fetched from the broker's candle query after the session ended (or for
+    /// a past day): the whole regular session, with its final values.
+    /// </summary>
+    public const string SourceTossCandles = "toss-candles";
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 

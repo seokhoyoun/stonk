@@ -8,8 +8,8 @@ using Stonk.Core.Models;
 namespace Stonk.Worker.MarketData;
 
 /// <summary>
-/// Takes the bars the trading loop completes and, when asked, writes them to the
-/// day's files. <see cref="Offer"/> only puts a bar in a bounded queue: it does
+/// Takes the finished bars the trading loop gets from the broker and, when asked,
+/// writes them to the day's files. <see cref="Offer"/> only puts a bar in a bounded queue: it does
 /// no disk work, never waits and never throws, so recording cannot slow down or
 /// stop the trading loop. The writing happens in <see cref="Flush"/>, called by
 /// the market-data service on its own task.
@@ -23,7 +23,7 @@ public sealed class MinuteBarRecorder : IMinuteBarSink
     private readonly ILogger<MinuteBarRecorder> _logger;
     private readonly bool _enabled;
     private readonly Dictionary<string, SortedDictionary<TimeOnly, MinuteBar>> _today = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _exactAlready = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _finalAlready = new(StringComparer.Ordinal);
     private DateOnly _cachedDate;
     private long _dropped;
 
@@ -42,9 +42,7 @@ public sealed class MinuteBarRecorder : IMinuteBarSink
     {
         try
         {
-            // A minute without a trade is left out (a missing row), which also keeps a
-            // market holiday, when the price never moves, from looking like a trading day.
-            if (!_enabled || bar is null || bar.Volume <= 0)
+            if (!_enabled || bar is null)
             {
                 return;
             }
@@ -73,9 +71,10 @@ public sealed class MinuteBarRecorder : IMinuteBarSink
 
     /// <summary>
     /// Writes the queued bars into <paramref name="store"/>, one whole file per symbol
-    /// and day, marked <c>poll-aggregate</c>. Bars already in the file are kept, so a
+    /// and day, marked <c>toss-candles-live</c>. Bars already in the file are kept, so a
     /// restart in the middle of the day does not lose the morning. A file that already
-    /// holds exact bars is left alone. Returns the number of files written.
+    /// holds the day's final bars (fetched after the close) is left alone. Returns the
+    /// number of files written.
     /// </summary>
     public int Flush(MinuteBarStore store)
     {
@@ -92,11 +91,11 @@ public sealed class MinuteBarRecorder : IMinuteBarSink
                 }
 
                 _today.Clear();
-                _exactAlready.Clear();
+                _finalAlready.Clear();
                 _cachedDate = bar.Date;
             }
 
-            if (_exactAlready.Contains(bar.Symbol))
+            if (_finalAlready.Contains(bar.Symbol))
             {
                 continue;
             }
@@ -107,9 +106,9 @@ public sealed class MinuteBarRecorder : IMinuteBarSink
                 try
                 {
                     var existing = store.TryRead(bar.Date, bar.Symbol);
-                    if (existing is not null && existing.Source != MinuteBarFile.SourcePollAggregate)
+                    if (existing is not null && existing.Source != MinuteBarFile.SourceTossCandlesLive)
                     {
-                        _exactAlready.Add(bar.Symbol);
+                        _finalAlready.Add(bar.Symbol);
                         continue;
                     }
 
@@ -121,7 +120,7 @@ public sealed class MinuteBarRecorder : IMinuteBarSink
                 catch (Exception ex) when (ex is MinuteBarFormatException or IOException or UnauthorizedAccessException)
                 {
                     _logger.LogWarning(
-                        "Could not read the existing minute-bar file for {Symbol} on {Date}; it will be replaced. ({Error})",
+                        "Could not read the existing minute-bar file for {Symbol} on {Date:yyyy-MM-dd}; it will be replaced. ({Error})",
                         bar.Symbol, bar.Date, ex.Message);
                 }
 
@@ -137,13 +136,23 @@ public sealed class MinuteBarRecorder : IMinuteBarSink
         {
             try
             {
-                store.Write(date, symbol, MinuteBarFile.SourcePollAggregate, _today[symbol].Values);
+                // The day's final bars may have been written since this symbol was first
+                // seen (the fetch after the close): they are never replaced from memory.
+                var onDisk = MinuteBarFile.TryReadSource(store.GetPath(date, symbol));
+                if (onDisk is not null && onDisk != MinuteBarFile.SourceTossCandlesLive)
+                {
+                    _finalAlready.Add(symbol);
+                    _today.Remove(symbol);
+                    continue;
+                }
+
+                store.Write(date, symbol, MinuteBarFile.SourceTossCandlesLive, _today[symbol].Values);
                 written++;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
                 _logger.LogWarning(
-                    "Could not write minute bars for {Symbol} on {Date}: {Error}", symbol, date, ex.Message);
+                    "Could not write minute bars for {Symbol} on {Date:yyyy-MM-dd}: {Error}", symbol, date, ex.Message);
             }
         }
 

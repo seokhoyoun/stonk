@@ -107,7 +107,7 @@ fi
 cat <<'EOF'
 
 Next steps (by hand):
-  1. sudoedit /etc/stonk/stonk.env           # fill in the KIS keys and account
+  1. sudoedit /etc/stonk/stonk.env           # fill in the Toss keys (docs/server-setup.md)
   2. systemctl enable --now stonk-worker      # start the worker
   3. journalctl -u stonk-worker -n 50         # check Version, Mode and DryRun
   4. systemctl enable --now stonk-update.timer   # turn on automatic updates

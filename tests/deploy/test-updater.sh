@@ -7,7 +7,7 @@
 #     worker script and record its output as the journal,
 #   - a temporary root folder instead of /opt/stonk and /var/lib/stonk-updater,
 #   - a fixed clock (STONK_NOW) and a server timezone that is not Korea.
-# Nothing here contacts GitHub or KIS, and no real worker is started.
+# Nothing here contacts GitHub or a broker, and no real worker is started.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -134,7 +134,7 @@ echo "      Stonk TradingHostedService started. Version=$version, Commit=$commit
 exit $exit_code
 EOF
   chmod 0755 "$dir/Stonk.Worker"
-  echo '{"Kis":{"IsPaper":true,"DryRun":true}}' > "$dir/appsettings.json"
+  echo '{"Trading":{"DryRun":true}}' > "$dir/appsettings.json"
   printf 'version=%s\ntag=%s\ncommit=%s\nrid=%s\n' "$version" "$tag" "$commit" "$RID" > "$dir/BUILD_INFO"
   if [ "$variant" = other ]; then
     echo "# rebuilt" >> "$dir/Stonk.Worker"

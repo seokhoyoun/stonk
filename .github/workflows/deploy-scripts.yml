@@ -3,7 +3,7 @@ name: Deploy scripts
 # Checks the server-side updater (deploy/linux) without a real server:
 # static checks, unit file verification, and the updater test suite against a
 # local fake release server and fake systemctl. Nothing contacts GitHub
-# releases or KIS, and no real worker runs.
+# releases or a broker, and no real worker runs.
 on:
   pull_request:
     branches: [main]
