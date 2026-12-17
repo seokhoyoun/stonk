@@ -343,6 +343,7 @@ public sealed class MarketDataCommandTests : IDisposable
         services.AddSingleton(TimeProvider.System);
         services.AddStonkWorkerCore(configuration);
         services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
+        services.AddStonkOrderPath();
         services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
         services.AddHostedService<TradingHostedService>();
         services.AddHostedService<MarketDataHostedService>();

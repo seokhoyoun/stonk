@@ -246,6 +246,9 @@ internal sealed class TossHarness : IDisposable
     public TossBrokerClient Broker(OrderSubmissionGate gate) =>
         new(Api, Accounts, gate, Wrap(Options), Logs.For<TossBrokerClient>(), Time);
 
+    public TossOrderManagementClient OrderManagement(OrderSubmissionGate gate) =>
+        new(Api, Accounts, gate, Logs.For<TossOrderManagementClient>());
+
     public TossMinuteBarClient Bars() => new(Api, Wrap(Options), Logs.For<TossMinuteBarClient>(), Time);
 
     public TossMarketCalendar Calendar() => new(Api, Wrap(Options), Logs.For<TossMarketCalendar>(), Time);
@@ -338,6 +341,24 @@ internal static class TossExamples
     public const string NxtPreMarketHoliday = """
         {"today":{"date":"2026-03-25","integrated":{"preMarket":null,"regularMarket":{"startTime":"2026-03-25T09:00:00+09:00","singlePriceAuctionStartTime":"2026-03-25T15:20:00+09:00","endTime":"2026-03-25T15:30:00+09:00"},"afterMarket":{"startTime":"2026-03-25T15:30:00+09:00","singlePriceAuctionEndTime":"2026-03-25T15:40:00+09:00","endTime":"2026-03-25T20:00:00+09:00"}}},"previousBusinessDay":{"date":"2026-03-24","integrated":null},"nextBusinessDay":{"date":"2026-03-26","integrated":null}}
         """;
+
+    /// <summary>The document's "pendingMixed" example of the open order list: a Korean limit buy waiting, a US sell partly filled.</summary>
+    public const string OpenOrders = """
+        {"orders":[{"orderId":"bAGzNvMOOTa5Uy0xVzYNbxDJ3Qpobwau4jDF3hyZZGWbpHm7wha8CFZc7aXVOWAl","symbol":"005930","side":"BUY","orderType":"LIMIT","timeInForce":"DAY","status":"PENDING","price":"70000","quantity":"10","orderAmount":null,"currency":"KRW","orderedAt":"2026-03-29T09:30:00+09:00","canceledAt":null,"execution":{"filledQuantity":"0","averageFilledPrice":null,"filledAmount":null,"commission":null,"tax":null,"filledAt":null,"settlementDate":null}},{"orderId":"RpP3_wtsiKe9btBvdendaHoBqOIY_Zb_xPkRfYaqCIvf2FXtMDv_mo7VnD7KB-ia","symbol":"AAPL","side":"SELL","orderType":"LIMIT","timeInForce":"DAY","status":"PARTIAL_FILLED","price":"185.5","quantity":"5","orderAmount":null,"currency":"USD","orderedAt":"2026-03-29T10:00:00+09:00","canceledAt":null,"execution":{"filledQuantity":"2","averageFilledPrice":"185.25","filledAmount":"370.5","commission":"0.66","tax":"0","filledAt":"2026-03-29T10:00:05+09:00","settlementDate":null}}],"nextCursor":null,"hasNext":false}
+        """;
+
+    public const string ExampleOpenOrderId = "bAGzNvMOOTa5Uy0xVzYNbxDJ3Qpobwau4jDF3hyZZGWbpHm7wha8CFZc7aXVOWAl";
+
+    /// <summary>The document's "krLimitFilled" example of one order (also the only order of its "completedWithNextPage" list).</summary>
+    public const string FilledOrder = """
+        {"orderId":"0d5QIHjmtksbsmM-hBRAgP-ExI8iodGm9fAR5txelPfnMM8XQ_swoJdwL5RpGWMo","symbol":"005930","side":"BUY","orderType":"LIMIT","timeInForce":"DAY","status":"FILLED","price":"70000","quantity":"10","orderAmount":null,"currency":"KRW","orderedAt":"2026-03-28T09:30:00+09:00","canceledAt":null,"execution":{"filledQuantity":"10","averageFilledPrice":"70000","filledAmount":"700000","commission":"1400","tax":"0","filledAt":"2026-03-28T09:31:15+09:00","settlementDate":"2026-03-30"}}
+        """;
+
+    /// <summary>The cursor of the document's "completedWithNextPage" example.</summary>
+    public const string ExampleCursor = "eyJvcmRlcmVkQXQiOiIyMDI2LTAzLTI4VDA5OjMwOjAwKzA5OjAwIiwib3JkZXJJZCI6Ik9SRDIwMjYwMzI4MDAxIn0=";
+
+    /// <summary>The document's example answer to a cancel: the id of the cancel request, not of the order.</summary>
+    public const string CancelAccepted = """{"orderId":"Kx9mTqR2vLwE7oPn3YhBjCf1dAsU6gZi8rNk4bWcXeJtMlSyDuQaHp5oVzI0FvRw"}""";
 
     public static string Candle(string endTimestamp, decimal open, decimal high, decimal low, decimal close, long volume) =>
         string.Create(

@@ -6,7 +6,9 @@ using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Core.Trading;
+using Microsoft.Extensions.Logging;
 using Stonk.Worker.MarketData;
+using Stonk.Worker.Orders;
 
 namespace Stonk.Worker;
 
@@ -37,6 +39,25 @@ public static class WorkerServiceCollectionExtensions
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<IMarketCalendar>()));
 
+        return services;
+    }
+
+    /// <summary>
+    /// The order path of the trading loop: the order records, the one road every
+    /// order takes, the follow-up of orders that have not ended, and the end-of-day
+    /// flatten. Needs an <see cref="ITradeJournal"/> to be registered as well.
+    /// </summary>
+    public static IServiceCollection AddStonkOrderPath(this IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        services.AddSingleton(sp => new OrderLedger(
+            sp.GetRequiredService<IOptions<WorkerOptions>>().Value.OrderRecordsDirectory,
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<ILogger<OrderLedger>>()));
+        services.AddSingleton<OrderExecutor>();
+        services.AddSingleton<OrderMonitor>();
+        services.AddSingleton<EndOfDayFlattener>();
         return services;
     }
 

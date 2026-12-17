@@ -12,6 +12,11 @@ public sealed class RiskGuard : IRiskGuard
     private readonly IMarketCalendar? _calendar;
     private readonly ConcurrentDictionary<(string Symbol, OrderSide Side), DateTimeOffset> _lastOrderTimes = new();
 
+    // Every submission of the current market date, oldest first, for the order-count limits.
+    private readonly object _countGate = new();
+    private readonly List<DateTimeOffset> _submissionsToday = [];
+    private DateOnly _submissionsDate;
+
     /// <param name="calendar">
     /// The exchange calendar, when there is one (the live worker). With a calendar
     /// the market counts as open only on a date it reports as a trading day and
@@ -84,16 +89,34 @@ public sealed class RiskGuard : IRiskGuard
                 $"Single order amount {orderAmount:N0} KRW exceeds cap {_config.MaxSingleOrderAmount:N0} KRW.");
         }
 
-        // 5. Max daily realized + unrealized loss limit
+        // 5. Max daily realized + unrealized loss limit. It stops new buys only: past
+        // the limit a position must still be closable, so a sell is never refused here.
         var totalDailyPnL = dailyRealizedPnL + dailyUnrealizedPnL;
-        if (_config.MaxDailyLoss > 0m && totalDailyPnL <= -_config.MaxDailyLoss)
+        if (request.Side == OrderSide.Buy && _config.MaxDailyLoss > 0m && totalDailyPnL <= -_config.MaxDailyLoss)
         {
             return RiskCheckResult.Reject(
                 $"Daily loss limit breached (Realized: {dailyRealizedPnL:N0}, Unrealized: {dailyUnrealizedPnL:N0}, " +
-                $"Total: {totalDailyPnL:N0} KRW <= limit -{_config.MaxDailyLoss:N0} KRW).");
+                $"Total: {totalDailyPnL:N0} KRW <= limit -{_config.MaxDailyLoss:N0} KRW). New buys are blocked; sells are not.");
         }
 
-        // 6. Duplicate order prevention (cooldown window per symbol/side)
+        // 6. Order-count limits (buys and sells are counted; only buys are refused).
+        if (request.Side == OrderSide.Buy)
+        {
+            var (today, lastMinute) = CountSubmissions(nowUtc);
+            if (_config.MaxOrdersPerDay > 0 && today >= _config.MaxOrdersPerDay)
+            {
+                return RiskCheckResult.Reject(
+                    $"Daily order limit reached ({today} orders today, limit {_config.MaxOrdersPerDay}). New buys are blocked; sells are not.");
+            }
+
+            if (_config.MaxOrdersPerMinute > 0 && lastMinute >= _config.MaxOrdersPerMinute)
+            {
+                return RiskCheckResult.Reject(
+                    $"Per-minute order limit reached ({lastMinute} orders in the last 60s, limit {_config.MaxOrdersPerMinute}). New buys are blocked; sells are not.");
+            }
+        }
+
+        // 7. Duplicate order prevention (cooldown window per symbol/side)
         if (_config.DuplicateOrderCooldown > TimeSpan.Zero)
         {
             var key = (NormalizeSymbol(request.Symbol), request.Side);
@@ -113,16 +136,51 @@ public sealed class RiskGuard : IRiskGuard
         return RiskCheckResult.Allow();
     }
 
-    public void RecordOrderSubmission(string symbol, OrderSide side)
+    public void RecordOrderSubmission(string symbol, OrderSide side, DateTimeOffset? submittedAt = null)
     {
         if (string.IsNullOrWhiteSpace(symbol))
         {
             return;
         }
 
+        var at = submittedAt ?? _timeProvider.GetUtcNow();
         var key = (NormalizeSymbol(symbol), side);
-        _lastOrderTimes[key] = _timeProvider.GetUtcNow();
+        _lastOrderTimes.AddOrUpdate(key, at, (_, known) => at > known ? at : known);
+
+        var date = MarketDate(at);
+        lock (_countGate)
+        {
+            if (date > _submissionsDate)
+            {
+                _submissionsToday.Clear();
+                _submissionsDate = date;
+            }
+
+            if (date == _submissionsDate)
+            {
+                _submissionsToday.Add(at);
+            }
+        }
     }
+
+    /// <summary>Orders submitted on the market date of <paramref name="nowUtc"/>, and in the 60 seconds before it.</summary>
+    private (int Today, int LastMinute) CountSubmissions(DateTimeOffset nowUtc)
+    {
+        var date = MarketDate(nowUtc);
+        lock (_countGate)
+        {
+            if (date != _submissionsDate)
+            {
+                return (0, 0);
+            }
+
+            var since = nowUtc - TimeSpan.FromSeconds(60);
+            return (_submissionsToday.Count, _submissionsToday.Count(t => t > since && t <= nowUtc));
+        }
+    }
+
+    private DateOnly MarketDate(DateTimeOffset instant) =>
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant, _marketTimeZone).DateTime);
 
     public bool IsMarketOpen(DateTimeOffset? utcNow = null)
     {

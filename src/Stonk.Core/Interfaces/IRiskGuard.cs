@@ -10,7 +10,15 @@ public interface IRiskGuard
         decimal dailyRealizedPnL,
         decimal dailyUnrealizedPnL);
 
-    void RecordOrderSubmission(string symbol, OrderSide side);
+    /// <summary>
+    /// Notes that an order was submitted: it starts the duplicate-order cooldown for
+    /// the symbol and side, and counts toward the per-day and per-minute order limits.
+    /// </summary>
+    /// <param name="submittedAt">
+    /// When it was submitted. Leave it out for "now"; give it when orders recorded
+    /// before a restart are put back.
+    /// </param>
+    void RecordOrderSubmission(string symbol, OrderSide side, DateTimeOffset? submittedAt = null);
 
     /// <summary>
     /// Whether orders may be placed now: inside the configured session hours on a

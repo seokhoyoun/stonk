@@ -193,7 +193,7 @@ public sealed class TossOrderTests
 
     [Theory]
     [MemberData(nameof(UnclearAnswers))]
-    public async Task WhenTheOutcomeStaysUnknown_ItStopsAfterAFewTries_AndSendsNoFurtherOrderThatDay(string kind)
+    public async Task WhenTheOutcomeStaysUnknown_ItStopsAfterAFewTries_AndSaysSo(string kind)
     {
         using var h = new TossHarness();
         h.Server.On("POST", Orders, _ => Unclear(kind));
@@ -201,24 +201,15 @@ public sealed class TossOrderTests
 
         var result = await broker.PlaceOrderAsync(LimitBuy(), Ct);
 
+        // What happens next (no further order until the order's fate is known) is the
+        // order path's job, pinned in OrderExecutorTests: it keeps that on disk.
         Assert.False(result.Success);
         Assert.Equal(TossBrokerClient.UnknownOutcomeReturnCode, result.BrokerReturnCode);
+        Assert.Equal(Stonk.Worker.Orders.OrderExecutor.UnknownOutcomeCode, result.BrokerReturnCode);
         var requests = h.Server.RequestsTo("POST", Orders);
         Assert.Equal(1 + h.Options.OrderUnknownOutcomeRetries, requests.Count); // not retried without end
         Assert.All(requests, r => Assert.Equal(TossExamples.KrLimitBuyBody, r.Body));
         Assert.Single(h.Logs.Entries, e => e.Level == LogLevel.Error && e.Message.StartsWith("ORDER OUTCOME UNKNOWN", StringComparison.Ordinal));
-
-        // Another order, even a sell of another symbol: refused here, nothing sent.
-        var next = await broker.PlaceOrderAsync(new OrderRequest("000660", OrderSide.Sell, OrderType.Market, 1, 0m, "my-order-002"), Ct);
-        Assert.False(next.Success);
-        Assert.Equal(TossBrokerClient.OrderPathClosedReturnCode, next.BrokerReturnCode);
-        Assert.Contains("Check the account's open orders by hand", next.Message, StringComparison.Ordinal);
-        Assert.Equal(requests.Count, h.Server.RequestsTo("POST", Orders).Count);
-
-        // The next trading day starts clean.
-        h.Time.Advance(TimeSpan.FromDays(1));
-        h.Server.On("POST", Orders, TossExamples.OrderCreated);
-        Assert.True((await broker.PlaceOrderAsync(LimitBuy("my-order-003"), Ct)).Success);
     }
 
     [Fact]

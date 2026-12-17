@@ -123,11 +123,7 @@ public static class BacktestCommandLine
         }) ?? defaults.ProceedsUse;
         var target = options.Decimal("target-daily-return") ?? defaults.TargetDailyReturn;
 
-        var flattenAt = defaults.FlattenAt;
-        if (options.Value("flatten-at") is { } flattenText)
-        {
-            flattenAt = flattenText == "off" ? null : ParseTime(flattenText, "flatten-at");
-        }
+        var flattenText = options.Value("flatten-at");
 
         var parameters = options.Parameters();
         options.RejectUnknown();
@@ -149,6 +145,12 @@ public static class BacktestCommandLine
         }
 
         var risk = riskSettingsPath is null ? new RiskConfig() : LoadRiskConfig(riskSettingsPath);
+
+        // The flatten time is one of the settings the live worker and the backtest share
+        // (Risk:MarketSession:FlattenBeforeClose and FlattenTime). --flatten-at overrides it for one run.
+        var flattenAt = flattenText is null
+            ? risk.MarketSession.EffectiveFlattenTime
+            : flattenText == "off" ? null : ParseTime(flattenText, "flatten-at");
         BacktestSettings settings;
         Core.Interfaces.ITradingStrategy strategy;
         try
@@ -548,7 +550,8 @@ public static class BacktestCommandLine
           --cost-rounding <방식>     원 미만 처리: ceiling(올림, 기본) | floor(버림).
           --spread-ticks <N>         호가 차이로 잃는 틱 수 (기본 1).
           --slippage-ticks <N>       미끄러짐으로 더 잃는 틱 수 (기본 0).
-          --flatten-at <HH:mm|off>   이 시각부터 규칙을 부르지 않고 전량 매도 (기본 15:15). off 면 넘깁니다.
+          --flatten-at <HH:mm|off>   이 시각부터 규칙을 부르지 않고 전량 매도. off 면 넘깁니다.
+                                     없으면 --risk-settings 의 Risk:MarketSession:FlattenTime (기본 15:15) 을 씁니다.
           --proceeds <방식>          판 돈을 다시 쓰는 때: same-day(기본) | next-day.
           --target-daily-return <비율>  견줄 하루 수익률 잣대 (기본 0.01 = 1%).
           --risk-settings <파일>     "Risk" 항목이 든 JSON (워커의 appsettings.json 과 같은 꼴).
