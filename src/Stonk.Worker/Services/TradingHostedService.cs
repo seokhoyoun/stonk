@@ -5,7 +5,9 @@ using Microsoft.Extensions.Options;
 using Stonk.Broker.Kis;
 using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
+using Stonk.Core.MarketData;
 using Stonk.Core.Models;
+using Stonk.Core.Strategies;
 
 namespace Stonk.Worker.Services;
 
@@ -22,6 +24,8 @@ public sealed class TradingHostedService : BackgroundService
     private readonly MagicFormulaFeedOptions _feedOptions;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<TradingHostedService> _logger;
+    private readonly TimeZoneInfo _marketTimeZone;
+    private readonly QuoteMinuteBarAggregator _barAggregator;
 
     private IReadOnlyList<string>? _cachedFeedSymbols;
     private DateOnly? _cachedFeedAsOfDate;
@@ -53,6 +57,8 @@ public sealed class TradingHostedService : BackgroundService
         _feedOptions = (feedOptions ?? throw new ArgumentNullException(nameof(feedOptions))).Value;
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _marketTimeZone = MarketTimeZone.Resolve(_riskConfig.MarketSession.TimeZoneId);
+        _barAggregator = new QuoteMinuteBarAggregator(_marketTimeZone);
     }
 
     public async Task<IReadOnlyList<string>> ResolveWatchSymbolsAsync(CancellationToken cancellationToken = default)
@@ -217,7 +223,7 @@ public sealed class TradingHostedService : BackgroundService
         _logger.LogInformation("Stonk TradingHostedService stopped.");
     }
 
-    private async Task RunMarketCycleAsync(CancellationToken cancellationToken)
+    internal async Task RunMarketCycleAsync(CancellationToken cancellationToken)
     {
         var watchSymbols = await ResolveWatchSymbolsAsync(cancellationToken).ConfigureAwait(false);
 
@@ -244,7 +250,22 @@ public sealed class TradingHostedService : BackgroundService
             }
 
             var quote = await _brokerClient.GetCurrentPriceAsync(symbol, cancellationToken).ConfigureAwait(false);
-            var signal = await _strategy.EvaluateAsync(quote, balance, cancellationToken).ConfigureAwait(false);
+
+            // The strategy runs once per completed minute bar, on the same input
+            // the backtest gives it (docs/backtest.md). A poll that does not
+            // complete a bar only feeds the bar being built.
+            var completedBar = _barAggregator.Add(quote);
+            if (completedBar is null)
+            {
+                continue;
+            }
+
+            var context = StrategyContextFactory.Create(
+                completedBar.Bars,
+                completedBar.Session,
+                balance,
+                _marketTimeZone);
+            var signal = await _strategy.EvaluateAsync(context, cancellationToken).ConfigureAwait(false);
 
             if (signal is null)
             {
@@ -253,13 +274,7 @@ public sealed class TradingHostedService : BackgroundService
 
             await _tradeJournal.RecordSignalAsync(signal, cancellationToken).ConfigureAwait(false);
 
-            var orderRequest = new OrderRequest(
-                Symbol: signal.Symbol,
-                Side: signal.Side,
-                Type: signal.OrderType,
-                Quantity: signal.Quantity,
-                Price: signal.LimitPrice ?? 0m,
-                Reason: signal.Reason);
+            var orderRequest = signal.ToOrderRequest();
 
             var riskCheck = _riskGuard.EvaluateOrder(
                 orderRequest,

@@ -1,0 +1,453 @@
+using System.Globalization;
+using System.Text.Json;
+using Stonk.Backtest.Data;
+using Stonk.Backtest.Reporting;
+using Stonk.Backtest.Synthetic;
+using Stonk.Core.Feeds;
+using Stonk.Core.MarketData;
+using Stonk.Core.Models;
+
+namespace Stonk.Backtest.Cli;
+
+/// <summary>
+/// The backtest command line: <c>run</c>, <c>generate-synthetic</c>, <c>strategies</c>.
+/// It reads and writes files only.
+/// </summary>
+public static class BacktestCommandLine
+{
+    public const int ExitOk = 0;
+    public const int ExitFailed = 1;
+    public const int ExitUsage = 2;
+
+    private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+
+    public static async Task<int> RunAsync(
+        string[] args,
+        TextWriter output,
+        TextWriter error,
+        StrategyRegistry? registry = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(error);
+        registry ??= StrategyRegistry.CreateDefault();
+
+        if (args.Length == 0 || args[0] is "help" or "--help" or "-h")
+        {
+            output.Write(HelpText);
+            return args.Length == 0 ? ExitUsage : ExitOk;
+        }
+
+        try
+        {
+            var options = Options.Parse(args.Skip(1));
+            switch (args[0])
+            {
+                case "run":
+                    return await RunBacktestAsync(options, registry, output, cancellationToken).ConfigureAwait(false);
+                case "generate-synthetic":
+                    return GenerateSynthetic(options, output);
+                case "strategies":
+                    options.RejectUnknown();
+                    ListStrategies(registry, output);
+                    return ExitOk;
+                default:
+                    throw new UsageException($"알 수 없는 명령 '{args[0]}'.");
+            }
+        }
+        catch (UsageException ex)
+        {
+            error.WriteLine("사용법 오류: " + ex.Message);
+            error.WriteLine("도움말: stonk-backtest --help");
+            return ExitUsage;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            error.WriteLine("중단됨.");
+            return ExitFailed;
+        }
+        catch (Exception ex) when (ex is MinuteBarFormatException
+                                       or MagicFormulaFeedValidationException
+                                       or IOException
+                                       or UnauthorizedAccessException
+                                       or JsonException
+                                       or ArgumentException
+                                       or InvalidOperationException)
+        {
+            error.WriteLine("실패: " + ex.Message);
+            return ExitFailed;
+        }
+    }
+
+    private static async Task<int> RunBacktestAsync(
+        Options options,
+        StrategyRegistry registry,
+        TextWriter output,
+        CancellationToken cancellationToken)
+    {
+        var dataDirectory = options.Required("data");
+        var outDirectory = options.Required("out");
+        var strategyName = options.Required("strategy");
+        var cash = options.RequiredDecimal("cash");
+        var from = options.Date("from");
+        var to = options.Date("to");
+        var symbols = options.Value("symbols");
+        var feedHistory = options.Value("feed-history");
+        var topN = options.Int("top-n") ?? new MagicFormulaFeedOptions().TopN;
+        var riskSettingsPath = options.Value("risk-settings");
+
+        var defaults = new BacktestSettings { InitialCash = 1m };
+        var costs = new CostSettings
+        {
+            CommissionRate = options.Decimal("commission-rate") ?? defaults.Costs.CommissionRate,
+            SellTaxRate = options.Decimal("sell-tax-rate") ?? defaults.Costs.SellTaxRate,
+            Rounding = options.Choice("cost-rounding", new Dictionary<string, CostRounding>
+            {
+                ["ceiling"] = CostRounding.Ceiling,
+                ["floor"] = CostRounding.Floor
+            }) ?? defaults.Costs.Rounding
+        };
+        var fills = new FillSettings
+        {
+            SpreadTicks = options.Int("spread-ticks") ?? defaults.Fills.SpreadTicks,
+            SlippageTicks = options.Int("slippage-ticks") ?? defaults.Fills.SlippageTicks
+        };
+        var proceeds = options.Choice("proceeds", new Dictionary<string, SaleProceedsUse>
+        {
+            ["same-day"] = SaleProceedsUse.SameDay,
+            ["next-day"] = SaleProceedsUse.NextTradingDay
+        }) ?? defaults.ProceedsUse;
+        var target = options.Decimal("target-daily-return") ?? defaults.TargetDailyReturn;
+
+        var flattenAt = defaults.FlattenAt;
+        if (options.Value("flatten-at") is { } flattenText)
+        {
+            flattenAt = flattenText == "off" ? null : ParseTime(flattenText, "flatten-at");
+        }
+
+        var parameters = options.Parameters();
+        options.RejectUnknown();
+
+        if (topN <= 0)
+        {
+            throw new UsageException("--top-n 은 1 이상이어야 합니다.");
+        }
+
+        if (!registry.TryGet(strategyName, out var registration))
+        {
+            throw new UsageException(
+                $"규칙 '{strategyName}'을(를) 모릅니다. 쓸 수 있는 이름: {string.Join(", ", registry.All.Select(r => r.Name))}");
+        }
+
+        if (!Directory.Exists(dataDirectory))
+        {
+            throw new UsageException($"시세 폴더 '{dataDirectory}'가 없습니다.");
+        }
+
+        var risk = riskSettingsPath is null ? new RiskConfig() : LoadRiskConfig(riskSettingsPath);
+        BacktestSettings settings;
+        Core.Interfaces.ITradingStrategy strategy;
+        try
+        {
+            settings = new BacktestSettings
+            {
+                InitialCash = cash,
+                Costs = costs,
+                Fills = fills,
+                FlattenAt = flattenAt,
+                ProceedsUse = proceeds,
+                TargetDailyReturn = target,
+                Risk = risk,
+                From = from,
+                To = to
+            };
+            settings.Validate();
+            strategy = registration.Create(parameters);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new UsageException(ex.Message);
+        }
+
+        var zone = MarketTimeZone.Resolve(risk.MarketSession.TimeZoneId);
+        IWatchlistSource? fixedList = symbols is null ? null : CreateFixedWatchlist(symbols);
+        IWatchlistSource watchlist;
+        if (feedHistory is not null)
+        {
+            watchlist = await DatedFeedWatchlist
+                .LoadAsync(feedHistory, topN, fixedList, zone, risk.MarketSession.MarketOpenTime, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            watchlist = fixedList ?? new AllDataSymbolsWatchlist();
+        }
+
+        var engine = new BacktestEngine(new FileMinuteBarSource(new MinuteBarStore(dataDirectory)), watchlist, settings);
+        var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
+
+        var summaryText = ReportWriter.WriteAll(outDirectory, result, registration.IsFrameworkCheck);
+        output.Write(summaryText);
+        output.WriteLine();
+        output.WriteLine($"보고서 폴더: {outDirectory}");
+        output.WriteLine(
+            $"  {ReportWriter.SummaryTextFile}, {ReportWriter.SummaryJsonFile}, {ReportWriter.DailyFile}, " +
+            $"{ReportWriter.SignalsFile}, {ReportWriter.FillsFile}, {ReportWriter.TradesFile}, {ReportWriter.RejectedOrdersFile}");
+        return ExitOk;
+    }
+
+    private static int GenerateSynthetic(Options options, TextWriter output)
+    {
+        var outDirectory = options.Required("out");
+        var symbols = SplitList(options.Required("symbols"));
+        var from = options.Date("from") ?? throw new UsageException("--from YYYY-MM-DD 가 필요합니다.");
+        var days = options.Int("days") ?? throw new UsageException("--days <거래일 수> 가 필요합니다.");
+        var seed = options.Int("seed") ?? throw new UsageException("--seed <정수> 가 필요합니다.");
+        options.RejectUnknown();
+
+        if (days <= 0)
+        {
+            throw new UsageException("--days 는 1 이상이어야 합니다.");
+        }
+
+        var invalid = symbols.FirstOrDefault(s => !MinuteBarFile.IsValidSymbol(s));
+        if (invalid is not null || symbols.Count == 0)
+        {
+            throw new UsageException($"--symbols 의 '{invalid}'는 6자리 종목 코드가 아닙니다.");
+        }
+
+        var settings = new SyntheticDataSettings { Seed = seed, Symbols = symbols, From = from, Days = days };
+        var store = new MinuteBarStore(outDirectory);
+
+        // Never write made-up bars over bars that came from somewhere else.
+        foreach (var (date, symbol, _) in SyntheticBarGenerator.Generate(settings))
+        {
+            if (store.Exists(date, symbol) && store.TryRead(date, symbol)!.Source != MinuteBarFile.SourceSynthetic)
+            {
+                throw new InvalidOperationException(
+                    $"'{store.GetPath(date, symbol)}'에 가짜가 아닌 시세가 이미 있습니다. 가짜 시세로 덮어쓰지 않습니다. 다른 폴더를 쓰십시오.");
+            }
+        }
+
+        var files = SyntheticBarGenerator.WriteTo(store, settings);
+        output.WriteLine(ReportWriter.SyntheticWarning);
+        output.WriteLine($"가짜 시세 파일 {files}개를 '{outDirectory}'에 썼습니다 (씨앗 {seed.ToString(Invariant)}, source=synthetic).");
+        return ExitOk;
+    }
+
+    private static void ListStrategies(StrategyRegistry registry, TextWriter output)
+    {
+        foreach (var registration in registry.All)
+        {
+            output.WriteLine(registration.Name);
+            output.WriteLine("  " + registration.Description);
+        }
+    }
+
+    private static FixedWatchlist CreateFixedWatchlist(string symbols)
+    {
+        try
+        {
+            var list = new FixedWatchlist(SplitList(symbols));
+            return list;
+        }
+        catch (ArgumentException ex)
+        {
+            throw new UsageException("--symbols: " + ex.Message);
+        }
+    }
+
+    /// <summary>Reads the <c>Risk</c> section of an appsettings-style JSON file: the worker's own limits.</summary>
+    private static RiskConfig LoadRiskConfig(string path)
+    {
+        if (!File.Exists(path))
+        {
+            throw new UsageException($"--risk-settings 파일 '{path}'가 없습니다.");
+        }
+
+        using var document = JsonDocument.Parse(
+            File.ReadAllText(path),
+            new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        if (document.RootElement.ValueKind != JsonValueKind.Object
+            || !document.RootElement.TryGetProperty(RiskConfig.SectionName, out var section))
+        {
+            throw new UsageException($"--risk-settings 파일에 \"{RiskConfig.SectionName}\" 항목이 없습니다.");
+        }
+
+        return section.Deserialize<RiskConfig>(new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+               ?? throw new UsageException($"--risk-settings 파일의 \"{RiskConfig.SectionName}\" 항목이 비어 있습니다.");
+    }
+
+    private static List<string> SplitList(string text) =>
+        text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
+    private static TimeOnly ParseTime(string text, string option) =>
+        TimeOnly.TryParseExact(text, "HH\\:mm", Invariant, DateTimeStyles.None, out var time)
+            ? time
+            : throw new UsageException($"--{option} 는 HH:mm 이어야 합니다 (받은 값 '{text}').");
+
+    private sealed class UsageException(string message) : Exception(message);
+
+    private sealed class Options
+    {
+        private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _parameters = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _read = new(StringComparer.Ordinal);
+
+        public static Options Parse(IEnumerable<string> args)
+        {
+            var options = new Options();
+            using var enumerator = args.GetEnumerator();
+            while (enumerator.MoveNext())
+            {
+                var name = enumerator.Current;
+                if (!name.StartsWith("--", StringComparison.Ordinal) || name.Length == 2)
+                {
+                    throw new UsageException($"'{name}'은(는) 옵션이 아닙니다. 옵션은 --이름 값 꼴입니다.");
+                }
+
+                if (!enumerator.MoveNext())
+                {
+                    throw new UsageException($"{name} 에 값이 없습니다.");
+                }
+
+                var key = name[2..];
+                var value = enumerator.Current;
+                if (key == "param")
+                {
+                    var equals = value.IndexOf('=');
+                    if (equals <= 0)
+                    {
+                        throw new UsageException($"--param 은 이름=값 꼴입니다 (받은 값 '{value}').");
+                    }
+
+                    options._parameters[value[..equals]] = value[(equals + 1)..];
+                }
+                else if (!options._values.TryAdd(key, value))
+                {
+                    throw new UsageException($"{name} 가 두 번 나왔습니다.");
+                }
+            }
+
+            return options;
+        }
+
+        public string? Value(string key)
+        {
+            _read.Add(key);
+            return _values.GetValueOrDefault(key);
+        }
+
+        public string Required(string key) =>
+            Value(key) ?? throw new UsageException($"--{key} 가 필요합니다.");
+
+        public decimal? Decimal(string key)
+        {
+            var text = Value(key);
+            if (text is null)
+            {
+                return null;
+            }
+
+            return decimal.TryParse(text, NumberStyles.AllowDecimalPoint, Invariant, out var value)
+                ? value
+                : throw new UsageException($"--{key} 는 0 이상의 수여야 합니다 (받은 값 '{text}').");
+        }
+
+        public decimal RequiredDecimal(string key) =>
+            Decimal(key) ?? throw new UsageException($"--{key} 가 필요합니다.");
+
+        public int? Int(string key)
+        {
+            var text = Value(key);
+            if (text is null)
+            {
+                return null;
+            }
+
+            return int.TryParse(text, NumberStyles.AllowLeadingSign, Invariant, out var value)
+                ? value
+                : throw new UsageException($"--{key} 는 정수여야 합니다 (받은 값 '{text}').");
+        }
+
+        public DateOnly? Date(string key)
+        {
+            var text = Value(key);
+            if (text is null)
+            {
+                return null;
+            }
+
+            return DateOnly.TryParseExact(text, "yyyy-MM-dd", Invariant, DateTimeStyles.None, out var value)
+                ? value
+                : throw new UsageException($"--{key} 는 YYYY-MM-DD 여야 합니다 (받은 값 '{text}').");
+        }
+
+        public T? Choice<T>(string key, Dictionary<string, T> choices)
+            where T : struct
+        {
+            var text = Value(key);
+            if (text is null)
+            {
+                return null;
+            }
+
+            return choices.TryGetValue(text, out var value)
+                ? value
+                : throw new UsageException($"--{key} 는 {string.Join(" | ", choices.Keys)} 중 하나여야 합니다 (받은 값 '{text}').");
+        }
+
+        public IReadOnlyDictionary<string, string> Parameters() => _parameters;
+
+        public void RejectUnknown()
+        {
+            var unknown = _values.Keys.Where(k => !_read.Contains(k)).Order(StringComparer.Ordinal).ToList();
+            if (unknown.Count > 0)
+            {
+                throw new UsageException("모르는 옵션: " + string.Join(", ", unknown.Select(k => "--" + k)));
+            }
+        }
+    }
+
+    public const string HelpText = """
+        stonk-backtest: 분 단위 시세 파일로 매매 규칙을 돌려 보는 도구.
+        파일만 읽고 씁니다. 증권사 API에 접속하지 않습니다.
+
+        명령:
+          run                 규칙을 돌리고 보고서를 씁니다.
+          generate-synthetic  가짜 시세 파일을 만듭니다 (도구가 도는지 볼 때만 씁니다).
+          strategies          쓸 수 있는 규칙 이름을 보여 줍니다.
+
+        run 의 옵션:
+          --data <폴더>              시세 폴더 (<폴더>/YYYY-MM-DD/<종목>.csv). 필수.
+          --out <폴더>               보고서를 쓸 폴더. 필수.
+          --strategy <이름>          규칙 이름 (strategies 명령으로 확인). 필수.
+          --cash <원>                시작 금액. 필수.
+          --from, --to <YYYY-MM-DD>  돌릴 기간 (없으면 시세가 있는 모든 날).
+          --symbols <a,b,c>          고정 감시 종목.
+          --feed-history <폴더>      날짜별 말파이트 피드(*.json) 폴더. 날마다 그날 장 시작 전에
+                                     만들어진 가장 새 피드를 씁니다. --symbols 를 함께 주면 피드가
+                                     없는 날에 그 목록을 씁니다.
+                                     둘 다 없으면 그날 시세 파일이 있는 모든 종목을 봅니다.
+          --top-n <N>                피드에서 볼 상위 종목 수 (기본 30).
+          --commission-rate <비율>   매수·매도 수수료율 (기본 0.0005 = 0.05%).
+          --sell-tax-rate <비율>     매도 금액의 거래세율 (기본 0.002 = 0.20%).
+          --cost-rounding <방식>     원 미만 처리: ceiling(올림, 기본) | floor(버림).
+          --spread-ticks <N>         호가 차이로 잃는 틱 수 (기본 1).
+          --slippage-ticks <N>       미끄러짐으로 더 잃는 틱 수 (기본 0).
+          --flatten-at <HH:mm|off>   이 시각부터 규칙을 부르지 않고 전량 매도 (기본 15:15). off 면 넘깁니다.
+          --proceeds <방식>          판 돈을 다시 쓰는 때: same-day(기본) | next-day.
+          --target-daily-return <비율>  견줄 하루 수익률 잣대 (기본 0.01 = 1%).
+          --risk-settings <파일>     "Risk" 항목이 든 JSON (워커의 appsettings.json 과 같은 꼴).
+                                     없으면 워커의 코드 기본값을 씁니다.
+          --param <이름=값>          규칙에 넘길 값 (여러 번 쓸 수 있음).
+
+        generate-synthetic 의 옵션 (모두 필수):
+          --out <폴더> --symbols <a,b,c> --from <YYYY-MM-DD> --days <거래일 수> --seed <정수>
+
+        가짜 시세로 나온 수익률은 아무 뜻이 없습니다.
+        끝 코드: 0 성공, 1 실패, 2 사용법 오류.
+
+        """;
+}

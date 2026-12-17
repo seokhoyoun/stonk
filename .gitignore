@@ -76,3 +76,15 @@ token*.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Market data and backtest output (CRITICAL: public repository).
+# Real price data from the broker must never be committed: it is not ours to
+# redistribute. Keep it outside the repository; these names are only a net for
+# the usual places. The repository holds the synthetic generator and small
+# hand-made test bars in test code only.
+market-data/
+market_data/
+minute-bars/
+backtest-data/
+backtest-out/
+backtest-results/

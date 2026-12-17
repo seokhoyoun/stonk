@@ -20,6 +20,7 @@
     <ProjectReference Include="..\..\src\Stonk.Core\Stonk.Core.csproj" />
     <ProjectReference Include="..\..\src\Stonk.Broker.Kis\Stonk.Broker.Kis.csproj" />
     <ProjectReference Include="..\..\src\Stonk.Worker\Stonk.Worker.csproj" />
+    <ProjectReference Include="..\..\src\Stonk.Backtest\Stonk.Backtest.csproj" />
   </ItemGroup>
 
 </Project>

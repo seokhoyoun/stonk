@@ -11,15 +11,19 @@ Stonk.sln
 ├── deploy/linux/            # 서버 쪽: systemd 유닛, 자동 업데이트 스크립트(stonk-update), 설치 스크립트
 ├── docs/
 │   ├── architecture.md      # 전체 흐름도 (개발 PC → 릴리스 → 서버, 말파이트 피드, 매매 주기)
+│   ├── backtest.md          # 매매 규칙 검증 틀: 돌리는 법, 전략 인터페이스, 체결과 비용의 가정
 │   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
+│   ├── minute-bar-format.md # 분 단위 시세 파일 형식 (v1)
 │   ├── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
 │   └── server-setup.md      # 리눅스 서버 설치, 자동 업데이트 스크립트 운영, 되돌리기
 ├── src/
-│   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 마법공식 피드 로더(Feeds)
+│   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 마법공식 피드 로더(Feeds), 분봉과 시세 파일 형식(MarketData)
 │   ├── Stonk.Broker.Kis/    # KIS REST/WebSocket 클라이언트, OAuth2 토큰 관리자, TR ID/엔드포인트 설정
-│   └── Stonk.Worker/        # .NET Generic Host 백그라운드 워커, DI 구성, 장중 루프 스켈레톤
+│   ├── Stonk.Worker/        # .NET Generic Host 백그라운드 워커, DI 구성, 장중 루프 스켈레톤
+│   ├── Stonk.Backtest/      # 매매 규칙 검증 엔진, 비용·체결 모델, 보고서, 가짜 시세 생성기 (증권사 접속 없음)
+│   └── Stonk.Backtest.Cli/  # 검증 도구의 실행 파일
 ├── tests/
-│   ├── Stonk.Tests/         # xUnit 단위 테스트 (RiskGuard, KisOptions, KisTokenManager, KisBrokerClient 등)
+│   ├── Stonk.Tests/         # xUnit 단위 테스트 (RiskGuard, KisOptions, KisTokenManager, KisBrokerClient, 검증 틀 등)
 │   └── deploy/              # 자동 업데이트 스크립트 시험 (가짜 릴리스 서버와 가짜/진짜 systemd, CI의 "Updater tests")
 ├── .env.example             # 환경변수 템플릿 (실제 키/계좌번호는 .env 또는 OS 환경변수에만 보관)
 └── .gitignore               # 빌드 산출물 및 비밀정보(.env, Local appsettings, 키 파일 등) 차단
@@ -28,7 +32,7 @@ Stonk.sln
 ### 주요 컴포넌트
 
 - **`Stonk.Core`**
-  - 도메인 모델: `StockQuote`, `OrderRequest`, `OrderSide`, `OrderType`, `OrderResult`, `Position`, `AccountBalance`, `TradeSignal`, `MarketSessionConfig`, `RiskConfig`
+  - 도메인 모델: `StockQuote`, `OrderRequest`, `OrderSide`, `OrderType`, `OrderResult`, `Position`, `AccountBalance`, `TradeSignal`, `MarketSessionConfig`, `RiskConfig`, `MinuteBar`, `StrategyContext`
   - 인터페이스: `IBrokerClient`, `IMarketDataStream`, `ITradingStrategy`, `IRiskGuard`, `ITradeJournal`
   - `RiskGuard`:
     - 전역 킬 스위치 (`TradingEnabled`)
@@ -42,7 +46,9 @@ Stonk.sln
   - `KisBrokerClient`: 현재가 조회(`FHKST01010100`), 계좌 잔고 조회(`VTTC8434R`/`TTTC8434R`), 현금 매수/매도 주문(`VTTC0802U`/`VTTC0801U`, `TTTC0802U`/`TTTC0801U`) 및 엄격한 `DryRun` 차단
   - `KisWebSocketClient`: `/oauth2/Approval` 접속키 발급 및 국내주식 실시간 체결(`H0STCNT0`) 프레임 파싱 스캐폴드
 - **`Stonk.Worker`**
-  - `TradingHostedService`: 장중 루프 스켈레톤, 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), 구조화 로깅, `NoOpIntradayStrategy` 플레이스홀더 연결
+  - `TradingHostedService`: 장중 루프 스켈레톤, 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), 구조화 로깅, `NoOpIntradayStrategy` 플레이스홀더 연결. 전략은 감시 종목의 분봉이 하나 완성될 때마다 한 번 불립니다
+- **`Stonk.Backtest`**, **`Stonk.Backtest.Cli`**
+  - 분 단위 시세 파일로 매매 규칙을 돌려 세후 결과를 내는 검증 도구. 실전과 같은 전략 인터페이스와 같은 `RiskGuard`를 씁니다. 아래 "매매 규칙 검증" 참고
 
 ## 말파이트(Malphite) 마법공식 피드 연동
 
@@ -111,6 +117,26 @@ dotnet run --project src/Stonk.Worker
 # 빌드의 버전과 커밋만 출력하고 종료 (호스트를 띄우지 않음)
 dotnet run --project src/Stonk.Worker -- --version
 ```
+
+## 매매 규칙 검증 (백테스트)
+
+규칙을 실제 돈으로 재기 전에 과거 분봉으로 먼저 재는 도구입니다. 수수료, 거래세, 호가 차이를 뺀 결과를 날짜별로 내고 하루 수익률 잣대와 견줍니다. 파일만 읽고 쓰며 증권사 API에 접속하지 않습니다. 자세한 내용(전략 인터페이스, 체결과 비용의 가정, 보고서 읽는 법)은 [docs/backtest.md](docs/backtest.md), 시세 파일 형식은 [docs/minute-bar-format.md](docs/minute-bar-format.md)를 참고하세요.
+
+```bash
+# 쓸 수 있는 규칙 이름과 도움말
+dotnet run --project src/Stonk.Backtest.Cli -- strategies
+dotnet run --project src/Stonk.Backtest.Cli -- --help
+
+# 가짜 시세를 만들어 도구가 도는지 보기 (가짜 시세의 수익률은 아무 뜻이 없습니다)
+dotnet run --project src/Stonk.Backtest.Cli -- generate-synthetic \
+  --out /tmp/stonk-fake --symbols 005930,000660 --from 2026-11-02 --days 20 --seed 42
+dotnet run --project src/Stonk.Backtest.Cli -- run \
+  --data /tmp/stonk-fake --out /tmp/stonk-fake-out \
+  --strategy framework-check-do-nothing --cash 10000000
+```
+
+- **이 저장소에는 아직 매매 규칙이 없습니다.** 들어 있는 `framework-check-*` 둘은 틀이 맞게 도는지 보는 기준이고 매매에 쓸 규칙이 아닙니다.
+- **실제 시세 파일은 저장소에 넣지 않습니다.** 시세 폴더와 결과 폴더는 저장소 밖에 두세요.
 
 ## 릴리스
 
