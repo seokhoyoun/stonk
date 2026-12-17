@@ -170,10 +170,17 @@ for u in stonk-worker.service stonk-update.timer; do
 done
 echo 'KIS_APP_KEY=placeholder-not-a-real-key' >> /etc/stonk/stonk.env
 
+# A fixed clock, so the result never depends on when CI runs: Wednesday
+# 10:00 in Korea, inside market hours. The blackout window is explicitly off
+# (the default), so updates switch in even at this time; the blackout case
+# is tested further down with the window switched on.
+WED_1000="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-16 10:00' +%s)"
+WED_1600="$(TZ=UTC date -d 'TZ="Asia/Seoul" 2026-12-16 16:00' +%s)"
 cat > /etc/stonk-updater/updater.conf <<EOF
 STONK_API_URL=http://127.0.0.1:$PORT/api
 STONK_DOWNLOAD_URL=http://127.0.0.1:$PORT/dl
 STONK_ALLOWED_PROTOCOLS=http
+STONK_NOW=$WED_1000
 STONK_BLACKOUT_DAYS=
 STONK_HEALTH_TIMEOUT=10
 STONK_HEALTH_SETTLE=2
@@ -244,6 +251,24 @@ case "$line" in
 esac
 stolen_check "after approval, sandboxed --version"
 worker_log | grep -q 'Version=1.1.0,' && pass "worker runs v1.1.0 after the rollback" || bad "worker version after probe rollback"
+
+echo "== optional blackout window (switched on, fixed clock)"
+set_conf() {
+  sed -i "/^$1=/d" /etc/stonk-updater/updater.conf
+  [ -z "${2+x}" ] || echo "$1=$2" >> /etc/stonk-updater/updater.conf
+}
+set_conf STONK_APPROVAL
+set_conf STONK_BLACKOUT_DAYS 1,2,3,4,5
+set_conf STONK_BLACKOUT_START 08:30
+set_conf STONK_BLACKOUT_END 15:40
+publish v1.4.0
+line="$(run_unit)"
+case "$line" in *"result=staged installed=v1.1.0 staged=v1.4.0"*"blackout window"*) pass "inside the blackout window: staged only" ;; *) bad "blackout wait: $line" ;; esac
+[ "$(readlink /opt/stonk/current)" = releases/v1.1.0 ] && pass "still v1.1.0 inside the blackout window" || bad "switched inside the blackout window"
+set_conf STONK_NOW "$WED_1600"
+line="$(run_unit)"
+case "$line" in *"result=switched installed=v1.4.0 previous=v1.1.0"*) pass "switched after the blackout window" ;; *) bad "after the blackout window: $line" ;; esac
+grep -q 'Version=1.4.0,' <<< "$(worker_log)" && pass "worker runs v1.4.0" || bad "worker version after the blackout window"
 
 echo "== updater cannot see /etc/stonk"
 if systemd-run --quiet --wait --pipe --collect -p InaccessiblePaths=-/etc/stonk -p ProtectSystem=strict \
