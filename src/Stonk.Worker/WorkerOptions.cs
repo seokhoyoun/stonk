@@ -26,4 +26,19 @@ public sealed class WorkerOptions
     /// (the broker needs a moment to finish it; asking sooner only costs calls).
     /// </summary>
     public int BarSettleSeconds { get; set; } = 3;
+
+    /// <summary>
+    /// Where the program keeps its own order records (docs/architecture.md). Its
+    /// parent folder must exist (on the server: the worker's state directory).
+    /// Without it nothing is kept across a restart, and real orders are not sent.
+    /// </summary>
+    public string OrderRecordsDirectory { get; set; } = "/var/lib/stonk-worker/orders";
+
+    /// <summary>
+    /// How long an order a trading rule asked for may stay unfilled before what is
+    /// left of it is cancelled. The default is one minute: the backtest assumes
+    /// an order that does not fill on the bar after its signal lapses. 0 never cancels.
+    /// The end-of-day flatten's own sell orders are not cancelled by this.
+    /// </summary>
+    public int UnfilledOrderLifetimeSeconds { get; set; } = 60;
 }

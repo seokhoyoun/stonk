@@ -4,7 +4,6 @@ using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Core.Interfaces;
-using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Trading;
 
@@ -23,13 +22,15 @@ namespace Stonk.Broker.Toss;
 ///     request with the same clientOrderId is sent again, which the API answers
 ///     with the result of the first attempt instead of creating a second order.
 ///     A different order is never sent to find out.
-///   - When the outcome still cannot be told, no further order is sent that day.
+///   - When the outcome still cannot be told, the answer says so
+///     (<see cref="UnknownOutcomeReturnCode"/>). The program's order path then stops
+///     sending orders until the order's fate is known (Stonk.Worker OrderExecutor,
+///     which keeps that on disk so that it survives a restart).
 /// </summary>
 public sealed partial class TossBrokerClient : IBrokerClient
 {
     public const string AcceptedReturnCode = "accepted";
     public const string UnknownOutcomeReturnCode = "unknown-outcome";
-    public const string OrderPathClosedReturnCode = "order-path-closed";
     public const string DryRunBlockedReturnCode = "dryrun-blocked";
     public const string InvalidOrderReturnCode = "invalid-order";
     public const string AccountNotSelectedReturnCode = "account-not-selected";
@@ -43,9 +44,6 @@ public sealed partial class TossBrokerClient : IBrokerClient
     private readonly TossOptions _options;
     private readonly ILogger<TossBrokerClient> _logger;
     private readonly TimeProvider _timeProvider;
-
-    private string? _orderPathClosedReason;
-    private DateOnly _orderPathClosedOn;
 
     internal TossBrokerClient(
         TossApiClient api,
@@ -225,12 +223,6 @@ public sealed partial class TossBrokerClient : IBrokerClient
             return Failed(request, DryRunBlockedReturnCode, "DryRun is on: the order was not sent to the broker.", isDryRun: true);
         }
 
-        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), MarketTimeZone.Seoul).DateTime);
-        if (_orderPathClosedReason is not null && _orderPathClosedOn == today)
-        {
-            return Failed(request, OrderPathClosedReturnCode, _orderPathClosedReason);
-        }
-
         var symbol = request.Symbol?.Trim() ?? string.Empty;
         if (!SymbolRegex().IsMatch(symbol) || request.Quantity <= 0)
         {
@@ -313,16 +305,14 @@ public sealed partial class TossBrokerClient : IBrokerClient
 
             if (attempt >= _options.OrderUnknownOutcomeRetries)
             {
-                _orderPathClosedOn = today;
-                _orderPathClosedReason =
-                    $"The outcome of order {clientOrderId} could not be told ({unknownBecause}), so no further order is sent today. " +
-                    "Check the account's open orders by hand, then restart the worker.";
                 _logger.LogError(
                     "ORDER OUTCOME UNKNOWN: Symbol={Symbol}, Side={Side}, Qty={Quantity}, ClientOrderId={ClientOrderId} ({Reason}). " +
-                    "The same request was sent {Attempts} times with the same clientOrderId and never answered. " +
-                    "No further order is sent today. Check the account's open orders by hand.",
+                    "The same request was sent {Attempts} times with the same clientOrderId and never answered.",
                     symbol, request.Side, request.Quantity, clientOrderId, unknownBecause, attempt + 1);
-                return Failed(request, UnknownOutcomeReturnCode, _orderPathClosedReason);
+                return Failed(
+                    request,
+                    UnknownOutcomeReturnCode,
+                    $"The outcome of order {clientOrderId} could not be told ({unknownBecause}).");
             }
 
             // Send the very same request again: same clientOrderId, same body. Within ten

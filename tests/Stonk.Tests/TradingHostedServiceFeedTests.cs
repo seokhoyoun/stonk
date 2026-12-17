@@ -209,15 +209,20 @@ public sealed class TradingHostedServiceFeedTests : IDisposable
         ILogger<TradingHostedService> logger)
     {
         var riskConfig = new RiskConfig();
+        var orders = new OrderPathKit(timeProvider, riskConfig: riskConfig, persistent: false);
         return new TradingHostedService(
-            brokerClient: new FakeBroker(timeProvider),
+            brokerClient: orders.GatedBroker,
             barClient: new FakeBarClient(timeProvider),
-            calendar: new FakeCalendar(),
+            calendar: orders.Calendar,
             brokerInfo: new FakeBrokerInfo(hasCredentials: false),
-            orderGate: OrderSubmissionGate.DryRun,
+            orderGate: orders.Gate,
             strategy: new NoOpIntradayStrategy(new CapturingLogger<NoOpIntradayStrategy>()),
-            riskGuard: new RiskGuard(riskConfig, timeProvider),
+            riskGuard: orders.RiskGuard,
             tradeJournal: new LoggingTradeJournal(new CapturingLogger<LoggingTradeJournal>()),
+            executor: orders.Executor,
+            orderMonitor: orders.Monitor,
+            flattener: orders.Flattener,
+            ledger: orders.Ledger,
             feedProvider: feedProvider,
             riskConfig: Options.Create(riskConfig),
             workerOptions: Options.Create(new WorkerOptions { WatchSymbols = fallbackSymbols }),

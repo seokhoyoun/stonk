@@ -9,6 +9,7 @@ using Stonk.Core.Risk;
 using Stonk.Core.Trading;
 using Stonk.Tests.Backtest;
 using Stonk.Tests.TestDoubles;
+using Stonk.Worker.Orders;
 using Stonk.Worker;
 using Stonk.Worker.Services;
 using Stonk.Worker.Strategies;
@@ -26,15 +27,21 @@ public sealed class TradingHostedServiceStrategyTests
     private const string Other = "000660";
     private const string Third = "035420";
 
-    private sealed class Loop
+    private sealed class Loop : IDisposable
     {
         public required TradingHostedService Service { get; init; }
-        public required FakeBroker Broker { get; init; }
+        public required OrderPathKit Orders { get; init; }
         public required FakeBarClient Bars { get; init; }
         public required FakeTimeProvider Time { get; init; }
-        public required RecordingJournal Journal { get; init; }
         public required CapturingLogger<TradingHostedService> Log { get; init; }
         public required FakeCalendar Calendar { get; init; }
+
+        /// <summary>The broker behind the DryRun gate: it only sees an order when orders are on.</summary>
+        public FakeBroker Broker => Orders.Broker;
+
+        public RecordingJournal Journal => Orders.Journal;
+
+        public void Dispose() => Orders.Dispose();
 
         /// <summary>Runs the loop every 5 seconds, as the worker does, until the given market time.</summary>
         public async Task RunUntilAsync(int hour, int minute, int second = 0)
@@ -54,26 +61,31 @@ public sealed class TradingHostedServiceStrategyTests
         IMinuteBarSink? barSink = null,
         bool withCredentials = true,
         IPreviousCloseProvider? previousClose = null,
+        bool orderRecords = true,
+        RiskConfig? riskConfig = null,
         params string[] symbols)
     {
         // 2026-12-16 is a Wednesday. The loop's passes fall on :00, :05, :10 ...
         var time = FakeTimeProvider.FromKst(2026, 12, 16, 9, 0, 0);
-        var broker = new FakeBroker(time);
         var bars = new FakeBarClient(time) { VisibleAfter = TimeSpan.FromSeconds(1) };
-        var journal = new RecordingJournal();
         var log = new CapturingLogger<TradingHostedService>();
         var calendar = new FakeCalendar();
-        var riskConfig = new RiskConfig();
+        riskConfig ??= new RiskConfig();
+        var orders = new OrderPathKit(time, gate, riskConfig, calendar: calendar, persistent: orderRecords);
         var feedOptions = new MagicFormulaFeedOptions { Enabled = false };
         var service = new TradingHostedService(
-            brokerClient: broker,
+            brokerClient: orders.GatedBroker,
             barClient: bars,
             calendar: calendar,
             brokerInfo: new FakeBrokerInfo(withCredentials),
-            orderGate: gate ?? OrderSubmissionGate.DryRun,
+            orderGate: orders.Gate,
             strategy: strategy,
-            riskGuard: new RiskGuard(riskConfig, time, calendar),
-            tradeJournal: journal,
+            riskGuard: orders.RiskGuard,
+            tradeJournal: orders.Journal,
+            executor: orders.Executor,
+            orderMonitor: orders.Monitor,
+            flattener: orders.Flattener,
+            ledger: orders.Ledger,
             feedProvider: new JsonMagicFormulaFeedProvider(
                 Options.Create(feedOptions), new CapturingLogger<JsonMagicFormulaFeedProvider>(), time),
             riskConfig: Options.Create(riskConfig),
@@ -83,7 +95,7 @@ public sealed class TradingHostedServiceStrategyTests
             logger: log,
             barSink: barSink,
             previousClose: previousClose);
-        return new Loop { Service = service, Broker = broker, Bars = bars, Time = time, Journal = journal, Log = log, Calendar = calendar };
+        return new Loop { Service = service, Orders = orders, Bars = bars, Time = time, Log = log, Calendar = calendar };
     }
 
     private static DateTimeOffset Kst(int hour, int minute, int second = 0) =>
@@ -93,7 +105,7 @@ public sealed class TradingHostedServiceStrategyTests
     public async Task TheRuleIsCalledOncePerFinishedMinuteBar_NotOnEveryPass()
     {
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy);
+        using var loop = Create(strategy);
 
         await loop.RunUntilAsync(9, 2, 55); // 36 passes
 
@@ -120,7 +132,7 @@ public sealed class TradingHostedServiceStrategyTests
     public async Task ABarThatIsNotVisibleYet_IsAskedForAgain_AndDecidedOnceItShows()
     {
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy);
+        using var loop = Create(strategy);
         loop.Bars.VisibleAfter = TimeSpan.FromSeconds(12); // the broker shows a finished bar 12 seconds late
 
         await loop.RunUntilAsync(9, 1, 55);
@@ -136,7 +148,7 @@ public sealed class TradingHostedServiceStrategyTests
     {
         var sink = new ListSink();
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy, barSink: sink);
+        using var loop = Create(strategy, barSink: sink);
         loop.Bars.VisibleAfter = TimeSpan.FromSeconds(41); // later than Worker:MaxBarEvaluationDelaySeconds (30)
 
         await loop.RunUntilAsync(9, 3, 55);
@@ -152,7 +164,7 @@ public sealed class TradingHostedServiceStrategyTests
     {
         var sink = new ListSink();
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy, barSink: sink);
+        using var loop = Create(strategy, barSink: sink);
 
         await loop.RunUntilAsync(9, 1, 55);           // decides the 09:00 bar
         loop.Bars.FailRecentFor.Add(Symbol);          // the broker stops answering for three minutes
@@ -174,7 +186,7 @@ public sealed class TradingHostedServiceStrategyTests
         var strategy = new ScriptedStrategy(c => c.Symbol == Third
             ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Limit, 1, 70_000m, "test", c.AsOf)
             : null);
-        var loop = Create(strategy, symbols: [Symbol, Other, Third]);
+        using var loop = Create(strategy, symbols: [Symbol, Other, Third]);
         loop.Bars.FailRecentFor.Add(Other);
 
         await loop.RunUntilAsync(9, 1, 55);
@@ -196,7 +208,7 @@ public sealed class TradingHostedServiceStrategyTests
     public async Task WhenTheBalanceQueryFails_TheMinuteIsTriedAgain_AndItIsSaidOnce()
     {
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy);
+        using var loop = Create(strategy);
         loop.Broker.BalanceFailuresToThrow = 2;
 
         await loop.RunUntilAsync(9, 1, 55);
@@ -209,7 +221,7 @@ public sealed class TradingHostedServiceStrategyTests
     public async Task ThePlaceholderStrategy_StillNeverSignals_SoNoOrderIsPlaced()
     {
         var strategy = new NoOpIntradayStrategy(new CapturingLogger<NoOpIntradayStrategy>());
-        var loop = Create(strategy);
+        using var loop = Create(strategy);
 
         await loop.RunUntilAsync(10, 0); // a whole hour
 
@@ -225,7 +237,7 @@ public sealed class TradingHostedServiceStrategyTests
         var strategy = new ScriptedStrategy(c => c.Bars.Count == 1
             ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Limit, 3, 70_500m, "test", c.AsOf)
             : null);
-        var loop = Create(strategy);
+        using var loop = Create(strategy, gate: OrderSubmissionGate.LiveForTests());
 
         await loop.RunUntilAsync(9, 3, 0);
 
@@ -247,7 +259,7 @@ public sealed class TradingHostedServiceStrategyTests
         var strategy = new ScriptedStrategy(c => c.Bars.Count == 1
             ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Market, 100, null, "too large", c.AsOf)
             : null);
-        var loop = Create(strategy);
+        using var loop = Create(strategy);
 
         await loop.RunUntilAsync(9, 1, 55);
 
@@ -260,13 +272,28 @@ public sealed class TradingHostedServiceStrategyTests
     }
 
     [Fact]
-    public async Task WithOrdersOn_AndRealizedProfitAndLossUnknown_ARealOrderIsRefused_NotSent()
+    public async Task WithDryRunOn_ASignalIsWrittenDownAndJournaled_ButNeverReachesTheBroker()
     {
-        // What the Toss adapter reports until the program computes realized profit and
-        // loss itself: the daily loss limit could not see realized losses.
+        var strategy = new ScriptedStrategy(c => c.Bars.Count == 1
+            ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Limit, 3, 70_500m, "test", c.AsOf)
+            : null);
+        using var loop = Create(strategy); // the default: DryRun
+
+        await loop.RunUntilAsync(9, 3, 0);
+
+        Assert.Empty(loop.Broker.Orders);
+        var journaled = Assert.Single(loop.Journal.Orders);
+        Assert.True(journaled.Result.IsDryRun);
+        var record = Assert.Single(loop.Orders.Ledger.Orders);
+        Assert.Equal((LedgerOrderState.NotSent, true, "stonk-202612160001-005930-B"), (record.State, record.IsDryRun, record.ClientOrderId));
+    }
+
+    [Fact]
+    public async Task WithOrdersOn_ButNoPlaceToKeepOrderRecords_NothingIsSent()
+    {
+        // A server without the state folder: an order that cannot be written down is not sent.
         var strategy = new ScriptedStrategy(c => new TradeSignal(c.Symbol, OrderSide.Sell, OrderType.Market, 1, null, "test", c.AsOf));
-        var loop = Create(strategy, gate: OrderSubmissionGate.LiveForTests());
-        loop.Broker.RealizedPnL = null;
+        using var loop = Create(strategy, gate: OrderSubmissionGate.LiveForTests(), orderRecords: false);
 
         await loop.RunUntilAsync(9, 3, 55);
 
@@ -275,29 +302,41 @@ public sealed class TradingHostedServiceStrategyTests
         Assert.All(loop.Journal.Orders, o =>
         {
             Assert.False(o.Result.Success);
-            Assert.Contains("daily loss limit cannot be enforced", o.RiskCheck!.RejectionReason, StringComparison.Ordinal);
+            Assert.Contains("Order records cannot be kept", o.RiskCheck!.RejectionReason, StringComparison.Ordinal);
         });
-        Assert.Single(loop.Log.Entries, e => e.Level == LogLevel.Error && e.Message.StartsWith("ORDERS ARE REFUSED", StringComparison.Ordinal));
+        Assert.Single(loop.Orders.Logs.Entries, e => e.Level == LogLevel.Error && e.Message.StartsWith("ORDERS ARE REFUSED", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task WithOrdersOn_AndRealizedProfitAndLossKnown_TheOrderGoesOut()
+    public async Task WithOrdersOn_TheOrderGoesOut_IsOnRecord_AndItsFillIsFollowedUp()
     {
         var strategy = new ScriptedStrategy(c => c.Bars.Count == 1
             ? new TradeSignal(c.Symbol, OrderSide.Buy, OrderType.Limit, 1, 70_000m, "test", c.AsOf)
             : null);
-        var loop = Create(strategy, gate: OrderSubmissionGate.LiveForTests());
+        using var loop = Create(strategy, gate: OrderSubmissionGate.LiveForTests());
+        loop.Broker.Answer = request =>
+        {
+            loop.Orders.Management.Accept("BROKER-1", request);
+            return loop.Broker.Result(request, true, "BROKER-1", "accepted");
+        };
 
-        await loop.RunUntilAsync(9, 1, 55);
-
+        await loop.RunUntilAsync(9, 1, 5);
         Assert.Single(loop.Broker.Orders);
+        Assert.Equal(LedgerOrderState.Open, Assert.Single(loop.Orders.Ledger.Orders).State);
+
+        // The broker fills it; the loop's own follow-up (ExecuteAsync does this on every pass) records it.
+        loop.Orders.Management.Fill("BROKER-1", 1, 70_000m, commission: 11m);
+        await loop.Orders.Monitor.PollAsync(new DateOnly(2026, 12, 16), TestContext.Current.CancellationToken);
+
+        Assert.Equal(LedgerOrderState.Filled, Assert.Single(loop.Orders.Ledger.Orders).State);
+        Assert.Equal(new BookPosition(Symbol, 1, 70_000m, 11m), Assert.Single(loop.Orders.Ledger.Positions));
     }
 
     [Fact]
     public async Task WithoutCredentials_TheLoopMakesNoBrokerCalls()
     {
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy, withCredentials: false);
+        using var loop = Create(strategy, withCredentials: false);
 
         await loop.RunUntilAsync(9, 5, 0);
         await loop.Service.RefreshCalendarAsync(TestContext.Current.CancellationToken);
@@ -315,7 +354,7 @@ public sealed class TradingHostedServiceStrategyTests
     {
         var sink = new ListSink();
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy, barSink: sink);
+        using var loop = Create(strategy, barSink: sink);
 
         await loop.RunUntilAsync(9, 3, 55);
 
@@ -330,7 +369,7 @@ public sealed class TradingHostedServiceStrategyTests
     {
         var sink = new ListSink();
         var strategy = new ScriptedStrategy(_ => null);
-        var loop = Create(strategy, barSink: sink);
+        using var loop = Create(strategy, barSink: sink);
         loop.Time.SetKst(2026, 12, 16, 10, 30, 0); // the worker starts at 10:30
 
         await loop.RunUntilAsync(10, 30, 55);
@@ -372,7 +411,7 @@ public sealed class TradingHostedServiceStrategyTests
 
         // Live: the same bars, as the broker shows them minute by minute.
         var liveRule = new ScriptedStrategy(_ => null);
-        var loop = Create(liveRule, previousClose: new FixedPreviousClose(previousClose));
+        using var loop = Create(liveRule, previousClose: new FixedPreviousClose(previousClose));
         loop.Bars.Today[Symbol] = [.. bars];
         await loop.RunUntilAsync(9, 5, 55);
 
@@ -395,21 +434,22 @@ public sealed class TradingHostedServiceStrategyTests
     public async Task OnceTheDayIsOver_OneLineSaysHowLateTheBarsWere()
     {
         var ct = TestContext.Current.CancellationToken;
-        var time = AutoAdvanceTimeProvider.FromKst(2026, 12, 16, 15, 27, 0);
-        var broker = new FakeBroker(time);
+        var time = AutoAdvanceTimeProvider.FromKst(2026, 12, 16, 15, 12, 0);
         var bars = new FakeBarClient(time) { VisibleAfter = TimeSpan.FromSeconds(1) };
         var log = new CapturingLogger<TradingHostedService>();
         var calendar = new FakeCalendar();
         var riskConfig = new RiskConfig();
+        using var orders = new OrderPathKit(time, riskConfig: riskConfig, calendar: calendar);
         var feedOptions = new MagicFormulaFeedOptions { Enabled = false };
+        var rule = new ScriptedStrategy(_ => null);
         var service = new TradingHostedService(
-            broker, bars, calendar, new FakeBrokerInfo(), OrderSubmissionGate.DryRun,
-            new ScriptedStrategy(_ => null), new RiskGuard(riskConfig, time, calendar), new RecordingJournal(),
+            orders.GatedBroker, bars, calendar, new FakeBrokerInfo(), orders.Gate,
+            rule, orders.RiskGuard, orders.Journal, orders.Executor, orders.Monitor, orders.Flattener, orders.Ledger,
             new JsonMagicFormulaFeedProvider(Options.Create(feedOptions), new CapturingLogger<JsonMagicFormulaFeedProvider>(), time),
             Options.Create(riskConfig), Options.Create(new WorkerOptions { WatchSymbols = [Symbol] }), Options.Create(feedOptions),
             time, log);
 
-        // The clock moves by itself with every wait of the loop: 15:27 to past the close.
+        // The clock moves by itself with every wait of the loop: 15:12 to past the close.
         await service.StartAsync(ct);
         try
         {
@@ -430,6 +470,9 @@ public sealed class TradingHostedServiceStrategyTests
         Assert.Matches(
             @"^Bar timing 2026-12-16: bars decided=3, typical delay=5\.0s, slowest=5\.0s, bars too late to decide on=0, failed queries=0\.",
             line.Message);
+
+        // From the flatten time (15:15) on the rule is not asked: the bars of 15:11, 15:12 and 15:13 were the last.
+        Assert.Equal(new TimeOnly(15, 13), rule.Contexts.Where(c => c.LastBar.Date == new DateOnly(2026, 12, 16)).Max(c => c.LastBar.Time));
         Assert.Contains(calendar.Refreshes, d => d == new DateOnly(2026, 12, 16));
     }
 

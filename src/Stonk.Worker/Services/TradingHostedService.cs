@@ -8,14 +8,19 @@ using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Strategies;
 using Stonk.Core.Trading;
+using Stonk.Worker.Orders;
 
 namespace Stonk.Worker.Services;
 
 /// <summary>
 /// The trading loop. Once a minute, for every watched symbol, it takes the
 /// minute bar that just finished from the broker, hands the day's bars to the
-/// trading rule, and sends what the rule signals through RiskGuard to the broker
-/// (docs/architecture.md, docs/backtest.md).
+/// trading rule, and passes what the rule signals to the order path
+/// (<see cref="OrderExecutor"/>: RiskGuard, order records, DryRun gate, broker).
+/// On every pass it also follows up the orders that have not ended
+/// (<see cref="OrderMonitor"/>), and from the flatten time on it closes the
+/// program's positions instead of asking the rule (<see cref="EndOfDayFlattener"/>).
+/// See docs/architecture.md and docs/backtest.md.
 /// </summary>
 public sealed class TradingHostedService : BackgroundService
 {
@@ -27,6 +32,10 @@ public sealed class TradingHostedService : BackgroundService
     private readonly ITradingStrategy _strategy;
     private readonly IRiskGuard _riskGuard;
     private readonly ITradeJournal _tradeJournal;
+    private readonly OrderExecutor _executor;
+    private readonly OrderMonitor _orderMonitor;
+    private readonly EndOfDayFlattener _flattener;
+    private readonly OrderLedger _ledger;
     private readonly IMagicFormulaFeedProvider _feedProvider;
     private readonly RiskConfig _riskConfig;
     private readonly WorkerOptions _workerOptions;
@@ -48,8 +57,9 @@ public sealed class TradingHostedService : BackgroundService
     private DateTimeOffset _cycleMinute = DateTimeOffset.MinValue;
     private AccountBalance? _cycleBalance;
     private bool _loggedNoCredentials;
-    private DateOnly? _loggedRealizedPnLBlockOn;
     private DateTimeOffset _loggedBalanceFailureFor = DateTimeOffset.MinValue;
+    private DateOnly? _ledgerDay;
+    private DateOnly? _summarizedOn;
 
     public TradingHostedService(
         IBrokerClient brokerClient,
@@ -60,6 +70,10 @@ public sealed class TradingHostedService : BackgroundService
         ITradingStrategy strategy,
         IRiskGuard riskGuard,
         ITradeJournal tradeJournal,
+        OrderExecutor executor,
+        OrderMonitor orderMonitor,
+        EndOfDayFlattener flattener,
+        OrderLedger ledger,
         IMagicFormulaFeedProvider feedProvider,
         IOptions<RiskConfig> riskConfig,
         IOptions<WorkerOptions> workerOptions,
@@ -77,6 +91,10 @@ public sealed class TradingHostedService : BackgroundService
         _strategy = strategy ?? throw new ArgumentNullException(nameof(strategy));
         _riskGuard = riskGuard ?? throw new ArgumentNullException(nameof(riskGuard));
         _tradeJournal = tradeJournal ?? throw new ArgumentNullException(nameof(tradeJournal));
+        _executor = executor ?? throw new ArgumentNullException(nameof(executor));
+        _orderMonitor = orderMonitor ?? throw new ArgumentNullException(nameof(orderMonitor));
+        _flattener = flattener ?? throw new ArgumentNullException(nameof(flattener));
+        _ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
         _feedProvider = feedProvider ?? throw new ArgumentNullException(nameof(feedProvider));
         _riskConfig = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value;
         _workerOptions = (workerOptions ?? throw new ArgumentNullException(nameof(workerOptions))).Value;
@@ -222,19 +240,26 @@ public sealed class TradingHostedService : BackgroundService
 
         LogOrderGate();
         WarnOnceWithoutCredentials();
+        OpenOrderRecords();
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await RefreshCalendarAsync(stoppingToken).ConfigureAwait(false);
+                OpenOrderRecords();
+
+                // Orders that have not ended are followed up on every pass, also after
+                // the close (an order placed into the closing auction fills at 15:30).
+                await FollowOrdersAsync(stoppingToken).ConfigureAwait(false);
 
                 if (!_riskGuard.IsMarketOpen())
                 {
                     LogBarTimingOfFinishedDays();
+                    SummarizeDayAfterClose();
                     _logger.LogDebug("KRX market is currently closed. Waiting for market open.");
-                    await DelayAsync(TimeSpan.FromSeconds(Math.Max(1, _workerOptions.ClosedMarketPollIntervalSeconds)), stoppingToken)
-                        .ConfigureAwait(false);
+                    var wait = _orderMonitor.HasWork ? _workerOptions.PollIntervalSeconds : _workerOptions.ClosedMarketPollIntervalSeconds;
+                    await DelayAsync(TimeSpan.FromSeconds(Math.Max(1, wait)), stoppingToken).ConfigureAwait(false);
                     continue;
                 }
 
@@ -302,6 +327,14 @@ public sealed class TradingHostedService : BackgroundService
             _cycleBalance = null;
         }
 
+        // From the flatten time on the rule is not asked: positions are closed instead.
+        // Bars are still taken and recorded.
+        var flattening = _flattener.IsFlattenTime(now);
+        if (flattening)
+        {
+            await FlattenAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         if (now - minuteClose < TimeSpan.FromSeconds(Math.Max(0, _workerOptions.BarSettleSeconds)))
         {
             return; // too soon after the minute ended: its bar is not finished yet
@@ -327,7 +360,7 @@ public sealed class TradingHostedService : BackgroundService
         // It is fetched before any bar is taken: if it fails, nothing is marked as
         // decided and the next pass tries the minute again.
         var marketDate = MarketDate(now);
-        if (_cycleBalance is null)
+        if (_cycleBalance is null && !flattening)
         {
             try
             {
@@ -353,7 +386,9 @@ public sealed class TradingHostedService : BackgroundService
             }
         }
 
-        var balance = _cycleBalance;
+        // The broker does not report the day's realized profit and loss; the program's
+        // own order records do (null when they cannot tell).
+        var balance = _cycleBalance is null ? null : WithRealizedPnL(_cycleBalance);
         var failures = 0;
         string? firstFailure = null;
 
@@ -392,9 +427,9 @@ public sealed class TradingHostedService : BackgroundService
             }
 
             _barTiming.AddSkipped(marketDate, update.SkippedLateBars);
-            if (update.ToEvaluate is null)
+            if (update.ToEvaluate is null || flattening || balance is null)
             {
-                continue; // not visible yet (the next pass looks again), or too late to decide on
+                continue; // not visible yet (the next pass looks again), too late to decide on, or the rule's day is over
             }
 
             _barTiming.AddEvaluated(marketDate, update.Lateness ?? TimeSpan.Zero);
@@ -413,48 +448,9 @@ public sealed class TradingHostedService : BackgroundService
 
             await _tradeJournal.RecordSignalAsync(signal, cancellationToken).ConfigureAwait(false);
 
-            var orderRequest = signal.ToOrderRequest();
-
-            // With orders on, the daily loss limit must be able to see the day's
-            // realized loss. This broker does not report it and the program does not
-            // compute it yet, so a real order is refused rather than sent unguarded.
-            if (!_orderGate.IsDryRun && balance.RealizedPnL is null)
-            {
-                var blocked = RiskCheckResult.Reject(
-                    "Realized profit and loss of the day is not known, so the daily loss limit cannot be enforced. Real orders are refused until it is.");
-                if (_loggedRealizedPnLBlockOn != marketDate)
-                {
-                    _logger.LogError(
-                        "ORDERS ARE REFUSED: DryRun is off, but the day's realized profit and loss is not known, so the daily loss limit cannot be enforced.");
-                    _loggedRealizedPnLBlockOn = marketDate;
-                }
-
-                await RecordRejectionAsync(orderRequest, blocked, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            var riskCheck = _riskGuard.EvaluateOrder(
-                orderRequest,
-                context.LastPrice,
-                balance.RealizedPnL ?? 0m,
-                balance.UnrealizedPnL);
-
-            if (!riskCheck.IsAllowed)
-            {
-                _logger.LogWarning(
-                    "Order rejected by RiskGuard for {Symbol} ({Side} x {Quantity}): {Reason}",
-                    orderRequest.Symbol,
-                    orderRequest.Side,
-                    orderRequest.Quantity,
-                    riskCheck.RejectionReason);
-
-                await RecordRejectionAsync(orderRequest, riskCheck, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            var orderResult = await _brokerClient.PlaceOrderAsync(orderRequest, cancellationToken).ConfigureAwait(false);
-            _riskGuard.RecordOrderSubmission(orderRequest.Symbol, orderRequest.Side);
-            await _tradeJournal.RecordOrderAsync(orderRequest, orderResult, riskCheck, cancellationToken)
+            // Every order takes the one road: RiskGuard, order records, DryRun gate, broker.
+            await _executor
+                .SubmitAsync(signal.ToOrderRequest(), OrderPurpose.Signal, context.LastPrice, balance, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -467,23 +463,118 @@ public sealed class TradingHostedService : BackgroundService
         }
     }
 
-    private async Task RecordRejectionAsync(OrderRequest orderRequest, RiskCheckResult riskCheck, CancellationToken cancellationToken)
+    /// <summary>
+    /// Moves the order records to today and, on a new day or after a start, puts
+    /// today's orders back into RiskGuard (duplicate-order cooldown, order counts).
+    /// </summary>
+    private void OpenOrderRecords()
     {
-        var rejectedResult = new OrderResult(
-            Success: false,
-            OrderId: null,
-            Symbol: orderRequest.Symbol,
-            Side: orderRequest.Side,
-            Type: orderRequest.Type,
-            Quantity: orderRequest.Quantity,
-            Price: orderRequest.Price,
-            IsDryRun: _orderGate.IsDryRun,
-            ExecutedAt: _timeProvider.GetUtcNow(),
-            Message: riskCheck.RejectionReason);
+        var today = MarketDate(_timeProvider.GetUtcNow());
+        if (_ledgerDay == today)
+        {
+            return;
+        }
 
-        await _tradeJournal.RecordOrderAsync(orderRequest, rejectedResult, riskCheck, cancellationToken)
-            .ConfigureAwait(false);
+        _ledgerDay = today;
+        _ledger.OpenDay(today);
+        var orders = _ledger.Orders;
+        foreach (var order in orders)
+        {
+            _riskGuard.RecordOrderSubmission(order.Symbol, order.Side, order.DecidedAt);
+        }
+
+        if (!_ledger.IsPersistent)
+        {
+            _logger.LogWarning(
+                "Order records are NOT kept on disk: {Problem} Orders, positions and the duplicate-order guard are forgotten at a restart, and real orders are not sent. " +
+                "On the server the folder comes from StateDirectory=stonk-worker in stonk-worker.service: run deploy/linux/install.sh again and restart the worker (docs/server-setup.md).",
+                _ledger.Problem);
+            return;
+        }
+
+        _logger.LogInformation(
+            "Order records for {Date:yyyy-MM-dd}: {Orders} order(s) on record, {Open} not ended, {Unknown} with an unknown outcome. Positions the program bought: [{Positions}].",
+            today,
+            orders.Count,
+            orders.Count(o => o.State == LedgerOrderState.Open),
+            orders.Count(o => o.State is LedgerOrderState.Unknown),
+            DescribePositions(_ledger.Positions));
     }
+
+    private async Task FollowOrdersAsync(CancellationToken cancellationToken)
+    {
+        if (!_brokerInfo.HasCredentials || !_orderMonitor.HasWork)
+        {
+            return;
+        }
+
+        await _orderMonitor.PollAsync(MarketDate(_timeProvider.GetUtcNow()), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>One pass of the end-of-day flatten. A failure is logged; the next pass tries again.</summary>
+    private async Task FlattenAsync(CancellationToken cancellationToken)
+    {
+        // Nothing of the program's to cancel or sell: no broker call at all.
+        if (_ledger.Positions.Count == 0 && !_ledger.Orders.Any(o => !o.IsDryRun && o.State == LedgerOrderState.Open))
+        {
+            return;
+        }
+
+        try
+        {
+            var balance = WithRealizedPnL(await _brokerClient.GetAccountBalanceAsync(cancellationToken).ConfigureAwait(false));
+            await _flattener.RunAsync(balance, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("End-of-day flatten pass failed: {Error} Trying again on the next pass.", ex.Message);
+        }
+    }
+
+    private AccountBalance WithRealizedPnL(AccountBalance balance) =>
+        balance.RealizedPnL is null ? balance with { RealizedPnL = _ledger.RealizedPnLToday } : balance;
+
+    /// <summary>Once a day, after the close: what the program did and what it still holds.</summary>
+    private void SummarizeDayAfterClose()
+    {
+        var now = _timeProvider.GetUtcNow();
+        var today = MarketDate(now);
+        var afterClose = TimeOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, _marketTimeZone).DateTime) > _riskConfig.MarketSession.MarketCloseTime;
+        if (!afterClose || _summarizedOn == today || _ledger.Day != today || _orderMonitor.HasWork)
+        {
+            return; // not over yet, already said, or some order has not ended
+        }
+
+        _summarizedOn = today;
+        var orders = _ledger.Orders;
+        if (orders.Count == 0 && _ledger.Positions.Count == 0)
+        {
+            return;
+        }
+
+        var realized = _ledger.RealizedPnLToday;
+        _logger.LogInformation(
+            "Orders {Date:yyyy-MM-dd}: on record={Total} (not sent: {NotSent}, refused by the broker: {Refused}, filled: {Filled}, cancelled: {Canceled}, rejected: {Rejected}, never created: {NotCreated}), " +
+            "realized profit and loss of the program's own fills={Realized}, positions left=[{Positions}].",
+            today,
+            orders.Count,
+            orders.Count(o => o.State == LedgerOrderState.NotSent),
+            orders.Count(o => o.State == LedgerOrderState.Refused),
+            orders.Count(o => o.State == LedgerOrderState.Filled),
+            orders.Count(o => o.State == LedgerOrderState.Canceled),
+            orders.Count(o => o.State == LedgerOrderState.Rejected),
+            orders.Count(o => o.State == LedgerOrderState.NotCreated),
+            realized is null ? "unknown" : realized.Value.ToString("0", CultureInfo.InvariantCulture),
+            DescribePositions(_ledger.Positions));
+        _flattener.ReportAfterClose(today);
+    }
+
+    private static string DescribePositions(IReadOnlyList<BookPosition> positions) =>
+        positions.Count == 0 ? "none" : string.Join(", ", positions.Select(p => $"{p.Symbol} x{p.Quantity}"));
 
     private void LogOrderGate()
     {
@@ -505,8 +596,8 @@ public sealed class TradingHostedService : BackgroundService
             _orderGate.DecidedBy,
             _brokerInfo.Name);
         _logger.LogWarning(
-            "This build does not know the day's realized profit and loss (the broker does not report it, and the program does not compute it yet). " +
-            "The daily loss limit would not see realized losses, so every real order is refused. Do not run with DryRun off.");
+            "With DryRun off, an order is sent only when it can be written to the order records, while no earlier order's outcome is unknown, " +
+            "and (for a buy) while the day's realized profit and loss is known. Turning DryRun off is the owner's decision (docs/architecture.md).");
     }
 
     private void WarnOnceWithoutCredentials()

@@ -1,6 +1,11 @@
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
+using Microsoft.Extensions.Options;
 using Stonk.Core.Models;
+using Stonk.Core.Risk;
+using Stonk.Core.Trading;
+using Stonk.Worker;
+using Stonk.Worker.Orders;
 
 namespace Stonk.Tests.TestDoubles;
 
@@ -21,6 +26,12 @@ internal sealed class FakeBroker(TimeProvider time) : IBrokerClient
     public int BalanceCalls { get; private set; }
 
     public List<OrderRequest> Orders { get; } = [];
+
+    /// <summary>The account's holdings as the balance reports them.</summary>
+    public List<Position> Positions { get; } = [];
+
+    /// <summary>What placing an order answers. The default accepts it with a new order id.</summary>
+    public Func<OrderRequest, OrderResult>? Answer { get; set; }
 
     public Task<StockQuote> GetCurrentPriceAsync(string symbol, CancellationToken cancellationToken = default)
     {
@@ -43,15 +54,199 @@ internal sealed class FakeBroker(TimeProvider time) : IBrokerClient
             throw new InvalidOperationException("stub balance failure");
         }
 
-        return Task.FromResult(new AccountBalance(Cash, Cash, Cash, RealizedPnL, UnrealizedPnL, [], time.GetUtcNow()));
+        return Task.FromResult(new AccountBalance(Cash, Cash, Cash, RealizedPnL, UnrealizedPnL, Positions.ToList(), time.GetUtcNow()));
     }
 
     public Task<OrderResult> PlaceOrderAsync(OrderRequest request, CancellationToken cancellationToken = default)
     {
         Orders.Add(request);
-        return Task.FromResult(new OrderResult(
-            true, "TEST-1", request.Symbol, request.Side, request.Type, request.Quantity, request.Price,
-            IsDryRun: false, time.GetUtcNow()));
+        return Task.FromResult(Answer?.Invoke(request) ?? Result(request, true, "BROKER-" + Orders.Count, "accepted"));
+    }
+
+    public OrderResult Result(OrderRequest request, bool success, string? orderId, string? code, string? message = null) => new(
+        success, orderId, request.Symbol, request.Side, request.Type, request.Quantity, request.Price,
+        IsDryRun: false, time.GetUtcNow(), message, code);
+}
+
+/// <summary>The broker's order book for the tests: what is open, what ended, and the cancels it was asked for.</summary>
+internal sealed class FakeOrderManagement(TimeProvider time) : IOrderManagementClient
+{
+    public Dictionary<string, OrderStatusReport> Orders { get; } = new(StringComparer.Ordinal);
+
+    public List<string> CancelRequests { get; } = [];
+
+    public int OpenListCalls { get; private set; }
+
+    public int ClosedListCalls { get; private set; }
+
+    public int DetailCalls { get; private set; }
+
+    public int FailuresToThrow { get; set; }
+
+    /// <summary>What a cancel answers. The default takes it and ends the order.</summary>
+    public Func<string, OrderCancelResult>? CancelAnswer { get; set; }
+
+    /// <summary>Puts an order into the broker's book as it would be after being accepted.</summary>
+    public OrderStatusReport Accept(string orderId, OrderRequest request, DateTimeOffset? orderedAt = null) =>
+        Orders[orderId] = new OrderStatusReport(
+            orderId, request.Symbol, request.Side, request.Type, BrokerOrderStatus.Working, "PENDING",
+            request.Quantity, request.Price, 0, 0m, 0m, 0m, orderedAt ?? time.GetUtcNow(), null);
+
+    /// <summary>Fills <paramref name="filled"/> shares of an order in total, at one price.</summary>
+    public void Fill(string orderId, int filled, decimal price, decimal commission = 0m, decimal tax = 0m)
+    {
+        var order = Orders[orderId];
+        var done = filled >= order.Quantity;
+        Orders[orderId] = order with
+        {
+            Status = done ? BrokerOrderStatus.Filled : BrokerOrderStatus.Working,
+            RawStatus = done ? "FILLED" : "PARTIAL_FILLED",
+            FilledQuantity = filled,
+            FilledAmount = filled * price,
+            Commission = commission,
+            Tax = tax,
+            FilledAt = time.GetUtcNow()
+        };
+    }
+
+    public void End(string orderId, BrokerOrderStatus status, string rawStatus) =>
+        Orders[orderId] = Orders[orderId] with { Status = status, RawStatus = rawStatus };
+
+    public Task<IReadOnlyList<OrderStatusReport>> GetOpenOrdersAsync(CancellationToken cancellationToken = default)
+    {
+        OpenListCalls++;
+        ThrowIfAsked();
+        return Task.FromResult<IReadOnlyList<OrderStatusReport>>(Orders.Values.Where(o => o.Status == BrokerOrderStatus.Working).ToList());
+    }
+
+    public Task<IReadOnlyList<OrderStatusReport>> GetClosedOrdersAsync(DateOnly marketDate, CancellationToken cancellationToken = default)
+    {
+        ClosedListCalls++;
+        ThrowIfAsked();
+        return Task.FromResult<IReadOnlyList<OrderStatusReport>>(Orders.Values.Where(o => o.Status != BrokerOrderStatus.Working).ToList());
+    }
+
+    public Task<OrderStatusReport> GetOrderAsync(string orderId, CancellationToken cancellationToken = default)
+    {
+        DetailCalls++;
+        ThrowIfAsked();
+        return Task.FromResult(Orders[orderId]);
+    }
+
+    public Task<OrderCancelResult> CancelOrderAsync(string orderId, CancellationToken cancellationToken = default)
+    {
+        CancelRequests.Add(orderId);
+        if (CancelAnswer is not null)
+        {
+            return Task.FromResult(CancelAnswer(orderId));
+        }
+
+        if (Orders.TryGetValue(orderId, out var order) && order.Status == BrokerOrderStatus.Working)
+        {
+            Orders[orderId] = order with { Status = BrokerOrderStatus.Canceled, RawStatus = "CANCELED" };
+        }
+
+        return Task.FromResult(new OrderCancelResult(true));
+    }
+
+    private void ThrowIfAsked()
+    {
+        if (FailuresToThrow > 0)
+        {
+            FailuresToThrow--;
+            throw new InvalidOperationException("stub order query failure");
+        }
+    }
+}
+
+/// <summary>
+/// The worker's order path wired as the worker wires it, on fakes: the broker
+/// client stands behind the real DryRun gate, RiskGuard and the order records are
+/// the real ones.
+/// </summary>
+internal sealed class OrderPathKit : IDisposable
+{
+    private readonly string? _root;
+
+    public OrderPathKit(
+        TimeProvider time,
+        OrderSubmissionGate? gate = null,
+        RiskConfig? riskConfig = null,
+        WorkerOptions? workerOptions = null,
+        IMarketCalendar? calendar = null,
+        bool persistent = true,
+        string? folder = null)
+    {
+        Time = time;
+        Gate = gate ?? OrderSubmissionGate.DryRun;
+        RiskConfig = riskConfig ?? new RiskConfig();
+        WorkerOptions = workerOptions ?? new WorkerOptions();
+        Calendar = calendar ?? new FakeCalendar();
+        if (folder is null && persistent)
+        {
+            _root = Path.Combine(Path.GetTempPath(), $"stonk-order-path-tests-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(_root);
+            folder = Path.Combine(_root, "orders");
+        }
+
+        Folder = folder;
+        Broker = new FakeBroker(time);
+        Management = new FakeOrderManagement(time);
+        Journal = new RecordingJournal();
+        RiskGuard = new RiskGuard(RiskConfig, time, Calendar);
+        Ledger = new OrderLedger(persistent ? folder : null, time, Logs.For<OrderLedger>());
+        Ledger.OpenDay(DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(time.GetUtcNow(), MarketTimeZone.Seoul).DateTime));
+
+        // As in the worker: every order and every cancel goes through the DryRun gate first.
+        GatedBroker = new DryRunBrokerClient(Broker, Gate, Logs.For<DryRunBrokerClient>(), time);
+        GatedManagement = new DryRunOrderManagementClient(Management, Gate, Logs.For<DryRunOrderManagementClient>());
+        Executor = new OrderExecutor(GatedBroker, RiskGuard, Ledger, Gate, Journal, time, Logs.For<OrderExecutor>());
+        Monitor = new OrderMonitor(GatedManagement, Ledger, Options.Create(WorkerOptions), time, Logs.For<OrderMonitor>());
+        Flattener = new EndOfDayFlattener(Executor, Monitor, Ledger, Options.Create(RiskConfig), time, Logs.For<EndOfDayFlattener>());
+    }
+
+    public TimeProvider Time { get; }
+
+    public OrderSubmissionGate Gate { get; }
+
+    public RiskConfig RiskConfig { get; }
+
+    public WorkerOptions WorkerOptions { get; }
+
+    public IMarketCalendar Calendar { get; }
+
+    public string? Folder { get; }
+
+    public FakeBroker Broker { get; }
+
+    public FakeOrderManagement Management { get; }
+
+    public IBrokerClient GatedBroker { get; }
+
+    public IOrderManagementClient GatedManagement { get; }
+
+    public RecordingJournal Journal { get; }
+
+    public RiskGuard RiskGuard { get; }
+
+    public OrderLedger Ledger { get; }
+
+    public OrderExecutor Executor { get; }
+
+    public OrderMonitor Monitor { get; }
+
+    public EndOfDayFlattener Flattener { get; }
+
+    public LogCollector Logs { get; } = new();
+
+    public AccountBalance Balance => new(Broker.Cash, Broker.Cash, Broker.Cash, Ledger.RealizedPnLToday, Broker.UnrealizedPnL, Broker.Positions.ToList(), Time.GetUtcNow());
+
+    public void Dispose()
+    {
+        if (_root is not null && Directory.Exists(_root))
+        {
+            Directory.Delete(_root, recursive: true);
+        }
     }
 }
 

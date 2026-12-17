@@ -43,6 +43,7 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddStonkWorkerCore(builder.Configuration);
 
 builder.Services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
+builder.Services.AddStonkOrderPath();
 builder.Services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
 builder.Services.AddHostedService<TradingHostedService>();
 builder.Services.AddHostedService<MarketDataHostedService>();

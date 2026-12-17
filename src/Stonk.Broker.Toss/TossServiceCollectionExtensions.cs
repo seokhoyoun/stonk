@@ -67,6 +67,18 @@ public static class TossServiceCollectionExtensions
             sp.GetRequiredService<ILogger<DryRunBrokerClient>>(),
             sp.GetService<TimeProvider>()));
 
+        services.AddSingleton(sp => new TossOrderManagementClient(
+            sp.GetRequiredService<TossApiClient>(),
+            sp.GetRequiredService<TossAccountResolver>(),
+            sp.GetRequiredService<OrderSubmissionGate>(),
+            sp.GetRequiredService<ILogger<TossOrderManagementClient>>()));
+
+        // Cancelling is an order request too: it goes through the same DryRun gate.
+        services.AddSingleton<IOrderManagementClient>(sp => new DryRunOrderManagementClient(
+            sp.GetRequiredService<TossOrderManagementClient>(),
+            sp.GetRequiredService<OrderSubmissionGate>(),
+            sp.GetRequiredService<ILogger<DryRunOrderManagementClient>>()));
+
         services.AddSingleton<IMinuteBarClient>(sp => new TossMinuteBarClient(
             sp.GetRequiredService<TossApiClient>(),
             sp.GetRequiredService<IOptions<TossOptions>>(),

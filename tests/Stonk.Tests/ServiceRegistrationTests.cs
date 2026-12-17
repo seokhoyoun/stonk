@@ -31,6 +31,7 @@ public sealed class ServiceRegistrationTests
         services.AddSingleton(TimeProvider.System);
         services.AddStonkWorkerCore(configuration);
         services.AddSingleton<ITradeJournal, LoggingTradeJournal>();
+        services.AddStonkOrderPath();
         services.AddSingleton<ITradingStrategy, NoOpIntradayStrategy>();
         services.AddSingleton<TradingHostedService>();
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true });
