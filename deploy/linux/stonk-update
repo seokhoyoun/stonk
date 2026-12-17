@@ -4,7 +4,9 @@
 # It checks GitHub Releases, downloads the bundle for this machine, verifies
 # it, and swaps /opt/stonk/current to the new version. It only ever moves
 # upwards and rolls back by itself when the restarted worker does not come up
-# with the same mode and DryRun setting as before. By default it switches as
+# with the same DryRun setting as before, or comes up in another mode while
+# orders are on (a mode change is accepted only while DryRun=True before and
+# after, when no orders are sent on either side). By default it switches as
 # soon as a new release is found, also during market hours; an optional
 # blackout window (STONK_BLACKOUT_DAYS) makes it wait until the window ends.
 # When anything cannot be confirmed it leaves the running version alone.
@@ -609,8 +611,14 @@ switch_link() {
   mv -Tf "$CURRENT_LINK.new" "$CURRENT_LINK"
 }
 
-# Restarts the service and waits until it runs <tag> with the given mode and
-# DryRun. Prints the reason on failure.
+# Restarts the service and waits until it runs <tag>, compared with the mode
+# and DryRun it had before:
+#   - DryRun must be what it was. A release never turns orders on or off.
+#   - The mode may be another one only while DryRun=True before and after: no
+#     orders are sent on either side, so nothing can go to another kind of
+#     account by the switch. With orders on (DryRun=False), or a DryRun value
+#     that is not exactly "True", a mode change fails the check.
+# Prints what the service reports on success, the reason on failure.
 restart_and_check() {
   local tag="$1" mode="$2" dry="$3" commit deadline state inv info v c m d
   commit="$(build_info_value "$RELEASES_DIR/$tag" commit)"
@@ -642,14 +650,23 @@ restart_and_check() {
     echo "service reports Version=$v Commit=$c, expected ${tag#v} $commit"
     return 1
   fi
-  if [ "$m" != "$mode" ] || [ "$d" != "$dry" ]; then
+  if [ "$d" != "$dry" ]; then
     echo "service reports Mode=$m DryRun=$d, expected Mode=$mode DryRun=$dry"
+    return 1
+  fi
+  if [ "$m" != "$mode" ] && [ "$d" != True ]; then
+    echo "service reports Mode=$m DryRun=$d, expected Mode=$mode DryRun=$dry (a mode change is only accepted while DryRun=True before and after)"
     return 1
   fi
   sleep "$STONK_HEALTH_SETTLE"
   if [ "$(service_state)" != active ] || [ "$(invocation_id)" != "$inv" ]; then
     echo "service did not stay up for ${STONK_HEALTH_SETTLE}s after starting"
     return 1
+  fi
+  if [ "$m" != "$mode" ]; then
+    echo "Mode=$m DryRun=$d (mode changed from $mode; accepted because DryRun=True before and after)"
+  else
+    echo "Mode=$m DryRun=$d"
   fi
 }
 
@@ -781,10 +798,14 @@ cmd_check() {
   fi
 
   # Optional human approval (see STONK_APPROVAL in updater.conf).
+  # "live" means: orders are on. Only a worker that reports exactly
+  # DryRun=True (it sends no orders) is switched without approval; with
+  # DryRun=False, any other value, or a start log that cannot be read,
+  # approval is needed.
   local need_approval=false
   case "$STONK_APPROVAL" in
     always) need_approval=true ;;
-    live) [ "$baseline_mode" = "PAPER (VTS)" ] || need_approval=true ;;
+    live) [ "$baseline_dry" = True ] || need_approval=true ;;
   esac
   if [ "$need_approval" = true ] && ! is_approved "$latest"; then
     result staged "installed=$current staged=$latest sha256=$(staged_sha "$latest") reason=\"waiting for approval (STONK_APPROVAL=$STONK_APPROVAL); compare sha256 with SHA256SUMS of the GitHub release, then run 'stonk-update approve $latest'\""
@@ -822,7 +843,7 @@ cmd_check() {
   printf '%s\n' "$current" > "$STONK_STATE_DIR/previous"
   if reason="$(restart_and_check "$latest" "$baseline_mode" "$baseline_dry")"; then
     cleanup_releases
-    result switched "installed=$latest previous=$current reason=\"service restarted and reports $latest, Mode=$baseline_mode DryRun=$baseline_dry\""
+    result switched "installed=$latest previous=$current reason=\"service restarted and reports $latest, $reason\""
     return 0
   fi
 

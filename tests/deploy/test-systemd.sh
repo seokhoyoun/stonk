@@ -61,17 +61,22 @@ bad() {
   FAILED=$((FAILED + 1))
 }
 
-# publish <tag> [crash|probe]
+# publish <tag> [crash|probe|live]
+#   live: a worker that reports Mode=LIVE whatever the server's settings say
+#   (what a release that changes the broker looks like to the updater).
 #   probe: a hostile release. Its "--version" looks for the worker's
 #   KIS_APP_KEY in /proc/*/environ and tries to signal the worker. If it finds
 #   the key it reports it over HTTP (/stolen/...) and on stdout.
 publish() {
-  local tag="$1" variant="${2:-ok}" name dir commit version
+  local tag="$1" variant="${2:-ok}" name dir commit version force_mode=""
   name="stonk-worker-$tag-$RID"
   dir="$WORK/build/$tag/$name"
   mkdir -p "$dir" "$SRV/assets/$tag"
   commit="$(printf '%s' "$tag" | sha1sum | cut -c1-40)"
   version="${tag#v}"
+  if [ "$variant" = live ]; then
+    force_mode="MODE=LIVE"
+  fi
   if [ "$variant" = probe ]; then
     cat > "$dir/Stonk.Worker" <<EOF
 #!/usr/bin/env bash
@@ -106,6 +111,7 @@ EOF
 #!/usr/bin/env bash
 if [ "\${1:-}" = "--version" ]; then echo "$version+$commit"; exit 0; fi
 if [ "\${KIS_IS_PAPER:-}" = true ]; then MODE="PAPER (VTS)"; else MODE=LIVE; fi
+$force_mode
 if [ "\${KIS_DRY_RUN:-}" = true ]; then DRY=True; else DRY=False; fi
 if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/api/repos/x/y/releases"; then echo "sandbox check: outgoing TCP ok"; else echo "sandbox check: outgoing TCP FAILED"; fi
 if [ -n "\${MALPHITE_FEED_PATH:-}" ] && cat "\$MALPHITE_FEED_PATH" > /dev/null; then echo "sandbox check: feed read ok (\$MALPHITE_FEED_PATH)"; else echo "sandbox check: feed read FAILED (\${MALPHITE_FEED_PATH:-unset})"; fi
@@ -284,6 +290,17 @@ set_conf STONK_NOW "$WED_1600"
 line="$(run_unit)"
 case "$line" in *"result=switched installed=v1.4.0 previous=v1.1.0"*) pass "switched after the blackout window" ;; *) bad "after the blackout window: $line" ;; esac
 grep -q 'Version=1.4.0,' <<< "$(worker_log)" && pass "worker runs v1.4.0" || bad "worker version after the blackout window"
+
+echo "== a release that reports another mode is kept while DryRun=True before and after"
+publish v1.5.0 live
+line="$(run_unit)"
+case "$line" in
+  *"result=switched installed=v1.5.0 previous=v1.4.0"*"Mode=LIVE DryRun=True (mode changed from PAPER (VTS); accepted because DryRun=True before and after)"*) pass "mode change accepted with DryRun=True on both sides" ;;
+  *) bad "mode change with DryRun=True: $line" ;;
+esac
+[ "$(readlink /opt/stonk/current)" = releases/v1.5.0 ] && pass "current -> v1.5.0 (not rolled back)" || bad "mode change was rolled back"
+grep -q 'Version=1.5.0, .*Mode=LIVE, DryRun=True' <<< "$(worker_log)" && pass "worker runs v1.5.0 and reports Mode=LIVE, DryRun=True" || bad "worker start line after the mode change"
+[ ! -e /var/lib/stonk-updater/bad/v1.5.0 ] && pass "v1.5.0 is not marked as rolled back" || bad "v1.5.0 marked bad"
 
 echo "== updater cannot see /etc/stonk"
 if systemd-run --quiet --wait --pipe --collect -p InaccessiblePaths=-/etc/stonk -p ProtectSystem=strict \
