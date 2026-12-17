@@ -2,50 +2,6 @@ using Stonk.Core.Models;
 
 namespace Stonk.Backtest;
 
-/// <summary>How a fee or tax that is not a whole won is rounded.</summary>
-public enum CostRounding
-{
-    /// <summary>Up to the next whole won (the costlier assumption; the default).</summary>
-    Ceiling = 0,
-
-    /// <summary>Down to a whole won.</summary>
-    Floor = 1
-}
-
-/// <summary>When money from a sale can pay for a new buy.</summary>
-public enum SaleProceedsUse
-{
-    /// <summary>Right after the sale fills, on the same day (the default).</summary>
-    SameDay = 0,
-
-    /// <summary>Only from the next trading day in the data.</summary>
-    NextTradingDay = 1
-}
-
-/// <summary>Explicit trading costs. Rates are fractions: 0.002 is 0.20%.</summary>
-public sealed record CostSettings
-{
-    /// <summary>Broker commission on the traded amount, charged on buys and on sells.</summary>
-    public decimal CommissionRate { get; init; } = 0.0005m;
-
-    /// <summary>Tax on the amount of a sale (securities transaction tax and its surtax together).</summary>
-    public decimal SellTaxRate { get; init; } = 0.0020m;
-
-    public CostRounding Rounding { get; init; } = CostRounding.Ceiling;
-}
-
-/// <summary>How far from the next bar's open a market order fills, in KRX ticks, always against the order.</summary>
-public sealed record FillSettings
-{
-    /// <summary>Ticks given up for crossing the bid-ask spread.</summary>
-    public int SpreadTicks { get; init; } = 1;
-
-    /// <summary>Further ticks given up for slippage.</summary>
-    public int SlippageTicks { get; init; }
-
-    public int AdverseTicks => SpreadTicks + SlippageTicks;
-}
-
 public sealed record BacktestSettings
 {
     /// <summary>Cash at the start. Cash account only: it is never allowed to go below zero.</summary>

@@ -1,11 +1,9 @@
-using System.Globalization;
 using Stonk.Backtest.Data;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Core.Strategies;
-using Stonk.Core.Trading;
 
 namespace Stonk.Backtest;
 
@@ -41,13 +39,6 @@ public sealed class BacktestEngine
         return new Run(_source, _watchlist, _settings, strategy).ExecuteAsync(cancellationToken);
     }
 
-    private sealed record PendingOrder(
-        long Sequence,
-        OrderRequest Request,
-        TimeOnly SignalTime,
-        decimal ReservedCash,
-        bool IsFlatten);
-
     private sealed class SessionAccumulator
     {
         public List<MinuteBar> Bars { get; } = [];
@@ -67,18 +58,15 @@ public sealed class BacktestEngine
         private readonly IWatchlistSource _watchlist;
         private readonly BacktestSettings _settings;
         private readonly ITradingStrategy _strategy;
-        private readonly CostModel _costs;
         private readonly SimulatedClock _clock = new();
         private readonly RiskGuard _riskGuard;
         private readonly TimeZoneInfo _zone;
         private readonly MarketSessionConfig _session;
 
-        // The account's positions and what a sale realizes: the same class the live order records use.
-        private readonly PositionBook _book = new();
-        private readonly Dictionary<string, decimal> _lastPrice = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, TimeOnly> _lastBarTimeToday = new(StringComparer.Ordinal);
+        // Cash, positions, waiting orders, fills and costs: the same class the live
+        // worker's virtual fills use (DryRun), so an order fills the same way in both.
+        private readonly SimulatedAccount _account;
         private readonly Dictionary<string, (DateOnly Date, decimal Close)> _lastCloseRead = new(StringComparer.Ordinal);
-        private readonly List<PendingOrder> _pending = [];
 
         private readonly List<DayResult> _days = [];
         private readonly List<SignalRecord> _signals = [];
@@ -88,11 +76,6 @@ public sealed class BacktestEngine
         private readonly List<string> _notes = [];
         private readonly SortedSet<string> _dataSources = new(StringComparer.Ordinal);
 
-        private decimal _cash;
-        private decimal _unsettledProceeds;
-        private decimal _minimumCash;
-        private decimal _realizedToday;
-        private long _sequence;
 
         public Run(IMinuteBarSource source, IWatchlistSource watchlist, BacktestSettings settings, ITradingStrategy strategy)
         {
@@ -100,14 +83,12 @@ public sealed class BacktestEngine
             _watchlist = watchlist;
             _settings = settings;
             _strategy = strategy;
-            _costs = new CostModel(settings.Costs);
             _session = settings.Risk.MarketSession;
             _zone = MarketTimeZone.Resolve(_session.TimeZoneId);
 
             // The live worker's RiskGuard, on the simulated clock.
             _riskGuard = new RiskGuard(settings.Risk, _clock);
-            _cash = settings.InitialCash;
-            _minimumCash = settings.InitialCash;
+            _account = new SimulatedAccount(settings.InitialCash, settings.Costs, settings.Fills, settings.ProceedsUse);
         }
 
         public async Task<BacktestResult> ExecuteAsync(CancellationToken cancellationToken)
@@ -141,18 +122,15 @@ public sealed class BacktestEngine
                 _trades.AsReadOnly(),
                 _rejections.AsReadOnly(),
                 _notes.AsReadOnly(),
-                _minimumCash);
+                _account.MinimumCash);
         }
 
         private async Task RunDayAsync(DateOnly date, DateOnly? previousDate, CancellationToken cancellationToken)
         {
             // Money from yesterday's sales is usable today under either proceeds rule.
-            _cash += _unsettledProceeds;
-            _unsettledProceeds = 0m;
-            _realizedToday = 0m;
-            _lastBarTimeToday.Clear();
+            _account.StartDay();
 
-            var startEquity = Equity();
+            var startEquity = _account.Equity;
             var fillsBefore = _fills.Count;
             var tradesBefore = _trades.Count;
 
@@ -161,7 +139,7 @@ public sealed class BacktestEngine
             // Watched symbols, plus anything still held (it has to be priced and sold).
             var dayBars = new Dictionary<string, IReadOnlyList<MinuteBar>>(StringComparer.Ordinal);
             var sessions = new Dictionary<string, SessionAccumulator>(StringComparer.Ordinal);
-            var held = _book.Positions.Select(p => p.Symbol);
+            var held = _account.Positions.Select(p => p.Symbol);
             foreach (var symbol in selection.Symbols.Concat(held).Distinct(StringComparer.Ordinal))
             {
                 // Look up yesterday's close first: loading today's file replaces the remembered close.
@@ -218,8 +196,7 @@ public sealed class BacktestEngine
                     session.High = Math.Max(session.High, bar.High);
                     session.Low = Math.Min(session.Low, bar.Low);
                     session.Volume += bar.Volume;
-                    _lastPrice[symbol] = bar.Close;
-                    _lastBarTimeToday[symbol] = bar.Time;
+                    _account.MarkBar(bar);
                 }
 
                 // 3. End-of-day flatten.
@@ -236,7 +213,7 @@ public sealed class BacktestEngine
 
                 // 4. The rule, once per watched symbol that has this bar. One balance
                 // snapshot for the whole minute, like the live loop's one per cycle.
-                var balance = BuildBalance();
+                var balance = _account.BuildBalance(_clock.GetUtcNow());
                 foreach (var symbol in watched)
                 {
                     if (!current.ContainsKey(symbol))
@@ -273,15 +250,15 @@ public sealed class BacktestEngine
                 }
             }
 
-            CloseDay(date);
+            Record(_account.CloseDay(date, _session.MarketCloseTime, _settings.FlattenAt is not null));
 
-            if (_cash < 0m)
+            if (_account.Cash < 0m)
             {
                 throw new InvalidOperationException(
-                    $"Backtest engine error: cash went below zero on {date:yyyy-MM-dd} ({_cash}).");
+                    $"Backtest engine error: cash went below zero on {date:yyyy-MM-dd} ({_account.Cash}).");
             }
 
-            var endEquity = Equity();
+            var endEquity = _account.Equity;
             var dayFills = _fills.Skip(fillsBefore).ToList();
             _days.Add(new DayResult(
                 Date: date,
@@ -296,8 +273,8 @@ public sealed class BacktestEngine
                 Commission: dayFills.Sum(f => f.Commission),
                 Tax: dayFills.Sum(f => f.Tax),
                 SpreadSlippageCost: dayFills.Sum(f => f.SpreadSlippageCost),
-                EndCash: _cash + _unsettledProceeds,
-                OpenPositions: _book.Positions.Count,
+                EndCash: _account.Cash + _account.UnsettledProceeds,
+                OpenPositions: _account.Positions.Count,
                 WatchedSymbols: selection.Symbols.Count,
                 WatchedSymbolsWithData: watched.Count,
                 WatchlistOrigin: selection.Origin));
@@ -368,281 +345,56 @@ public sealed class BacktestEngine
             // The live loop records the submission whatever the broker answers.
             _riskGuard.RecordOrderSubmission(request.Symbol, request.Side);
 
-            // What a broker does for a cash account.
-            if (!_lastPrice.TryGetValue(request.Symbol, out var lastPrice))
+            // What a broker does for a cash account, then a fill on the next bar.
+            if (_account.Submit(request, date, closeTime, out _) is { } refusal)
             {
-                Reject(date, closeTime, request, RejectionStage.Submission, "No price is known for this symbol.");
-                return;
-            }
-
-            if (request.Type == OrderType.Limit && !KrxTickSize.IsAligned(request.Price))
-            {
-                Reject(date, closeTime, request, RejectionStage.Submission,
-                    $"Limit price {Format(request.Price)} is not on the KRX tick grid.");
-                return;
-            }
-
-            var reserved = 0m;
-            if (request.Side == OrderSide.Sell)
-            {
-                var heldQuantity = _book.QuantityOf(request.Symbol);
-                var alreadySelling = _pending
-                    .Where(p => p.Request.Side == OrderSide.Sell && p.Request.Symbol == request.Symbol)
-                    .Sum(p => p.Request.Quantity);
-                if (request.Quantity > heldQuantity - alreadySelling)
-                {
-                    Reject(date, closeTime, request, RejectionStage.Submission,
-                        $"Sell quantity {request.Quantity} exceeds the {heldQuantity - alreadySelling} shares free to sell (no short selling).");
-                    return;
-                }
-            }
-            else
-            {
-                var estimatePrice = request.Type == OrderType.Limit ? request.Price : lastPrice;
-                reserved = _costs.BuyCost(estimatePrice, request.Quantity);
-                var orderable = OrderableCash();
-                if (reserved > orderable)
-                {
-                    Reject(date, closeTime, request, RejectionStage.Submission,
-                        $"Estimated cost {Format(reserved)} exceeds orderable cash {Format(orderable)}.");
-                    return;
-                }
-            }
-
-            _pending.Add(new PendingOrder(++_sequence, request, closeTime, reserved, IsFlatten: false));
-        }
-
-        private void FillPendingOrders(DateOnly date, TimeOnly minute, Dictionary<string, MinuteBar> current)
-        {
-            if (_pending.Count == 0)
-            {
-                return;
-            }
-
-            foreach (var order in _pending.ToList())
-            {
-                if (!current.TryGetValue(order.Request.Symbol, out var bar))
-                {
-                    continue; // waits for the symbol's next bar
-                }
-
-                _pending.Remove(order);
-                var price = FillPrice(order.Request, bar, out var crossedAtOpen);
-                if (price is null)
-                {
-                    Reject(date, minute, order.Request, RejectionStage.Expired,
-                        $"Limit {Format(order.Request.Price)} was not traded through on the next bar; the order lapsed.");
-                    continue;
-                }
-
-                var kind = order.IsFlatten ? FillKind.Flatten : FillKind.Signal;
-                var spreadReference = crossedAtOpen ? bar.Open : price.Value;
-                Execute(order, date, minute, bar.Open, spreadReference, price.Value, kind, bar.Volume);
+                Reject(date, closeTime, request, RejectionStage.Submission, refusal);
             }
         }
 
-        /// <summary>
-        /// The price an order gets on the bar after its signal, or <c>null</c> when a
-        /// limit order does not fill.
-        /// Market: the bar's open moved against the order by the configured ticks.
-        /// Limit: when the open is already at or through the limit, as a market order
-        /// but never worse than the limit; otherwise at the limit, and only when the
-        /// bar traded strictly through it (a touch is not counted as a fill).
-        /// </summary>
-        private decimal? FillPrice(OrderRequest request, MinuteBar bar, out bool crossedAtOpen)
-        {
-            var ticks = _settings.Fills.AdverseTicks;
-            var isBuy = request.Side == OrderSide.Buy;
-            var marketable = isBuy ? KrxTickSize.StepUp(bar.Open, ticks) : KrxTickSize.StepDown(bar.Open, ticks);
-
-            if (request.Type == OrderType.Market)
-            {
-                crossedAtOpen = true;
-                return marketable;
-            }
-
-            var limit = request.Price;
-            if (isBuy ? bar.Open <= limit : bar.Open >= limit)
-            {
-                crossedAtOpen = true;
-                return isBuy ? Math.Min(limit, marketable) : Math.Max(limit, marketable);
-            }
-
-            crossedAtOpen = false;
-            return (isBuy ? bar.Low < limit : bar.High > limit) ? limit : null;
-        }
-
-        private void Execute(
-            PendingOrder order,
-            DateOnly date,
-            TimeOnly time,
-            decimal referencePrice,
-            decimal spreadReference,
-            decimal price,
-            FillKind kind,
-            long barVolume)
-        {
-            var request = order.Request;
-
-            if (request.Side == OrderSide.Buy)
-            {
-                // Never spend cash that is not there: a gap up shrinks the order.
-                var quantity = request.Quantity;
-                if (_costs.BuyCost(price, quantity) > _cash)
-                {
-                    quantity = _costs.MaxAffordableQuantity(_cash, price);
-                }
-
-                if (quantity <= 0)
-                {
-                    Reject(date, time, request, RejectionStage.Fill,
-                        $"Cash {Format(_cash)} does not pay for one share at {Format(price)}.");
-                    return;
-                }
-
-                var amount = price * quantity;
-                var commission = _costs.Commission(amount);
-                _cash -= amount + commission;
-                _minimumCash = Math.Min(_minimumCash, _cash);
-
-                _book.ApplyBuy(request.Symbol, quantity, amount, commission);
-
-                _fills.Add(new FillRecord(
-                    date, time, order.SignalTime, request.Symbol, request.Side, request.Type, kind,
-                    request.Quantity, quantity, referencePrice, price, amount, commission, 0m,
-                    Math.Abs(price - spreadReference) * quantity, _cash, barVolume, request.Reason ?? string.Empty));
-                return;
-            }
-
-            var sellQuantity = Math.Min(request.Quantity, _book.QuantityOf(request.Symbol));
-            if (sellQuantity <= 0)
-            {
-                Reject(date, time, request, RejectionStage.Fill, "Nothing is held to sell.");
-                return;
-            }
-
-            var sellAmount = price * sellQuantity;
-            var sellCommission = _costs.Commission(sellAmount);
-            var tax = _costs.SellTax(sellAmount);
-
-            // Average cost: the sold shares take their share of the cost and of the buy commission.
-            var sale = _book.ApplySell(request.Symbol, sellQuantity, sellAmount, sellCommission, tax);
-
-            var proceeds = sellAmount - sellCommission - tax;
-            if (_settings.ProceedsUse == SaleProceedsUse.SameDay)
-            {
-                _cash += proceeds;
-            }
-            else
-            {
-                _unsettledProceeds += proceeds;
-            }
-
-            _realizedToday += sale.Net;
-
-            _fills.Add(new FillRecord(
-                date, time, order.SignalTime, request.Symbol, request.Side, request.Type, kind,
-                request.Quantity, sellQuantity, referencePrice, price, sellAmount, sellCommission, tax,
-                Math.Abs(price - spreadReference) * sellQuantity, _cash, barVolume, request.Reason ?? string.Empty));
-            _trades.Add(new ClosedTrade(
-                date, time, request.Symbol, sellQuantity, sale.AverageBuyPrice, price,
-                sale.Gross, sale.BuyCommissionOut, sellCommission, tax, sale.Net));
-        }
+        private void FillPendingOrders(DateOnly date, TimeOnly minute, Dictionary<string, MinuteBar> current) =>
+            Record(_account.FillOn(date, minute, current));
 
         /// <summary>From the flatten time on: cancel what is open and sell everything held.</summary>
         private void Flatten(DateOnly date, TimeOnly closeTime)
         {
-            foreach (var order in _pending)
-            {
-                Reject(date, closeTime, order.Request, RejectionStage.Expired, "Cancelled by the end-of-day flatten.");
-            }
-
-            _pending.Clear();
-            foreach (var position in _book.Positions)
-            {
-                _pending.Add(new PendingOrder(
-                    ++_sequence,
-                    new OrderRequest(position.Symbol, OrderSide.Sell, OrderType.Market, position.Quantity, Reason: "End-of-day flatten"),
-                    closeTime,
-                    ReservedCash: 0m,
-                    IsFlatten: true));
-            }
+            Record(_account.CancelPending(date, closeTime, "Cancelled by the end-of-day flatten."));
+            _account.AddFlattenOrders(date, closeTime);
         }
 
-        private void CloseDay(DateOnly date)
+        /// <summary>Turns what happened in the account into the report's rows.</summary>
+        private void Record(IEnumerable<SimulatedOutcome> outcomes)
         {
-            var close = _session.MarketCloseTime;
-            foreach (var order in _pending.ToList())
+            foreach (var outcome in outcomes)
             {
-                if (!order.IsFlatten)
+                var request = outcome.Order.Request;
+                if (outcome is SimulatedLapse lapse)
                 {
-                    Reject(date, close, order.Request, RejectionStage.Expired,
-                        "No later bar for the symbol on this day; the order lapsed.");
+                    var stage = lapse.Kind == SimulatedLapseKind.Unfillable ? RejectionStage.Fill : RejectionStage.Expired;
+                    Reject(lapse.Date, lapse.Time, request, stage, lapse.Reason);
+                    continue;
+                }
+
+                var fill = (SimulatedFill)outcome;
+                var kind = fill.Kind switch
+                {
+                    SimulatedFillKind.Flatten => FillKind.Flatten,
+                    SimulatedFillKind.FlattenAtLastClose => FillKind.FlattenAtLastClose,
+                    _ => FillKind.Signal
+                };
+                _fills.Add(new FillRecord(
+                    fill.Date, fill.Time, fill.Order.SignalTime, request.Symbol, request.Side, request.Type, kind,
+                    request.Quantity, fill.Quantity, fill.ReferencePrice, fill.Price, fill.Amount, fill.Commission, fill.Tax,
+                    fill.SpreadSlippageCost, fill.CashAfter, fill.BarVolume, request.Reason ?? string.Empty));
+
+                if (fill.Sale is { } sale)
+                {
+                    _trades.Add(new ClosedTrade(
+                        fill.Date, fill.Time, request.Symbol, fill.Quantity, sale.AverageBuyPrice, fill.Price,
+                        sale.Gross, sale.BuyCommissionOut, fill.Commission, fill.Tax, sale.Net));
                 }
             }
-
-            _pending.Clear();
-
-            if (_settings.FlattenAt is null)
-            {
-                return;
-            }
-
-            // Flatten is on, so nothing may stay overnight. A symbol with no bar after
-            // the flatten time is sold at its last close, moved against the sale.
-            foreach (var holding in _book.Positions)
-            {
-                var symbol = holding.Symbol;
-                var reference = _lastPrice[symbol];
-                var price = KrxTickSize.StepDown(reference, _settings.Fills.AdverseTicks);
-                var time = _lastBarTimeToday.TryGetValue(symbol, out var lastBarTime) ? lastBarTime : close;
-                var order = new PendingOrder(
-                    ++_sequence,
-                    new OrderRequest(symbol, OrderSide.Sell, OrderType.Market, holding.Quantity, Reason: "End-of-day flatten (no later bar)"),
-                    time.AddMinutes(1),
-                    ReservedCash: 0m,
-                    IsFlatten: true);
-                Execute(order, date, time, reference, reference, price, FillKind.FlattenAtLastClose, barVolume: 0);
-            }
         }
-
-        private AccountBalance BuildBalance()
-        {
-            var positions = new List<Position>();
-            var unrealized = 0m;
-            foreach (var holding in _book.Positions)
-            {
-                var symbol = holding.Symbol;
-                var price = _lastPrice[symbol];
-                var average = holding.AveragePrice;
-                var pnl = (price - average) * holding.Quantity;
-                unrealized += pnl;
-                positions.Add(new Position(
-                    Symbol: symbol,
-                    Name: string.Empty,
-                    Quantity: holding.Quantity,
-                    AveragePurchasePrice: average,
-                    CurrentPrice: price,
-                    EvaluationAmount: price * holding.Quantity,
-                    UnrealizedPnL: pnl,
-                    ProfitRate: average == 0m ? 0m : (price / average - 1m) * 100m));
-            }
-
-            return new AccountBalance(
-                TotalCash: _cash + _unsettledProceeds,
-                OrderableCash: OrderableCash(),
-                TotalEvaluationAmount: Equity(),
-                RealizedPnL: _realizedToday,
-                UnrealizedPnL: unrealized,
-                Positions: positions.AsReadOnly(),
-                RetrievedAt: _clock.GetUtcNow());
-        }
-
-        /// <summary>Cash not already set aside for buy orders that have not filled yet.</summary>
-        private decimal OrderableCash() => Math.Max(0m, _cash - _pending.Sum(p => p.ReservedCash));
-
-        private decimal Equity() =>
-            _cash + _unsettledProceeds + _book.Positions.Sum(p => p.Quantity * _lastPrice.GetValueOrDefault(p.Symbol));
 
         private void Reject(DateOnly date, TimeOnly time, OrderRequest request, RejectionStage stage, string reason) =>
             _rejections.Add(new RejectedOrder(
@@ -660,7 +412,5 @@ public sealed class BacktestEngine
 
             return -1;
         }
-
-        private static string Format(decimal value) => value.ToString("0.####", CultureInfo.InvariantCulture);
     }
 }

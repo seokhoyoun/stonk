@@ -73,6 +73,7 @@ Stonk.sln
 | 설정 | 기본값 | 설명 |
 | --- | --- | --- |
 | `Trading:DryRun` (`STONK_DRY_RUN`) | `true` | 주문 요청을 증권사에 보내지 않고 주문 내용만 로그에 남깁니다. **정확히 `false`일 때만** 주문을 보냅니다. 값이 없거나 참/거짓이 아니면 `true`로 봅니다 |
+| `VirtualTrading:InitialCash` (`VirtualTrading__InitialCash`) | `10000000` | DryRun일 때 보내지 않은 주문을 실제 분봉으로 가상 체결하는 가상 계좌의 시작 현금. 중립적인 기본값이니 서버에서 정합니다. DryRun이 꺼져 있으면 쓰지 않습니다 ([가상 체결](docs/architecture.md#가상-체결-dryrun)) |
 | `Risk:TradingEnabled` | `true` | `false` 설정 시 모든 주문 즉시 차단 (킬 스위치) |
 | `Risk:MaxSingleOrderAmount` | `1,000,000` | 단일 주문 최대 금액 제한 (KRW) |
 | `Risk:MaxDailyLoss` | `100,000` | 일일 실현+평가 손실 한도 (KRW) |

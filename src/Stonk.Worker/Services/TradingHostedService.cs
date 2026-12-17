@@ -9,6 +9,7 @@ using Stonk.Core.Models;
 using Stonk.Core.Strategies;
 using Stonk.Core.Trading;
 using Stonk.Worker.Orders;
+using Stonk.Worker.Virtual;
 
 namespace Stonk.Worker.Services;
 
@@ -20,6 +21,8 @@ namespace Stonk.Worker.Services;
 /// On every pass it also follows up the orders that have not ended
 /// (<see cref="OrderMonitor"/>), and from the flatten time on it closes the
 /// program's positions instead of asking the rule (<see cref="EndOfDayFlattener"/>).
+/// While DryRun is on, the orders it keeps back are filled virtually against the
+/// same minute bars, and the rule sees the virtual account (<see cref="VirtualAccount"/>).
 /// See docs/architecture.md and docs/backtest.md.
 /// </summary>
 public sealed class TradingHostedService : BackgroundService
@@ -47,6 +50,7 @@ public sealed class TradingHostedService : BackgroundService
     private readonly IMinuteBarSink _barSink;
     private readonly IPreviousCloseProvider _previousClose;
     private readonly BarTimingStats _barTiming = new();
+    private readonly VirtualAccount? _virtual;
 
     private IReadOnlyList<string>? _cachedFeedSymbols;
     private DateOnly? _cachedFeedAsOfDate;
@@ -81,7 +85,8 @@ public sealed class TradingHostedService : BackgroundService
         TimeProvider timeProvider,
         ILogger<TradingHostedService> logger,
         IMinuteBarSink? barSink = null,
-        IPreviousCloseProvider? previousClose = null)
+        IPreviousCloseProvider? previousClose = null,
+        VirtualAccount? virtualAccount = null)
     {
         _brokerClient = brokerClient ?? throw new ArgumentNullException(nameof(brokerClient));
         _barClient = barClient ?? throw new ArgumentNullException(nameof(barClient));
@@ -108,7 +113,11 @@ public sealed class TradingHostedService : BackgroundService
             TimeSpan.FromSeconds(Math.Max(5, _workerOptions.MaxBarEvaluationDelaySeconds)));
         _barSink = barSink ?? NullMinuteBarSink.Instance;
         _previousClose = previousClose ?? NoPreviousCloseProvider.Instance;
+        _virtual = virtualAccount;
     }
+
+    /// <summary>DryRun is on and the virtual account is wired: the rule sees it, and DryRun's orders fill in it.</summary>
+    private bool VirtualFills => _orderGate.IsDryRun && _virtual is { IsActive: true };
 
     public async Task<IReadOnlyList<string>> ResolveWatchSymbolsAsync(CancellationToken cancellationToken = default)
     {
@@ -257,6 +266,7 @@ public sealed class TradingHostedService : BackgroundService
                 {
                     LogBarTimingOfFinishedDays();
                     SummarizeDayAfterClose();
+                    CloseVirtualDay();
                     _logger.LogDebug("KRX market is currently closed. Waiting for market open.");
                     var wait = _orderMonitor.HasWork ? _workerOptions.PollIntervalSeconds : _workerOptions.ClosedMarketPollIntervalSeconds;
                     await DelayAsync(TimeSpan.FromSeconds(Math.Max(1, wait)), stoppingToken).ConfigureAwait(false);
@@ -360,7 +370,12 @@ public sealed class TradingHostedService : BackgroundService
         // It is fetched before any bar is taken: if it fails, nothing is marked as
         // decided and the next pass tries the minute again.
         var marketDate = MarketDate(now);
-        if (_cycleBalance is null && !flattening)
+        if (VirtualFills)
+        {
+            // The virtual account stands in for the real one: no balance query.
+            _virtual!.OpenDay(marketDate);
+        }
+        else if (_cycleBalance is null && !flattening)
         {
             try
             {
@@ -388,7 +403,7 @@ public sealed class TradingHostedService : BackgroundService
 
         // The broker does not report the day's realized profit and loss; the program's
         // own order records do (null when they cannot tell).
-        var balance = _cycleBalance is null ? null : WithRealizedPnL(_cycleBalance);
+        var balance = VirtualFills ? null : _cycleBalance is null ? null : WithRealizedPnL(_cycleBalance);
         var failures = 0;
         string? firstFailure = null;
 
@@ -424,6 +439,17 @@ public sealed class TradingHostedService : BackgroundService
             foreach (var bar in update.NewBars)
             {
                 _barSink.Offer(bar);
+            }
+
+            // Waiting virtual orders fill on the new bars before the rule looks at them,
+            // as in the backtest (a late bar fills too: it happened).
+            if (VirtualFills)
+            {
+                _virtual!.OnBars(update.NewBars);
+                if (update.ToEvaluate is not null && !flattening)
+                {
+                    balance = _virtual.Balance();
+                }
             }
 
             _barTiming.AddSkipped(marketDate, update.SkippedLateBars);
@@ -515,6 +541,18 @@ public sealed class TradingHostedService : BackgroundService
     /// <summary>One pass of the end-of-day flatten. A failure is logged; the next pass tries again.</summary>
     private async Task FlattenAsync(CancellationToken cancellationToken)
     {
+        if (VirtualFills)
+        {
+            _virtual!.OpenDay(MarketDate(_timeProvider.GetUtcNow()));
+            if (_virtual.Positions.Count == 0 && _virtual.Pending.Count == 0)
+            {
+                return;
+            }
+
+            await _flattener.RunAsync(_virtual.Balance(), cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         // Nothing of the program's to cancel or sell: no broker call at all.
         if (_ledger.Positions.Count == 0 && !_ledger.Orders.Any(o => !o.IsDryRun && o.State == LedgerOrderState.Open))
         {
@@ -574,6 +612,15 @@ public sealed class TradingHostedService : BackgroundService
         _flattener.ReportAfterClose(today);
     }
 
+    /// <summary>After the close: the virtual day's result, once (DryRun only).</summary>
+    private void CloseVirtualDay()
+    {
+        if (VirtualFills)
+        {
+            _virtual!.CloseDayIfOver();
+        }
+    }
+
     private static string DescribePositions(IReadOnlyList<BookPosition> positions) =>
         positions.Count == 0 ? "none" : string.Join(", ", positions.Select(p => $"{p.Symbol} x{p.Quantity}"));
 
@@ -589,6 +636,16 @@ public sealed class TradingHostedService : BackgroundService
             _logger.LogInformation(
                 "DryRun is ON ({DecidedBy}): no order is sent to the broker. Signals and order intents are only logged.",
                 _orderGate.DecidedBy);
+            if (VirtualFills)
+            {
+                _logger.LogInformation(
+                    "[VIRTUAL] Virtual fills are ON: orders DryRun keeps back are filled virtually against the broker's minute bars with the backtest's fill and cost rules. " +
+                    "The trading rule and RiskGuard see the virtual account (cash {Cash}, positions [{Positions}]); real positions are not shown to the rule. Records: {Folder}.",
+                    _virtual!.Cash.ToString("0", CultureInfo.InvariantCulture),
+                    DescribePositions(_virtual.Positions),
+                    _virtual.RecordsDirectory ?? "(none)");
+            }
+
             return;
         }
 

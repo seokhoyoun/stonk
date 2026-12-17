@@ -14,4 +14,11 @@ public sealed record OrderRequest(
     /// was split under the single-order limit (<see cref="Risk.SellSplitter"/>).
     /// </summary>
     public int Part { get; init; }
+
+    /// <summary>
+    /// True for an order that sells a virtual position (DryRun's virtual fills). The
+    /// order road refuses it outright unless DryRun is on: a virtual position is
+    /// never sold with a real order.
+    /// </summary>
+    public bool VirtualOnly { get; init; }
 }

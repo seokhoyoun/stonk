@@ -18,9 +18,9 @@
 
 들어 있는 것:
 
-- `src/Stonk.Backtest`: 검증 엔진, 비용과 체결 모델, 보고서, 가짜 시세 생성기, 명령줄 처리. `Stonk.Core`만 참조합니다.
+- `src/Stonk.Backtest`: 검증 엔진, 보고서, 가짜 시세 생성기, 명령줄 처리. `Stonk.Core`만 참조합니다.
 - `src/Stonk.Backtest.Cli`: 위를 실행 파일로 감싼 것 (`Program.cs` 세 줄).
-- `Stonk.Core`에 더한 공유 코드: 전략 입력(`StrategyContext`), 분봉(`MinuteBar`), 시세 파일 형식(`MinuteBarFile`, [docs/minute-bar-format.md](minute-bar-format.md)), KRX 호가 단위(`KrxTickSize`).
+- `Stonk.Core`에 더한 공유 코드: 전략 입력(`StrategyContext`), 분봉(`MinuteBar`), 시세 파일 형식(`MinuteBarFile`, [docs/minute-bar-format.md](minute-bar-format.md)), KRX 호가 단위(`KrxTickSize`), 체결과 비용(`Stonk.Core/Trading/Simulation`의 `SimulatedAccount`, `CostModel`). 체결과 비용은 워커의 가상 체결(DryRun)도 같은 클래스로 셈합니다 ([docs/architecture.md](architecture.md)의 "가상 체결").
 
 없는 것:
 
@@ -176,7 +176,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - **마감 무렵의 봉.** 실전 루프는 15:30에 멈추므로 15:29에 시작한 봉과 15:30에 시작한 봉은 규칙에 넘어가지 않습니다. 검증은 그 봉들에서도 규칙을 부르지만, 그때 나온 주문은 `RiskGuard`가 장 마감으로 거절합니다. 그리고 넥스트레이드에서 거래되지 않는 종목의 15:29 봉은 16:00까지 값이 바뀝니다. 파일에는 최종 값이 들어 있습니다.
 - **장중에 본 봉과 파일의 봉이 다를 수 있는 곳.** 파일은 장 마감 뒤 다시 받은 최종 값입니다. 장중에 받은 값과 다르면 서버가 그 수를 로그에 남깁니다 (`changedAfterwards`). 마감 무렵 말고는 0이어야 합니다. **서버에서 처음 돌려 봐야 압니다.**
 - **장중에 빠진 분.** 실전에서 조회가 실패해 건너뛴 분은, 그 뒤의 봉이 올 때 함께 채워집니다. 검증의 파일에는 처음부터 다 있습니다.
-- **체결과 잔고.** 검증은 가정한 체결(다음 봉 시가, 한 틱 불리하게)과 그에 따른 가상 잔고를 씁니다. 실전의 잔고는 증권사가 준 실제 잔고입니다. 지금 실전은 주문이 체결됐는지 묻지 않습니다 ([docs/architecture.md](architecture.md)의 "아직 없는 것").
+- **체결과 잔고.** 검증은 가정한 체결(다음 봉 시가, 한 틱 불리하게)과 그에 따른 가상 잔고를 씁니다. DryRun인 실전은 같은 코드로 같은 가정의 가상 체결과 가상 잔고를 씁니다 ([docs/architecture.md](architecture.md)의 "가상 체결"). DryRun을 끈 실전의 잔고는 증권사가 준 실제 잔고이고, 체결은 증권사의 주문 조회로 확인합니다.
 - **수정주가.** 시세는 수정주가를 적용하지 않은 가격입니다. 액면분할 같은 일이 있던 날에는 전일 종가와 그날 가격 사이에 큰 틈이 있습니다. 전일 종가를 쓰는 규칙은 그런 날을 따로 다뤄야 합니다.
 - **장 시간이 바뀌는 날.** 검증은 시세 파일의 09:00~15:30 봉을 모두 씁니다. 실전은 거래소가 알려 준 그날의 정규장 시간 안에서만 규칙을 부릅니다 (늦게 여는 날에는 열 때까지 기다립니다).
 
@@ -225,7 +225,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - 틱은 KRX 호가 단위 표에 따라 한 틱씩 옮깁니다. 4,995원에서 두 틱 위는 5,000원을 지나 5,010원입니다.
 - 기본은 호가 차이 1틱, 미끄러짐 0틱입니다. 1틱은 가격대에 따라 0.05%~0.25%쯤이고, 사고팔 때 한 번씩 냅니다.
 - 체결가를 그 봉의 고가·저가 안으로 끌어오지 않습니다 (불리한 쪽 그대로 둡니다).
-- 지정가 주문은 다음 봉 하나에서만 살아 있습니다. **실전 루프에는 미체결 주문을 조회하거나 취소하는 코드가 아직 없습니다.** 지정가를 내는 규칙을 실전에 올리려면 그것부터 만들어야 합니다.
+- 지정가 주문은 다음 봉 하나에서만 살아 있습니다. 실전은 규칙의 주문이 `Worker:UnfilledOrderLifetimeSeconds`(60초) 안에 체결되지 않으면 남은 수량을 취소합니다 (`OrderMonitor`). 다음 봉 하나와 60초는 같은 시간이 아니니, 지정가를 내는 규칙은 둘의 차이를 보십시오.
 - 호가 단위에 맞지 않는 지정가는 거절합니다.
 - 부분 체결은 없습니다. 대신 체결 수량이 그 봉 거래량의 10%를 넘은 체결을 세어 보고서에 적습니다. 그런 체결이 많으면 이 가정이 낙관적이라는 뜻입니다.
 
@@ -255,7 +255,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 
 - 그 종목의 뒤 봉이 없으면 그날 마지막 종가에서 불리한 쪽으로 옮긴 값에 판 것으로 칩니다. 보고서가 이런 체결을 따로 셉니다 (`FlattenAtLastClose`).
 - 정리가 켜져 있으면 보유는 다음 날로 넘어가지 않습니다. `off`면 넘기고, 날마다 마지막 종가로 평가합니다.
-- **실전 루프에는 장 마감 전 정리가 아직 없습니다.** 정리를 켠 결과를 믿고 규칙을 실전에 올리려면 같은 동작을 실전에 먼저 넣어야 합니다.
+- 실전 루프도 같은 설정(`Risk:MarketSession:FlattenBeforeClose`, `FlattenTime`)으로 정리합니다 (`EndOfDayFlattener`). 실전의 정리 매도는 리스크 가드를 지나고 1회 주문 한도 아래로 나눠 냅니다.
 
 ### RiskGuard
 
@@ -264,7 +264,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - **1회 주문 한도는 매수만 막습니다.** 규칙의 매도가 한도를 넘으면 실전과 같은 코드(`SellSplitter`)로 한도 아래의 주문 여러 개로 나눠, 하나씩 RiskGuard에 넣고 다음 봉에 체결합니다. 실전도 같은 매도를 같은 크기로 나눠 냅니다 (`OrderExecutor`).
 - RiskGuard가 보는 시각은 봉이 끝난 시각입니다. 15:09 봉은 15:10:00에 끝나므로 그 봉에서 난 매수 신호는 매수 마감에 걸립니다.
 - 일일 손실 한도에는 그날 실현 손익(비용 포함)과 보유의 평가 손익을 넘깁니다.
-- **지금의 RiskGuard는 일일 손실 한도를 넘으면 매도 주문도 막습니다.** 손실이 난 보유를 규칙이 팔려고 해도 거절된다는 뜻입니다. 실전에서도 같습니다. 검증에서는 장 마감 전 정리가 RiskGuard를 거치지 않고 팔아 줍니다. 이 동작을 그대로 둘지는 정해야 할 일입니다 (시험 `UnrealizedLossCountsTowardTheDailyLossLimit_AndBlocksEvenTheExit`가 지금의 동작을 고정해 둡니다).
+- **일일 손실 한도는 매수만 막습니다.** 한도를 넘은 뒤에도 규칙은 손실이 난 보유를 팔 수 있습니다. 실전에서도 같습니다.
 
 ## 보고서
 
@@ -334,6 +334,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - 날짜별 피드: 그날 장 시작 전에 만들어진 피드만 씀.
 - 보고서: 요약 지표(낙폭, 이긴 비율, 잣대 비교), 사람용·기계용·CSV의 숫자가 같음, 가짜 시세 경고.
 - 시세 파일 형식, 가짜 시세 생성기(씨앗 고정), 명령줄의 끝 코드.
+- 가상 체결(DryRun인 실전): 같은 봉과 같은 규칙으로 하루를 돌리면 체결 하나하나와 실현손익, 끝 현금이 검증과 같음 (중간에 재시작해도), 재시작해도 가상 계좌가 이어짐, DryRun을 끄면 가상 보유를 보지도 팔지도 않음.
 - 실전 루프: 끝난 봉 하나에 규칙을 한 번만 부름, 늦게 온 봉은 적기만 하고 묻지 않음, 한 종목의 조회 실패가 다른 종목을 막지 않음, 자리 표시 전략은 주문을 내지 않음, 같은 봉에 대해 실전과 검증의 입력이 같음.
 
 ## 확인한 것과 확인하지 못한 것

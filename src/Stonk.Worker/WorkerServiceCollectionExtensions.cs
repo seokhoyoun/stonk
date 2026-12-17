@@ -9,6 +9,7 @@ using Stonk.Core.Trading;
 using Microsoft.Extensions.Logging;
 using Stonk.Worker.MarketData;
 using Stonk.Worker.Orders;
+using Stonk.Worker.Virtual;
 
 namespace Stonk.Worker;
 
@@ -26,6 +27,7 @@ public static class WorkerServiceCollectionExtensions
 
         services.AddOptions<RiskConfig>().Bind(configuration.GetSection(RiskConfig.SectionName));
         services.AddOptions<WorkerOptions>().Bind(configuration.GetSection(WorkerOptions.SectionName));
+        services.AddOptions<VirtualTradingOptions>().Bind(configuration.GetSection(VirtualTradingOptions.SectionName));
 
         services.AddOrderSubmissionGate(configuration);
         services.AddTossBroker(configuration);
@@ -45,7 +47,8 @@ public static class WorkerServiceCollectionExtensions
     /// <summary>
     /// The order path of the trading loop: the order records, the one road every
     /// order takes, the follow-up of orders that have not ended, and the end-of-day
-    /// flatten. Needs an <see cref="ITradeJournal"/> to be registered as well.
+    /// flatten, and the virtual account that fills DryRun's orders (it does nothing
+    /// while DryRun is off). Needs an <see cref="ITradeJournal"/> to be registered as well.
     /// </summary>
     public static IServiceCollection AddStonkOrderPath(this IServiceCollection services)
     {
@@ -55,6 +58,7 @@ public static class WorkerServiceCollectionExtensions
             sp.GetRequiredService<IOptions<WorkerOptions>>().Value.OrderRecordsDirectory,
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<ILogger<OrderLedger>>()));
+        services.AddSingleton<VirtualAccount>();
         services.AddSingleton<OrderExecutor>();
         services.AddSingleton<OrderMonitor>();
         services.AddSingleton<EndOfDayFlattener>();
