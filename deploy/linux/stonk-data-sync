@@ -4,7 +4,11 @@
 #
 # It only copies files out of the outbox folder the worker writes
 # (/var/lib/stonk-worker/outbox): it never touches the worker, its unit, its
-# settings or its recorded bars. Not configured, rclone missing, or an
+# settings or its recorded bars. After a copy it checks the remote with
+# "rclone check" and writes upload receipts (name, size, SHA-256 of each archive
+# the remote holds intact) into /var/lib/stonk/sync-receipts/uploaded.tsv. The
+# worker frees a recorded day from the server only once its archive is listed
+# there (docs/data-sync.md). Not configured, rclone missing, or an
 # outbox that does not exist yet: it says so in one line and exits 0. A
 # failed upload exits non-zero (the unit shows "failed"); the next timer run
 # tries again. Either way the trading worker is not affected.
@@ -15,6 +19,7 @@
 #   STONK_SYNC_OUTBOX      outbox folder (default /var/lib/stonk-worker/outbox)
 #   STONK_SYNC_BWLIMIT     rclone --bwlimit (default 2M)
 #   STONK_SYNC_RCLONE_CONFIG  rclone config file (default /var/lib/stonk-sync/rclone.conf)
+#   STONK_SYNC_RECEIPTS    upload receipts file (default /var/lib/stonk/sync-receipts/uploaded.tsv)
 set -uo pipefail
 
 remote="${STONK_SYNC_REMOTE:-}"
@@ -22,6 +27,7 @@ folder="${STONK_SYNC_FOLDER:-stonk-data}"
 outbox="${STONK_SYNC_OUTBOX:-/var/lib/stonk-worker/outbox}"
 bwlimit="${STONK_SYNC_BWLIMIT:-2M}"
 config="${STONK_SYNC_RCLONE_CONFIG:-/var/lib/stonk-sync/rclone.conf}"
+receipts="${STONK_SYNC_RECEIPTS:-/var/lib/stonk/sync-receipts/uploaded.tsv}"
 
 say() { echo "stonk-data-sync: $*"; }
 
@@ -54,7 +60,17 @@ if [ ! -d "$outbox" ]; then
   exit 0
 fi
 
-count="$(find "$outbox" -maxdepth 1 -type f -name 'stonk-day-*.tar.gz' | wc -l)"
+# What each archive is before the copy: only an archive that is still exactly
+# this after the check gets a receipt (the worker may rewrite one meanwhile).
+declare -A before=()
+while IFS= read -r -d '' file; do
+  name="${file##*/}"
+  sum="$(sha256sum -- "$file" 2>/dev/null | cut -d' ' -f1)" || continue
+  size="$(stat -c %s -- "$file" 2>/dev/null)" || continue
+  [ -n "$sum" ] && before["$name"]="$sum $size"
+done < <(find "$outbox" -maxdepth 1 -type f -name 'stonk-day-*.tar.gz' -print0)
+
+count="${#before[@]}"
 say "copying $count archive(s) from $outbox to $remote:$folder/daily"
 
 # copy, never sync: nothing on the remote is ever deleted from here.
@@ -78,4 +94,53 @@ if [ "$status" -ne 0 ]; then
   say "upload failed (rclone exit $status); the next run tries again. The trading worker is not affected."
   exit "$status"
 fi
-say "done."
+# Receipts: which archives the remote now holds intact (same size and hash),
+# checked by rclone itself rather than trusted from the copy's exit code.
+receipts_dir="${receipts%/*}"
+if [ "$count" -eq 0 ]; then
+  say "done (nothing to confirm)."
+  exit 0
+fi
+if [ ! -d "$receipts_dir" ] || [ ! -w "$receipts_dir" ]; then
+  say "done, but $receipts_dir is missing or not writable: no upload receipts, so the worker frees no recorded day (run deploy/linux/install.sh again)."
+  exit 0
+fi
+
+match="$(mktemp)"
+merged="$(mktemp)"
+trap 'rm -f "$match" "$merged"' EXIT
+# Differences make rclone check exit non-zero; only the list of matching files is used.
+rclone check "$outbox" "$remote:$folder/daily" \
+  --config "$config" \
+  --one-way \
+  --include 'stonk-day-*.tar.gz' \
+  --max-depth 1 \
+  --match "$match" \
+  --checkers 4 \
+  --contimeout 30s \
+  --timeout 5m \
+  --log-level ERROR || true
+
+stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+[ -f "$receipts" ] && cat -- "$receipts" > "$merged"
+confirmed=0
+while IFS= read -r name; do
+  [[ "$name" =~ ^stonk-day-[0-9]{4}-[0-9]{2}-[0-9]{2}\.tar\.gz$ ]] || continue
+  [ -n "${before[$name]:-}" ] || continue
+  file="$outbox/$name"
+  [ -f "$file" ] || continue
+  sum="$(sha256sum -- "$file" 2>/dev/null | cut -d' ' -f1)" || continue
+  size="$(stat -c %s -- "$file" 2>/dev/null)" || continue
+  [ "${before[$name]}" = "$sum $size" ] || continue
+  printf '%s\t%s\t%s\t%s\n' "$name" "$size" "$sum" "$stamp" >> "$merged"
+  confirmed=$((confirmed + 1))
+done < "$match"
+
+# One line per archive name, the newest; written whole and renamed into place.
+partial="$receipts_dir/.uploaded.tsv.$$.tmp"
+awk -F'\t' 'NF >= 3 { if (!($1 in last)) order[++n] = $1; last[$1] = $0 }
+             END { for (i = 1; i <= n; i++) print last[order[i]] }' "$merged" > "$partial" \
+  && chmod 0644 "$partial" \
+  && mv -f -- "$partial" "$receipts"
+rm -f -- "$partial"
+say "done; $confirmed of $count archive(s) confirmed on the remote (receipts in $receipts)."

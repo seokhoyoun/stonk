@@ -21,6 +21,10 @@ public static class MarketDataServiceCollectionExtensions
             .Bind(configuration.GetSection(DataOutboxOptions.SectionName));
 
         services.AddSingleton<MarketDataStorage>();
+        services.AddSingleton(sp => new MarketDataDiskGuard(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<MarketDataOptions>>(),
+            sp.GetRequiredService<MarketDataStorage>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<MarketDataDiskGuard>>()));
         services.AddSingleton<TradingDayLog>();
         services.AddSingleton<DataOutbox>();
         services.AddSingleton<MinuteBarRecorder>();
@@ -28,6 +32,7 @@ public static class MarketDataServiceCollectionExtensions
         services.AddSingleton<MarketDataWatchlist>();
         services.AddSingleton<IPreviousCloseProvider, RecordedPreviousCloseProvider>();
         services.AddSingleton<MarketDataService>();
+        services.AddSingleton<RecordingOnlyBarPoller>();
         return services;
     }
 }

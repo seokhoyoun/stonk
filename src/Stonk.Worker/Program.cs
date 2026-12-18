@@ -67,6 +67,8 @@ builder.Services.AddStonkOrderPath();
 builder.Services.AddSingleton<ITradingStrategy, RecipeStrategy>();
 builder.Services.AddHostedService<TradingHostedService>();
 builder.Services.AddHostedService<MarketDataHostedService>();
+// The symbols recorded but not traded (MarketData:RecordTopN, docs/market-data.md).
+builder.Services.AddHostedService<RecordingOnlyBarHostedService>();
 // The encrypted status file for the dashboard (docs/dashboard.md). Off by default;
 // disk only. Publishing it is a separate unit with its own account.
 builder.Services.AddStatusSnapshot(builder.Configuration);

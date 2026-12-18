@@ -20,6 +20,7 @@
 | `stonk-data-sync.timer` / `.service` | 하루 묶음을 rclone으로 구글 드라이브에 올림. `stonk-sync` 계정. 설정하기 전에는 꺼져 있다 ([data-sync.md](data-sync.md)) | systemd |
 | `stonk-recipe-fetch.timer` / `.service` | 연구용 PC가 올린 레시피를 rclone으로 받아 워커의 검사를 거쳐 놓음. 매시. `stonk-sync` 계정. 설정하기 전에는 꺼져 있다 ([recipes.md](recipes.md#레시피가-서버로-오는-길)) | systemd |
 | `/var/lib/stonk/recipes/` | 레시피 (`current.json`). `stonk-sync` 0755, 레시피는 0644 | 쓰기: `stonk-recipe-fetch`. 워커는 읽기만 |
+| `/var/lib/stonk/sync-receipts/` | 업로드 영수증 (`uploaded.tsv`, 구글 드라이브에 올라간 것이 확인된 하루 묶음). `stonk-sync` 0755, 영수증은 0644 | 쓰기: `stonk-data-sync`. 워커는 읽기만 하고, 여기 적힌 날만 서버에서 비운다 ([market-data.md](market-data.md#서버에-두는-기간)) |
 | `/etc/stonk-sync/sync.env`, `/var/lib/stonk-sync/` | 올리는 곳의 이름(비밀값 없음, root 0600)과 rclone 설정·구글 로그인(`stonk-sync` 0700) | 사람, rclone |
 
 ## 처음 설치 (Oracle Cloud, x64와 ARM 공통)
@@ -291,13 +292,14 @@ sudo stonk-update check --i-accept-replacing-during-market-hours   # 교체 금�
 
 자동 업데이트 스크립트(`/usr/local/bin/stonk-update`)와 systemd 유닛은 릴리스 묶음에 들어 있지 않다. 릴리스를 받아 교체해도 이 스크립트와 유닛은 바뀌지 않고, 저장소의 `deploy/linux/install.sh`가 설치할 때만 바뀐다.
 
-**재설치 한 번으로 반영되는 것은 셋이다.**
+**재설치 한 번으로 반영되는 것은 넷이다.**
 
 | 바뀐 것 | 어디에 있나 | 재설치하지 않으면 |
 | --- | --- | --- |
 | 자동 업데이트의 새 기본값 (교체 금지 시간 없음) | `/usr/local/bin/stonk-update` | 예전 스크립트가 평일 08:30~15:40에는 받아 두기만 한다 |
 | Mode가 바뀌는 교체를 받아들이는 규칙 (전후 모두 `DryRun=True`일 때만), `STONK_APPROVAL=live`의 새 뜻 | `/usr/local/bin/stonk-update` | **브로커를 바꾸는 릴리스가 서버에 올라가지 못한다.** 아래 "브로커를 바꾸는 릴리스와 재설치의 순서" |
 | 워커의 상태 폴더 (`StateDirectory=stonk-worker`) | `stonk-worker.service` | 워커가 쓸 수 있는 폴더가 없어 시세가 쌓이지 않고, 토스증권 접근 토큰을 다른 프로세스와 나눠 쓰지 못한다 (`broker check`와 `market-data fetch`가 돌지 않는다). 워커는 경고를 남기고 그대로 돈다 ([market-data.md](market-data.md#서버에서-한-번-해야-하는-일)) |
+| 업로드 영수증 (영수증 폴더, 새 `stonk-data-sync`, 유닛의 `ReadWritePaths`, 2시간마다의 타이머) | `/usr/local/bin/stonk-data-sync`, `stonk-data-sync.service`/`.timer`, `/var/lib/stonk/sync-receipts` | 하루 묶음은 그대로 올라가지만 영수증이 없어 **워커가 어떤 날도 서버에서 비우지 않는다.** 분봉이 용량 한도에 닿으면 과거 분봉 받기가 멈추고 하루에 한 번 경고가 남는다. 매매에는 영향이 없다 ([data-sync.md](data-sync.md#서버-올리는-쪽-stonk-data-sync)) |
 
 절차 (장 밖 시간에 하는 것이 좋다):
 

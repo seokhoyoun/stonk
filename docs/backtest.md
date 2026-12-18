@@ -203,7 +203,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - `--feed-history <폴더>`: 폴더의 피드 파일(`*.json`, [docs/malphite-feed-spec.md](malphite-feed-spec.md))을 워커와 같은 로더와 검증으로 읽습니다. 거래일마다 **그날 장 시작(기본 09:00) 전에 만들어진(`generatedAt`) 가장 새 피드**의 상위 `--top-n` 종목을 씁니다. 더 나중에 만들어진 피드는 그날에 쓰지 않습니다. 피드 파일 하나라도 검증에 실패하면 멈춥니다.
 - `--symbols`: 고정 목록. `--feed-history`와 함께 주면 피드가 없는 날에만 씁니다.
 - `--feed-history`가 없고 시세 폴더에 서버가 기록한 그날의 감시 종목(`<날짜>/day.json`, 하루 묶음과 `import-days`가 넣음, [data-sync.md](data-sync.md))이 있으면 날마다 그 목록을 씁니다. 그날 장이 열릴 때 워커가 실제로 보던 종목입니다. 기록이 없는 날은 `--symbols`, 그것도 없으면 아래와 같습니다.
-- 모두 없으면 그날 시세 파일이 있는 모든 종목을 봅니다.
+- 모두 없으면 그날 시세 파일이 있는 모든 종목을 봅니다. **서버는 매매 종목(30)보다 많은 기록 종목(기본 200)의 시세를 적으므로**([market-data.md](market-data.md#감시-종목과-피드)), 기록(`day.json`)이 없는 날을 이것으로 돌리면 실전보다 훨씬 많은 종목을 보게 됩니다. 그런 날이 섞인 기간은 `--symbols`나 `--feed-history`와 `--top-n 30`을 주십시오. `day.json`의 `watchlist`는 예전처럼 매매 종목이고, 함께 적히는 기록 종목(`recorded`)은 검증이 읽지 않습니다.
 
 고정 목록이나 "파일이 있는 모든 종목"은 그 목록 자체가 나중에 정해진 것일 수 있습니다. 예를 들어 오늘의 상위 종목 목록으로 지난 몇 달의 시세를 받아 돌리면, 그 종목들이 그때도 상위였는지는 알 수 없습니다. 보고서의 "감시 종목" 줄과 `daily.csv`의 `watchlist_origin`에 어떤 목록을 썼는지 적히니 결과를 읽을 때 함께 보십시오.
 

@@ -5,7 +5,8 @@ Wants=network-online.target
 After=network-online.target
 # Deliberately no Requires=, After= or PartOf= on stonk-worker.service: this
 # unit never starts, stops, restarts or waits for the worker, and the worker
-# does not know it exists. It only reads the worker's outbox folder.
+# does not know it exists. It only reads the worker's outbox folder, and writes
+# its upload receipts into /var/lib/stonk/sync-receipts.
 
 [Service]
 Type=oneshot
@@ -37,6 +38,9 @@ CacheDirectory=stonk-sync
 CacheDirectoryMode=0700
 InaccessiblePaths=-/etc/stonk -/opt/stonk -/var/lib/stonk-updater
 ProtectSystem=strict
+# The one place it writes outside its own folders: the upload receipts the
+# worker reads before it frees a recorded day (docs/data-sync.md).
+ReadWritePaths=-/var/lib/stonk/sync-receipts
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

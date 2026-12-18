@@ -104,6 +104,7 @@ public static class MarketDataCommand
         output.WriteLine($"기록 설정: {(options.Enabled ? "켜짐" : "꺼짐")}, 보관 {options.RetentionDays}일, 용량 한도 {options.MaxTotalMegabytes}MB, " +
                          $"장 마감 뒤 그날 분봉 다시 받기 {(options.ExactBarsAfterClose ? "함" : "안 함")}, " +
                          $"과거 분봉 {(options.BackfillEnabled ? $"{options.BackfillDays}일 전까지 받음" : "받지 않음")}");
+        output.WriteLine($"기록 종목: 피드 상위 {options.RecordTopN}종목 (매매 종목은 언제나 포함), 서버에 두는 기간 {options.KeepDays}일, 디스크 여유 하한 {options.LowDiskFreeMegabytes}MB");
         output.WriteLine($"증권사 키({broker.Name}): {(broker.HasCredentials ? "설정됨" : "없음 (키가 없으면 아무것도 기록하지 않습니다)")}");
 
         if (!Directory.Exists(storage.MinuteDirectory))
@@ -142,6 +143,7 @@ public static class MarketDataCommand
 
         var state = BackfillState.Load(storage.StateDirectory);
         output.WriteLine($"과거 분봉을 물었는데 봉이 없던 종목-일: {state.EmptyCount}");
+        output.WriteLine($"올라간 것을 확인하고 서버에서 비운 날: {ReleasedDays.Load(storage.StateDirectory).Count}일");
         return ExitOk;
     }
 

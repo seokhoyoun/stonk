@@ -34,36 +34,34 @@ public sealed class TradingDayLog
         Path.Combine(Directory, date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".json");
 
     /// <summary>
-    /// Notes what the worker watches right now during the session of <paramref name="day"/>.
-    /// The first list of the day is the day's watchlist; later differences are added as changes.
+    /// Notes what the worker watches right now during the session of <paramref name="day"/>:
+    /// <paramref name="symbols"/> is the trading list (the record's <c>watchlist</c>, which the
+    /// backtest uses), <paramref name="recorded"/> the recording list (the record's <c>recorded</c>).
+    /// The first list of the day is the day's list; later differences are added as changes.
     /// </summary>
-    public void Observe(TradingDay day, IReadOnlyList<string> symbols, string origin, string timeZoneId, DateTimeOffset now)
+    public void Observe(
+        TradingDay day,
+        IReadOnlyList<string> symbols,
+        string origin,
+        string timeZoneId,
+        DateTimeOffset now,
+        IReadOnlyList<string>? recorded = null)
     {
         ArgumentNullException.ThrowIfNull(day);
         ArgumentNullException.ThrowIfNull(symbols);
         try
         {
-            var valid = symbols.Where(MinuteBarFile.IsValidSymbol).Distinct(StringComparer.Ordinal).ToList();
             var existing = _current is { } c && c.Date == day.Date ? c : TryRead(day.Date);
             var session = ToSession(day, timeZoneId);
 
-            TradingDayRecord next;
-            if (existing?.Watchlist is not { } watchlist)
+            var next = (existing ?? TradingDayRecord.Create(day.Date, session, null)) with
             {
-                next = TradingDayRecord.Create(day.Date, Better(existing?.Session, session),
-                    new TradingDayWatchlist(valid, origin, now, []));
-            }
-            else
+                Session = Better(existing?.Session, session),
+                Watchlist = Note(existing?.Watchlist, symbols, origin, now)
+            };
+            if (recorded is not null)
             {
-                var latest = watchlist.Changes.Count > 0 ? watchlist.Changes[^1].Symbols : watchlist.Symbols;
-                var changes = latest.SequenceEqual(valid, StringComparer.Ordinal)
-                    ? watchlist.Changes
-                    : [.. watchlist.Changes, new TradingDayWatchlistChange(now, valid, origin)];
-                next = existing with
-                {
-                    Session = Better(existing.Session, session),
-                    Watchlist = watchlist with { Changes = changes }
-                };
+                next = next with { Recorded = Note(existing?.Recorded, recorded, origin, now) };
             }
 
             if (existing is null || !SameContent(existing, next))
@@ -85,6 +83,21 @@ public sealed class TradingDayLog
                 _loggedProblem = problem;
             }
         }
+    }
+
+    /// <summary>The first list of the day, or the list so far with a change added when it differs.</summary>
+    private static TradingDayWatchlist Note(TradingDayWatchlist? list, IReadOnlyList<string> symbols, string origin, DateTimeOffset now)
+    {
+        var valid = symbols.Where(MinuteBarFile.IsValidSymbol).Distinct(StringComparer.Ordinal).ToList();
+        if (list is null)
+        {
+            return new TradingDayWatchlist(valid, origin, now, []);
+        }
+
+        var latest = list.Changes.Count > 0 ? list.Changes[^1].Symbols : list.Symbols;
+        return latest.SequenceEqual(valid, StringComparer.Ordinal)
+            ? list
+            : list with { Changes = [.. list.Changes, new TradingDayWatchlistChange(now, valid, origin)] };
     }
 
     /// <summary>

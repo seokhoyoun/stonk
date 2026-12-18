@@ -416,6 +416,16 @@ fi
 cat > /usr/local/bin/rclone <<'FAKE_RCLONE'
 #!/usr/bin/env bash
 echo "fake rclone: $1 $2 $3"
+# "check": every archive in the outbox is reported as matching the remote.
+if [ "$1" = check ]; then
+  source_dir="$2"
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --match ]; then shift; match_file="$1"; fi
+    shift
+  done
+  [ -n "${match_file:-}" ] && find "$source_dir" -maxdepth 1 -type f -name 'stonk-day-*.tar.gz' -printf '%f\n' > "$match_file"
+  exit "${FAKE_RCLONE_CHECK_EXIT:-0}"
+fi
 if cat "$2"/stonk-day-*.tar.gz > /dev/null; then echo "fake rclone: outbox readable"; else echo "fake rclone: outbox NOT readable"; fi
 if cat /var/lib/stonk-worker/market-data/kept > /dev/null 2>&1; then echo "fake rclone: worker data READABLE"; else echo "fake rclone: worker data not readable"; fi
 if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "fake rclone: stonk.env READABLE"; else echo "fake rclone: stonk.env not readable"; fi
@@ -431,6 +441,18 @@ grep -q 'worker data not readable' <<< "$out" && pass "the upload cannot read th
 grep -q 'stonk.env not readable' <<< "$out" && pass "the upload cannot read stonk.env" || bad "the upload can read stonk.env"
 grep -q 'BROKER KEY' <<< "$out" && bad "the broker key reached the upload" || pass "the broker key does not reach the upload"
 grep -q 'exit=0' <<< "$out" && pass "upload run succeeded" || bad "upload run failed: $out"
+receipts=/var/lib/stonk/sync-receipts/uploaded.tsv
+archive=/var/lib/stonk-worker/outbox/stonk-day-2026-12-16.tar.gz
+expected="$(printf 'stonk-day-2026-12-16.tar.gz\t%s\t%s\t' "$(stat -c %s "$archive")" "$(sha256sum "$archive" | cut -d' ' -f1)")"
+grep -q "^$expected" "$receipts" 2> /dev/null && pass "the upload writes a receipt with the archive's size and SHA-256" || bad "no receipt: $(cat "$receipts" 2>&1)"
+grep -q 'confirmed on the remote' <<< "$out" && pass "the upload says how many archives it confirmed" || bad "no confirmation line: $out"
+[ "$(stat -c '%a %U' /var/lib/stonk/sync-receipts)" = "755 stonk-sync" ] && pass "/var/lib/stonk/sync-receipts is 0755 stonk-sync" || bad "/var/lib/stonk/sync-receipts $(stat -c '%a %U' /var/lib/stonk/sync-receipts)"
+[ "$(stat -c '%a %U' "$receipts")" = "644 stonk-sync" ] && pass "the receipts are 0644 stonk-sync" || bad "receipts $(stat -c '%a %U' "$receipts")"
+runuser -u stonk -- cat "$receipts" > /dev/null && pass "the worker account can read the receipts" || bad "the worker account cannot read the receipts"
+runuser -u stonk -- touch /var/lib/stonk/sync-receipts/probe 2> /dev/null && bad "the worker account can write the receipts folder" || pass "the worker account cannot write the receipts folder"
+rm -f /var/lib/stonk/sync-receipts/probe
+out="$(run_sync)"
+[ "$(grep -c '^stonk-day-2026-12-16.tar.gz' "$receipts")" = 1 ] && pass "a second run keeps one receipt per archive" || bad "receipts after a second run: $(cat "$receipts")"
 
 echo 'FAKE_RCLONE_EXIT=1' >> /etc/stonk-sync/sync.env
 out="$(run_sync)"
@@ -713,6 +735,16 @@ chmod 0600 /var/lib/stonk-sync/rclone.conf
 cat > /usr/local/bin/rclone <<'FAKE_RCLONE'
 #!/usr/bin/env bash
 echo "fake rclone: $1 $2 $3"
+# "check": every archive in the outbox is reported as matching the remote.
+if [ "$1" = check ]; then
+  source_dir="$2"
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --match ]; then shift; match_file="$1"; fi
+    shift
+  done
+  [ -n "${match_file:-}" ] && find "$source_dir" -maxdepth 1 -type f -name 'stonk-day-*.tar.gz' -printf '%f\n' > "$match_file"
+  exit "${FAKE_RCLONE_CHECK_EXIT:-0}"
+fi
 if cat "$2"/magic-formula-*.md > /dev/null; then echo "fake rclone: reports readable"; else echo "fake rclone: reports NOT readable"; fi
 if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "fake rclone: stonk.env READABLE"; fi
 if ls /var/lib/stonk-worker > /dev/null 2>&1; then echo "fake rclone: worker data READABLE"; fi

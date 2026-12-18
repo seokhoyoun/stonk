@@ -19,8 +19,16 @@ public sealed class DataOutboxOptions
     public string Directory { get; set; } = "/var/lib/stonk-worker/outbox";
 
     /// <summary>
-    /// When the archives in the outbox take more room than this, the oldest days are
-    /// deleted from the outbox (never from the recorded bars). 0 means no cap.
+    /// When the archives in the outbox not yet confirmed uploaded take more room than this,
+    /// no new archive is written until uploads are confirmed (said once). Archives confirmed
+    /// uploaded are deleted from the outbox. 0 means no cap.
     /// </summary>
     public int MaxTotalMegabytes { get; set; } = 1024;
+
+    /// <summary>
+    /// The upload receipts the upload unit (stonk-data-sync) writes after it has checked that
+    /// archives arrived intact (docs/data-sync.md). Read only. A day's recorded bars are freed
+    /// from the server only once the archive of exactly those files is listed here.
+    /// </summary>
+    public string UploadReceiptsFile { get; set; } = "/var/lib/stonk/sync-receipts/uploaded.tsv";
 }

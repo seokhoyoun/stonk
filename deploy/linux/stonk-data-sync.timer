@@ -3,9 +3,12 @@ Description=Upload the daily price archives a few times each evening
 Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/data-sync.md
 
 [Timer]
-# After the worker has stored the day's final bars (from about 16:10 Korean
-# time) and outside the regular session. Runs with nothing new are cheap.
-OnCalendar=*-*-* 17,19,21,23:20:00 Asia/Seoul
+# Every two hours outside the regular session, from after the worker has stored
+# the day's final bars (about 16:10 Korean time) to before the open. The worker
+# frees an old recorded day only after a run here confirmed its upload, so a
+# long backfill moves on once per run (docs/data-sync.md). Runs with nothing new
+# are cheap.
+OnCalendar=*-*-* 17,19,21,23,01,03,05,07:20:00 Asia/Seoul
 RandomizedDelaySec=10min
 # A run missed while the server was off happens soon after boot.
 Persistent=true

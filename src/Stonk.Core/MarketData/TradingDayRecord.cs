@@ -12,7 +12,10 @@ namespace Stonk.Core.MarketData;
 /// <c>bars/&lt;date&gt;/day.json</c>, and read by the backtest for the per-day watchlist.
 /// </summary>
 /// <param name="Session">The session as the exchange calendar reported it.</param>
-/// <param name="Watchlist">The symbols the worker watched, or <c>null</c> when it was not running that day.</param>
+/// <param name="Watchlist">
+/// The symbols the worker's trading loop watched (the trading list), or <c>null</c> when it
+/// was not running that day. The backtest uses this as the day's watchlist.
+/// </param>
 public sealed record TradingDayRecord(
     string Format,
     int Version,
@@ -20,6 +23,15 @@ public sealed record TradingDayRecord(
     TradingDaySession Session,
     TradingDayWatchlist? Watchlist)
 {
+    /// <summary>
+    /// The symbols the worker recorded that day (the recording list, docs/market-data.md),
+    /// in the same shape as <see cref="Watchlist"/>. It always holds the trading list.
+    /// <c>null</c> in records written before it existed, and when the worker was not running.
+    /// Added without a version change: it is optional, readers that do not know it skip it,
+    /// and it never changes what <see cref="Watchlist"/> means.
+    /// </summary>
+    public TradingDayWatchlist? Recorded { get; init; }
+
     public const string FormatName = "stonk-trading-day";
     public const int FormatVersion = 1;
 
@@ -173,18 +185,26 @@ public static class TradingDayRecordFile
             throw new FormatException($"'{where}' has a session time that is not HH:mm.");
         }
 
-        if (record.Watchlist is { } watchlist)
-        {
-            CheckSymbols(watchlist.Symbols, where);
-            if (watchlist.Changes is null)
-            {
-                throw new FormatException($"'{where}' has a watchlist without a list of changes.");
-            }
+        CheckList(record.Watchlist, "watchlist", where);
+        CheckList(record.Recorded, "recorded list", where);
+    }
 
-            foreach (var change in watchlist.Changes)
-            {
-                CheckSymbols(change?.Symbols, where);
-            }
+    private static void CheckList(TradingDayWatchlist? list, string what, string where)
+    {
+        if (list is null)
+        {
+            return;
+        }
+
+        CheckSymbols(list.Symbols, where);
+        if (list.Changes is null)
+        {
+            throw new FormatException($"'{where}' has a {what} without a list of changes.");
+        }
+
+        foreach (var change in list.Changes)
+        {
+            CheckSymbols(change?.Symbols, where);
         }
     }
 
