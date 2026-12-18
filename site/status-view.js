@@ -1403,6 +1403,22 @@ export function render(snapshot, root, now = new Date(), options = {}) {
 
 // ---- The page around the status (browser only: app.js and the preview) ----------------
 
+const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+
+/**
+ * The masthead's dateline: the day the snapshot speaks of and when the server wrote it, in the
+ * market's clock ("2026년 12월 18일 금요일 · 10:05 업데이트 (한국 시간)").
+ */
+export function dateline(snapshot) {
+  const written = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(snapshot?.generatedAt ?? ""));
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(snapshot?.session?.date ?? "")) || written;
+  if (!day) return "업데이트 시각 알 수 없음";
+  const [y, m, d] = [day[1], day[2], day[3]].map(Number);
+  const weekday = WEEKDAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  const time = written ? ` · ${written[4]}:${written[5]} 업데이트 (한국 시간)` : "";
+  return `${y}년 ${m}월 ${d}일 ${weekday}요일${time}`;
+}
+
 /**
  * Draws the snapshot again without losing the reader's place: the focused control (and a chart's day),
  * tables pushed sideways, the picked stock, the scope and open days (root.viewState). Sets the page's
@@ -1423,6 +1439,11 @@ export function redraw(output, snapshot, { previous = null, settled = false, sti
     again?.focus({ preventScroll: true });
   }
   doc.documentElement.setAttribute("data-mode", result.mode);
+  const line = typeof doc.getElementById === "function" ? doc.getElementById("dateline") : null;
+  if (line) {
+    line.textContent = dateline(snapshot);
+    reveal(line, true);
+  }
   doc.title = `${result.mode === "live" ? "LIVE TRADING · " : ""}${result.fresh === "stale" ? "Server not responding · " : ""}stonk status`;
   return result;
 }

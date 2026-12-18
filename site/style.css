@@ -1,56 +1,56 @@
-/* Memphis on a working instrument (the owner's choice: "멤피스디자인 느낌"). Flat colour fields, thick
-   black outlines, solid offset blocks, circles, triangles, zigzags and squiggles: around and between
-   the sections, never behind a number. Tables, charts and figures sit on plain white and stay calm.
+/* A financial newspaper's markets page (the owner's choice: "신문 경제면 (파이낸셜 타임스풍)"). A style,
+   not a copy: no real paper's name, mark or masthead. Warm salmon paper, near-black ink, rules instead
+   of boxes: a masthead band with the date, thin column rules, hairlines between rows, dense tables,
+   charts drawn like a market chart (thin line, light gridlines, the last value written on it).
 
-   Two colour families that never trade places:
-   - meaning: red (up, buy, real orders), blue (down, sell), burnt orange (a stale server). They appear
-     only in numbers, chart marks, and the two warnings (the real-orders mode block, the stale server).
-   - decoration: yellow, mint, lilac and black. None of them is red or blue or near them, and none of
-     them is ever used for a number, a chart mark or a warning.
-   Installed fonts only: nothing is loaded from elsewhere. The patterns are SVG written into this file
-   (data: URLs, which the page's CSP allows as images). */
+   Colours in three families that never trade places:
+   - meaning: red (up, buy, real orders), blue (down, sell), burnt orange (a stale server). Only in
+     numbers, chart marks and the two warnings (the LIVE TRADING band, the stale-server band). All
+     readable on the paper and on every row tint (4.7:1 or more).
+   - accent: one quiet teal, for the controls that act (a pressed scope, an open day, a folded note),
+     far from red and blue on the colour wheel. Never a number, a chart mark or a warning.
+   - state: pale tints of the paper or the teal (the picked stock, the row pointed at, what is new).
+   Installed fonts only: headlines in the system serif, Korean in Malgun Gothic, numbers in Malgun
+   Gothic's tabular figures (Georgia's figures are old-style and proportional). Nothing is loaded
+   from elsewhere. */
 :root {
   color-scheme: light;
-  /* ground and ink */
-  --paper: #fff;       /* white, as Sottsass's laminates: the dots and squiggles carry the ground */
-  --panel: #fff;
-  --ink: #111;
-  --label: #4d4d4d;     /* labels and notes: 8.4:1 on white */
-  --cell: #d4d0c6;      /* every table cell's border */
-  --label-bg: #f5f1e8;  /* label and header cells */
-  --axis: #6b6b6b;      /* chart axis text: 5.3:1 on white */
+  /* paper and ink */
+  --paper: #fff1e5;
+  --shade: #f7e4d2;     /* label and header cells */
+  --ink: #1a1817;       /* 16:1 on the paper */
+  --label: #5e5148;     /* labels and notes: 6.9:1 on the paper, 5.5:1 on the deepest tint */
+  --axis: #6b5b4e;      /* chart axis text: 5.9:1 on the paper */
+  --rule: #1a1817;      /* the heavy rules over a section and a table */
+  --hair: #cdb29b;      /* column rules and hairlines */
+  --cell: #e3c9b2;      /* every table cell's border */
+  --grid: #ecd7c4;      /* chart gridlines */
   /* meaning */
-  --up: #d1001f;        /* gains, buys: 5.3:1 on white */
-  --down: #0047b3;      /* losses, sells: 8.6:1 on white */
-  --live: #d1001f;      /* real orders */
-  --stale: #a33f00;     /* a stale server (text): 6.6:1 on white */
-  --stale-field: #ff7300;
-  --stale-bg: #fff0e0;
+  --up: #bd0020;        /* gains, buys: 6.0:1 on the paper */
+  --down: #0049a8;      /* losses, sells: 7.5:1 on the paper */
+  --live: #bd0020;      /* real orders: the band, white words 7.0:1 */
+  --stale: #8a3300;     /* a stale server: words 7.4:1 on the paper; the band, white words 8.2:1 */
+  --stale-field: #d9661f; /* the hatching over the hours without an update */
+  /* accent */
+  --accent: #0d5c63;    /* 7.0:1 on the paper */
   /* state (pale, so red and blue numbers stay legible on them) */
-  --pick: #fff0a3;      /* the picked stock's rows */
-  --lit: #efeaff;       /* the row under the pointer in a chart or the timeline */
-  /* decoration */
-  --yellow: #ffdd33;
-  --mint: #43cc9c;
-  --lilac: #b8a5ff;
+  --pick: #d7ebe4;      /* the picked stock's rows: red 5.3:1, blue 6.7:1 */
+  --lit: #f4d6bd;       /* the row pointed at in a chart or the timeline: red 4.8:1, blue 6.0:1 */
+  --new: #fde3c4;       /* a row new since the last update: red 5.3:1, blue 6.7:1 */
+  --marker: #b9ddd2;    /* under a number that changed */
+  --hover: #fae6d4;
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --edge: 3px;          /* the outline of a block */
-  --offset: 8px;        /* a block's solid offset */
 
-  /* Type: 12 (labels), 14 (text, tables), 16 (figures' labels), 22 (section heads), 30 (today's result), 44 (the mode). */
+  --serif: Georgia, "Times New Roman", Times, serif;
+  --sans: "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", system-ui, sans-serif;
+  /* Type: 12 (labels), 14 (text, tables), 22 (section heads), 30 (today's result), 44 (the mode, the masthead). */
   --fs-small: 12px;
   --fs-body: 14px;
   --fs-head: 22px;
   --fs-key: 30px;
   --fs-mode: 44px;
-
-  /* Patterns (decoration only). */
-  --dots: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='4' cy='4' r='1.5' fill='%23111' fill-opacity='.22'/%3E%3C/svg%3E");
-  --squiggle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='14' viewBox='0 0 40 14'%3E%3Cpath d='M0 7 Q5 0 10 7 T20 7 T30 7 T40 7' fill='none' stroke='%23111' stroke-width='3'/%3E%3C/svg%3E");
-  --zigzag: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='12' viewBox='0 0 20 12'%3E%3Cpath d='M0 11 L5 2 L10 11 L15 2 L20 11' fill='none' stroke='%23111' stroke-width='2.6' stroke-linejoin='miter'/%3E%3C/svg%3E");
-  --terrazzo: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='120' viewBox='0 0 160 120'%3E%3Cpath d='M12 18 L26 10 L22 26 Z' fill='%23ffdd33' stroke='%23111' stroke-width='2'/%3E%3Ccircle cx='70' cy='22' r='7' fill='%2343cc9c' stroke='%23111' stroke-width='2'/%3E%3Crect x='112' y='12' width='22' height='6' fill='%23111' transform='rotate(-20 123 15)'/%3E%3Ccircle cx='140' cy='70' r='4' fill='%23111'/%3E%3Cpath d='M40 70 L58 64 L52 82 Z' fill='%23b8a5ff' stroke='%23111' stroke-width='2'/%3E%3Crect x='86' y='86' width='18' height='18' fill='%23ffdd33' stroke='%23111' stroke-width='2' transform='rotate(18 95 95)'/%3E%3Crect x='10' y='96' width='20' height='5' fill='%23111' transform='rotate(30 20 98)'/%3E%3Ccircle cx='128' cy='108' r='6' fill='%23b8a5ff' stroke='%23111' stroke-width='2'/%3E%3C/svg%3E");
-  --hazard: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Crect width='14' height='14' fill='%23ff7300'/%3E%3Cpath d='M-3 3 L3 -3 M0 14 L14 0 M11 17 L17 11' stroke='%23111' stroke-width='3.4'/%3E%3C/svg%3E");
+  --hatch: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 8 8'%3E%3Cpath d='M-2 2 L2 -2 M0 8 L8 0 M6 10 L10 6' stroke='%23ffffff' stroke-opacity='.55' stroke-width='1.5'/%3E%3C/svg%3E");
 }
 
 * { box-sizing: border-box; }
@@ -61,126 +61,119 @@ body {
   margin: 0 auto;
   max-width: 1360px;
   padding: 0 40px 56px;
-  background: var(--paper) var(--dots);
+  background: var(--paper);
   color: var(--ink);
   font: var(--fs-body)/1.5 "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", system-ui, sans-serif;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: tabular-nums lining-nums;
   -webkit-text-size-adjust: 100%;
 }
-/* Real orders: the page's top edge is a red bar, whatever is scrolled into view (set by app.js). */
-html[data-mode="live"] body { border-top: 8px solid var(--live); }
-::selection { background: var(--yellow); color: var(--ink); }
+/* Real orders: the page's top edge is a red bar, whatever is scrolled into view (set by the page). */
+html[data-mode="live"] { border-top: 8px solid var(--live); }
+::selection { background: var(--marker); color: var(--ink); }
 
-h1 { font-size: 18px; font-weight: 800; margin: 0; letter-spacing: 0.06em; text-transform: uppercase; }
-h2 { font-size: var(--fs-head); font-weight: 800; margin: 0; line-height: 1.25; letter-spacing: 0.03em; text-transform: uppercase; }
-h3 { font-size: var(--fs-body); font-weight: 700; margin: 0; }
+h1, h2, .mode-title, .fresh-state > :first-child { font-family: var(--serif); font-variant-numeric: lining-nums; }
+h1 { font-size: var(--fs-mode); font-weight: 700; margin: 0; line-height: 1; letter-spacing: 0.01em; text-transform: uppercase; }
+h2 { font-size: var(--fs-head); font-weight: 700; margin: 0; line-height: 1.2; letter-spacing: 0.02em; text-transform: uppercase; }
+h3 { font-size: var(--fs-small); font-weight: 700; margin: 0; letter-spacing: 0.08em; text-transform: uppercase; color: var(--label); }
 p { margin: 0; }
 .muted { color: var(--label); }
 .small { font-size: var(--fs-small); }
 
-/* The header: the name (a terrazzo scrap beside it), the buttons on the same line, a squiggle under. */
+/* The masthead: a heavy rule, the name in the serif, the buttons on the same line, then the dateline
+   between a hairline and a double rule. */
 header {
-  position: relative;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
-  min-height: 68px;
-  padding: 14px 0 22px;
-  margin-bottom: 28px;
+  gap: 12px 20px;
+  padding-top: 22px;
+  border-top: 4px solid var(--rule);
+  margin-top: 18px;
 }
-header::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 14px;
-  background: var(--squiggle) repeat-x left center;
+html[data-mode="live"] header { margin-top: 10px; }
+header h1 { padding-bottom: 12px; }
+header .controls { padding-bottom: 14px; }
+.dateline {
+  flex: 1 0 100%;
+  padding: 6px 0;
+  border-top: 1px solid var(--rule);
+  border-bottom: 4px double var(--rule);
+  font-size: var(--fs-small);
+  color: var(--label);
+  letter-spacing: 0.02em;
 }
-header h1 { display: flex; align-items: center; gap: 12px; }
-header h1::before {
-  content: "";
-  width: 54px;
-  height: 34px;
-  flex: none;
-  background: var(--terrazzo) -6px -6px / 160px 120px;
-  border: var(--edge) solid var(--ink);
-}
-footer { margin-top: 64px; padding-top: 22px; background: var(--zigzag) repeat-x left top; }
+header:has(.dateline[hidden]) { border-bottom: 4px double var(--rule); }
+main { margin-top: 26px; }
+footer { margin-top: 64px; padding-top: 12px; border-top: 4px double var(--rule); }
 
 /* Focus: one visible ring for every control, keyboard only. */
-:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 :focus:not(:focus-visible) { outline: none; }
 
-/* The passphrase form: a block with an offset, a field, a button. */
+/* The passphrase form: a heavy rule over it, a field, a button. */
 form {
   display: grid;
   gap: 10px;
-  max-width: 420px;
+  max-width: 440px;
   margin-top: 8px;
-  padding: 22px;
-  background: var(--panel);
-  border: var(--edge) solid var(--ink);
-  box-shadow: var(--offset) var(--offset) 0 var(--lilac);
+  padding-top: 14px;
+  border-top: 2px solid var(--rule);
 }
 form .lead { color: var(--label); margin-bottom: 4px; }
 form label[for] { font-weight: 700; }
 form .check { display: flex; gap: 6px; align-items: center; font-size: var(--fs-small); color: var(--label); cursor: pointer; }
-form .check input { margin: 0; width: 16px; height: 16px; accent-color: var(--ink); }
+form .check input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
 input[type="password"] {
   font: inherit;
   height: 40px;
   padding: 0 10px;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--ink);
   border-radius: 0;
-  background: #fff;
+  background: #fffaf5;
   color: var(--ink);
-  caret-color: var(--ink);
+  caret-color: var(--accent);
 }
 input[type="password"]:focus-visible { outline-offset: 0; }
 
-/* Buttons: square, a 2px outline and a small solid offset. Pressing pushes the button into its
-   offset at once (no slow fade); hover fills it yellow only where there is a mouse. */
+/* Buttons: square, a thin ink outline on the paper. Pressing nudges them down at once; hover shades
+   them only where there is a mouse. */
 button {
   font: inherit;
   font-weight: 700;
-  height: 34px;
-  padding: 0 14px;
-  border: 2px solid var(--ink);
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--ink);
   border-radius: 0;
-  background: #fff;
+  background: transparent;
   color: var(--ink);
   cursor: pointer;
   justify-self: start;
   white-space: nowrap;
   touch-action: manipulation;
-  box-shadow: 3px 3px 0 var(--ink);
-  transition: background-color 120ms ease, transform 100ms var(--ease-out), box-shadow 100ms var(--ease-out);
+  transition: background-color 120ms ease, transform 100ms var(--ease-out);
 }
-form button[type="submit"], #refresh { background: var(--yellow); }
+form button[type="submit"] { background: var(--ink); color: var(--paper); }
 @media (hover: hover) and (pointer: fine) {
-  button:hover { background: var(--yellow); }
+  button:hover { background: var(--shade); }
+  form button[type="submit"]:hover { background: #3a3532; }
 }
-button:active { transform: translate(3px, 3px); box-shadow: 0 0 0 var(--ink); }
-button:disabled { color: var(--label); border-color: #9a9a9a; box-shadow: 3px 3px 0 #9a9a9a; cursor: default; transform: none; background: #fff; }
-button.quiet { height: 28px; padding: 0 10px; font-size: var(--fs-small); box-shadow: 2px 2px 0 var(--ink); }
-button.quiet:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--ink); }
+button:active { transform: translateY(1px); }
+button:disabled { color: var(--label); border-color: var(--hair); cursor: default; transform: none; background: transparent; }
+button.quiet { height: 26px; padding: 0 8px; font-size: var(--fs-small); }
 
-.controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 /* "불러오는 중…" beside the buttons: it takes no line of its own, so the page does not move. */
 .busy { font-size: var(--fs-small); color: var(--label); }
-.controls #forget { font-weight: 400; color: var(--label); border-color: #8c8c8c; box-shadow: 2px 2px 0 #8c8c8c; }
+.controls #forget { font-weight: 400; color: var(--label); border-color: var(--hair); }
 
-/* The keyboard shortcuts, folded out under the header. */
+/* The keyboard shortcuts, folded out under the masthead. */
 .keys {
-  margin: -12px 0 28px auto;
+  margin: 14px 0 0 auto;
   width: fit-content;
-  padding: 12px 16px;
-  background: var(--panel);
-  border: var(--edge) solid var(--ink);
-  box-shadow: 6px 6px 0 var(--mint);
+  padding: 10px 14px;
+  border-top: 2px solid var(--rule);
+  border-bottom: 1px solid var(--hair);
   font-size: var(--fs-small);
 }
 .keys table { border-top: 0; }
@@ -189,231 +182,172 @@ button.quiet:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--in
   display: inline-block;
   min-width: 22px;
   padding: 0 5px;
-  border: 2px solid var(--ink);
+  border: 1px solid var(--ink);
   font-family: inherit;
   font-size: var(--fs-small);
   font-weight: 700;
   line-height: 18px;
   text-align: center;
-  background: #fff;
+  background: #fffaf5;
 }
 
 .message { margin: 14px 0 0; }
 .message.error { color: var(--live); font-weight: 700; }
 .message.info { color: var(--label); }
 
-/* ---- The status: the top cluster (mode, server, today's numbers), then the day, then the columns. */
+/* ---- The status: the lead (mode beside the server), the figures strip, the day, then the columns. */
 #status { container-type: inline-size; }
-.top {
-  position: relative;
-  z-index: 0; /* a layer of its own, so the stale block's hazard offset sits under the block and over the page */
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 26px;
-  margin-right: var(--offset);
-}
+.top { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
 
-/* Blocks: white, a thick black outline, a solid offset in a decorative colour. */
-.mode, .fresh, .figures, .day {
-  position: relative;
-  isolation: isolate;
-  background: var(--panel);
-  border: var(--edge) solid var(--ink);
-}
-
-/* 1. The mode: the first and loudest block. Virtual: black on white with a yellow offset and a lilac
-   circle. Real orders: the whole block is red (a meaning colour), its offset black, a zigzag across. */
-.mode { padding: 22px 26px 22px; box-shadow: var(--offset) var(--offset) 0 var(--yellow); }
-.mode::after {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  top: -22px;
-  right: 28px;
-  width: 58px;
-  height: 58px;
-  border-radius: 50%;
-  background: var(--lilac);
-  border: var(--edge) solid var(--ink);
-}
-.mode-title { font-size: var(--fs-mode); font-weight: 900; line-height: 1.05; letter-spacing: -0.01em; text-transform: uppercase; }
-.mode-detail { margin-top: 8px; max-width: 60ch; }
+/* 1. The mode: the lead headline. Paper trading: ink on the paper. Real orders: a full-width red band,
+   like a breaking-news strip, with white words. */
+.mode { padding: 2px 0 0; }
+.mode-title { font-size: var(--fs-mode); font-weight: 700; line-height: 1.05; letter-spacing: -0.005em; text-transform: uppercase; }
+.mode-detail { margin-top: 8px; max-width: 62ch; font-size: 15px; }
 .mode-kill { margin-top: 10px; font-weight: 700; color: var(--live); }
-.mode-live { background: var(--live); color: #fff; box-shadow: var(--offset) var(--offset) 0 var(--ink); padding-top: 34px; }
-.mode-live::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 10px;
-  height: 12px;
-  background: var(--zigzag) repeat-x;
-  filter: invert(1);
-}
-.mode-live::after { background: #fff; }
-.mode-live .mode-kill { color: #fff; text-decoration: underline 3px; text-underline-offset: 4px; }
+.mode-live { background: var(--live); color: #fff; padding: 18px 24px 20px; }
+.mode-live .mode-kill { color: #fff; text-decoration: underline 2px; text-underline-offset: 4px; }
 
-/* 2. The server: the state in words, how old, the details folded away. Stale: burnt-orange words on
-   a pale field and a hazard-striped offset (orange is a meaning colour here, never a decoration). */
-.fresh { padding: 18px 22px; box-shadow: var(--offset) var(--offset) 0 var(--mint); }
+/* 2. The server: the state in words, how old, the details folded away. Stale: a full-width band in
+   burnt orange with white words and a hatched strip along its top. */
+.fresh { padding: 2px 0 0; }
 .fresh-line { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 14px; row-gap: 4px; }
-.fresh-note { font-size: 14px; font-weight: 400; margin-left: 6px; }
-.fresh-state { font-size: 18px; font-weight: 800; display: inline-flex; align-items: center; gap: 8px; }
-.fresh-state::before { content: ""; width: 12px; height: 12px; border-radius: 50%; background: var(--ink); flex: none; align-self: center; }
+.fresh-state { font-size: var(--fs-head); font-weight: 700; display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; line-height: 1.2; }
+.fresh-note { font-size: var(--fs-body); font-weight: 700; }
 .fresh-line button { margin-left: auto; align-self: center; }
 .fresh-explain { margin-top: 6px; font-weight: 700; }
 .more { margin-top: 8px; display: grid; gap: 2px; }
-.fresh-stale, .fresh-stopped, .fresh-unknown { background: var(--stale-bg); box-shadow: var(--offset) var(--offset) 0 var(--ink); }
-.fresh-stale { box-shadow: none; isolation: auto; } /* the hazard offset goes under the block, not over its words */
-.fresh-stale::after {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  left: calc(var(--offset) - var(--edge));
-  top: calc(var(--offset) - var(--edge));
-  width: 100%;
-  height: 100%;
-  border: var(--edge) solid var(--ink);
-  background: var(--hazard);
-  box-sizing: content-box;
-}
-.fresh-stale .fresh-state, .fresh-stopped .fresh-state, .fresh-unknown .fresh-state,
-.fresh-stale .fresh-explain, .fresh-stopped .fresh-explain { color: var(--stale); }
-.fresh-stale .fresh-state::before, .fresh-stopped .fresh-state::before { background: var(--stale-field); border: 2px solid var(--ink); width: 14px; height: 14px; }
-.changes { margin-top: 10px; padding-top: 8px; border-top: 2px solid var(--ink); font-size: var(--fs-small); color: var(--label); }
+.fresh-stale { position: relative; background: var(--stale); color: #fff; padding: 22px 24px 18px; }
+.fresh-stale::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 8px; background: var(--stale-field) var(--hatch); }
+.fresh-stale .fresh-state { font-size: 28px; }
+.fresh-stale .muted, .fresh-stale .changes { color: #ffe3cf; }
+.fresh-stale .changes.has-changes { color: #fff; }
+.fresh-stale button { color: #fff; border-color: #fff; }
+.fresh-stale :focus-visible { outline-color: #fff; }
+.fresh-stopped .fresh-state, .fresh-unknown .fresh-state, .fresh-stopped .fresh-explain { color: var(--stale); }
+.changes { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--hair); font-size: var(--fs-small); color: var(--label); }
+.fresh-stale .changes { border-top-color: rgba(255, 255, 255, 0.45); }
 .changes.has-changes { color: var(--ink); font-weight: 700; }
 
-/* 3. Today in numbers: one row of figures divided by thick black lines, the realized result larger. */
+/* 3. Today in numbers: the market-data strip. A heavy rule, the figures between hairlines, the
+   realized result larger. */
 .figures {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  box-shadow: var(--offset) var(--offset) 0 var(--lilac);
+  border-top: 2px solid var(--rule);
+  border-bottom: 1px solid var(--rule);
 }
-.figures > h2 { grid-column: 1 / -1; padding: 10px 18px; border-bottom: var(--edge) solid var(--ink); background: var(--yellow); font-size: var(--fs-body); margin-right: 0; }
-.figure { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; padding: 14px 18px 16px; border-right: var(--edge) solid var(--ink); margin-right: calc(-1 * var(--edge)); min-width: 0; }
+.figures > h2 { grid-column: 1 / -1; padding: 6px 0; font-size: var(--fs-small); letter-spacing: 0.12em; border-bottom: 1px solid var(--hair); }
+.figure { display: flex; flex-direction: column; justify-content: space-between; gap: 4px; padding: 10px 16px 12px; border-left: 1px solid var(--hair); margin-left: -1px; min-width: 0; }
+.figure:nth-child(2) { padding-left: 0; border-left: 0; margin-left: 0; }
 .figure-label { font-size: var(--fs-small); color: var(--label); font-weight: 700; }
 .figure-note { font-weight: 400; }
-.figure-value { position: relative; isolation: isolate; font-size: 20px; font-weight: 700; line-height: 1.15; letter-spacing: -0.02em; width: fit-content; white-space: nowrap; }
-.figure-key .figure-value { font-size: var(--fs-key); letter-spacing: -0.03em; }
+.figure-value { position: relative; isolation: isolate; font-size: 20px; font-weight: 700; line-height: 1.15; letter-spacing: -0.01em; width: fit-content; white-space: nowrap; }
+.figure-key .figure-value { font-size: var(--fs-key); letter-spacing: -0.02em; }
 .figure-value.unknown { color: var(--label); font-size: 20px; }
-/* What changed since the last update: a yellow highlighter swept under the value once (state, not a
-   meaning colour: the number keeps its own red or blue on it). */
+/* What changed since the last update: a pale marker drawn under the value once (state, not a meaning
+   colour: the number keeps its own red or blue on it). */
 .changed .figure-value::after, td.changed::after {
   content: "";
   position: absolute;
   z-index: -1;
-  inset: 52% -4px -2px -4px;
-  background: var(--yellow);
+  inset: 55% -3px -1px -3px;
+  background: var(--marker);
   transform-origin: left center;
-  animation: highlight 2600ms var(--ease-out) both;
+  animation: highlight 600ms var(--ease-out) both;
 }
 td.changed { position: relative; isolation: isolate; }
 td.changed::after { inset: auto 4px 4px 4px; height: 6px; }
 /* Drawn again without news (the same file, a new width): the marks stay, still. */
-.settled .changed .figure-value::after, .settled td.changed::after { animation: none; opacity: 0.35; }
+.settled .changed .figure-value::after, .settled td.changed::after { animation: none; }
 @keyframes highlight {
-  0% { transform: scaleX(0); opacity: 1; }
-  18% { transform: scaleX(1); opacity: 1; }
-  75% { transform: scaleX(1); opacity: 1; }
-  100% { transform: scaleX(1); opacity: 0.35; }
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
 }
 
-/* 4. The day's timeline: a zigzag strip on top, a heavy ruler inside. */
-.day { padding: 30px 22px 14px; box-shadow: var(--offset) var(--offset) 0 var(--yellow); margin-top: 34px; margin-right: var(--offset); }
-.day::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 14px;
-  background: var(--zigzag) repeat-x left bottom, var(--mint);
-  border-bottom: var(--edge) solid var(--ink);
-}
-.day h2 { margin-top: 4px; }
-.ruler-box { margin-top: 10px; }
-.ruler .track { stroke: var(--ink); stroke-width: 2; }
-.ruler .elapsed { stroke: var(--ink); stroke-width: 7; }
-.ruler .hour { stroke: var(--ink); stroke-width: 2; }
-.ruler .zone { fill: #ecebe6; }
-.ruler .flatten { stroke: var(--ink); stroke-width: 2; stroke-dasharray: 4 3; }
-.ruler .now { stroke: var(--ink); stroke-width: 2; }
+/* Section heads: a heavy rule over them, the serif, the count beside in Korean. */
+.day, .column > section { border-top: 2px solid var(--rule); padding-top: 8px; }
+.count { font-family: var(--sans); font-size: var(--fs-body); font-weight: 400; color: var(--label); letter-spacing: 0; text-transform: none; margin-left: 10px; }
+.section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+section > h2 + *, .section-head + * { margin-top: 10px; }
+.note { margin-top: 8px; }
+.warn { color: var(--stale); font-weight: 700; }
+.hash { font: var(--fs-small)/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+
+/* 4. The day's timeline: a thin track, the hours that passed heavier. */
+.day { margin-top: 30px; }
+.ruler-box { margin-top: 6px; }
+.ruler .track { stroke: var(--ink); stroke-width: 1; }
+.ruler .elapsed { stroke: var(--ink); stroke-width: 3; }
+.ruler .hour { stroke: var(--ink); stroke-width: 1; }
+.ruler .zone { fill: var(--shade); }
+.ruler .flatten { stroke: var(--ink); stroke-width: 1; stroke-dasharray: 3 3; }
+.ruler .now { stroke: var(--ink); stroke-width: 1; }
 .ruler .now-label { font-size: var(--fs-small); font-weight: 700; fill: var(--ink); }
-.ruler .hatch { stroke: var(--stale-field); stroke-width: 3; }
-.ruler .gap { stroke: var(--stale); stroke-width: 2; }
+.ruler .hatch { stroke: var(--stale-field); stroke-width: 2; }
+.ruler .gap { stroke: var(--stale); stroke-width: 1; }
 .ruler .gap-label { font-size: var(--fs-small); font-weight: 700; fill: var(--stale); }
-.ruler .event .stem { stroke-width: 2; }
-.ruler .event .head { stroke: var(--ink); stroke-width: 1.5; }
+.ruler .event .stem { stroke-width: 1; }
+.ruler .event .head { stroke: none; }
 .ruler .event.buy .stem { stroke: var(--up); }
 .ruler .event.sell .stem { stroke: var(--down); }
 .ruler .event.buy .head { fill: var(--up); }
 .ruler .event.sell .head { fill: var(--down); }
-.ruler .event.open .head { fill: #fff; stroke-width: 2.5; }
+.ruler .event.open .head { fill: var(--paper); stroke-width: 2; }
 .ruler .event.buy.open .head { stroke: var(--up); }
 .ruler .event.sell.open .head { stroke: var(--down); }
 .ruler .event { transition: opacity 150ms ease; }
-.ruler .event.on .head, .ruler .event.picked .head { stroke: var(--ink); stroke-width: 3.5; }
+.ruler .event.on .head, .ruler .event.picked .head { stroke: var(--ink); stroke-width: 2.5; }
 .ruler .event.dim { opacity: 0.22; }
 .ruler-readout { font-size: var(--fs-body); font-weight: 700; margin-top: 4px; height: 22px; line-height: 22px; }
 .legend { font-size: var(--fs-small); color: var(--label); }
 
-/* 5. Two columns from a wide area (the same width the page draws the charts for). */
-.columns { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 48px; margin-top: 18px; }
+/* 5. Two columns from a wide area (the same width the page draws the charts for), a column rule
+   between them in the gap (so the charts keep the width they were drawn for). */
+.columns { display: grid; grid-template-columns: minmax(0, 1fr); column-gap: 48px; margin-top: 4px; }
+.column > section { margin-top: 34px; }
 @container (min-width: 1080px) {
-  .top { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: stretch; column-gap: 40px; }
+  .top { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); column-gap: 40px; }
+  .top .fresh { border-left: 1px solid var(--hair); padding-left: 20px; margin-left: -20px; }
   .top .figures { grid-column: 1 / -1; }
+  /* A warning band takes the whole width. */
+  .live .top, .top:has(.fresh-stale) { grid-template-columns: minmax(0, 1fr); }
+  .live .top .fresh { border-left: 0; padding-left: 0; margin-left: 0; }
+  .top .fresh.fresh-stale { border-left: 0; padding-left: 24px; margin-left: 0; }
   .columns { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
   .columns.reference { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .columns > .column + .column { border-left: 1px solid var(--hair); padding-left: 24px; margin-left: -24px; }
 }
-
-/* Sections in the columns: a big heading with a shape of its own before it, a squiggle between. */
-.column > section { margin-top: 40px; }
-.column > section + section { padding-top: 34px; background: var(--squiggle) repeat-x left top / 40px 14px; }
-.column > section h2 { display: flex; align-items: center; gap: 10px; }
-.column > section h2::before { content: ""; flex: none; width: 16px; height: 16px; border: var(--edge) solid var(--ink); background: var(--yellow); }
-#sec-holdings h2::before { border-radius: 50%; background: var(--yellow); }
-#sec-orders h2::before { background: var(--mint); transform: rotate(45deg) scale(0.85); }
-#sec-fills h2::before { background: var(--lilac); }
-#sec-days h2::before { border-radius: 50%; background: var(--mint); }
-#sec-market h2::before { background: var(--yellow); transform: rotate(45deg) scale(0.85); }
-#sec-recipe h2::before { border-radius: 50%; background: var(--lilac); }
-.count { font-size: var(--fs-body); font-weight: 400; color: var(--label); letter-spacing: 0; text-transform: none; margin-left: 10px; }
-.column > section h2 .count { margin-left: 0; }
-.section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
-section > h2 + *, .section-head + * { margin-top: 12px; }
-.note { margin-top: 8px; }
-.warn { color: var(--stale); font-weight: 700; }
-.hash { font: var(--fs-small)/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
 
 .up, .buy { color: var(--up); }
 .down, .sell { color: var(--down); }
 .real { color: var(--live); font-weight: 700; }
 .pending { font-weight: 700; }
 
-/* The picked stock: a line under the heading of the today column that stays in view while scrolling. */
+/* The picked stock: a line at the top of the today column that stays in view while scrolling. */
 .selection {
   position: sticky;
-  top: 8px;
+  top: 0;
   z-index: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 14px;
   margin-top: 26px;
-  padding: 10px 14px;
+  padding: 8px 12px;
   background: var(--pick);
-  border: var(--edge) solid var(--ink);
-  box-shadow: 5px 5px 0 var(--ink);
+  border-top: 2px solid var(--accent);
+  border-bottom: 1px solid var(--accent);
 }
 .selection-name { font-weight: 700; font-size: 16px; }
 .selection button { margin-left: auto; }
 
-/* Tables: calm. White cells, a thin grey border on every cell, a heavy black rule on top (red when real
-   orders are on), label cells lightly tinted, numbers on the right. */
-table { border-collapse: separate; border-spacing: 0; border-top: var(--edge) solid var(--ink); }
+/* Tables: dense, a heavy ink rule on top (red when real orders are on), a light border on every cell,
+   label cells a shade deeper than the paper, numbers on the right in tabular figures. */
+table { border-collapse: separate; border-spacing: 0; border-top: 2px solid var(--rule); }
 .live table { border-top-color: var(--live); }
 th, td {
-  padding: 7px 10px;
+  padding: 5px 8px;
   border-right: 1px solid var(--cell);
   border-bottom: 1px solid var(--cell);
   text-align: left;
@@ -421,26 +355,25 @@ th, td {
   vertical-align: top;
 }
 th:first-child, td:first-child { border-left: 1px solid var(--cell); }
-th { font-weight: 400; color: var(--label); background: var(--label-bg); }
-thead th { font-size: var(--fs-small); padding-top: 6px; padding-bottom: 6px; }
+th { font-weight: 400; color: var(--label); background: var(--shade); }
+thead th { font-size: var(--fs-small); padding-top: 4px; padding-bottom: 4px; border-bottom-color: var(--hair); }
 th.num, td.num { text-align: right; }
-.grid th, .grid td { padding-left: 8px; padding-right: 8px; }
-td { background: #fff; transition: background-color 150ms ease, opacity 150ms ease; }
+td { background: var(--paper); transition: background-color 150ms ease, opacity 150ms ease; }
 
 /* Wide tables: pushed sideways inside their own box; the first column stays put on a phone. */
-.scroll { overflow-x: auto; margin-top: 12px; overscroll-behavior-x: contain; }
+.scroll { overflow-x: auto; margin-top: 10px; overscroll-behavior-x: contain; }
 table.grid { width: 100%; }
 @media (hover: hover) and (pointer: fine) {
-  .grid tbody tr:hover > td { background: #faf8f2; }
+  .grid tbody tr:hover > td { background: var(--hover); }
 }
 .grid tr.dim > td { opacity: 0.45; }
-.grid tr.opened > td { background: #faf8f2; }
-/* A row new since the last update: the whole row is washed a pale yellow (a state; the picked
-   stock's stronger yellow wins over it). */
-.grid tr.new > td { background: #fffbe3; }
+.grid tr.opened > td { background: var(--hover); }
+/* A row new since the last update: the whole row is washed a pale amber (a state; the picked stock's
+   teal wins over it). */
+.grid tr.new > td { background: var(--new); }
 .grid tr.picked > td { background: var(--pick); }
 .grid tr.lit > td { background: var(--lit); }
-.new-tag { font-size: var(--fs-small); font-weight: 700; text-decoration: underline 3px var(--yellow); text-underline-offset: 2px; }
+.new-tag { font-size: var(--fs-small); font-weight: 700; color: var(--accent); }
 
 /* Buttons that live in tables: they read as text (a stock, a date, a column), not as buttons. */
 button.pick, button.sort, button.disclose {
@@ -448,31 +381,30 @@ button.pick, button.sort, button.disclose {
   padding: 0;
   border: 0;
   background: none;
-  box-shadow: none;
   font-weight: inherit;
   color: inherit;
   text-align: inherit;
 }
 button.pick:active, button.sort:active, button.disclose:active { transform: none; }
 @media (hover: hover) and (pointer: fine) {
-  button.pick:hover, button.disclose:hover, button.sort:hover { background: none; text-decoration: underline 2px; text-underline-offset: 3px; }
+  button.pick:hover, button.disclose:hover, button.sort:hover { background: none; text-decoration: underline 1px; text-underline-offset: 3px; }
 }
 button.pick[aria-pressed="true"] { font-weight: 700; }
 button.sort { font-size: var(--fs-small); display: inline-flex; align-items: center; gap: 5px; }
 th[aria-sort] button.sort { color: var(--ink); font-weight: 700; }
-th[aria-sort] button.sort::after { content: ""; border: 5px solid transparent; border-top: 6px solid var(--ink); border-bottom: 0; }
-th[aria-sort="ascending"] button.sort::after { border-top: 0; border-bottom: 6px solid var(--ink); }
-button.disclose { display: inline-flex; align-items: center; gap: 8px; }
+th[aria-sort] button.sort::after { content: ""; border: 4px solid transparent; border-top: 5px solid var(--ink); border-bottom: 0; }
+th[aria-sort="ascending"] button.sort::after { border-top: 0; border-bottom: 5px solid var(--ink); }
+button.disclose { display: inline-flex; align-items: center; gap: 7px; }
 button.disclose::before {
   content: "";
-  border: 5px solid transparent;
-  border-left: 7px solid var(--ink);
+  border: 4px solid transparent;
+  border-left: 6px solid var(--accent);
   border-right: 0;
   transition: transform 160ms var(--ease-out);
 }
 button.disclose[aria-expanded="true"]::before { transform: rotate(90deg); }
-tr.detail > td { white-space: normal; background: #faf8f2; padding: 10px 12px 12px; }
-.pairs { display: flex; flex-wrap: wrap; gap: 6px 22px; }
+tr.detail > td { white-space: normal; background: var(--hover); padding: 8px 10px 10px; }
+.pairs { display: flex; flex-wrap: wrap; gap: 4px 20px; }
 .pair { display: inline-flex; gap: 6px; }
 .pair-label { color: var(--label); font-size: var(--fs-small); align-self: center; }
 
@@ -492,75 +424,76 @@ table.kv { width: 100%; }
 
 /* 일별 손익: the scope (a joined row of buttons), the sums over it, the charts, the table. */
 .segmented { display: inline-flex; }
-.segmented button { box-shadow: none; height: 30px; padding: 0 12px; font-size: var(--fs-small); }
+.segmented button { height: 28px; padding: 0 10px; font-size: var(--fs-small); }
 .segmented button + button { border-left: 0; }
-.segmented button[aria-pressed="true"] { background: var(--ink); color: #fff; }
-.segmented button:active { transform: translateY(1px); }
-.totals { margin-top: 12px; }
+.segmented button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.segmented button[aria-pressed="true"] + button { border-left: 1px solid var(--ink); }
+.totals { margin-top: 10px; }
 .total-value { font-size: 18px; font-weight: 700; }
 
-/* Charts: inline SVG, one unit one pixel, on white. Thin lines, no fill under the line. The day under
-   the pointer moves at once (it is pointed at many times a minute). */
-.charts { margin-top: 8px; }
-.chart { margin-top: 14px; }
-.chart-area { margin-top: 6px; background: #fff; border: 1px solid var(--cell); border-top: var(--edge) solid var(--ink); }
+/* Charts: inline SVG, one unit one pixel, on the paper like a market chart. A thin line, no fill
+   under it, light gridlines, the last value written beside its point. The day under the pointer moves
+   at once (it is pointed at many times a minute). */
+.charts { margin-top: 4px; }
+.chart { margin-top: 16px; }
+.chart-area { margin-top: 4px; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--hair); }
 .plot { display: block; max-width: 100%; height: auto; touch-action: pan-y; }
-.chart .plot { margin: 0 -1px; }
-.plot:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+.plot:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .plot .axis { font-size: 11px; fill: var(--axis); }
-.plot .tick { stroke: #ececec; stroke-width: 1; }
-.plot .zero { stroke: var(--axis); stroke-width: 1; }
-.plot .line { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; }
-.plot .dot { fill: #fff; stroke: var(--ink); stroke-width: 2; }
-.plot .value { font-size: var(--fs-small); font-weight: 700; fill: var(--ink); paint-order: stroke; stroke: #fff; stroke-width: 4px; stroke-linejoin: round; }
-.plot .guide { stroke: #8a8a8a; stroke-width: 1; stroke-dasharray: 2 2; }
+.plot .tick { stroke: var(--grid); stroke-width: 1; }
+.plot .zero { stroke: var(--ink); stroke-width: 1; }
+.plot .line { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-linejoin: round; }
+.plot .dot { fill: var(--ink); stroke: var(--paper); stroke-width: 1.5; }
+.plot .value { font-size: var(--fs-small); font-weight: 700; fill: var(--ink); paint-order: stroke; stroke: var(--paper); stroke-width: 4px; stroke-linejoin: round; }
+.plot .guide { stroke: var(--axis); stroke-width: 1; stroke-dasharray: 2 2; }
 .plot .bar.up { fill: var(--up); }
 .plot .bar.down { fill: var(--down); }
 .plot .bar.flat { fill: var(--axis); }
-.plot .bar.on { stroke: var(--ink); stroke-width: 2; }
+.plot .bar.on { stroke: var(--ink); stroke-width: 1.5; }
 .plot .hit { fill: transparent; cursor: crosshair; }
 .ruler .hit { cursor: pointer; }
 /* The value of the chosen day: a fixed height, so nothing below moves when it changes. */
 .readout { font-size: var(--fs-small); margin-top: 4px; height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Reference: market and recipe, in two columns on a wide area. */
-.reference { margin-top: 30px; }
+.reference { margin-top: 26px; }
 
 details { margin-top: 10px; }
-summary { cursor: pointer; color: var(--label); font-size: var(--fs-small); width: fit-content; padding: 2px 0; font-weight: 700; }
+summary { cursor: pointer; color: var(--accent); font-size: var(--fs-small); width: fit-content; padding: 2px 0; font-weight: 700; }
 @media (hover: hover) and (pointer: fine) {
-  summary:hover { color: var(--ink); }
+  summary:hover { text-decoration: underline 1px; text-underline-offset: 3px; }
 }
 pre { overflow-x: auto; margin: 4px 0 0; font: var(--fs-small)/1.5 ui-monospace, Consolas, monospace; }
 .reasons { margin: 4px 0 0; padding-left: 18px; font-size: var(--fs-small); }
 
 @media (max-width: 600px) {
-  :root { --fs-mode: 32px; --fs-head: 19px; --fs-key: 26px; --offset: 5px; }
+  :root { --fs-mode: 30px; --fs-head: 19px; --fs-key: 26px; }
   body { padding: 0 14px 40px; }
-  header { min-height: 56px; margin-bottom: 20px; padding-bottom: 20px; }
-  header h1::before { width: 38px; height: 26px; }
-  .mode { padding: 18px 18px; }
-  .mode-live { padding-top: 30px; }
-  .mode::after { width: 32px; height: 32px; top: -20px; right: 12px; }
-  .fresh { padding: 14px 16px; }
+  header { padding-top: 14px; margin-top: 10px; row-gap: 0; }
+  header h1 { font-size: 30px; padding-bottom: 8px; }
+  header .controls { padding-bottom: 10px; }
+  main { margin-top: 18px; }
+  .mode-live, .fresh-stale { padding-left: 16px; padding-right: 16px; }
+  .fresh-stale .fresh-state { font-size: 23px; }
   .fresh-line button { margin-left: 0; }
   .figures { grid-template-columns: 1fr 1fr; }
-  .figure { border-bottom: var(--edge) solid var(--ink); margin-bottom: calc(-1 * var(--edge)); padding: 12px 14px; }
+  .figure { border-left: 0; margin-left: 0; padding: 8px 0 10px; border-bottom: 1px solid var(--hair); }
+  .figure:nth-child(even):not(.figure-key) { border-left: 1px solid var(--hair); padding-left: 12px; }
+  .figure:last-child { border-bottom: 0; }
   .figure-key { grid-column: 1 / -1; }
   .figure-value { font-size: 18px; }
-  .day { padding: 28px 12px 12px; }
-  th, td { padding: 6px 8px; }
+  th, td { padding: 5px 7px; }
   .kv th { white-space: normal; width: 36%; }
   /* The first column stays while the rest of a wide table is pushed sideways. */
   .grid th:first-child, .grid td:first-child { position: sticky; left: 0; z-index: 1; }
-  button { height: 38px; }
-  button.quiet { height: 32px; }
+  button { height: 36px; }
+  button.quiet { height: 30px; }
   .controls #keys-toggle { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  button, td, summary, .ruler .event, button.disclose::before { transition: none; }
-  button:active, button.quiet:active, .segmented button:active { transform: none; }
-  /* What changed is still marked, without the sweep: the highlighter is simply there. */
-  .changed .figure-value::after, td.changed::after { animation: none; opacity: 0.6; }
+  button, td, .ruler .event, button.disclose::before { transition: none; }
+  button:active { transform: none; }
+  /* What changed is still marked, without the sweep: the marker is simply there. */
+  .changed .figure-value::after, td.changed::after { animation: none; }
 }

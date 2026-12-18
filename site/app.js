@@ -85,6 +85,7 @@ function forgetView() {
   lastOptions = {};
   output.viewState = undefined;
   document.documentElement.removeAttribute("data-mode");
+  $("dateline").hidden = true;
   document.title = "stonk status";
 }
 
