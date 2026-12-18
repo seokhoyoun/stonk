@@ -65,8 +65,46 @@ public sealed class StatusSnapshotTests : IDisposable
         ["Recipes:FilePath"] = RecipePath(),
         ["StatusSnapshot:Enabled"] = "true",
         ["StatusSnapshot:FilePath"] = StatusFile,
-        ["StatusSnapshot:Passphrase"] = Passphrase
+        ["StatusSnapshot:Passphrase"] = Passphrase,
+        ["MalphiteFeed:FeedFilePath"] = FeedPath
     };
+
+    private string FeedPath => Path.Combine(_root, "feed", "latest.json");
+
+    /// <summary>A made-up watchlist feed: symbol and a made-up name (not a real company).</summary>
+    private void WriteFeed(params (string Symbol, string Name)[] items)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(FeedPath)!);
+        var list = string.Join(",\n", items.Select((item, index) => $$"""
+            {
+              "rank": {{index + 1}},
+              "symbol": "{{item.Symbol}}",
+              "name": "{{item.Name}}",
+              "market": "KOSPI",
+              "combinedScore": {{(index + 1) * 10}},
+              "rocRank": {{index + 1}},
+              "eyRank": {{index + 1}},
+              "rocPercent": 25.0,
+              "eyPercent": 12.5,
+              "adjustedEbitKrw": 1000000000000,
+              "investedTangibleCapitalKrw": 4000000000000,
+              "enterpriseValueKrw": 8000000000000,
+              "marketCapKrw": 9000000000000
+            }
+            """));
+        File.WriteAllText(FeedPath, $$"""
+            {
+              "schemaVersion": "1.0",
+              "producer": "malphite",
+              "methodology": "selffund-4196-classic-magic-formula",
+              "asOfDate": "2026-12-22",
+              "generatedAt": "2026-12-22T08:15:00+09:00",
+              "items": [
+            {{list}}
+              ]
+            }
+            """);
+    }
 
     /// <summary>The made-up example recipe from the docs (valid 2026-12-21..31).</summary>
     private static string RecipePath()
@@ -163,7 +201,7 @@ public sealed class StatusSnapshotTests : IDisposable
             "session", "date", "marketTime", "calendar", "phase", "regularOpen", "regularClose", "flattenAt", "newEntryCutoff",
             "recipe", "inUse", "reason", "id", "ruleType", "numbers", "validFrom", "validTo", "createdAt", "sha256", "evidence", "loopRecipeId",
             "account", "virtual", "source", "day", "dayClosed", "initialCash", "cash", "realizedToday", "lastBarTime", "positions", "problem",
-            "symbol", "quantity", "averagePrice", "lastPrice",
+            "symbol", "name", "quantity", "averagePrice", "lastPrice",
             "orders", "decidedAt", "side", "type", "price", "purpose", "outcome", "filledQuantity", "filledAmount",
             "fills", "time", "amount", "commission", "tax", "netPnL",
             "days", "note", "list", "realizedPnL", "startEquity", "endEquity", "endCash",
@@ -171,6 +209,7 @@ public sealed class StatusSnapshotTests : IDisposable
         ];
 
         var time = FakeTimeProvider.FromKst(2026, 12, 22, 10, 5);
+        WriteFeed(("000002", "예시상사"));
         using var provider = Build(Settings(dryRun: true), time);
         TradeAVirtualDay(provider, time);
         using var document = JsonDocument.Parse(SnapshotJson(provider));
@@ -193,6 +232,44 @@ public sealed class StatusSnapshotTests : IDisposable
         var days = root.GetProperty("days");
         Assert.True(days.GetProperty("virtual").GetBoolean());
         Assert.Equal("2026-12-21", days.GetProperty("list")[0].GetProperty("date").GetString());
+    }
+
+    [Fact]
+    public void StockNames_ComeFromTheWatchlistFeed_AndAreNullWhenNoneIsKnown()
+    {
+        var time = FakeTimeProvider.FromKst(2026, 12, 22, 10, 5);
+
+        // No feed file: the code alone.
+        using (var provider = Build(Settings(dryRun: true), time))
+        {
+            TradeAVirtualDay(provider, time);
+            using var document = JsonDocument.Parse(SnapshotJson(provider));
+            var root = document.RootElement;
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("account").GetProperty("positions")[0].GetProperty("name").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("orders")[0].GetProperty("name").ValueKind);
+        }
+
+        // A made-up feed names 000002 (held, ordered and filled today); 000009 is not traded.
+        // The virtual day's files from above are read again.
+        WriteFeed(("000009", "예시화학"), ("000002", "예시상사"));
+        using (var provider = Build(Settings(dryRun: true), time))
+        {
+            using var document = JsonDocument.Parse(SnapshotJson(provider));
+            var root = document.RootElement;
+            Assert.Equal("예시상사", root.GetProperty("account").GetProperty("positions")[0].GetProperty("name").GetString());
+            Assert.Equal("예시상사", root.GetProperty("orders")[0].GetProperty("name").GetString());
+            Assert.Equal("예시상사", root.GetProperty("fills")[0].GetProperty("name").GetString());
+            Assert.DoesNotContain("예시화학", document.RootElement.GetRawText(), StringComparison.Ordinal);
+        }
+
+        // The feed switched off: no names, the file is not read.
+        var off = Settings(dryRun: true);
+        off["MalphiteFeed:Enabled"] = "false";
+        using (var provider = Build(off, time))
+        {
+            using var document = JsonDocument.Parse(SnapshotJson(provider));
+            Assert.Equal(JsonValueKind.Null, document.RootElement.GetProperty("orders")[0].GetProperty("name").ValueKind);
+        }
     }
 
     // The recipe's numbers and evidence are free-form (the recipe file's own fields).

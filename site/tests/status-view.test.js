@@ -63,3 +63,31 @@ test("render: text from the file stays text (no markup is made from it)", () => 
   assert.equal(root.findAll((e) => e.tagName === "IMG" || e.tagName === "B").length, 0);
   assert.ok(root.textContent.includes('<img src=x onerror="alert(1)">'));
 });
+
+test("render: a stock's name stands next to its code, and the code alone when no name is known", () => {
+  const root = fakeRoot();
+  render(sampleSnapshot({ now: NOW }), root, NOW);
+  const text = root.textContent;
+  assert.ok(text.includes("예시전자000001"), "name then code"); // two spans, no markup between them in text
+  const codes = root.findAll((e) => e.className === "code").map((e) => e.textContent);
+  assert.ok(codes.includes("000002"), "000002 has no name: its code alone");
+  assert.ok(!text.includes("null"));
+});
+
+test("render: no cards, badges or chips; virtual and real are said in words", () => {
+  const root = fakeRoot();
+  render(sampleSnapshot({ now: NOW }), root, NOW);
+  assert.equal(root.findAll((e) => /\b(card|tag|badge|chip)\b/.test(e.className)).length, 0);
+  const kinds = root.findAll((e) => e.tagName === "TD" && (e.textContent === "가상" || e.textContent === "실제"));
+  assert.ok(kinds.length >= 2);
+  const live = fakeRoot();
+  render(sampleSnapshot({ now: NOW, live: true }), live, NOW);
+  assert.ok(live.findAll((e) => e.tagName === "TD" && e.textContent === "실제" && /\breal\b/.test(e.className)).length >= 1);
+});
+
+test("render: number columns are right-aligned", () => {
+  const root = fakeRoot();
+  render(sampleSnapshot({ now: NOW }), root, NOW);
+  const numericHeaders = root.findAll((e) => e.tagName === "TH" && /\bnum\b/.test(e.className)).map((e) => e.textContent);
+  for (const h of ["수량", "가격", "금액", "실현손익", "끝 평가액"]) assert.ok(numericHeaders.includes(h), h);
+});

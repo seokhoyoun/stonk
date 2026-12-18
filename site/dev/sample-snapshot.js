@@ -1,5 +1,6 @@
 // A MADE-UP status snapshot for previewing the page and for the tests. Every value
 // here is invented: no real holdings, orders, results or amounts (docs/dashboard.md).
+// The stock names are made up too ("예시..."); 000002 has none, to show a code alone.
 export function sampleSnapshot({ now = new Date(), live = false, stopping = false, minutesOld = 0 } = {}) {
   const at = new Date(now.getTime() - minutesOld * 60000);
   const kst = (d) => {
@@ -47,15 +48,15 @@ export function sampleSnapshot({ now = new Date(), live = false, stopping = fals
       cash: live ? null : 9001234,
       realizedToday: live ? null : 4321,
       lastBarTime: live ? null : "10:04",
-      positions: [{ symbol: "000001", quantity: 10, averagePrice: 50000, lastPrice: 50500 }],
+      positions: [{ symbol: "000001", name: "예시전자", quantity: 10, averagePrice: 50000, lastPrice: 50500 }],
       problem: null,
     },
     orders: [
-      { virtual: !live, decidedAt: `${date}T09:16:00+09:00`, symbol: "000001", side: "Buy", type: "Market", quantity: 10, price: 0, purpose: "Signal", outcome: live ? "Filled" : "filled", filledQuantity: live ? 10 : null, filledAmount: live ? 500000 : null, reason: "recipe example-orb-0001 (opening-range-breakout): EXAMPLE" },
-      { virtual: !live, decidedAt: `${date}T09:31:00+09:00`, symbol: "000002", side: "Buy", type: "Market", quantity: 5, price: 0, purpose: "Signal", outcome: live ? "Canceled" : "lapsed", filledQuantity: null, filledAmount: null, reason: null },
+      { virtual: !live, decidedAt: `${date}T09:16:00+09:00`, symbol: "000001", name: "예시전자", side: "Buy", type: "Market", quantity: 10, price: 0, purpose: "Signal", outcome: live ? "Filled" : "filled", filledQuantity: live ? 10 : null, filledAmount: live ? 500000 : null, reason: "recipe example-orb-0001 (opening-range-breakout): EXAMPLE" },
+      { virtual: !live, decidedAt: `${date}T09:31:00+09:00`, symbol: "000002", name: null, side: "Buy", type: "Market", quantity: 5, price: 0, purpose: "Signal", outcome: live ? "Canceled" : "lapsed", filledQuantity: null, filledAmount: null, reason: null },
     ],
     fills: live ? [] : [
-      { virtual: true, time: "09:17", symbol: "000001", side: "Buy", quantity: 10, price: 50000, amount: 500000, commission: 250, tax: 0, netPnL: null },
+      { virtual: true, time: "09:17", symbol: "000001", name: "예시전자", side: "Buy", quantity: 10, price: 50000, amount: 500000, commission: 250, tax: 0, netPnL: null },
     ],
     days: live
       ? { virtual: false, note: "DryRun이 꺼져 있어 가상 결과를 읽지 않습니다. 실제 주문의 날마다 결과는 아직 따로 기록하지 않습니다.", list: [] }

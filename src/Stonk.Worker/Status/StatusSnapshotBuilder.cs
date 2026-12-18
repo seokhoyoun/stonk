@@ -23,6 +23,7 @@ namespace Stonk.Worker.Status;
 /// With DryRun off it is not read, as the trading rule does not read it.</item>
 /// <item>The virtual account (DryRun on): its files on disk, which the account replaces whole
 /// (write to a temporary file, then rename); never the live object and its lock.</item>
+/// <item>Stock names: the watchlist feed's file, re-read only when it changes (<see cref="StatusStockNames"/>).</item>
 /// <item>The real orders (DryRun off): the order records' copy of the day's orders, taken
 /// under their lock for as long as a list copy takes.</item>
 /// </list>
@@ -51,6 +52,7 @@ public sealed class StatusSnapshotBuilder
     private readonly TimeZoneInfo _zone;
     private readonly BuildInfo _build;
     private readonly DateTimeOffset _startedAt;
+    private readonly StatusStockNames? _names;
 
     public StatusSnapshotBuilder(
         IOptions<StatusSnapshotOptions> options,
@@ -62,7 +64,8 @@ public sealed class StatusSnapshotBuilder
         TimeProvider time,
         OrderLedger? ledger = null,
         ITradingStrategy? strategy = null,
-        BuildInfo? build = null)
+        BuildInfo? build = null,
+        StatusStockNames? names = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _gate = gate ?? throw new ArgumentNullException(nameof(gate));
@@ -74,6 +77,7 @@ public sealed class StatusSnapshotBuilder
         _ledger = ledger;
         _strategy = strategy;
         _build = build ?? BuildInfo.Current;
+        _names = names;
         _zone = MarketTimeZone.Resolve(_risk.MarketSession.TimeZoneId);
         _startedAt = ToMarketOffset(_time.GetUtcNow());
     }
@@ -83,18 +87,19 @@ public sealed class StatusSnapshotBuilder
         var now = _time.GetUtcNow();
         var session = Session(now);
         var recipe = Recipe(session.Date);
+        var name = _names?.Current() ?? (_ => null);
         StatusAccount account;
         IReadOnlyList<StatusOrder> orders;
         IReadOnlyList<StatusFill> fills;
         StatusDays days;
         if (_gate.IsDryRun)
         {
-            (account, orders, fills) = VirtualToday();
+            (account, orders, fills) = VirtualToday(name);
             days = new StatusDays(true, null, VirtualDays());
         }
         else
         {
-            (account, orders) = RealToday();
+            (account, orders) = RealToday(name);
             fills = [];
             days = new StatusDays(false, "DryRun이 꺼져 있어 가상 결과를 읽지 않습니다. 실제 주문의 날마다 결과는 아직 따로 기록하지 않습니다.", []);
         }
@@ -227,7 +232,7 @@ public sealed class StatusSnapshotBuilder
         }
     }
 
-    private (StatusAccount, IReadOnlyList<StatusOrder>, IReadOnlyList<StatusFill>) VirtualToday()
+    private (StatusAccount, IReadOnlyList<StatusOrder>, IReadOnlyList<StatusFill>) VirtualToday(Func<string, string?> name)
     {
         var directory = _virtualOptions.RecordsDirectory;
         if (string.IsNullOrWhiteSpace(directory))
@@ -262,17 +267,17 @@ public sealed class StatusSnapshotBuilder
         var positions = account.Positions
             .Where(p => p.Quantity > 0)
             .OrderBy(p => p.Symbol, StringComparer.Ordinal)
-            .Select(p => new StatusPosition(p.Symbol, p.Quantity, decimal.Round(p.AveragePrice, 2), account.LastPrices.TryGetValue(p.Symbol, out var last) ? last : null))
+            .Select(p => new StatusPosition(p.Symbol, name(p.Symbol), p.Quantity, decimal.Round(p.AveragePrice, 2), account.LastPrices.TryGetValue(p.Symbol, out var last) ? last : null))
             .ToList();
         var status = new StatusAccount(
             true, "virtual-account", state.Day, state.DayClosed, account.InitialCash, account.Cash, account.RealizedToday, Clock(lastBar), positions, null);
 
         var orders = state.Orders
             .Select(o => new StatusOrder(
-                true, ToMarketOffset(o.DecidedAt), o.Symbol, o.Side.ToString(), o.Type.ToString(), o.Quantity, o.Price, o.Purpose.ToString(), o.Outcome, null, null, ShortOrNull(o.Reason)))
+                true, ToMarketOffset(o.DecidedAt), o.Symbol, name(o.Symbol), o.Side.ToString(), o.Type.ToString(), o.Quantity, o.Price, o.Purpose.ToString(), o.Outcome, null, null, ShortOrNull(o.Reason)))
             .ToList();
         var fills = state.Fills
-            .Select(f => new StatusFill(true, Clock(f.Time)!, f.Symbol, f.Side.ToString(), f.Quantity, f.Price, f.Amount, f.Commission, f.Tax, f.NetPnL))
+            .Select(f => new StatusFill(true, Clock(f.Time)!, f.Symbol, name(f.Symbol), f.Side.ToString(), f.Quantity, f.Price, f.Amount, f.Commission, f.Tax, f.NetPnL))
             .ToList();
         return (status, orders, fills);
     }
@@ -338,7 +343,7 @@ public sealed class StatusSnapshotBuilder
         }
     }
 
-    private (StatusAccount, IReadOnlyList<StatusOrder>) RealToday()
+    private (StatusAccount, IReadOnlyList<StatusOrder>) RealToday(Func<string, string?> name)
     {
         if (_ledger is null)
         {
@@ -348,13 +353,13 @@ public sealed class StatusSnapshotBuilder
         var orders = _ledger.Orders
             .Where(o => !o.IsDryRun)
             .Select(o => new StatusOrder(
-                false, ToMarketOffset(o.DecidedAt), o.Symbol, o.Side.ToString(), o.Type.ToString(), o.Quantity, o.Price, o.Purpose.ToString(), o.State.ToString(),
+                false, ToMarketOffset(o.DecidedAt), o.Symbol, name(o.Symbol), o.Side.ToString(), o.Type.ToString(), o.Quantity, o.Price, o.Purpose.ToString(), o.State.ToString(),
                 o.FilledQuantity, o.FilledAmount, ShortOrNull(o.Reason)))
             .ToList();
         var positions = _ledger.Positions
             .Where(p => p.Quantity > 0)
             .OrderBy(p => p.Symbol, StringComparer.Ordinal)
-            .Select(p => new StatusPosition(p.Symbol, p.Quantity, decimal.Round(p.AveragePrice, 2), null))
+            .Select(p => new StatusPosition(p.Symbol, name(p.Symbol), p.Quantity, decimal.Round(p.AveragePrice, 2), null))
             .ToList();
         var account = new StatusAccount(
             false, "order-records", _ledger.Day, null, null, null, _ledger.RealizedPnLToday, null, positions,

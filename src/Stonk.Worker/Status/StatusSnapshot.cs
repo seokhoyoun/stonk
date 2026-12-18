@@ -87,13 +87,15 @@ public sealed record StatusAccount(
     IReadOnlyList<StatusPosition> Positions,
     string? Problem);
 
-public sealed record StatusPosition(string Symbol, int Quantity, decimal AveragePrice, decimal? LastPrice);
+/// <summary>A holding. <paramref name="Name"/>: the stock's name from the watchlist feed, or <c>null</c> when none is known (the page shows the code alone).</summary>
+public sealed record StatusPosition(string Symbol, string? Name, int Quantity, decimal AveragePrice, decimal? LastPrice);
 
 /// <summary>One of today's orders. <paramref name="Outcome"/>: the virtual outcome (<c>waiting</c>, <c>filled</c>, <c>lapsed</c>, <c>refused</c>) or the real order's state.</summary>
 public sealed record StatusOrder(
     bool Virtual,
     DateTimeOffset DecidedAt,
     string Symbol,
+    string? Name,
     string Side,
     string Type,
     int Quantity,
@@ -109,6 +111,7 @@ public sealed record StatusFill(
     bool Virtual,
     string Time,
     string Symbol,
+    string? Name,
     string Side,
     int Quantity,
     decimal Price,

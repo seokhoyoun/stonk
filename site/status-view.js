@@ -132,7 +132,7 @@ function el(doc, tag, attrs, ...children) {
 }
 
 function section(doc, title, ...body) {
-  return el(doc, "section", { class: "card" }, el(doc, "h2", null, title), ...body);
+  return el(doc, "section", null, el(doc, "h2", null, title), ...body);
 }
 
 function facts(doc, rows) {
@@ -144,8 +144,14 @@ function facts(doc, rows) {
   );
 }
 
+/**
+ * headers: "label" or ["label", "num"] (a number column: right-aligned).
+ * cells: a value, or [value, class]. A number column's cells are right-aligned too.
+ */
 function table(doc, headers, rows, empty) {
   if (!rows.length) return el(doc, "p", { class: "empty" }, empty);
+  const numeric = headers.map((h) => Array.isArray(h) && h[1] === "num");
+  const cls = (i, extra) => [numeric[i] ? "num" : null, extra || null].filter(Boolean).join(" ") || null;
   return el(
     doc,
     "div",
@@ -154,7 +160,7 @@ function table(doc, headers, rows, empty) {
       doc,
       "table",
       null,
-      el(doc, "thead", null, el(doc, "tr", null, headers.map((h) => el(doc, "th", { scope: "col" }, h)))),
+      el(doc, "thead", null, el(doc, "tr", null, headers.map((h, i) => el(doc, "th", { scope: "col", class: cls(i) }, Array.isArray(h) ? h[0] : h)))),
       el(
         doc,
         "tbody",
@@ -164,7 +170,7 @@ function table(doc, headers, rows, empty) {
             doc,
             "tr",
             null,
-            cells.map((c) => (Array.isArray(c) ? el(doc, "td", c[1] ? { class: c[1] } : null, c[0]) : el(doc, "td", null, c))),
+            cells.map((c, i) => (Array.isArray(c) ? el(doc, "td", { class: cls(i, c[1]) }, c[0]) : el(doc, "td", { class: cls(i) }, c))),
           ),
         ),
       ),
@@ -172,7 +178,16 @@ function table(doc, headers, rows, empty) {
   );
 }
 
-const virtualTag = (doc, isVirtual) => (isVirtual ? el(doc, "span", { class: "tag virtual" }, "가상") : el(doc, "span", { class: "tag real" }, "실제"));
+/** "가상" or "실제" in words, as a table cell; real is in the warning colour. */
+const kindCell = (isVirtual) => (isVirtual ? ["가상", null] : ["실제", "real"]);
+
+/** The stock: its name (from the watchlist feed) then its code, or the code alone when no name is known. */
+export function stock(doc, symbol, name) {
+  const code = String(symbol ?? "-");
+  return typeof name === "string" && name.trim()
+    ? el(doc, "span", null, el(doc, "span", null, name.trim()), el(doc, "span", { class: "code" }, code))
+    : el(doc, "span", { class: "code" }, code);
+}
 
 /** Fills root with the snapshot. now: the time to measure the snapshot's age against. */
 export function render(snapshot, root, now = new Date()) {
@@ -265,9 +280,11 @@ export function render(snapshot, root, now = new Date()) {
     section(
       doc,
       "보유",
-      el(doc, "p", null, virtualTag(doc, a.virtual), a.virtual ? " 가상 계좌 (DryRun)" : " 이 프로그램이 산 것 (주문 기록 기준. 손으로 산 주식은 없음)"),
-      a.problem ? el(doc, "p", { class: "warn" }, a.problem) : null,
+      a.problem ? el(doc, "p", { class: "warn note" }, a.problem) : null,
       facts(doc, [
+        a.virtual
+          ? ["구분", "가상 계좌 (DryRun). 실제 계좌가 아닙니다."]
+          : ["구분", "실제 계좌: 이 프로그램이 산 것 (주문 기록 기준. 손으로 산 주식은 없음)", "real"],
         a.day ? ["계좌의 날", `${a.day}${a.dayClosed ? " (마감됨)" : ""}`] : null,
         a.cash !== null && a.cash !== undefined ? ["현금", money(a.cash)] : null,
         ["오늘의 실현손익 (비용 뒤)", a.realizedToday === null || a.realizedToday === undefined ? "모름" : signedMoney(a.realizedToday), tone(a.realizedToday)],
@@ -275,8 +292,8 @@ export function render(snapshot, root, now = new Date()) {
       ]),
       table(
         doc,
-        ["종목", "수량", "평균 매수가", "마지막 가격"],
-        (a.positions || []).map((p) => [p.symbol, won.format(p.quantity), priceText(p.averagePrice), priceText(p.lastPrice)]),
+        ["종목", ["수량", "num"], ["평균 매수가", "num"], ["마지막 가격", "num"]],
+        (a.positions || []).map((p) => [stock(doc, p.symbol, p.name), won.format(p.quantity), priceText(p.averagePrice), priceText(p.lastPrice)]),
         "보유 없음",
       ),
     ),
@@ -291,11 +308,11 @@ export function render(snapshot, root, now = new Date()) {
       "오늘의 주문",
       table(
         doc,
-        ["시각", "", "종목", "방향", "수량", "가격", "까닭", "결과"],
+        ["시각", "구분", "종목", "방향", ["수량", "num"], ["가격", "num"], "까닭", "결과"],
         orders.map((o) => [
           marketClock(o.decidedAt).slice(6),
-          virtualTag(doc, o.virtual),
-          o.symbol,
+          kindCell(o.virtual),
+          stock(doc, o.symbol, o.name),
           [label(SIDES, o.side), o.side === "Buy" ? "buy" : "sell"],
           won.format(o.quantity),
           o.type === "Market" ? "시장가" : priceText(o.price),
@@ -310,7 +327,7 @@ export function render(snapshot, root, now = new Date()) {
             "details",
             null,
             el(doc, "summary", null, "주문의 사유"),
-            el(doc, "ul", { class: "reasons" }, orders.filter((o) => o.reason).map((o) => el(doc, "li", null, `${marketClock(o.decidedAt).slice(6)} ${o.symbol}: ${o.reason}`))),
+            el(doc, "ul", { class: "reasons" }, orders.filter((o) => o.reason).map((o) => el(doc, "li", null, `${marketClock(o.decidedAt).slice(6)} ${o.name ? `${o.name} ` : ""}${o.symbol}: ${o.reason}`))),
           )
         : null,
     ),
@@ -319,11 +336,11 @@ export function render(snapshot, root, now = new Date()) {
       "오늘의 체결",
       table(
         doc,
-        ["시각", "", "종목", "방향", "수량", "가격", "금액", "수수료+세금", "실현손익"],
+        ["시각", "구분", "종목", "방향", ["수량", "num"], ["가격", "num"], ["금액", "num"], ["수수료+세금", "num"], ["실현손익", "num"]],
         fills.map((f) => [
           f.time,
-          virtualTag(doc, f.virtual),
-          f.symbol,
+          kindCell(f.virtual),
+          stock(doc, f.symbol, f.name),
           [label(SIDES, f.side), f.side === "Buy" ? "buy" : "sell"],
           won.format(f.quantity),
           priceText(f.price),
@@ -342,11 +359,11 @@ export function render(snapshot, root, now = new Date()) {
     section(
       doc,
       "지난 날의 결과",
-      days.virtual ? el(doc, "p", null, virtualTag(doc, true), " 가상 결과입니다. 실제 매매가 아닙니다.") : null,
-      days.note ? el(doc, "p", { class: "muted" }, days.note) : null,
+      days.virtual ? el(doc, "p", { class: "note" }, "가상 결과입니다 (DryRun). 실제 매매가 아닙니다.") : null,
+      days.note ? el(doc, "p", { class: "muted note" }, days.note) : null,
       table(
         doc,
-        ["날짜", "실현손익 (비용 뒤)", "끝 평가액", "주문", "체결", "레시피"],
+        ["날짜", ["실현손익 (비용 뒤)", "num"], ["끝 평가액", "num"], ["주문", "num"], ["체결", "num"], "레시피"],
         (days.list || []).map((d) => [
           d.date,
           [signedMoney(d.realizedPnL), tone(d.realizedPnL)],

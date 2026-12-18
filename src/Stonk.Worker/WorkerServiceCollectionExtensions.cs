@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Stonk.Broker.Toss;
+using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
@@ -82,6 +83,9 @@ public static class WorkerServiceCollectionExtensions
         ArgumentNullException.ThrowIfNull(configuration);
 
         services.AddOptions<StatusSnapshotOptions>().Bind(configuration.GetSection(StatusSnapshotOptions.SectionName));
+        services.AddSingleton(sp => new StatusStockNames(
+            sp.GetService<IMagicFormulaFeedProvider>(),
+            sp.GetService<IOptions<MagicFormulaFeedOptions>>()));
         services.AddSingleton(sp => new StatusSnapshotBuilder(
             sp.GetRequiredService<IOptions<StatusSnapshotOptions>>(),
             sp.GetRequiredService<OrderSubmissionGate>(),
@@ -91,7 +95,8 @@ public static class WorkerServiceCollectionExtensions
             sp.GetRequiredService<IMarketCalendar>(),
             sp.GetRequiredService<TimeProvider>(),
             sp.GetService<OrderLedger>(),
-            sp.GetService<ITradingStrategy>()));
+            sp.GetService<ITradingStrategy>(),
+            names: sp.GetRequiredService<StatusStockNames>()));
         return services;
     }
 
