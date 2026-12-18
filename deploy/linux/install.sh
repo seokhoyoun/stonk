@@ -18,7 +18,13 @@
 # (stonk-recipe-fetch, docs/recipes.md) into /var/lib/stonk/recipes, a folder it
 # owns and the worker can only read. Its timer goes on under the same condition.
 #
-# Running it again is safe: it never overwrites /etc/stonk/stonk.env or
+# And the status publisher for the dashboard (stonk-status-publish,
+# docs/dashboard.md): the stonk-status account, /etc/stonk-status/status.env (the
+# GitHub token for the status repository, nowhere else) and its unit and timer.
+# Its timer stays off until status.env names the repository and a token.
+#
+# Running it again is safe: it never overwrites /etc/stonk/stonk.env,
+# /etc/stonk-sync/sync.env, /etc/stonk-status/status.env or
 # /etc/stonk-updater/updater.conf, and it does not touch installed releases.
 set -euo pipefail
 
@@ -77,6 +83,14 @@ if ! id stonk-sync >/dev/null 2>&1; then
   echo "created user stonk-sync (uploads the price archives, docs/data-sync.md)"
 fi
 
+# The status publisher runs as its own account too. It reads the worker's status
+# folder through the stonk group (given only to its unit), and holds the token
+# for the status repository, which the worker never sees.
+if ! id stonk-status >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$nologin" stonk-status
+  echo "created user stonk-status (publishes the encrypted status file, docs/dashboard.md)"
+fi
+
 if ! getent group stonk-feed >/dev/null 2>&1; then
   groupadd --system stonk-feed
   echo "created group stonk-feed (for whatever later copies the feed here)"
@@ -101,6 +115,7 @@ install -d -m 0755 -o root -g root /etc/stonk-sync
 # rclone's config (the Google login) and its token refreshes: stonk-sync only.
 install -d -m 0700 -o stonk-sync -g stonk-sync /var/lib/stonk-sync
 install -d -m 0700 -o root -g root /etc/stonk
+install -d -m 0755 -o root -g root /etc/stonk-status
 install -d -m 0755 -o root -g root /etc/stonk-updater
 
 if [ ! -e /etc/stonk/stonk.env ]; then
@@ -123,15 +138,23 @@ else
   echo "kept existing /etc/stonk-sync/sync.env"
 fi
 
+if [ ! -e /etc/stonk-status/status.env ]; then
+  install -m 0600 -o root -g root "$src/status.env.template" /etc/stonk-status/status.env
+  echo "created /etc/stonk-status/status.env (no repository or token yet: nothing is published)"
+else
+  echo "kept existing /etc/stonk-status/status.env"
+fi
+
 install -m 0755 -o root -g root "$src/stonk-update" /usr/local/bin/stonk-update
 install -m 0755 -o root -g root "$src/stonk-data-sync" /usr/local/bin/stonk-data-sync
 install -m 0755 -o root -g root "$src/stonk-recipe-fetch" /usr/local/bin/stonk-recipe-fetch
+install -m 0755 -o root -g root "$src/stonk-status-publish" /usr/local/bin/stonk-status-publish
 for unit in stonk-worker.service stonk-update.service stonk-update.timer stonk-data-sync.service stonk-data-sync.timer \
-  stonk-recipe-fetch.service stonk-recipe-fetch.timer; do
+  stonk-recipe-fetch.service stonk-recipe-fetch.timer stonk-status-publish.service stonk-status-publish.timer; do
   install -m 0644 -o root -g root "$src/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync, /usr/local/bin/stonk-recipe-fetch and the systemd units"
+echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync, /usr/local/bin/stonk-recipe-fetch, /usr/local/bin/stonk-status-publish and the systemd units"
 
 # The upload timer goes on only once a person has configured it; it never
 # touches the worker either way.
@@ -142,6 +165,16 @@ if grep -Eq '^STONK_SYNC_REMOTE=[A-Za-z0-9_]' /etc/stonk-sync/sync.env && [ -s /
   echo "enabled stonk-data-sync.timer and stonk-recipe-fetch.timer (sync.env names a remote and the rclone login exists)"
 else
   echo "stonk-data-sync.timer and stonk-recipe-fetch.timer left off (no remote in /etc/stonk-sync/sync.env or no rclone login yet; docs/data-sync.md)"
+fi
+
+# The status publisher goes on only once status.env names the repository and a
+# token. It never touches the worker either way.
+if grep -Eq '^STONK_STATUS_REPO=[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' /etc/stonk-status/status.env \
+  && grep -Eq '^STONK_STATUS_TOKEN=[A-Za-z0-9_]' /etc/stonk-status/status.env; then
+  systemctl enable --now stonk-status-publish.timer
+  echo "enabled stonk-status-publish.timer (status.env names the status repository and a token)"
+else
+  echo "stonk-status-publish.timer left off (no repository or token in /etc/stonk-status/status.env yet; docs/dashboard.md)"
 fi
 
 if [ "$fetch" = true ]; then
@@ -157,6 +190,7 @@ Next steps (by hand):
   4. systemctl enable --now stonk-update.timer   # turn on automatic updates
   5. optional, price data to the research machine: docs/data-sync.md
   6. optional, recipes from the research machine (DryRun only): docs/recipes.md
+  7. optional, the status dashboard (encrypted, on GitHub Pages): docs/dashboard.md
 
 If the worker was already running (this was a re-install): unit changes only
 take effect when it restarts.

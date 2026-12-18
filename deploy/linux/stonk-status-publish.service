@@ -1,0 +1,57 @@
+[Unit]
+Description=Publish the encrypted status file to the status repository (one run)
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/dashboard.md
+Wants=network-online.target
+After=network-online.target
+# Deliberately no Requires=, After= or PartOf= on stonk-worker.service: this
+# unit never starts, stops, restarts or waits for the worker, and the worker
+# does not know it exists. It only reads the worker's status file.
+
+[Service]
+Type=oneshot
+# Its own account; the worker's group only to read the status folder
+# (0750/0640). Of the worker's state folder it sees that one folder and
+# nothing else (TemporaryFileSystem + BindReadOnlyPaths below).
+User=stonk-status
+Group=stonk-status
+SupplementaryGroups=stonk
+# The status repository and its token. The worker's /etc/stonk/stonk.env
+# (broker keys, the status passphrase) is not read here and not visible at all.
+EnvironmentFile=-/etc/stonk-status/status.env
+ExecStart=/usr/local/bin/stonk-status-publish
+# Never in the way of the worker: lowest CPU and disk priority, a CPU cap,
+# and a hard time limit. A failure here is a log line, nothing more.
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+CPUQuota=25%
+MemoryMax=256M
+TimeoutStartSec=4min
+
+# The hash of the last file it published, so an unchanged file is not sent again.
+StateDirectory=stonk-status
+StateDirectoryMode=0700
+TemporaryFileSystem=/var/lib/stonk-worker:ro
+BindReadOnlyPaths=-/var/lib/stonk-worker/status
+InaccessiblePaths=-/etc/stonk -/opt/stonk -/var/lib/stonk-updater -/etc/stonk-sync -/var/lib/stonk-sync -/var/cache/stonk-sync
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077

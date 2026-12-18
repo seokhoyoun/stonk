@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Only this site's own files run. The one request out is the GET of the encrypted status file (config.js). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https:; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="color-scheme" content="light">
+  <title>stonk 서버 상태</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <header>
+    <h1>stonk 서버 상태</h1>
+    <p class="muted small">암호화된 상태 파일을 받아 이 브라우저에서만 복호화합니다. 암호는 외부로 전송되지 않습니다.</p>
+  </header>
+
+  <main>
+    <form id="unlock" autocomplete="off">
+      <label for="passphrase">암호</label>
+      <input id="passphrase" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" required>
+      <label class="check"><input id="remember" type="checkbox"> 이 브라우저에 암호 저장 (개인 기기에서만)</label>
+      <button type="submit">확인</button>
+    </form>
+
+    <p id="message" class="message" role="status" hidden></p>
+
+    <div id="status" hidden></div>
+
+    <div id="controls" class="controls" hidden>
+      <button id="refresh" type="button">새로고침</button>
+      <button id="forget" type="button" class="secondary">암호 삭제</button>
+    </div>
+  </main>
+
+  <footer class="muted small">
+    <p>가상 체결(DryRun) 결과는 실제 매매가 아닙니다. 키, 토큰, 계좌번호, 서버 주소는 상태 파일에 포함되지 않으며 이 페이지에 표시되지 않습니다.</p>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

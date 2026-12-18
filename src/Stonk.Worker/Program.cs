@@ -8,6 +8,7 @@ using Stonk.Worker.Journal;
 using Stonk.Worker.MarketData;
 using Stonk.Worker.Recipes;
 using Stonk.Worker.Services;
+using Stonk.Worker.Status;
 
 // "--version" prints the stamped build version and exits without starting the host,
 // so deploy scripts can compare the installed build with the latest release.
@@ -57,6 +58,10 @@ builder.Services.AddStonkOrderPath();
 builder.Services.AddSingleton<ITradingStrategy, RecipeStrategy>();
 builder.Services.AddHostedService<TradingHostedService>();
 builder.Services.AddHostedService<MarketDataHostedService>();
+// The encrypted status file for the dashboard (docs/dashboard.md). Off by default;
+// disk only. Publishing it is a separate unit with its own account.
+builder.Services.AddStatusSnapshot(builder.Configuration);
+builder.Services.AddHostedService<StatusSnapshotService>();
 
 var host = builder.Build();
 await host.RunAsync();

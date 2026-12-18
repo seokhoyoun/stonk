@@ -2,6 +2,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Stonk.Broker.Toss;
+using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
@@ -10,6 +11,7 @@ using Microsoft.Extensions.Logging;
 using Stonk.Worker.MarketData;
 using Stonk.Worker.Orders;
 using Stonk.Worker.Recipes;
+using Stonk.Worker.Status;
 using Stonk.Worker.Virtual;
 
 namespace Stonk.Worker;
@@ -66,6 +68,35 @@ public static class WorkerServiceCollectionExtensions
         services.AddSingleton<OrderExecutor>();
         services.AddSingleton<OrderMonitor>();
         services.AddSingleton<EndOfDayFlattener>();
+        return services;
+    }
+
+    /// <summary>
+    /// The encrypted status snapshot for the dashboard (docs/dashboard.md): its settings
+    /// and the class that puts it together. It only reads; the writer
+    /// (<see cref="StatusSnapshotService"/>) is added by the worker itself. Needs
+    /// <see cref="AddStonkWorkerCore"/> and <see cref="AddStonkOrderPath"/>.
+    /// </summary>
+    public static IServiceCollection AddStatusSnapshot(this IServiceCollection services, IConfiguration configuration)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        services.AddOptions<StatusSnapshotOptions>().Bind(configuration.GetSection(StatusSnapshotOptions.SectionName));
+        services.AddSingleton(sp => new StatusStockNames(
+            sp.GetService<IMagicFormulaFeedProvider>(),
+            sp.GetService<IOptions<MagicFormulaFeedOptions>>()));
+        services.AddSingleton(sp => new StatusSnapshotBuilder(
+            sp.GetRequiredService<IOptions<StatusSnapshotOptions>>(),
+            sp.GetRequiredService<OrderSubmissionGate>(),
+            sp.GetRequiredService<IOptions<RiskConfig>>(),
+            sp.GetRequiredService<IOptions<RecipeOptions>>(),
+            sp.GetRequiredService<IOptions<VirtualTradingOptions>>(),
+            sp.GetRequiredService<IMarketCalendar>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetService<OrderLedger>(),
+            sp.GetService<ITradingStrategy>(),
+            names: sp.GetRequiredService<StatusStockNames>()));
         return services;
     }
 

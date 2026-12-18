@@ -17,12 +17,14 @@ Stonk.sln
 │   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
 │   ├── market-data.md       # 서버의 시세 기록(분봉), 과거 분봉 받기, 묶음으로 내보내고 가져오기
 │   ├── data-sync.md         # 가격 데이터를 서버에서 연구용 PC로 (하루 묶음, 구글 드라이브, rclone, import-days)
+│   ├── dashboard.md         # 상태 페이지: 서버가 암호화한 상태 파일, 올리는 유닛, GitHub Pages의 페이지, 한 번 할 일
 │   ├── minute-bar-format.md # 분 단위 시세 파일 형식 (v1)
 │   ├── recipes.md           # 규칙의 종류와 숫자, 레시피 파일 형식, 서버가 레시피를 쓰는 법
 │   ├── rule-search.md       # 규칙의 숫자 찾기: 탐색(유전 알고리즘), 앞뒤 기간 확인, 순위, 레시피 쓰기 (search)
 │   ├── recipe-examples/     # 예시 레시피 (숫자는 지어낸 것)
 │   ├── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
 │   └── server-setup.md      # 리눅스 서버 설치, 토스증권 연결 확인, 자동 업데이트 스크립트 운영, 되돌리기
+├── site/                    # 상태 페이지 (GitHub Pages, 브라우저 안에서 상태 파일을 풂. docs/dashboard.md)
 ├── src/
 │   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 주문을 막는 문(DryRun), 마법공식 피드 로더(Feeds), 분봉과 시세 파일 형식(MarketData)
 │   ├── Stonk.Broker.Toss/   # 토스증권 Open API 어댑터: 토큰, 시세·분봉·장 운영 정보, 잔고, 주문, 호출 한도

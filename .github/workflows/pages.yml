@@ -1,0 +1,75 @@
+name: Pages
+
+# The status dashboard (docs/dashboard.md): a static page in site/, deployed to
+# GitHub Pages. The page holds no data: it fetches the encrypted status file from
+# the status repository and decrypts it in the browser. On a pull request the
+# page is tested and packed, not deployed. Deploying needs Pages turned on in the
+# repository settings with "GitHub Actions" as the source (a person does that once).
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Test and pack the page
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Page tests (node, no packages)
+        working-directory: site
+        run: |
+          node --version
+          node --test
+
+      # Only the page's own files: not the tests, not the preview tools.
+      - name: Collect the page
+        run: |
+          mkdir _site
+          cp site/index.html site/style.css site/app.js site/config.js site/status-crypto.js site/status-view.js _site/
+          touch _site/.nojekyll
+          ls -la _site
+
+      - name: Upload the page
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

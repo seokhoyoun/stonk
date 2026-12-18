@@ -1,0 +1,9 @@
+{
+  "name": "stonk-status-page",
+  "private": true,
+  "description": "The status dashboard (docs/dashboard.md). No dependencies; this file only tells node that the .js files here are ES modules.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -96,3 +96,6 @@ stonk-day-*.tar.gz
 stonk-research/
 outbox/
 rclone.conf
+
+# Preview files of the status page (docs/dashboard.md): made-up, but never committed.
+site/*.enc.json

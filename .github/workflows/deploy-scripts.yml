@@ -43,7 +43,9 @@ jobs:
           deploy/linux/install.sh
           deploy/linux/stonk-data-sync
           deploy/linux/stonk-recipe-fetch
+          deploy/linux/stonk-status-publish
           tests/deploy/test-updater.sh
+          tests/deploy/test-status-publish.sh
           tests/deploy/test-recipe-fetch.sh
           tests/deploy/test-systemd.sh
           tests/deploy/fakes/systemctl
@@ -57,30 +59,38 @@ jobs:
           # so give it placeholders in this throwaway runner.
           sudo useradd --system --no-create-home --shell /usr/sbin/nologin stonk
           sudo useradd --system --no-create-home --shell /usr/sbin/nologin stonk-sync
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin stonk-status
           sudo install -d /opt/stonk/releases/v0.0.0
           sudo install -m 0755 /bin/true /opt/stonk/releases/v0.0.0/Stonk.Worker
           sudo ln -sfn releases/v0.0.0 /opt/stonk/current
           sudo install -m 0755 deploy/linux/stonk-update /usr/local/bin/stonk-update
           sudo install -m 0755 deploy/linux/stonk-data-sync /usr/local/bin/stonk-data-sync
           sudo install -m 0755 deploy/linux/stonk-recipe-fetch /usr/local/bin/stonk-recipe-fetch
+          sudo install -m 0755 deploy/linux/stonk-status-publish /usr/local/bin/stonk-status-publish
           dir="$(mktemp -d)"
           cp deploy/linux/*.service deploy/linux/*.timer "$dir/"
           systemd-analyze verify "$dir"/stonk-worker.service "$dir"/stonk-update.service "$dir"/stonk-update.timer \
             "$dir"/stonk-data-sync.service "$dir"/stonk-data-sync.timer \
-            "$dir"/stonk-recipe-fetch.service "$dir"/stonk-recipe-fetch.timer
+            "$dir"/stonk-recipe-fetch.service "$dir"/stonk-recipe-fetch.timer \
+            "$dir"/stonk-status-publish.service "$dir"/stonk-status-publish.timer
           systemd-analyze calendar '*-*-* 17,19,21,23:20:00 Asia/Seoul' > /dev/null
           systemd-analyze calendar '*-*-* *:50:00 Asia/Seoul' > /dev/null
+          systemd-analyze calendar '*:0/5:30' > /dev/null
           echo "### systemd-analyze security (informational)" >> "$GITHUB_STEP_SUMMARY"
-          for unit in stonk-worker.service stonk-update.service stonk-data-sync.service stonk-recipe-fetch.service; do
+          for unit in stonk-worker.service stonk-update.service stonk-data-sync.service stonk-recipe-fetch.service stonk-status-publish.service; do
             score="$(systemd-analyze security --offline=yes "$dir/$unit" 2>/dev/null | tail -n 1 || true)"
             echo "- $unit: $score" >> "$GITHUB_STEP_SUMMARY"
           done
-          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update /usr/local/bin/stonk-data-sync /usr/local/bin/stonk-recipe-fetch
+          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update /usr/local/bin/stonk-data-sync /usr/local/bin/stonk-recipe-fetch /usr/local/bin/stonk-status-publish
+          sudo userdel stonk-status
           sudo userdel stonk-sync
           sudo userdel stonk
 
       - name: Updater tests (fake systemd)
         run: bash tests/deploy/test-updater.sh
+
+      - name: Status publish against a fake GitHub API
+        run: bash tests/deploy/test-status-publish.sh
 
       # A real Stonk.Worker bundle, built here, so the systemd test can run the
       # real .NET binary (--version only) under the worker unit's sandbox.
