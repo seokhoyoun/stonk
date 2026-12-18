@@ -47,6 +47,8 @@ public sealed class RecipeStrategy : ITradingStrategy
     private readonly OrderSubmissionGate _gate;
     private readonly RiskConfig _risk;
     private readonly ILogger<RecipeStrategy> _logger;
+    private readonly IRecipeUseLog? _useLog;
+    private (DateOnly Date, string Sha256)? _noted;
 
     private Loaded? _active;
     private RecipeReadResult? _waiting;
@@ -64,12 +66,14 @@ public sealed class RecipeStrategy : ITradingStrategy
         IOptions<RecipeOptions> options,
         OrderSubmissionGate gate,
         IOptions<RiskConfig> risk,
-        ILogger<RecipeStrategy> logger)
+        ILogger<RecipeStrategy> logger,
+        IRecipeUseLog? useLog = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _gate = gate ?? throw new ArgumentNullException(nameof(gate));
         _risk = (risk ?? throw new ArgumentNullException(nameof(risk))).Value;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _useLog = useLog;
     }
 
     public string Name => StrategyName;
@@ -123,13 +127,18 @@ public sealed class RecipeStrategy : ITradingStrategy
 
             // Nothing new is bought. A holding left from a day it was valid (only when the
             // flatten is off) may still be sold by its own exits.
-            return context.Position is { Quantity: > 0 }
-                && await _active.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false) is { Side: OrderSide.Sell } exit
-                ? exit
-                : null;
+            if (context.Position is { Quantity: > 0 }
+                && await _active.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false) is { Side: OrderSide.Sell } exit)
+            {
+                NoteUse(context);
+                return exit;
+            }
+
+            return null;
         }
 
         Status($"Recipe in use: {_active.Recipe.Describe()}, file={_options.FilePath}.", warn: false);
+        NoteUse(context);
 
         var signal = await _active.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false);
         if (signal is { Side: OrderSide.Buy })
@@ -189,6 +198,22 @@ public sealed class RecipeStrategy : ITradingStrategy
         _active = new Loaded(next.Recipe, next.Recipe.CreateRule(RuleSettings.FromRisk(_risk)));
         _waiting = null;
         _boughtToday.Clear();
+    }
+
+    /// <summary>Tells the use log (the day's virtual result) which recipe trades today, once per day and recipe.</summary>
+    private void NoteUse(StrategyContext context)
+    {
+        var recipe = _active!.Recipe;
+        var key = (context.LastBar.Date, recipe.Sha256);
+        if (_useLog is null || _noted == key)
+        {
+            return;
+        }
+
+        if (_useLog.RecipeInUse(context.LastBar.Date, recipe, context.LastBar.Time))
+        {
+            _noted = key;
+        }
     }
 
     private bool IsFlat(StrategyContext context) =>

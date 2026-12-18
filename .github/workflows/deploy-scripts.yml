@@ -42,7 +42,9 @@ jobs:
           deploy/linux/stonk-update
           deploy/linux/install.sh
           deploy/linux/stonk-data-sync
+          deploy/linux/stonk-recipe-fetch
           tests/deploy/test-updater.sh
+          tests/deploy/test-recipe-fetch.sh
           tests/deploy/test-systemd.sh
           tests/deploy/fakes/systemctl
           tests/deploy/fakes/journalctl
@@ -60,17 +62,20 @@ jobs:
           sudo ln -sfn releases/v0.0.0 /opt/stonk/current
           sudo install -m 0755 deploy/linux/stonk-update /usr/local/bin/stonk-update
           sudo install -m 0755 deploy/linux/stonk-data-sync /usr/local/bin/stonk-data-sync
+          sudo install -m 0755 deploy/linux/stonk-recipe-fetch /usr/local/bin/stonk-recipe-fetch
           dir="$(mktemp -d)"
           cp deploy/linux/*.service deploy/linux/*.timer "$dir/"
           systemd-analyze verify "$dir"/stonk-worker.service "$dir"/stonk-update.service "$dir"/stonk-update.timer \
-            "$dir"/stonk-data-sync.service "$dir"/stonk-data-sync.timer
+            "$dir"/stonk-data-sync.service "$dir"/stonk-data-sync.timer \
+            "$dir"/stonk-recipe-fetch.service "$dir"/stonk-recipe-fetch.timer
           systemd-analyze calendar '*-*-* 17,19,21,23:20:00 Asia/Seoul' > /dev/null
+          systemd-analyze calendar '*-*-* *:50:00 Asia/Seoul' > /dev/null
           echo "### systemd-analyze security (informational)" >> "$GITHUB_STEP_SUMMARY"
-          for unit in stonk-worker.service stonk-update.service stonk-data-sync.service; do
+          for unit in stonk-worker.service stonk-update.service stonk-data-sync.service stonk-recipe-fetch.service; do
             score="$(systemd-analyze security --offline=yes "$dir/$unit" 2>/dev/null | tail -n 1 || true)"
             echo "- $unit: $score" >> "$GITHUB_STEP_SUMMARY"
           done
-          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update /usr/local/bin/stonk-data-sync
+          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update /usr/local/bin/stonk-data-sync /usr/local/bin/stonk-recipe-fetch
           sudo userdel stonk-sync
           sudo userdel stonk
 
@@ -89,6 +94,13 @@ jobs:
           DOTNET_NOLOGO: "true"
           DOTNET_CLI_TELEMETRY_OPTOUT: "true"
         run: scripts/package-release.sh 0.0.0-ci.${{ github.run_number }} "$(git rev-parse HEAD)" linux-x64 "$RUNNER_TEMP/real-bundle"
+
+      - name: Recipe fetch against a fake rclone, checked by the real worker binary
+        run: |
+          check="$RUNNER_TEMP/recipe-check"
+          mkdir -p "$check"
+          tar -xzf "$(ls "$RUNNER_TEMP"/real-bundle/stonk-worker-*.tar.gz)" -C "$check" --strip-components=1
+          bash tests/deploy/test-recipe-fetch.sh "$check/Stonk.Worker"
 
       - name: Install and update under real systemd (fake worker)
         run: >-

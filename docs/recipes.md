@@ -1,10 +1,10 @@
 # 규칙과 레시피
 
-매매 규칙은 사람이 하나씩 고르지 않는다. 연구용 PC가 과거 분봉으로 규칙의 숫자를 찾아 **레시피**로 만들고, 서버는 그 레시피대로 매매한다 (설계: 이슈 #19). 이 문서는 두 쪽이 함께 쓰는 부분을 다룬다: 규칙의 종류와 숫자, 레시피 파일의 형식, 서버가 레시피를 읽고 쓰는 방법, 검증 도구로 레시피를 돌리는 법.
+매매 규칙은 사람이 하나씩 고르지 않는다. 연구용 PC가 과거 분봉으로 규칙의 숫자를 찾아 **레시피**로 만들고, 서버는 그 레시피대로 매매한다 (설계: 이슈 #19). 이 문서는 두 쪽이 함께 쓰는 부분을 다룬다: 규칙의 종류와 숫자, 레시피 파일의 형식, 서버가 레시피를 읽고 쓰는 방법, 검증 도구로 레시피를 돌리는 법, 레시피가 연구용 PC에서 서버로 오는 길.
 
 숫자를 찾는 탐색, 앞뒤 기간 확인, 순위는 [rule-search.md](rule-search.md)에 있다 (검증 도구의 `search` 명령). 연구용 PC의 데이터는 [data-sync.md](data-sync.md).
 
-이 문서가 다루지 않는 것 (이슈 #19의 뒤 단계): 레시피를 서버로 보내는 통로, **실제 주문에 레시피를 쓰기 위한 승인**. 승인 절차가 없으므로 지금 레시피는 **가상 체결(DryRun)에서만** 쓴다.
+이 문서가 다루지 않는 것 (이슈 #19의 뒤 단계): **실제 주문에 레시피를 쓰기 위한 승인**. 승인 절차가 없으므로 지금 레시피는 **가상 체결(DryRun)에서만** 쓴다. 서버가 레시피를 받아 오는 것도 이것을 바꾸지 않는다.
 
 > 이 문서와 [docs/recipe-examples](recipe-examples)의 숫자는 모두 **지어낸 예**다. 어느 데이터로도 시험하지 않았고, 어느 규칙이 돈을 번다는 뜻이 아니다.
 
@@ -89,7 +89,7 @@ UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 예: [opening-rang
 - 빠진 숫자, 모르는 숫자, 범위 밖의 숫자, 정수 칸의 소수, 함께 둘 수 없는 숫자(`exitByMinute` ≤ `rangeMinutes`).
 - `validTo`가 `validFrom`보다 이른 것.
 
-파일의 SHA-256은 로그와 `recipe check`에 앞 12자리가 찍힌다. 어느 파일로 매매했는지 가리기 위한 것이다. 파일이 오는 길에 바뀌지 않았음을 확인하는 값을 레시피에 넣는 일은 전달 통로를 정할 때(이슈 #19의 5단계) 함께 정한다.
+파일의 SHA-256은 로그와 `recipe check`에 앞 12자리가, 그날의 가상 결과 파일과 `recipe verify`에 64자리 전부가 찍힌다. 어느 파일로 매매했는지 가리기 위한 것이다. `search`도 쓴 `recipe.json`의 SHA-256을 찍으므로, 두 값이 같으면 연구용 PC에서 쓴 그 파일이 서버에 온 것이다. 레시피 안에 확인 값을 따로 넣지는 않는다 ([레시피와 가상 결과를 견주기](#레시피와-가상-결과를-견주기)).
 
 ## 서버가 레시피를 쓰는 방법
 
@@ -103,6 +103,7 @@ UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 예: [opening-rang
 | 쓰는 레시피 | `Recipe in use: id=..., rule=..., numbers=[...], valid=...., sha256=..., file=...` 한 줄. 신호의 사유는 `recipe <id> (<종류>): ...`로 시작하고 그대로 주문 기록(`orders-*.jsonl`의 `reason`)에 남는다 |
 | 파일이 바뀌면 | 매분 한 번 파일의 수정 시각과 크기를 본다. 바뀌었으면 다시 읽는다. 재시작은 필요 없다 |
 | 보유 중에 바뀌면 | **지금 규칙이 산 것을 들고 있는 동안에는 규칙을 바꾸지 않는다.** 그동안 지금 규칙은 팔 수만 있고 새로 사지 않는다 (`Recipe: the file changed (...). It takes over once nothing the current rule (...) bought is held; ...`). 보유가 없어지면(팔렸거나, 체결되지 않고 사라졌거나, 장 마감 전 정리로 팔렸으면) 새 레시피로 바꾼다. 새 파일이 쓸 수 없는 것이면 그때부터 매매하지 않는다 |
+| 그날의 기록 | 레시피의 규칙으로 매매한 날은 그날의 가상 결과 파일(`virtual-result-YYYY-MM-DD.json`)의 `recipes`에 그 레시피의 id, 파일의 SHA-256, 규칙과 숫자, 쓸 수 있는 날, 처음 본 봉의 시각이 남는다 ([레시피와 가상 결과를 견주기](#레시피와-가상-결과를-견주기)). 로그: `[VIRTUAL] Virtual day … is traded by recipe <id> (sha256=…) …` |
 | 날이 바뀌면 | 그날 쓸 수 있는 날인지 다시 본다. 정리가 켜져 있으면 새 날은 보유 없이 시작하므로 기다리던 레시피가 첫 봉에서 바뀐다. 정리를 끈 서버에서 쓸 수 있는 날이 지난 레시피의 보유가 남았으면, 그 규칙은 새로 사지 않고 자기 청산 조건으로 팔기만 한다 |
 
 **레시피가 바꿀 수 없는 것**: 리스크 가드의 한도(1회 주문 한도, 일일 손실 한도, 매수 마감, 하루·1분 주문 횟수, 중복 주문 간격), DryRun, 킬 스위치(`Risk:TradingEnabled`), 장 마감 전 정리 시각, 주문의 한 길(`OrderExecutor`: 리스크 가드, 주문 기록, DryRun 문). 레시피 형식에 이 칸들이 아예 없고, 넣으면 레시피 전체를 받지 않는다. 규칙의 신호는 지금까지와 같은 길로 간다 ([architecture.md](architecture.md)의 "3. 주문이 나가기까지").
@@ -125,17 +126,166 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 
 같은 레시피를 같은 봉에서 검증 도구와 실전 루프의 가상 체결(DryRun, 중간에 재시작하는 경우 포함)로 돌리면 주문(종목, 방향, 수량, 판단한 분)과 체결 하나하나가 같다 (시험 `ARecipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`). 둘이 다를 수 있는 곳은 [architecture.md](architecture.md)의 "검증 도구와 다른 곳"과 [backtest.md](backtest.md#실전과-검증이-그래도-다른-곳)에 있다. 그중 하나: 같은 분에 여러 종목을 살 때 검증은 그 분에 한 번 찍은 잔고를, 실전은 종목마다 그때의 잔고를 본다. 현금이 넉넉하면 매수 크기가 같고, 모자라면 다를 수 있다.
 
-## 서버에서 레시피 쓰기 (설정)
+## 레시피가 서버로 오는 길
 
-전달 통로가 정해지기 전까지는 사람이 파일을 놓는다. 워커 유닛은 파일 시스템을 읽기 전용으로 보고 `/home`은 보지 못하므로 다른 곳에 둔다.
+연구용 PC가 쓴 레시피는 가격 묶음이 가는 것과 **같은 구글 드라이브 폴더**를 거쳐 서버로 온다 ([data-sync.md](data-sync.md)와 반대 방향). 구글은 rclone이 다루고, 이 저장소에는 구글 인증 정보도 구글 API 코드도 없다.
+
+```text
+연구용 PC                                  구글 드라이브 (비공개 폴더)                서버
+search → recipe.json                       <폴더>/recipes/                            stonk-recipe-fetch (매시 50분쯤)
+          │ rclone copyto (사람이 돌림)     ├── current.json      ───────────────────>  rclone cat (64KB까지)
+          └──────────────────────────────> └── history/                                  → 워커의 검사 (recipe verify)
+                                               └── recipe-YYYYMMDD-HHMMSS.json            → 임시 이름으로 쓰고 이름 바꿈
+                                                                                          /var/lib/stonk/recipes/current.json
+                                                                                              │ 워커가 매분 보고 다시 읽음
+                                                                                              ▼ (DryRun일 때만, 보유가 없을 때 바꿈)
+```
+
+- 서버는 `recipes/current.json` 하나만 읽는다. `history/`는 지난 레시피를 남겨 두는 곳이고 서버는 읽지 않는다.
+- **원격의 모든 것은 믿지 않는 입력이다.** 서버는 64KB까지만 읽고, 워커와 같은 검사를 통과한 것만 놓는다. 통과하지 못하면 지금의 레시피를 그대로 두고 로그를 남긴다 (아래 "서버가 지키는 것").
+- 받은 레시피도 지금까지와 같다: **DryRun이 켜져 있을 때만** 쓰고, 파일이 바뀌면 다시 읽고, 지금 규칙이 산 것을 들고 있는 동안에는 바꾸지 않는다 ([서버가 레시피를 쓰는 방법](#서버가-레시피를-쓰는-방법)). 레시피를 받는 것이 실제 주문을 켤 수는 없다.
+
+### 연구용 PC: 레시피 올리기
+
+`search`가 쓴 `recipe.json`을 올린다 ([rule-search.md](rule-search.md)). 먼저 `history/`에 날짜를 붙여 남기고, 그다음 `current.json`을 바꾼다. 그래서 지난 레시피는 원격에 그대로 남는다. `<remote>`는 [data-sync.md](data-sync.md#한-번-rclone-설치와-로그인)에서 만든 이름이고 폴더는 기본 `stonk-data`다.
+
+윈도우 (PowerShell, 저장소 폴더에서):
+
+```powershell
+# 1. (권할 일) 서버와 같은 검사로 먼저 본다. "ok id=... sha256=..." 한 줄이 나와야 한다.
+dotnet run --project src/Stonk.Worker -- recipe verify C:\stonk-research\search\recipe.json
+
+# 2. 올린다: 지난 것으로 남기고, 지금 것으로 바꾼다.
+$stamp = Get-Date -Format yyyyMMdd-HHmmss
+rclone copyto C:\stonk-research\search\recipe.json "<remote>:stonk-data/recipes/history/recipe-$stamp.json"
+rclone copyto C:\stonk-research\search\recipe.json "<remote>:stonk-data/recipes/current.json"
+```
+
+리눅스 (저장소 폴더에서):
 
 ```bash
-# 1. 레시피 폴더 (한 번만). 워커 계정 stonk 은 읽기만 한다.
-sudo install -d -o root -g root -m 0755 /var/lib/stonk/recipes
+# 1. (권할 일) 서버와 같은 검사로 먼저 본다.
+dotnet run --project src/Stonk.Worker -- recipe verify ~/stonk-research/search/recipe.json
 
-# 2. 레시피를 놓는다. 임시 이름으로 쓴 뒤 바꾸면 워커가 반쯤 쓴 파일을 읽지 않는다.
-sudo install -o root -g root -m 0644 <레시피 파일> /var/lib/stonk/recipes/current.json.tmp
-sudo mv /var/lib/stonk/recipes/current.json.tmp /var/lib/stonk/recipes/current.json
+# 2. 올린다.
+stamp="$(date +%Y%m%d-%H%M%S)"
+rclone copyto ~/stonk-research/search/recipe.json "<remote>:stonk-data/recipes/history/recipe-$stamp.json"
+rclone copyto ~/stonk-research/search/recipe.json "<remote>:stonk-data/recipes/current.json"
+```
+
+- `copyto`는 파일 하나를 그 이름으로 올린다. 폴더가 없으면 만든다. 원격의 다른 파일은 지우지 않는다.
+- 올리기 전에 `search-report.txt`의 **남겨 둔 기간의 결과**를 본다. `no-trade` 레시피도 그대로 올릴 수 있다: 서버는 그 레시피로 아무것도 사지 않는다.
+- 지난 레시피로 돌아가려면 `history/`의 파일을 `current.json`으로 복사한다 (`rclone copyto "<remote>:stonk-data/recipes/history/recipe-….json" "<remote>:stonk-data/recipes/current.json"`). 쓸 수 있는 날이 이미 지난 레시피는 서버가 받지 않는다.
+- **원격의 `current.json`을 지워도 서버의 레시피는 지워지지 않는다** (없는 것은 "바꿀 것 없음"으로 본다). 서버에서 레시피 매매를 멈추려면 `no-trade` 레시피를 올리거나, 서버의 `Recipes__FilePath`를 비운다.
+
+### 서버: 받아서 놓기 (stonk-recipe-fetch)
+
+`deploy/linux`에 있고 `install.sh`가 설치한다. 가격 묶음을 올리는 계정(`stonk-sync`)과 rclone 로그인, `/etc/stonk-sync/sync.env`를 함께 쓴다.
+
+| 파일 | 하는 일 |
+| --- | --- |
+| `/usr/local/bin/stonk-recipe-fetch` | 아래를 한 번 한다 |
+| `stonk-recipe-fetch.service` | 위 스크립트를 `stonk-sync` 계정으로, 가장 낮은 CPU·디스크 우선순위(`Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=25%`)와 10분 제한으로 돌린다. 워커의 유닛과 어떤 의존도 없다. 워커의 설정(`/etc/stonk`)과 데이터(`/var/lib/stonk-worker`)는 보지 못하고, 쓸 수 있는 곳은 자기 폴더와 `/var/lib/stonk/recipes`뿐이다 |
+| `stonk-recipe-fetch.timer` | 매시 50분 (한국 시간, 5분 안의 무작위 지연). 서버가 꺼져 있어 놓친 실행은 켜진 뒤 곧 한다 |
+| `/var/lib/stonk/recipes/` | 레시피 폴더. `stonk-sync`가 주인(0755)이라 받는 쪽만 쓰고, 워커(`stonk`)는 읽기만 한다. 레시피는 0644 |
+
+한 번 돌 때 하는 일:
+
+1. `rclone cat <remote>:<폴더>/recipes/current.json --count 65537`로 **65,537바이트까지만** 읽어 자기 캐시 폴더(`/var/cache/stonk-sync/recipe/`, 0700)에 둔다. 65,536바이트(워커의 한도)를 넘으면 받지 않는다.
+2. 받은 것이 지금 놓인 레시피와 같은 바이트면 아무것도 하지 않는다 (`unchanged`).
+3. 설치된 워커 프로그램으로 검사한다: `/opt/stonk/current/Stonk.Worker recipe verify <받은 파일>`. 워커가 레시피를 읽을 때와 같은 검사(`RecipeFile`: 형식, 모르는 칸, 규칙 종류, 숫자의 범위, 크기)에 더해 **쓸 수 있는 마지막 날이 이미 지났으면** 받지 않는다. 첫날이 앞으로인 레시피는 받는다 (워커는 그날까지 매매하지 않는다). 이 검사는 설정도 환경 변수도 읽지 않고, 매매 루프를 시작하지 않는다.
+4. 통과하면 같은 폴더에 임시 이름(`.current.json.tmp.<번호>`)으로 쓰고 0644로 한 뒤 `current.json`으로 이름을 바꾼다. 워커는 반쯤 쓴 파일을 읽지 않고, 1분 안에 바뀐 것을 보고 다시 읽는다.
+
+**서버가 지키는 것**: 검사를 통과하지 못한 것, 64KB를 넘는 것, 빈 것, 원격에 없는 것, 받다가 실패한 것은 **지금 놓인 레시피를 바꾸지 않는다.** 로그 한 줄로 끝난다. 받는 유닛은 워커를 시작하거나 멈추거나 재시작하지 않고, 워커는 그 유닛이 있는지도 모른다.
+
+로그 (`journalctl -u stonk-recipe-fetch`):
+
+| 줄 | 뜻 | 유닛 |
+| --- | --- | --- |
+| `not configured …`, `rclone is not installed …`, `rclone config … is missing …` | 설정 전. 아무것도 받지 않음 | 성공 |
+| `recipe folder … does not exist or is not writable …` | `install.sh`를 다시 돌린다 | 성공 |
+| `the worker (…) is not installed, so a download cannot be checked …` | 워커가 아직 설치되지 않음. 받지 않음 | 성공 |
+| `no recipe on the remote (…); kept …` | 원격에 `current.json`이 없음. 지금 것을 둠 | 성공 |
+| `unchanged: …` | 같은 레시피 | 성공 |
+| `installed the recipe from the remote: id=… sha256=… rule=… valid=… (replaced …)` | 새 레시피를 놓음 | 성공 |
+| `refused the recipe on the remote (refused: <이유>); kept …` | 워커의 검사가 받지 않음 (또는 64KB 넘음, 빈 파일). 지금 것을 둠 | 실패 |
+| `fetch failed (rclone exit N); kept …` | 네트워크, 로그인 등. 지금 것을 둠. 다음 실행이 다시 함 | 실패 |
+
+### 서버에서 한 번 해야 하는 일
+
+[data-sync.md의 "서버에서 한 번 해야 하는 일"](data-sync.md#서버에서-한-번-해야-하는-일) 1~3(설치, rclone 로그인, `sync.env`의 원격 이름)이 끝난 서버라고 본다. 아직이면 그것부터 한다 (묶음 쓰기를 켜는 4는 레시피와 상관없다).
+
+1. **새 스크립트와 유닛을 설치한다.** `install.sh`를 다시 돌린다 (안전하다. 있는 `stonk.env`와 `sync.env`는 그대로 둔다). `/var/lib/stonk/recipes`가 `stonk-sync`의 것(0755)이 되고, 원격 이름과 rclone 로그인이 있으면 `stonk-recipe-fetch.timer`도 켠다.
+
+   ```bash
+   git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk
+   sudo /tmp/stonk/deploy/linux/install.sh --no-fetch
+   systemctl list-timers stonk-recipe-fetch.timer
+   ```
+
+2. **워커가 그 파일을 읽게 한다** (이미 `/var/lib/stonk/recipes/current.json`으로 해 두었으면 넘어간다). 바꿨으면 장 밖에서 워커를 재시작한다.
+
+   ```bash
+   sudo grep '^Recipes__FilePath=' /etc/stonk/stonk.env \
+     || echo 'Recipes__FilePath=/var/lib/stonk/recipes/current.json' | sudo tee -a /etc/stonk/stonk.env
+   sudo systemctl restart stonk-worker
+   ```
+
+3. **연구용 PC에서 레시피를 한 번 올리고** (위 "연구용 PC: 레시피 올리기"), **서버에서 한 번 받아 본다.**
+
+   ```bash
+   sudo systemctl start stonk-recipe-fetch.service
+   journalctl -u stonk-recipe-fetch -n 20 --no-pager
+   ```
+
+   `installed the recipe from the remote: id=…`가 보이면 된다. 그 `sha256`이 연구용 PC의 `search`가 찍은 값과 같아야 한다.
+
+4. **워커가 오늘 그 레시피로 가상 매매하는지 본다** ([아래 4번](#서버에서-레시피-쓰기-설정)의 `recipe check`, 또는 장중 로그의 `Recipe in use:`).
+
+끄려면 `sudo systemctl disable --now stonk-recipe-fetch.timer`. 놓인 레시피는 그대로 남는다. 매매에는 영향이 없다.
+
+### 레시피와 가상 결과를 견주기
+
+워커는 레시피로 가상 매매한 날마다, 그날의 가상 결과 파일(`/var/lib/stonk-worker/virtual/virtual-result-YYYY-MM-DD.json`, [architecture.md](architecture.md))의 `recipes`에 **그날 매매한 레시피**를 적는다.
+
+```json
+"recipes": [
+  {
+    "id": "search-20261218-seed1",
+    "sha256": "<레시피 파일의 SHA-256, 64자리>",
+    "ruleType": "opening-range-breakout",
+    "numbers": { "exitByMinute": 300, "rangeMinutes": 15, "stopLossPercent": 1.0, "takeProfitPercent": 1.5 },
+    "validFrom": "2026-12-21",
+    "validTo": "2027-01-03",
+    "firstBar": "09:00:00"
+  }
+]
+```
+
+(값은 지어낸 예다.) 하루 중에 레시피가 바뀌었으면 바뀐 순서대로 여럿이 들고, 레시피 없이 보낸 날은 빈 목록이다. 같은 날 워커가 재시작해도 한 번만 적힌다. 이 칸이 생기면서 결과 파일의 `schemaVersion`은 2가 되었다 (1인 예전 파일에는 이 칸이 없다).
+
+그래서 한 레시피의 **근거**(`evidence`, 특히 남겨 둔 기간의 결과)와 그 레시피로 **실제 장에서 가상 매매한 결과**를 견줄 수 있다: `sha256`이 같은 날들의 결과 파일을 모으면 된다. `search`가 끝에 찍는 `recipe.json sha256=…`, 서버의 `installed the recipe …`와 `Recipe in use: … sha256=<앞 12자리>` 로그, 결과 파일의 `sha256`이 모두 같은 파일을 가리킨다. 레시피 안에 따로 확인 값을 넣지는 않는다: 파일 자체의 해시가 그 일을 한다 (파일이 자기 해시를 담을 수는 없다).
+
+**가상 결과 파일은 하루 가격 묶음에 넣지 않았다.** 묶음(형식 버전 2)은 목록에 없는 파일이 들어 있으면 거절하는 형식이라([data-sync.md](data-sync.md#하루-묶음에-든-것)), 파일을 더하려면 형식 버전을 올려야 하고 지금의 `import-days`는 그 묶음을 거절한다. 그래서 형식을 그대로 두었다. 지금은 서버에서 결과 파일을 직접 본다 (워커의 상태 폴더 안이라 root로):
+
+```bash
+sudo ls /var/lib/stonk-worker/virtual/
+sudo python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["date"], [(r["id"], r["sha256"][:12]) for r in d.get("recipes") or []], d["realizedPnL"])' \
+  /var/lib/stonk-worker/virtual/virtual-result-2026-12-21.json
+```
+
+## 서버에서 레시피 쓰기 (설정)
+
+보통은 위의 받는 유닛이 레시피를 놓는다. 손으로 놓을 수도 있다 (받는 유닛을 켜지 않은 서버, 또는 시험). 워커 유닛은 파일 시스템을 읽기 전용으로 보고 `/home`은 보지 못하므로 `/var/lib/stonk/recipes`에 둔다. 받는 유닛이 켜져 있으면 원격의 `current.json`이 다른 레시피일 때 다음 실행(한 시간 안)이 손으로 놓은 것을 바꾼다.
+
+```bash
+# 1. 레시피 폴더. install.sh가 만든다 (stonk-sync의 것, 0755). 워커 계정 stonk 은 읽기만 한다.
+sudo install -d -o stonk-sync -g stonk-sync -m 0755 /var/lib/stonk/recipes
+
+# 2. 레시피를 놓는다. 서버와 같은 검사를 먼저 하고, 임시 이름으로 쓴 뒤 바꾸면 워커가 반쯤 쓴 파일을 읽지 않는다.
+/opt/stonk/current/Stonk.Worker recipe verify <레시피 파일>
+sudo install -o stonk-sync -g stonk-sync -m 0644 <레시피 파일> /var/lib/stonk/recipes/.current.json.tmp
+sudo mv /var/lib/stonk/recipes/.current.json.tmp /var/lib/stonk/recipes/current.json
 
 # 3. 환경 파일에 경로를 넣고 (한 번만) 워커를 다시 띄운다.
 echo 'Recipes__FilePath=/var/lib/stonk/recipes/current.json' | sudo tee -a /etc/stonk/stonk.env
@@ -148,7 +298,7 @@ sudo systemd-run --pty --wait --collect --uid=stonk --gid=stonk \
   /opt/stonk/current/Stonk.Worker recipe check
 ```
 
-`recipe check [<파일>]`은 워커와 같은 설정과 같은 검사로 레시피를 읽고, 오늘 그 레시피로 가상 매매하는지, 아니면 왜 안 하는지 말한다 (끝 코드 0 = 쓴다, 1 = 쓰지 않는다, 2 = 사용법 오류). 매매 루프를 시작하지 않고 주문 코드가 없다. 레시피를 바꿀 때는 2번만 다시 하면 된다 (재시작 필요 없음). 장중에는 로그의 `Recipe in use:` 또는 `Recipe: none in use:` 줄로도 본다.
+`recipe verify <파일>`은 받는 유닛이 쓰는 검사다: 설정 없이 파일만 읽고 `ok id=… sha256=… rule=… valid=…` 또는 `refused: <이유>` 한 줄을 찍는다 (끝 코드 0 = 받음, 1 = 받지 않음, 2 = 사용법 오류). `recipe check [<파일>]`은 워커와 같은 설정과 같은 검사로 레시피를 읽고, 오늘 그 레시피로 가상 매매하는지, 아니면 왜 안 하는지 말한다 (끝 코드 0 = 쓴다, 1 = 쓰지 않는다, 2 = 사용법 오류). 매매 루프를 시작하지 않고 주문 코드가 없다. 레시피를 바꿀 때는 2번만 다시 하면 된다 (재시작 필요 없음). 장중에는 로그의 `Recipe in use:` 또는 `Recipe: none in use:` 줄로도 본다.
 
 ```bash
 journalctl -u stonk-worker --since today --no-pager | grep "Recipe"
@@ -156,6 +306,19 @@ journalctl -u stonk-worker --since today --no-pager | grep "Recipe"
 
 ## 아직 없는 것
 
-- 레시피 전달 통로와 파일 확인 값 (5단계).
 - **실제 주문용 레시피의 승인** (6단계). 그 전에는 DryRun을 끄면 레시피를 쓰지 않는다. 시험 `WithDryRunOff_ARecipeIsIgnored_NotEvenRead_AndNothingIsSignalled`와 `WithDryRunOff_TheLoopIgnoresARecipe_AndNoOrderIsMade`가 이것을 지킨다. 승인 절차를 만들 때 이 문을 바꾼다.
 - 규칙 종류는 둘(과 `no-trade`)뿐이다. 새 종류는 `RuleCatalog`에 숫자와 범위를 더하고, 같은 클래스가 검증과 실전에서 돌며 미래를 보지 않는다는 시험을 붙여 넣는다.
+- 가상 결과 파일을 연구용 PC로 보내는 길. 하루 가격 묶음의 형식을 바꾸지 않으려고 넣지 않았다 ([레시피와 가상 결과를 견주기](#레시피와-가상-결과를-견주기)).
+
+## 레시피가 오는 길: 확인한 것과 확인하지 못한 것
+
+확인한 것:
+
+- `tests/deploy/test-recipe-fetch.sh` (가짜 rclone, **진짜 워커 프로그램의 `recipe verify`**, CI와 윈도우의 Git Bash에서): 좋은 레시피는 원격의 파일 그대로 놓이고 임시 파일이 남지 않는다. 같은 것을 다시 받으면 바꾸지 않는다. 범위 밖의 숫자, 레시피에 없는 칸(`dryRun`), 이미 끝난 레시피, 64KB를 넘는 파일, 빈 파일, 잘린 파일, 원격에서 사라진 파일, 받기 실패, 워커 프로그램이 없을 때는 지금의 레시피를 그대로 둔다. 원격에서는 65,537바이트까지만 읽는다.
+- `tests/deploy/test-systemd.sh` (CI의 진짜 systemd): `install.sh`가 레시피 폴더를 `stonk-sync`의 0755로 만들고, 워커 계정은 그 폴더에 쓰지 못하고 레시피는 읽는다. 받는 유닛은 설정 전에는 꺼져 있고 설정한 뒤에만 켜진다. 유닛의 격리 안에서 진짜 워커 프로그램이 레시피를 검사하고, `stonk.env`, 워커의 데이터, 증권사 키를 보지 못한다. 받지 않는 레시피는 유닛을 실패로 끝내고 지금의 레시피를 둔다. 그동안 워커는 멈추거나 재시작되지 않는다.
+- `recipe verify`의 시험 (`RecipeCommandLineTests`)과, 가상 결과가 그날의 레시피(id, SHA-256)를 재시작을 넘어 한 번만 적는다는 시험 (`VirtualFillRecipeTests`).
+
+확인하지 못한 것:
+
+- **진짜 구글 드라이브와 진짜 rclone으로 올리고 받아 보지 않았다.** 특히 `rclone cat --count`가 드라이브에서 정한 바이트까지만 읽는지, 원격에 파일이 없을 때 rclone이 끝 코드 3이나 4를 내는지는 rclone 문서를 따른 것이다. 다른 코드를 내면 그 실행은 "받기 실패"로 남고 지금의 레시피는 그대로다. 처음 할 때 `journalctl -u stonk-recipe-fetch`로 확인한다.
+- 진짜 서버에서 받는 유닛의 격리 안에서 설치된 워커 프로그램이 도는지는 CI의 진짜 systemd에서만 보았다.

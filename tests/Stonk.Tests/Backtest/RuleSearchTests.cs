@@ -96,7 +96,36 @@ public sealed class RuleSearchTests : IDisposable
         return bars;
     }
 
-    private static InMemoryMinuteBarSource Planted(int days)
+    /// <summary>
+    /// A trap: the same quiet first half hour, then one tick above its high and a steady
+    /// fall of about 5%. Buying the break loses every day.
+    /// </summary>
+    private static List<MinuteBar> TrapDay(string symbol, DateOnly date, int dayIndex, int symbolIndex)
+    {
+        const decimal tick = 10m;
+        var basePrice = 10_000m + 1_000m * symbolIndex + 100m * (dayIndex % 5);
+        var bars = new List<MinuteBar>();
+        decimal Price(int minute) => minute switch
+        {
+            < 30 => basePrice + tick * ((minute + symbolIndex) % 3 - 1),
+            < 33 => basePrice + tick * 2,
+            < 93 => basePrice + tick * 2 - tick * Math.Round((minute - 33) * 50m / 60m),
+            _ => basePrice - tick * 48 + tick * (minute % 2)
+        };
+
+        for (var minute = 0; minute < 390; minute++)
+        {
+            var open = Price(minute);
+            var close = Price(minute + 1);
+            bars.Add(new MinuteBar(
+                symbol, date, new TimeOnly(9, 0).AddMinutes(minute), open, Math.Max(open, close), Math.Min(open, close), close, 50_000));
+        }
+
+        return bars;
+    }
+
+    /// <param name="trapDays">The last this many days are traps instead of the planted pattern.</param>
+    private static InMemoryMinuteBarSource Planted(int days, int trapDays = 0)
     {
         var source = new InMemoryMinuteBarSource();
         var dates = Weekdays(days);
@@ -104,7 +133,8 @@ public sealed class RuleSearchTests : IDisposable
         {
             for (var s = 0; s < Symbols.Length; s++)
             {
-                source.Add(Symbols[s], dates[d], PlantedDay(Symbols[s], dates[d], d, s), MinuteBarFile.SourceSynthetic);
+                var bars = d >= dates.Count - trapDays ? TrapDay(Symbols[s], dates[d], d, s) : PlantedDay(Symbols[s], dates[d], d, s);
+                source.Add(Symbols[s], dates[d], bars, MinuteBarFile.SourceSynthetic);
             }
         }
 
@@ -141,9 +171,25 @@ public sealed class RuleSearchTests : IDisposable
     }
 
     [Fact]
+    public void TheLastStretch_IsHeldBack_BeforeTheFoldsAreCut()
+    {
+        var dates = Weekdays(45);
+        var plan = FoldPlan.Plan(dates, folds: 3, checkShare: 0.3m, holdoutShare: 0.2m);
+
+        // 9 days held back; the folds are cut from the 36 days before, as above.
+        Assert.Equal((dates[36], dates[^1], 9), (plan.HoldoutFrom, plan.HoldoutTo, plan.HoldoutDays));
+        Assert.Equal(dates[35], plan.RankingEnd);
+        Assert.Equal(FoldPlan.Plan(dates.Take(36).ToList(), 3, 0.3m), plan.Folds);
+        Assert.All(plan.Folds, f => Assert.True(f.CheckTo < plan.HoldoutFrom));
+
+        Assert.Throws<ArgumentException>(() => FoldPlan.Plan(Weekdays(20), 1, 0.3m, 0.2m)); // 4 days held back
+        Assert.Throws<ArgumentException>(() => FoldPlan.Plan(Weekdays(20), 1, 0.3m, 0m));
+    }
+
+    [Fact]
     public async Task TheSameSeed_GivesTheSameRanking_WhateverTheNumberOfThreads()
     {
-        var data = Planted(15);
+        var data = Planted(25);
         var tiny = Small() with { Population = 6, Generations = 2 };
 
         var first = await Search(data, tiny with { Seed = 11, Threads = 4 });
@@ -157,14 +203,15 @@ public sealed class RuleSearchTests : IDisposable
     }
 
     [Fact]
-    public async Task WhileSearching_TheCheckDaysAreNeverRead()
+    public async Task WhileSearching_TheCheckDaysAreNeverRead_AndTheHeldBackDaysOnlyAfterTheChoice()
     {
         var log = new ConcurrentQueue<(string Marker, DateOnly Date)>();
-        var data = new RecordingSource(Planted(25), log);
+        var data = new RecordingSource(Planted(31), log);
 
         var outcome = await Search(data, Small(folds: 2, checkShare: 0.4m) with { Population = 6, Generations = 2 }, e =>
         {
-            if (e.Kind is SearchEventKind.FoldSearchStarted or SearchEventKind.FoldSearchFinished or SearchEventKind.FoldCheckStarted)
+            if (e.Kind is SearchEventKind.FoldSearchStarted or SearchEventKind.FoldSearchFinished or SearchEventKind.FoldCheckStarted
+                or SearchEventKind.HoldoutStarted)
             {
                 log.Enqueue(($"{e.Kind}:{e.Fold}", default));
             }
@@ -185,12 +232,21 @@ public sealed class RuleSearchTests : IDisposable
         // The check does read the later days, after the search of its fold finished.
         var checkStart = entries.IndexOf(($"{SearchEventKind.FoldCheckStarted}:1", default));
         Assert.Contains(entries.Skip(checkStart), r => r.Date >= outcome.Folds[0].CheckFrom);
+
+        // Nothing reads a held-back day before the choice is made; then only the one run does.
+        Assert.NotNull(outcome.Picked);
+        var holdoutStart = entries.IndexOf(($"{SearchEventKind.HoldoutStarted}:0", default));
+        Assert.True(holdoutStart > 0);
+        Assert.All(entries.Take(holdoutStart), r => Assert.True(r.Date < outcome.HoldoutFrom, $"read held-back day {r.Date} before the choice"));
+        Assert.Contains(entries.Skip(holdoutStart), r => r.Date >= outcome.HoldoutFrom);
+        Assert.Equal(outcome.HoldoutFrom, outcome.Holdout!.From);
+        Assert.Equal(outcome.HoldoutDays, outcome.Holdout.Days);
     }
 
     [Fact]
     public async Task OnPureNoise_NothingBeatsDoingNothing_AndTheRecipeIsNoTrade()
     {
-        var outcome = await Search(Noise(20, seed: 5), Small());
+        var outcome = await Search(Noise(25, seed: 5), Small());
 
         Assert.Null(outcome.Chosen);
         Assert.True(outcome.CandidatesTried > 0);
@@ -203,9 +259,11 @@ public sealed class RuleSearchTests : IDisposable
     [Fact]
     public async Task OnAPlantedPattern_ARuleThatTradesItRanksFirst()
     {
-        var outcome = await Search(Planted(20), Small());
+        var outcome = await Search(Planted(28), Small());
 
         var chosen = Assert.IsType<SearchCandidate>(outcome.Chosen);
+        Assert.Same(outcome.Picked, chosen);
+        Assert.True(outcome.Holdout!.TotalReturnRate > 0m);
         Assert.Equal(RuleCatalog.OpeningRangeBreakout, chosen.RuleType);
         Assert.True(chosen.Numbers["rangeMinutes"] < 90); // the climb ends 90 minutes after the open
         Assert.True(chosen.Check!.TotalReturnRate > 0m);
@@ -220,11 +278,34 @@ public sealed class RuleSearchTests : IDisposable
     }
 
     [Fact]
+    public async Task WhenThePickDoesNotMakeMoneyOnTheHeldBackDays_TheRecipeIsNoTrade()
+    {
+        // The planted pattern until the held-back stretch, then days where buying the break loses.
+        var outcome = await Search(Planted(28, trapDays: 6), Small());
+
+        var picked = Assert.IsType<SearchCandidate>(outcome.Picked);
+        Assert.Equal(RuleCatalog.OpeningRangeBreakout, picked.RuleType);
+        Assert.True(picked.Check!.TotalReturnRate > 0m);
+        Assert.Equal(6, outcome.HoldoutDays);
+        Assert.True(outcome.Holdout!.TotalReturnRate <= 0m);
+        Assert.Null(outcome.Chosen);
+
+        var recipe = RecipeFile.Parse(SearchReportWriter.FormatRecipe(outcome, Stamp()));
+        Assert.Equal(RuleCatalog.NoTrade, recipe.Recipe!.RuleType);
+        using var evidence = JsonDocument.Parse(recipe.Recipe.Evidence!);
+        Assert.Contains("held-back", evidence.RootElement.GetProperty("reason").GetString(), StringComparison.Ordinal);
+        Assert.Equal(
+            Math.Round(outcome.Holdout.TotalReturnRate, 6),
+            evidence.RootElement.GetProperty("holdout").GetProperty("totalReturnRate").GetDecimal());
+        Assert.Contains("no-trade", SearchReportWriter.FormatReport(outcome, Stamp()), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task TheCommand_ReadsAnImportedDataFolder_AndItsRecipe_GivesTheSameResultWithRunRecipe()
     {
         var bars = Path.Combine(_root, "bars");
         var store = new MinuteBarStore(bars);
-        var dates = Weekdays(20);
+        var dates = Weekdays(28);
         for (var d = 0; d < dates.Count; d++)
         {
             for (var s = 0; s < Symbols.Length; s++)
@@ -255,6 +336,7 @@ public sealed class RuleSearchTests : IDisposable
         var report = File.ReadAllText(Path.Combine(outDirectory, SearchReportWriter.ReportFile));
         Assert.Contains("과거의 좋은 성적은 앞으로의 성적을 약속하지 않습니다", report, StringComparison.Ordinal);
         Assert.Contains("가짜 시세", report, StringComparison.Ordinal);
+        Assert.Contains("남겨 둔 기간의 결과 (가장 믿을 만한 숫자)", report, StringComparison.Ordinal);
 
         using var ranking = JsonDocument.Parse(File.ReadAllText(Path.Combine(outDirectory, SearchReportWriter.RankingFile)));
         var top = ranking.RootElement.GetProperty("ranked")[0];
@@ -269,12 +351,18 @@ public sealed class RuleSearchTests : IDisposable
         var read = RecipeFile.Read(recipePath);
         Assert.Null(read.Problem);
         var recipe = read.Recipe!;
+        Assert.Contains($"recipe.json sha256={recipe.Sha256}", output, StringComparison.Ordinal); // what the server will log
         Assert.Equal(top.GetProperty("ruleType").GetString(), recipe.RuleType);
         Assert.Equal(("search-test-1", new DateOnly(2026, 2, 2), new DateOnly(2026, 2, 13)), (recipe.Id, recipe.ValidFrom, recipe.ValidTo));
         using var evidence = JsonDocument.Parse(recipe.Evidence!);
         Assert.Equal(
             top.GetProperty("check").GetProperty("totalReturnRate").GetDecimal(),
             evidence.RootElement.GetProperty("check").GetProperty("totalReturnRate").GetDecimal());
+        var holdout = ranking.RootElement.GetProperty("holdout");
+        Assert.Equal(
+            holdout.GetProperty("totalReturnRate").GetDecimal(),
+            evidence.RootElement.GetProperty("holdout").GetProperty("totalReturnRate").GetDecimal());
+        Assert.StartsWith("holdout", evidence.RootElement.GetProperty("trustMost").GetString(), StringComparison.Ordinal);
 
         // Run on the check part with run --recipe: the same result the ranking reports.
         var check = top.GetProperty("check");
@@ -290,6 +378,18 @@ public sealed class RuleSearchTests : IDisposable
         Assert.Equal(check.GetProperty("maxDrawdownRate").GetDecimal(), Math.Round(totals.GetProperty("maxDrawdownRate").GetDecimal(), 6));
         Assert.Equal(check.GetProperty("trades").GetInt32(), totals.GetProperty("closedTradeCount").GetInt32());
         Assert.Equal(check.GetProperty("days").GetInt32(), totals.GetProperty("tradingDays").GetInt32());
+
+        // And on the held-back stretch: the figure the recipe's evidence trusts most.
+        var heldPeriod = holdout.GetProperty("period");
+        var heldOut = Path.Combine(_root, "run-holdout");
+        var heldRun = await Cli(
+            "run", "--data", bars, "--out", heldOut, "--recipe", recipePath, "--cash", "10000000",
+            "--from", heldPeriod[0].GetString()!, "--to", heldPeriod[1].GetString()!);
+        Assert.Equal(BacktestCommandLine.ExitOk, heldRun.ExitCode);
+        using var heldSummary = JsonDocument.Parse(File.ReadAllText(Path.Combine(heldOut, ReportWriter.SummaryJsonFile)));
+        var heldTotals = heldSummary.RootElement.GetProperty("summary");
+        Assert.Equal(holdout.GetProperty("totalReturnRate").GetDecimal(), Math.Round(heldTotals.GetProperty("totalReturnRate").GetDecimal(), 6));
+        Assert.Equal(holdout.GetProperty("trades").GetInt32(), heldTotals.GetProperty("closedTradeCount").GetInt32());
     }
 
     [Fact]
@@ -306,6 +406,8 @@ public sealed class RuleSearchTests : IDisposable
         Assert.Equal(BacktestCommandLine.ExitUsage, recipe.ExitCode);
         var id = await Cli("search", "--data", bars, "--out", _root, "--cash", "1000000", "--recipe-id", "a b");
         Assert.Equal(BacktestCommandLine.ExitUsage, id.ExitCode);
+        var holdout = await Cli("search", "--data", bars, "--out", _root, "--cash", "1000000", "--holdout-share", "1");
+        Assert.Equal(BacktestCommandLine.ExitUsage, holdout.ExitCode);
         var empty = await Cli("search", "--data", bars, "--out", _root, "--cash", "1000000");
         Assert.Equal(BacktestCommandLine.ExitFailed, empty.ExitCode);
         Assert.Contains("너무 짧습니다", empty.Error, StringComparison.Ordinal);

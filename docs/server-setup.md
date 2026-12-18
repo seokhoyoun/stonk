@@ -18,6 +18,8 @@
 | `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
 | `stonk-update.timer` / `.service` | 15분마다 자동 업데이트 스크립트 한 번 실행 | systemd |
 | `stonk-data-sync.timer` / `.service` | 하루 묶음을 rclone으로 구글 드라이브에 올림. `stonk-sync` 계정. 설정하기 전에는 꺼져 있다 ([data-sync.md](data-sync.md)) | systemd |
+| `stonk-recipe-fetch.timer` / `.service` | 연구용 PC가 올린 레시피를 rclone으로 받아 워커의 검사를 거쳐 놓음. 매시. `stonk-sync` 계정. 설정하기 전에는 꺼져 있다 ([recipes.md](recipes.md#레시피가-서버로-오는-길)) | systemd |
+| `/var/lib/stonk/recipes/` | 레시피 (`current.json`). `stonk-sync` 0755, 레시피는 0644 | 쓰기: `stonk-recipe-fetch`. 워커는 읽기만 |
 | `/etc/stonk-sync/sync.env`, `/var/lib/stonk-sync/` | 올리는 곳의 이름(비밀값 없음, root 0600)과 rclone 설정·구글 로그인(`stonk-sync` 0700) | 사람, rclone |
 
 ## 처음 설치 (Oracle Cloud, x64와 ARM 공통)
@@ -191,7 +193,7 @@ journalctl -u stonk-worker --since today --no-pager | grep -E "DRY-RUN|ORDER|ref
 
 ## 레시피
 
-매매 규칙은 서버의 레시피 파일이 정한다. 놓는 곳, 환경 파일의 `Recipes__FilePath`, 확인 명령(`Stonk.Worker recipe check`)은 [recipes.md의 "서버에서 레시피 쓰기"](recipes.md#서버에서-레시피-쓰기-설정)에 있다. 레시피는 DryRun이 켜져 있을 때만 쓴다. 레시피를 놓지 않으면 워커는 지금처럼 매매하지 않는다.
+매매 규칙은 서버의 레시피 파일이 정한다. 놓는 곳, 환경 파일의 `Recipes__FilePath`, 확인 명령(`Stonk.Worker recipe check`)은 [recipes.md의 "서버에서 레시피 쓰기"](recipes.md#서버에서-레시피-쓰기-설정)에 있다. 레시피는 DryRun이 켜져 있을 때만 쓴다. 레시피를 놓지 않으면 워커는 지금처럼 매매하지 않는다. 연구용 PC가 올린 레시피를 받아 놓는 유닛(`stonk-recipe-fetch`)과 그 설정은 [recipes.md의 "레시피가 서버로 오는 길"](recipes.md#레시피가-서버로-오는-길)에 있다.
 
 ## 말파이트 피드
 

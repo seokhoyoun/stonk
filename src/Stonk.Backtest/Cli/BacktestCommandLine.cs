@@ -325,6 +325,7 @@ public static partial class BacktestCommandLine
             Generations = options.Int("generations") ?? defaults.Generations,
             Folds = options.Int("folds") ?? defaults.Folds,
             CheckShare = options.Decimal("check-share") ?? defaults.CheckShare,
+            HoldoutShare = options.Decimal("holdout-share") ?? defaults.HoldoutShare,
             MinTrades = options.Int("min-trades") ?? defaults.MinTrades,
             KeepPerType = options.Int("keep") ?? defaults.KeepPerType,
             Threads = options.Int("threads") ?? defaults.Threads,
@@ -352,7 +353,7 @@ public static partial class BacktestCommandLine
         {
             settings = common.Settings(cash, risk, from, to);
             search.Validate();
-            FoldPlan.CheckOptions(search.Folds, search.CheckShare);
+            FoldPlan.CheckOptions(search.Folds, search.CheckShare, search.HoldoutShare);
         }
         catch (ArgumentException ex)
         {
@@ -376,7 +377,7 @@ public static partial class BacktestCommandLine
         var periodDays = bars.ListDates().Where(d => (from is null || d >= from) && (to is null || d <= to)).ToList();
         try
         {
-            FoldPlan.Plan(periodDays, search.Folds, search.CheckShare);
+            FoldPlan.Plan(periodDays, search.Folds, search.CheckShare, search.HoldoutShare);
         }
         catch (ArgumentException ex)
         {
@@ -406,6 +407,11 @@ public static partial class BacktestCommandLine
         output.WriteLine();
         output.WriteLine($"결과 폴더: {outDirectory}");
         output.WriteLine($"  {SearchReportWriter.ReportFile}, {SearchReportWriter.RankingFile}, {SearchReportWriter.RecipeFileName}");
+
+        // The server logs this hash and puts it in each virtual day's result: the same
+        // hash there means the very file written here (docs/recipes.md).
+        var recipeBytes = File.ReadAllBytes(Path.Combine(outDirectory, SearchReportWriter.RecipeFileName));
+        output.WriteLine($"  {SearchReportWriter.RecipeFileName} sha256={Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(recipeBytes))}");
         return ExitOk;
     }
 
@@ -838,7 +844,9 @@ public static partial class BacktestCommandLine
           --population <N>           세대마다 후보 수 (규칙 종류마다, 접기마다; 기본 40).
           --generations <N>          세대 수 (기본 15).
           --folds <N>                앞뒤 기간 나눔(접기) 수 (기본 3. 기간이 짧으면 줄입니다).
-          --check-share <비율>       기간 끝에서 확인에만 쓰는 몫 (기본 0.3).
+          --holdout-share <비율>     기간의 맨 끝에 남겨 두는 몫 (기본 0.2). 탐색도 순위도 읽지 않고,
+                                     고른 후보 하나만 고른 뒤에 한 번 돌립니다. 여기서 0보다 낫지 않으면 no-trade.
+          --check-share <비율>       남겨 둔 기간 앞의 날들 가운데 끝에서 확인에만 쓰는 몫 (기본 0.3).
           --min-trades <N>           찾는 기간과 확인 기간 각각에 필요한 최소 거래 수 (기본 20).
           --keep <N>                 접기마다 규칙 종류마다 확인으로 넘기는 후보 수 (기본 5).
           --threads <N>              동시에 돌리는 검증 수 (기본 CPU 코어 수).

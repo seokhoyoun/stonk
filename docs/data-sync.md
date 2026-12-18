@@ -2,6 +2,8 @@
 
 서버의 매매 프로그램은 감시 종목의 분봉을 날마다 쌓습니다 ([market-data.md](market-data.md)). 연구용 PC는 필요할 때만 켜고, 켤 때마다 자기 사본을 최신으로 맞춰야 합니다 ([이슈 #19](https://github.com/seokhoyoun/stonk/issues/19)의 3단계). 이 문서는 그 길을 다룹니다.
 
+반대 방향, 곧 연구용 PC가 찾은 레시피를 같은 폴더의 `recipes/`에 올리고 서버가 받아 가는 길은 [recipes.md의 "레시피가 서버로 오는 길"](recipes.md#레시피가-서버로-오는-길)에 있습니다. 같은 rclone 로그인과 같은 `sync.env`를 씁니다.
+
 - [한눈에](#한눈에)
 - [원격 폴더의 구조](#원격-폴더의-구조)
 - [하루 묶음에 든 것](#하루-묶음에-든-것)
@@ -35,11 +37,14 @@
 ├── daily/                            # 서버 → 연구용 PC. 서버만 씁니다
 │   ├── stonk-day-2026-12-15.tar.gz
 │   └── stonk-day-2026-12-16.tar.gz
-└── recipes/                          # 연구용 PC → 서버 (나중 단계, 아직 만들지 않음)
+└── recipes/                          # 연구용 PC → 서버. 연구용 PC만 씁니다
+    ├── current.json                  # 서버가 받아 가는 레시피 (stonk-recipe-fetch)
+    └── history/                      # 지난 레시피. 서버는 읽지 않습니다
+        └── recipe-20261218-180000.json
 ```
 
 - 서버는 `daily/`에만 씁니다. `rclone copy`는 원격의 파일을 지우지 않으므로 서버의 묶음 폴더가 용량 한도로 오래된 날을 지워도 원격에는 남습니다.
-- `recipes/`는 이슈 #19의 5단계(레시피 전달)를 위해 비워 둔 자리입니다. 지금은 아무것도 쓰거나 읽지 않습니다.
+- `recipes/`는 연구용 PC가 사람의 명령으로 씁니다. 서버는 `recipes/current.json`만 읽고(64KB까지), 워커의 검사를 통과한 것만 놓습니다. 올리는 명령과 서버에서 받는 유닛은 [recipes.md](recipes.md#레시피가-서버로-오는-길)에 있습니다.
 
 ## 하루 묶음에 든 것
 
@@ -214,7 +219,7 @@ rclone copy /var/lib/stonk-worker/outbox <remote>:<folder>/daily \
 
    장이 닫혀 있으면 곧 `Data outbox is on …`과, 쌓인 날을 따라잡는 줄이 보입니다. 묶음은 `/var/lib/stonk-worker/outbox/`에 생깁니다.
 
-5. **올리는 타이머를 켜고 한 번 돌려 봅니다.** `install.sh`를 다시 돌리면 설정이 된 것을 보고 타이머를 켭니다. 손으로 켜도 됩니다.
+5. **올리는 타이머를 켜고 한 번 돌려 봅니다.** `install.sh`를 다시 돌리면 설정이 된 것을 보고 타이머를 켭니다 (레시피를 받는 `stonk-recipe-fetch.timer`도 함께 켭니다. [recipes.md](recipes.md#서버에서-한-번-해야-하는-일)). 손으로 켜도 됩니다.
 
    ```bash
    sudo /tmp/stonk/deploy/linux/install.sh --no-fetch     # 또는: sudo systemctl enable --now stonk-data-sync.timer
@@ -225,7 +230,7 @@ rclone copy /var/lib/stonk-worker/outbox <remote>:<folder>/daily \
 
    `stonk-data-sync: copying N archive(s) …`와 `done.`이 보이면 됩니다.
 
-끄려면 `sudo systemctl disable --now stonk-data-sync.timer`(올리기만 멈춤), `DataOutbox__Enabled=false`와 워커 재시작(묶음 쓰기도 멈춤). 어느 쪽도 매매에 영향이 없습니다.
+끄려면 `sudo systemctl disable --now stonk-data-sync.timer`(올리기만 멈춤), `DataOutbox__Enabled=false`와 워커 재시작(묶음 쓰기도 멈춤). 레시피 받기는 `sudo systemctl disable --now stonk-recipe-fetch.timer`로 따로 멈춥니다. 어느 쪽도 매매에 영향이 없습니다.
 
 ## 연구용 PC: 받고 맞추기
 
@@ -271,7 +276,7 @@ dotnet run --project src/Stonk.Backtest.Cli -- run --data ~/stonk-research/data 
 
 - `rclone copy`는 받은 묶음 폴더에 없거나 바뀐 묶음만 받습니다. 받은 묶음은 지우지 않아도 되고 지워도 됩니다 (지우면 다음에 다시 받습니다).
 - `import-days`는 두 운영체제에서 같은 명령입니다.
-- 같은 시세 폴더로 규칙의 숫자를 찾는 `search` 명령은 [rule-search.md](rule-search.md)에 있습니다.
+- 같은 시세 폴더로 규칙의 숫자를 찾는 `search` 명령은 [rule-search.md](rule-search.md)에, 그 결과(`recipe.json`)를 서버로 보내는 명령은 [recipes.md의 "연구용 PC: 레시피 올리기"](recipes.md#연구용-pc-레시피-올리기)에 있습니다.
 
 `import-days`가 하는 일:
 

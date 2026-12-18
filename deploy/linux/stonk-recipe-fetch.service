@@ -1,0 +1,64 @@
+[Unit]
+Description=Fetch the current recipe with rclone (one run)
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/recipes.md
+Wants=network-online.target
+After=network-online.target
+# Deliberately no Requires=, After= or PartOf= on stonk-worker.service: this
+# unit never starts, stops, restarts or waits for the worker, and the worker
+# does not know it exists. It only replaces the recipe file the worker reads,
+# and only with one the worker's own check accepts. A recipe never turns real
+# orders on: the worker applies one only while DryRun is on.
+
+[Service]
+Type=oneshot
+# The upload's account: it owns the recipe folder (0755) and writes the recipe
+# (0644). The worker (stonk) can only read it.
+User=stonk-sync
+Group=stonk-sync
+EnvironmentFile=-/etc/stonk-sync/sync.env
+Environment=RCLONE_CACHE_DIR=/var/cache/stonk-sync
+Environment=HOME=/var/lib/stonk-sync
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+ExecStart=/usr/local/bin/stonk-recipe-fetch
+# Never in the way of the worker: lowest CPU and disk priority, a CPU cap,
+# and a hard time limit. A failure here is a log line, nothing more.
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+CPUQuota=25%
+MemoryMax=512M
+TimeoutStartSec=10min
+
+# rclone's config (with the Google login) lives in the state folder, shared
+# with stonk-data-sync.service; the download is staged in the cache folder.
+StateDirectory=stonk-sync
+StateDirectoryMode=0700
+CacheDirectory=stonk-sync
+CacheDirectoryMode=0700
+# The one place outside its own folders it may write.
+ReadWritePaths=-/var/lib/stonk/recipes
+# /opt/stonk stays readable: the installed worker binary checks a download
+# (Stonk.Worker recipe verify). The worker's settings and data are not visible.
+InaccessiblePaths=-/etc/stonk -/var/lib/stonk-worker -/var/lib/stonk-updater
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+# MemoryDenyWriteExecute is left off on purpose: the .NET JIT of the check needs W+X pages.

@@ -28,7 +28,7 @@ WORK="$(mktemp -d)"
 chmod 0755 "$WORK"
 SERVER_PID=""
 cleanup() {
-  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer 2>/dev/null || true
+  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer 2>/dev/null || true
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   rm -rf "$WORK"
 }
@@ -378,6 +378,7 @@ id -nG stonk-sync | tr ' ' '\n' | grep -qx stonk && bad "stonk-sync is a permane
 [ "$(stat -c '%a %U' /etc/stonk-sync/sync.env)" = "600 root" ] && pass "sync.env is 0600 root" || bad "sync.env permissions $(stat -c '%a %U' /etc/stonk-sync/sync.env)"
 [ "$(stat -c '%a %U' /var/lib/stonk-sync)" = "700 stonk-sync" ] && pass "/var/lib/stonk-sync is 0700 stonk-sync" || bad "/var/lib/stonk-sync $(stat -c '%a %U' /var/lib/stonk-sync)"
 [ "$(systemctl is-enabled stonk-data-sync.timer 2>/dev/null || true)" = disabled ] && pass "upload timer left off without a remote" || bad "upload timer enabled without a remote"
+[ "$(systemctl is-enabled stonk-recipe-fetch.timer 2>/dev/null || true)" = disabled ] && pass "recipe fetch timer left off without a remote" || bad "recipe fetch timer enabled without a remote"
 worker_pid="$(systemctl show -p MainPID --value stonk-worker.service)"
 
 # Runs stonk-data-sync.service once; prints its log, then "exit=<0|1>".
@@ -437,9 +438,103 @@ sed -i '/^FAKE_RCLONE_EXIT=/d' /etc/stonk-sync/sync.env
 
 bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch > /dev/null
 [ "$(systemctl is-enabled stonk-data-sync.timer 2>/dev/null || true)" = enabled ] && pass "install.sh enables the upload timer once it is configured" || bad "upload timer not enabled after configuration"
-systemctl disable --now stonk-data-sync.timer > /dev/null 2>&1 || true
-rm -f /usr/local/bin/rclone
+[ "$(systemctl is-enabled stonk-recipe-fetch.timer 2>/dev/null || true)" = enabled ] && pass "install.sh enables the recipe fetch timer once it is configured" || bad "recipe fetch timer not enabled after configuration"
+systemctl disable --now stonk-data-sync.timer stonk-recipe-fetch.timer > /dev/null 2>&1 || true
 rm -rf /var/lib/stonk-worker/outbox
+
+echo "== recipe fetch (stonk-recipe-fetch)"
+# The folder: the fetch account writes it, the worker can only read it.
+[ "$(stat -c '%a %U' /var/lib/stonk/recipes)" = "755 stonk-sync" ] && pass "/var/lib/stonk/recipes is 0755 stonk-sync" || bad "/var/lib/stonk/recipes $(stat -c '%a %U' /var/lib/stonk/recipes)"
+runuser -u stonk -- touch /var/lib/stonk/recipes/probe 2> /dev/null && bad "the worker account can write the recipe folder" || pass "the worker account cannot write the recipe folder"
+rm -f /var/lib/stonk/recipes/probe
+
+# Runs stonk-recipe-fetch.service once; prints its log, then "exit=<0|1>".
+run_fetch() {
+  local cursor rc=0
+  cursor="$(journal_cursor)"
+  systemctl start stonk-recipe-fetch.service || rc=1
+  journalctl --no-pager -o cat -u stonk-recipe-fetch.service --after-cursor="$cursor" | sed 's/^/    | /' >&2
+  journalctl --no-pager -o cat -u stonk-recipe-fetch.service --after-cursor="$cursor"
+  echo "exit=$rc"
+}
+
+# A stand-in remote: "rclone cat <remote>:<path> --count N" serves
+# /opt/fake-remote/<path> (not under /tmp: the unit has its own). It also
+# reports what the unit's sandbox lets it see.
+install -d -m 0755 /opt/fake-remote/stonk-data/recipes
+cat > /usr/local/bin/rclone <<'FAKE_RCLONE'
+#!/usr/bin/env bash
+if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "fake rclone: stonk.env READABLE" >&2; fi
+if ls /var/lib/stonk-worker > /dev/null 2>&1; then echo "fake rclone: worker data READABLE" >&2; fi
+if [ -n "${TOSS_CLIENT_SECRET:-}" ]; then echo "fake rclone: BROKER KEY IN ENVIRONMENT" >&2; fi
+[ "$1" = cat ] || exit 2
+path="${2#*:}"
+count=-1
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --count ]; then count="$2"; fi
+  shift
+done
+[ -f "/opt/fake-remote/$path" ] || exit 3
+head -c "$count" "/opt/fake-remote/$path"
+FAKE_RCLONE
+chmod 0755 /usr/local/bin/rclone
+
+today="$(TZ=Asia/Seoul date +%Y-%m-%d)"
+later="$(TZ=Asia/Seoul date -d '+30 days' +%Y-%m-%d)"
+# A made-up recipe; $1 = id, $2 = rangeMinutes.
+make_recipe() {
+  printf '{ "kind": "stonk-recipe", "formatVersion": 1, "id": "%s", "createdAt": "2026-12-18T18:00:00+09:00",\n' "$1"
+  printf '  "validFrom": "%s", "validTo": "%s",\n' "$today" "$later"
+  printf '  "rule": { "type": "opening-range-breakout",\n'
+  printf '            "numbers": { "rangeMinutes": %s, "takeProfitPercent": 1.5, "stopLossPercent": 1.0, "exitByMinute": 300 } },\n' "$2"
+  printf '  "evidence": { "note": "EXAMPLE ONLY, made-up numbers" } }\n'
+}
+
+# The check is the real worker binary's "recipe verify", as on a server. The
+# installed /opt/stonk/current here is the fake worker, so the fetch is pointed
+# at the real bundle, unpacked outside /opt/stonk.
+if [ -n "${REAL_BUNDLE:-}" ]; then
+  validator_dir=/opt/stonk-recipe-check
+  rm -rf "$validator_dir"
+  mkdir -p "$validator_dir"
+  tar -xzf "$REAL_BUNDLE" -C "$validator_dir" --strip-components=1 --no-same-owner
+  echo "STONK_RECIPE_VALIDATOR=$validator_dir/Stonk.Worker" >> /etc/stonk-sync/sync.env
+
+  out="$(run_fetch)"
+  grep -q 'no recipe on the remote' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "no recipe on the remote: one line, success" || bad "empty remote: $out"
+
+  make_recipe ci-recipe-1 15 > /opt/fake-remote/stonk-data/recipes/current.json
+  out="$(run_fetch)"
+  grep -q 'installed the recipe from the remote: id=ci-recipe-1' <<< "$out" && grep -q 'exit=0' <<< "$out" \
+    && pass "a good recipe is checked by the real worker binary in the unit's sandbox and installed" || bad "good recipe: $out"
+  cmp -s /opt/fake-remote/stonk-data/recipes/current.json /var/lib/stonk/recipes/current.json && pass "the installed recipe is the remote's file" || bad "installed recipe differs"
+  [ "$(stat -c '%a %U' /var/lib/stonk/recipes/current.json)" = "644 stonk-sync" ] && pass "the recipe is 0644 stonk-sync" || bad "recipe $(stat -c '%a %U' /var/lib/stonk/recipes/current.json)"
+  runuser -u stonk -- cat /var/lib/stonk/recipes/current.json > /dev/null && pass "the worker account can read the recipe" || bad "the worker account cannot read the recipe"
+  grep -q 'READABLE\|BROKER KEY' <<< "$out" && bad "the fetch can see the worker's settings or data" || pass "the fetch cannot see stonk.env, the worker's data or the broker key"
+  installed="$(sha256sum /var/lib/stonk/recipes/current.json)"
+
+  make_recipe ci-recipe-bad 500 > /opt/fake-remote/stonk-data/recipes/current.json
+  out="$(run_fetch)"
+  grep -q 'refused the recipe on the remote' <<< "$out" && grep -q 'exit=1' <<< "$out" && [ "$(sha256sum /var/lib/stonk/recipes/current.json)" = "$installed" ] \
+    && pass "a recipe the worker's check refuses is logged, the unit fails, and the current recipe stays" || bad "refused recipe: $out"
+  { head -c 70000 /dev/zero | tr '\0' ' '; make_recipe ci-recipe-big 15; } > /opt/fake-remote/stonk-data/recipes/current.json
+  out="$(run_fetch)"
+  grep -q 'larger than 65536 bytes' <<< "$out" && [ "$(sha256sum /var/lib/stonk/recipes/current.json)" = "$installed" ] \
+    && pass "an oversized download leaves the current recipe in place" || bad "oversized: $out"
+  rm -f /opt/fake-remote/stonk-data/recipes/current.json
+  out="$(run_fetch)"
+  grep -q 'no recipe on the remote' <<< "$out" && [ "$(sha256sum /var/lib/stonk/recipes/current.json)" = "$installed" ] \
+    && pass "a recipe gone from the remote leaves the current recipe in place" || bad "missing: $out"
+  sed -i '/^STONK_RECIPE_VALIDATOR=/d' /etc/stonk-sync/sync.env
+  rm -rf "$validator_dir"
+else
+  bad "REAL_BUNDLE is not set"
+fi
+
+[ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
+  && pass "the worker kept running, not restarted, through every recipe fetch" || bad "the worker was stopped or restarted by the recipe fetch"
+rm -f /usr/local/bin/rclone /var/lib/stonk/recipes/current.json
+rm -rf /opt/fake-remote
 
 echo "== stonk-update status"
 /usr/local/bin/stonk-update status

@@ -59,6 +59,7 @@ Stonk.sln
   - `TradingHostedService`: 장중 루프. 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), 규칙은 레시피 파일이 정하는 `RecipeStrategy` (DryRun일 때만. 쓸 수 있는 레시피가 없으면 신호를 내지 않음, [docs/recipes.md](docs/recipes.md)). 전략은 감시 종목의 1분봉이 하나 끝날 때마다 한 번 불립니다
   - `MarketDataHostedService`: 감시 종목의 분봉을 서버에 쌓는 시세 기록 (기본 켜짐, 증권사 키가 없으면 기록하지 않음). 아래 "서버의 시세 기록" 참고
   - `Stonk.Worker recipe check`: 레시피를 워커와 같은 검사로 읽고 오늘 그것으로 가상 매매하는지 말하는 명령 (주문 없음)
+  - `Stonk.Worker recipe verify`: 서버의 레시피 받기(`stonk-recipe-fetch`)가 받은 파일을 놓기 전에 쓰는 같은 검사 (설정 없음, 한 줄 출력)
   - `Stonk.Worker broker check`: 서버에서 토스증권 연결을 확인하는 명령 (조회만, 주문 없음). [docs/server-setup.md](docs/server-setup.md#토스증권-연결-확인)
 - **`Stonk.Backtest`**, **`Stonk.Backtest.Cli`**
   - 분 단위 시세 파일로 매매 규칙을 돌려 세후 결과를 내는 검증 도구. 실전과 같은 전략 인터페이스와 같은 `RiskGuard`를 씁니다. 아래 "매매 규칙 검증" 참고

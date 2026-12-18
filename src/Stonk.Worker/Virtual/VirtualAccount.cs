@@ -6,8 +6,10 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
+using Stonk.Core.Rules;
 using Stonk.Core.Trading;
 using Stonk.Core.Trading.Simulation;
+using Stonk.Worker.Recipes;
 
 namespace Stonk.Worker.Virtual;
 
@@ -68,16 +70,34 @@ public sealed record VirtualSettingsRecord(
     SaleProceedsUse ProceedsUse,
     TimeOnly? FlattenAt);
 
+/// <summary>A recipe whose rule traded a virtual day (docs/recipes.md).</summary>
+/// <param name="Sha256">SHA-256 of the recipe file's bytes, lower-case hex: which file it was, exactly.</param>
+/// <param name="FirstBar">Start of the first bar the recipe's rule was asked about that day.</param>
+public sealed record VirtualRecipeRecord(
+    string Id,
+    string Sha256,
+    string RuleType,
+    IReadOnlyDictionary<string, decimal> Numbers,
+    DateOnly ValidFrom,
+    DateOnly ValidTo,
+    TimeOnly FirstBar);
+
 /// <summary>
 /// The day's virtual result, as written to <c>virtual-result-YYYY-MM-DD.json</c>.
 /// <see cref="Virtual"/> is always true: nothing in it happened in the real account.
 /// </summary>
+/// <param name="Recipes">
+/// The recipes whose rule traded the day, in the order they took over (more than one only
+/// when the file changed during the day). Empty: no recipe was in use. Missing in files
+/// written before schema version 2.
+/// </param>
 /// <param name="RealizedPnL">Net profit or loss of the day's virtual sales after commission and tax (the backtest's definition).</param>
 public sealed record VirtualDayResult(
     string Kind,
     int SchemaVersion,
     bool Virtual,
     DateOnly Date,
+    IReadOnlyList<VirtualRecipeRecord>? Recipes,
     decimal InitialCash,
     decimal StartEquity,
     decimal EndEquity,
@@ -113,12 +133,13 @@ public sealed record VirtualDayResult(
 /// every log line. The real order records never hold a virtual fill or position.
 /// With DryRun off it is never read: nothing virtual reaches real trading.
 /// </summary>
-public sealed class VirtualAccount
+public sealed class VirtualAccount : IRecipeUseLog
 {
     public const string StateFileName = "virtual-state.json";
     public const string ResultFilePrefix = "virtual-result-";
     public const string ResultKind = "stonk-virtual-day";
-    public const int SchemaVersion = 1;
+    /// <summary>2: the result names the recipes the day was traded by (<see cref="VirtualDayResult.Recipes"/>).</summary>
+    public const int SchemaVersion = 2;
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -479,6 +500,38 @@ public sealed class VirtualAccount
         }
     }
 
+    /// <inheritdoc />
+    public bool RecipeInUse(DateOnly marketDate, Recipe recipe, TimeOnly barTime)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        lock (_lock)
+        {
+            if (!IsActive)
+            {
+                return true; // nothing virtual is kept with DryRun off; nothing to tell
+            }
+
+            EnsureLoaded();
+            if (_state is null || _state.DayClosed || _state.Day != marketDate)
+            {
+                return _state is not null && _state.Day > marketDate;
+            }
+
+            if (_state.Recipes.Any(r => r.Sha256 == recipe.Sha256))
+            {
+                return true;
+            }
+
+            _state.Recipes.Add(new VirtualRecipeRecord(
+                recipe.Id, recipe.Sha256, recipe.RuleType, recipe.Numbers, recipe.ValidFrom, recipe.ValidTo, barTime));
+            Save();
+            _logger.LogInformation(
+                "[VIRTUAL] Virtual day {Date:yyyy-MM-dd} is traded by recipe {Id} (sha256={Sha}) from the bar of {Time:HH:mm}; the day's virtual result names it.",
+                marketDate, recipe.Id, recipe.Sha256[..12], barTime);
+            return true;
+        }
+    }
+
     /// <summary>Path of the result file of <paramref name="marketDate"/>, or <c>null</c> without a records folder.</summary>
     public string? ResultPath(DateOnly marketDate) =>
         _directory is null ? null : Path.Combine(_directory, $"{ResultFilePrefix}{marketDate:yyyy-MM-dd}.json");
@@ -502,6 +555,7 @@ public sealed class VirtualAccount
             SchemaVersion: SchemaVersion,
             Virtual: true,
             Date: state.Day,
+            Recipes: state.Recipes.ToList(),
             InitialCash: account.InitialCash,
             StartEquity: state.StartEquity,
             EndEquity: account.Equity,
@@ -786,5 +840,8 @@ public sealed class VirtualAccount
         public List<VirtualOrderRecord> Orders { get; set; } = [];
 
         public List<VirtualFillRecord> Fills { get; set; } = [];
+
+        /// <summary>The recipes whose rule traded the day (absent in files from before schema version 2).</summary>
+        public List<VirtualRecipeRecord> Recipes { get; set; } = [];
     }
 }

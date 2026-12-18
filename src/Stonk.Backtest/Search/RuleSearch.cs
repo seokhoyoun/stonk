@@ -24,6 +24,13 @@ public sealed record SearchSettings
     public decimal CheckShare { get; init; } = 0.3m;
 
     /// <summary>
+    /// Share of the period's trading days, at its very end, held back (0.2 = the last 20%).
+    /// Neither the search nor the ranking reads these days; only the chosen candidate runs
+    /// on them, once, after the choice. The check share is taken from the days before.
+    /// </summary>
+    public decimal HoldoutShare { get; init; } = 0.2m;
+
+    /// <summary>
     /// Fewest closed trades a candidate needs, on its search part to be kept and on
     /// its check part to be ranked. A result from a handful of trades is mostly luck.
     /// </summary>
@@ -136,7 +143,9 @@ public sealed record FoldTypeSummary(int Fold, string RuleType, int Evaluated, i
 /// <param name="Ranked">Candidates with enough trades on their check part, best first by the check part.</param>
 /// <param name="Excluded">Candidates that were checked but left out, with the reason.</param>
 /// <param name="CandidatesTried">Distinct rule-and-numbers settings backtested on a search part, over all folds.</param>
-/// <param name="Chosen">The top ranked candidate when it beat doing nothing on its check part; <c>null</c> means no-trade.</param>
+/// <param name="Picked">The top ranked candidate when it beat doing nothing on its check part: the choice, made before the held-back stretch is read.</param>
+/// <param name="Holdout">The picked candidate's one run on the held-back stretch, or <c>null</c> when nothing was picked.</param>
+/// <param name="Chosen">The picked candidate when it also made money on the held-back stretch; <c>null</c> means no-trade.</param>
 public sealed record SearchOutcome(
     DateOnly From,
     DateOnly To,
@@ -144,11 +153,16 @@ public sealed record SearchOutcome(
     SearchSettings Settings,
     BacktestSettings Backtest,
     IReadOnlyList<SearchFold> Folds,
+    DateOnly HoldoutFrom,
+    DateOnly HoldoutTo,
+    int HoldoutDays,
     IReadOnlyList<FoldTypeSummary> FoldTypes,
     IReadOnlyList<SearchCandidate> Ranked,
     IReadOnlyList<SearchCandidate> Excluded,
     int CandidatesTried,
     int BacktestsRun,
+    SearchCandidate? Picked,
+    PartResult? Holdout,
     SearchCandidate? Chosen,
     bool UsesSyntheticData,
     string WatchlistDescription,
@@ -160,7 +174,11 @@ public enum SearchEventKind
     GenerationDone = 1,
     FoldSearchFinished = 2,
     FoldCheckStarted = 3,
-    FoldCheckFinished = 4
+    FoldCheckFinished = 4,
+
+    /// <summary>The choice is made; only now is the held-back stretch read, by the picked candidate alone.</summary>
+    HoldoutStarted = 5,
+    HoldoutFinished = 6
 }
 
 /// <summary>Progress of a search, reported on the calling thread between batches of backtests.</summary>
@@ -213,8 +231,12 @@ public sealed class RuleSearch
         var dates = _source.ListDates()
             .Where(d => (_backtest.From is null || d >= _backtest.From) && (_backtest.To is null || d <= _backtest.To))
             .ToList();
-        var folds = FoldPlan.Plan(dates, _settings.Folds, _settings.CheckShare);
+        var plan = FoldPlan.Plan(dates, _settings.Folds, _settings.CheckShare, _settings.HoldoutShare);
+        var folds = plan.Folds;
         var periodEnd = dates[^1];
+
+        // The search and the ranking never see a day after this one.
+        var rankingEnd = plan.RankingEnd;
         var types = _settings.Types();
         var foldTypes = new List<FoldTypeSummary>();
         var checkedCandidates = new List<SearchCandidate>();
@@ -254,7 +276,7 @@ public sealed class RuleSearch
             progress?.Invoke(new SearchEvent(
                 SearchEventKind.FoldCheckStarted, fold.Number, null, 0,
                 $"접기 {fold.Number}/{folds.Count}: 확인 기간 {Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)"));
-            var checkSource = new DateLimitedMinuteBarSource(_source, periodEnd);
+            var checkSource = new DateLimitedMinuteBarSource(_source, rankingEnd);
             var checks = await EvaluateAllAsync(kept.Select(k => k.Genome).ToList(), checkSource, fold.CheckFrom, fold.CheckTo, cancellationToken)
                 .ConfigureAwait(false);
             for (var i = 0; i < kept.Count; i++)
@@ -285,9 +307,29 @@ public sealed class RuleSearch
         var excludedList = unique.Where(c => c.Excluded is not null).OrderBy(c => c.Fold).ThenBy(c => c.Key, StringComparer.Ordinal).ToList();
 
         // Doing nothing makes exactly zero; a candidate must do better than that on days it never saw.
-        var chosen = ranked.FirstOrDefault() is { Check: { } top } first && top.TotalReturnRate > 0m && top.AverageDailyReturnRate > 0m
+        var picked = ranked.FirstOrDefault() is { Check: { } top } first && top.TotalReturnRate > 0m && top.AverageDailyReturnRate > 0m
             ? first
             : null;
+
+        // The check part also chose the winner, so its check result flatters it. Only now,
+        // with the choice made, is the held-back stretch read: by the picked candidate, once.
+        PartResult? holdout = null;
+        if (picked is not null)
+        {
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.HoldoutStarted, 0, picked.RuleType, 0,
+                $"남겨 둔 기간 {Day(plan.HoldoutFrom)} ~ {Day(plan.HoldoutTo)} ({plan.HoldoutDays}일): 고른 후보 하나만 한 번 돌립니다"));
+            var genome = Genome.Of(picked.RuleType, picked.Numbers);
+            holdout = await EvaluateAsync(genome, new DateLimitedMinuteBarSource(_source, periodEnd), plan.HoldoutFrom, plan.HoldoutTo, cancellationToken)
+                .ConfigureAwait(false);
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.HoldoutFinished, 0, picked.RuleType, 0,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"남겨 둔 기간: 합계 {holdout.TotalReturnRate:P2}, 거래 {holdout.Trades}번")));
+        }
+
+        var chosen = picked is not null && holdout is { TotalReturnRate: > 0m } ? picked : null;
 
         stopwatch.Stop();
         return new SearchOutcome(
@@ -297,11 +339,16 @@ public sealed class RuleSearch
             _settings,
             _backtest,
             folds,
+            plan.HoldoutFrom,
+            plan.HoldoutTo,
+            plan.HoldoutDays,
             foldTypes,
             ranked,
             excludedList,
             tried,
             _backtestsRun,
+            picked,
+            holdout,
             chosen,
             _synthetic,
             _watchlist.Describe(),
@@ -522,6 +569,12 @@ public sealed class RuleSearch
         }
 
         public RuleType Type { get; }
+
+        public static Genome Of(string ruleType, IReadOnlyDictionary<string, decimal> numbers)
+        {
+            var type = RuleCatalog.TryGet(ruleType, out var found) ? found : throw new InvalidOperationException($"Unknown rule type {ruleType}.");
+            return new Genome(type, type.Numbers.Select(n => numbers[n.Name]).ToArray());
+        }
 
         public decimal[] Values { get; }
 

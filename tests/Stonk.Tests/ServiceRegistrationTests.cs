@@ -73,6 +73,11 @@ public sealed class ServiceRegistrationTests
         Assert.NotNull(provider.GetRequiredService<MarketDataService>());
         Assert.NotNull(provider.GetRequiredService<TradingHostedService>());
 
+        // The recipe a virtual day was traded by goes into that day's virtual result.
+        Assert.Same(
+            provider.GetRequiredService<Stonk.Worker.Virtual.VirtualAccount>(),
+            provider.GetRequiredService<Stonk.Worker.Recipes.IRecipeUseLog>());
+
         var feedOptions = provider.GetRequiredService<IOptions<MagicFormulaFeedOptions>>().Value;
         Assert.True(feedOptions.Enabled);
         Assert.Equal(MagicFormulaFeedOptions.DefaultFeedFilePath, feedOptions.FeedFilePath);
