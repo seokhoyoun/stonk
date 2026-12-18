@@ -41,21 +41,21 @@ test("render: the mode comes first, then freshness, holdings, orders, fills, day
   render(sampleSnapshot({ now: NOW, minutesOld: 2 }), root, NOW);
   const [mode, fresh, figures] = root.childNodes[0].childNodes;
   assert.match(mode.className, /mode-dryrun/);
-  assert.match(mode.textContent, /가상 체결 \(DryRun\)/);
+  assert.match(mode.textContent, /PAPER TRADING/);
   assert.match(fresh.className, /fresh-fresh/);
   assert.match(figures.className, /figures/);
   const text = root.textContent;
   const headings = root.findAll((e) => e.tagName === "H2").map((e) => e.childNodes[0].textContent);
-  assert.deepEqual(headings, ["오늘 장 흐름", "보유 종목", "당일 주문 내역", "당일 체결 내역", "일별 손익", "시장 정보", "레시피"]);
+  assert.deepEqual(headings, ["Summary", "Today", "Holdings", "Orders", "Fills", "Daily P&L", "Market", "Recipe"]);
   // Today's realized result is the first figure, set larger than the others.
   const key = root.findAll((e) => has(e, "figure-value") && has(e, "key"));
   assert.equal(key.length, 1);
   assert.equal(key[0].textContent, "+4,321원");
-  assert.ok(figures.childNodes[0].textContent.startsWith("당일 실현손익"));
+  assert.ok(figures.childNodes[1].textContent.startsWith("당일 실현손익"));
   assert.ok(text.includes("example-orb-0001"));
   assert.ok(text.includes("가상 체결 결과입니다"));
   assert.ok(text.includes("최근 업데이트: 2분 전"));
-  assert.ok(text.includes("서버 정상"));
+  assert.ok(text.includes("Server OK"));
 });
 
 test("render: real orders and a stale snapshot are marked plainly", () => {
@@ -63,10 +63,10 @@ test("render: real orders and a stale snapshot are marked plainly", () => {
   render(sampleSnapshot({ now: NOW, minutesOld: 95, live: true }), root, NOW);
   const [mode, fresh] = root.childNodes[0].childNodes;
   assert.match(mode.className, /mode-live/);
-  assert.match(mode.textContent, /실제 주문/);
+  assert.match(mode.textContent, /LIVE TRADING/);
   assert.match(fresh.className, /fresh-stale/);
   assert.equal(fresh.attributes.role, "alert");
-  assert.match(fresh.textContent, /서버 응답 없음: 95분째 업데이트 없음/);
+  assert.match(fresh.textContent, /Server not responding.*95분째 업데이트 없음/);
   assert.ok(has(root, "live"), "the status area is marked live (its tables' top rules turn red)");
   // The timeline hatches the server's silence: from its last update (08:35) to now (10:10).
   const ruler = rulerOf(root);
@@ -129,7 +129,7 @@ test("render: the report trigger is not shown, and no coined '보고' wording is
 test("render: 시장 정보 and 레시피 are label | value tables; every table is a full grid", () => {
   const root = fakeRoot();
   render(sampleSnapshot({ now: NOW }), root, NOW);
-  for (const title of ["시장 정보", "레시피"]) {
+  for (const title of ["Market", "Recipe"]) {
     const s = sectionOf(root, title);
     assert.ok(s, title);
     const kv = s.findAll((e) => e.tagName === "TABLE" && e.className === "kv");
@@ -265,16 +265,16 @@ test("charts: round ticks, and the days in date order with missing values left o
 test("render: on a wide screen two label | value pairs share a row; on a phone one, and the holdings' results come next to the stock", () => {
   const wide = fakeRoot(900);
   render(sampleSnapshot({ now: NOW }), wide, NOW);
-  const market = sectionOf(wide, "시장 정보");
+  const market = sectionOf(wide, "Market");
   assert.equal(market.findAll((e) => e.tagName === "TR").length, 3); // 6 pairs, 2 to a row
-  const wideHeads = sectionOf(wide, "보유 종목").findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").map((e) => e.textContent);
+  const wideHeads = sectionOf(wide, "Holdings").findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").map((e) => e.textContent);
   assert.deepEqual(wideHeads, ["종목", "보유수량", "평균단가", "현재가", "평가금액", "평가손익", "수익률(%)"]);
 
   const phone = fakeRoot(360);
   render(sampleSnapshot({ now: NOW }), phone, NOW);
-  const market2 = sectionOf(phone, "시장 정보");
+  const market2 = sectionOf(phone, "Market");
   assert.equal(market2.findAll((e) => e.tagName === "TR").length, 6);
-  const phoneHeads = sectionOf(phone, "보유 종목").findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").map((e) => e.textContent);
+  const phoneHeads = sectionOf(phone, "Holdings").findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").map((e) => e.textContent);
   assert.deepEqual(phoneHeads, ["종목", "평가손익", "수익률(%)", "평가금액", "보유수량", "평균단가", "현재가"]);
   const row = phone.findAll((e) => e.tagName === "TR" && e.textContent.startsWith("예시전자"))[0];
   assert.deepEqual(row.childNodes.map((c) => c.textContent).slice(1), ["+5,000원", "+1.00%", "505,000원", "10", "50,000", "50,500"]);
@@ -285,7 +285,7 @@ test("render: an odd last pair spans the rest of its row, so every row has the s
   const snapshot = sampleSnapshot({ now: NOW });
   delete snapshot.session.regularOpen; // 5 pairs
   render(snapshot, root, NOW);
-  const account = sectionOf(root, "시장 정보").findAll((e) => e.tagName === "TABLE" && e.className === "kv")[0];
+  const account = sectionOf(root, "Market").findAll((e) => e.tagName === "TABLE" && e.className === "kv")[0];
   const rows = account.findAll((e) => e.tagName === "TR");
   const width = (tr) => tr.childNodes.reduce((n, c) => n + Number(c.attributes.colspan || 1), 0);
   assert.ok(rows.every((tr) => width(tr) === 4));
@@ -321,11 +321,11 @@ test("charts: the two charts follow each other to the same day, and the arrow ke
 test("render: the server line says its state first; a stale or stopped one says why in a line of its own", () => {
   const ok = fakeRoot();
   render(sampleSnapshot({ now: NOW, minutesOld: 2 }), ok, NOW);
-  assert.equal(ok.findAll((e) => e.className === "fresh-state")[0].textContent, "서버 정상");
+  assert.equal(ok.findAll((e) => e.className === "fresh-state")[0].textContent, "Server OK");
   assert.equal(ok.findAll((e) => e.className === "fresh-explain").length, 0);
   const stopped = fakeRoot();
   render(sampleSnapshot({ now: NOW, minutesOld: 1, stopping: true }), stopped, NOW);
-  assert.equal(stopped.findAll((e) => e.className === "fresh-state")[0].textContent, "프로그램 종료");
+  assert.equal(stopped.findAll((e) => e.className === "fresh-state")[0].textContent, "Server stopped");
   assert.match(stopped.findAll((e) => e.className === "fresh-explain")[0].textContent, /마지막 업데이트/);
 });
 
@@ -338,18 +338,18 @@ const rowsOf = (root, title) => sectionOf(root, title).findAll((e) => e.tagName 
 test("pick: a stock picked in any table is marked in holdings, orders, fills and the timeline; again or Esc clears it", () => {
   const root = fakeRoot();
   render(sampleSnapshot({ now: NOW }), root, NOW);
-  const orderRows = rowsOf(root, "당일 주문 내역");
+  const orderRows = rowsOf(root, "Orders");
   const pick = orderRows[1].findAll((e) => e.tagName === "BUTTON" && e.className === "pick")[0]; // 예시바이오 000003
   assert.equal(pick.attributes["aria-pressed"], "false");
   click(pick);
   assert.equal(root.viewState.symbol, "000003");
   const picked = (title) => rowsOf(root, title).filter((r) => has(r, "picked")).length;
   const dimmed = (title) => rowsOf(root, title).filter((r) => has(r, "dim")).length;
-  assert.equal(picked("당일 주문 내역"), 2);
-  assert.equal(dimmed("당일 주문 내역"), 2);
-  assert.equal(picked("당일 체결 내역"), 2);
-  assert.equal(picked("보유 종목"), 0);
-  assert.equal(dimmed("보유 종목"), 1);
+  assert.equal(picked("Orders"), 2);
+  assert.equal(dimmed("Orders"), 2);
+  assert.equal(picked("Fills"), 2);
+  assert.equal(picked("Holdings"), 0);
+  assert.equal(dimmed("Holdings"), 1);
   assert.equal(pick.attributes["aria-pressed"], "true");
   const marks = rulerOf(root).findAll((e) => e.tagName === "g");
   assert.equal(marks.filter((m) => has(m, "picked")).length, 4);
@@ -360,11 +360,11 @@ test("pick: a stock picked in any table is marked in holdings, orders, fills and
   // The choice survives a refresh (the page hands viewState back).
   const again = fakeRoot();
   render(sampleSnapshot({ now: NOW }), again, NOW, { state: root.viewState });
-  assert.equal(rowsOf(again, "당일 체결 내역").filter((r) => has(r, "picked")).length, 2);
+  assert.equal(rowsOf(again, "Fills").filter((r) => has(r, "picked")).length, 2);
   // Picking it again clears it; so does Esc (clearPick).
   click(pick);
   assert.equal(root.viewState.symbol, null);
-  assert.equal(rowsOf(root, "당일 주문 내역").filter((r) => has(r, "dim")).length, 0);
+  assert.equal(rowsOf(root, "Orders").filter((r) => has(r, "dim")).length, 0);
   assert.equal(again.clearPick(), true);
   assert.equal(again.clearPick(), false);
 });
@@ -406,7 +406,7 @@ test("일별 손익: the newest 10 days first; 20 and all on request, with the s
   const root = fakeRoot();
   render(snapshot, root, NOW);
   assert.equal(DEFAULT_RANGE, 10);
-  const days = sectionOf(root, "일별 손익");
+  const days = sectionOf(root, "Daily P&L");
   const dateRows = () => days.findAll((e) => e.tagName === "TR" && !has(e, "detail") && e.findAll((b) => b.className === "disclose").length);
   assert.equal(dateRows().length, 10);
   assert.equal(charts(root)[0].findAll((e) => e.tagName === "polyline")[0].attributes.points.split(" ").length, 10);
@@ -430,7 +430,7 @@ test("일별 손익: a day opens to its details; a chart's click or Enter opens 
   const snapshot = sampleSnapshot({ now: NOW });
   const root = fakeRoot();
   render(snapshot, root, NOW);
-  const days = sectionOf(root, "일별 손익");
+  const days = sectionOf(root, "Daily P&L");
   const newest = snapshot.days.list[0];
   const toggle = days.findAll((e) => e.className === "disclose")[0];
   assert.equal(toggle.textContent, newest.date);
@@ -527,9 +527,9 @@ test("holdings: the columns sort, the choice is kept", () => {
   const snapshot = nextSampleSnapshot(sampleSnapshot({ now: NOW }), 1);
   const root = fakeRoot(900);
   render(snapshot, root, NOW);
-  const names = () => rowsOf(root, "보유 종목").map((r) => r.childNodes[0].textContent);
+  const names = () => rowsOf(root, "Holdings").map((r) => r.childNodes[0].textContent);
   assert.deepEqual(names(), ["예시전자000001", "예시화학1000101"]);
-  const sort = sectionOf(root, "보유 종목").findAll((e) => e.className === "sort").find((b) => b.textContent === "평가금액");
+  const sort = sectionOf(root, "Holdings").findAll((e) => e.className === "sort").find((b) => b.textContent === "평가금액");
   click(sort); // descending first
   assert.deepEqual(names(), ["예시전자000001", "예시화학1000101"]);
   click(sort);

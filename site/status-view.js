@@ -190,13 +190,13 @@ export function modeSummary(snapshot) {
   if (mode.dryRun !== false) {
     return {
       kind: "dryrun",
-      title: "가상 체결 (DryRun)",
+      title: "PAPER TRADING",
       detail: "주문을 증권사로 전송하지 않고, 실제 분봉 시세로 가상 체결합니다.",
     };
   }
   return {
     kind: "live",
-    title: "실제 주문",
+    title: "LIVE TRADING",
     detail: "DryRun 꺼짐. 주문이 실제 계좌로 전송됩니다.",
   };
 }
@@ -365,12 +365,12 @@ function button(doc, text, attrs, onClick) {
 }
 
 function section(doc, title, attrs, ...body) {
-  return el(doc, "section", attrs, el(doc, "h2", null, title), ...body);
+  return el(doc, "section", attrs, el(doc, "h2", { lang: "en" }, title), ...body);
 }
 
 /** A heading with its count beside it in grey ("당일 주문 내역 2건"). */
 function headed(doc, title, count) {
-  return el(doc, "h2", null, title, count === null ? null : el(doc, "span", { class: "count" }, count));
+  return el(doc, "h2", { lang: "en" }, title, count === null ? null : el(doc, "span", { class: "count", lang: "ko" }, count));
 }
 
 /**
@@ -540,7 +540,7 @@ export const COLUMN_GAP = 48;
  * (by the reader); onPick(date): a day was clicked or chosen with Enter.
  */
 export function chart(doc, { kind, title, points, width = 640, describe, link = null, onDay = null, onPick = null, key = null }) {
-  const box = el(doc, "div", { class: "chart" }, el(doc, "h3", null, title));
+  const box = el(doc, "div", { class: "chart" }, el(doc, "h3", { lang: "en" }, title));
   if (points.length < 2) {
     box.append(el(doc, "p", { class: "empty" }, "데이터가 쌓이면 표시됩니다"));
     return box;
@@ -958,7 +958,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
       doc,
       "section",
       { class: `mode mode-${mode.kind}`, "aria-label": "매매 방식" },
-      el(doc, "p", { class: "mode-title" }, mode.title),
+      el(doc, "p", { class: "mode-title", lang: "en" }, mode.title),
       el(doc, "p", { class: "mode-detail" }, mode.detail),
       killed ? el(doc, "p", { class: "mode-kill" }, "매매 중지: 킬 스위치가 켜져 있습니다 (Risk:TradingEnabled=false)") : null,
     ),
@@ -967,11 +967,12 @@ export function render(snapshot, root, now = new Date(), options = {}) {
   // 2. Freshness: the state in words first, then how old the snapshot is; details fold out.
   const fresh = freshness(snapshot, now);
   const stateText = {
-    fresh: "서버 정상",
-    stale: `서버 응답 없음: ${fresh.ageMinutes}분째 업데이트 없음`,
-    stopped: "프로그램 종료",
-    unknown: "업데이트 시각 확인 불가",
+    fresh: "Server OK",
+    stale: "Server not responding",
+    stopped: "Server stopped",
+    unknown: "Update time unknown",
   }[fresh.state];
+  const stateNote = fresh.state === "stale" ? `${fresh.ageMinutes}분째 업데이트 없음` : null;
   const explain = {
     stale: `기준 ${fresh.staleAfterMinutes}분. 서버나 프로그램이 멈췄거나 업로드가 실패했을 수 있습니다.`,
     stopped: "종료하면서 남긴 마지막 업데이트입니다 (업데이트나 재시작이면 곧 다시 업데이트됩니다).",
@@ -1013,7 +1014,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
         doc,
         "p",
         { class: "fresh-line" },
-        el(doc, "span", { class: "fresh-state" }, stateText),
+        el(doc, "span", { class: "fresh-state" }, el(doc, "span", { lang: "en" }, stateText), stateNote ? el(doc, "span", { class: "fresh-note", lang: "ko" }, stateNote) : null),
         el(doc, "span", { class: "fresh-age" }, `최근 업데이트: ${fresh.text}`),
         el(doc, "span", { class: "muted" }, `${marketClock(snapshot.generatedAt)} 한국 시간`),
         moreButton,
@@ -1043,7 +1044,8 @@ export function render(snapshot, root, now = new Date(), options = {}) {
     el(
       doc,
       "section",
-      { class: "figures", "aria-label": "오늘의 숫자" },
+      { class: "figures", "aria-labelledby": "figures-title" },
+      el(doc, "h2", { id: "figures-title", lang: "en" }, "Summary"),
       figure("당일 실현손익", realized === null ? "확인 불가" : signedMoney(realized), ["key", tone(realized), realized === null ? "unknown" : null].filter(Boolean).join(" "), "(수수료·세금 차감 후)", change && change.realized !== null),
       figure("평가손익", total.profit === null ? "-" : `${signedMoney(total.profit)}`, tone(total.profit), total.percent === null ? null : percentText(total.percent), change && change.prices.size > 0),
       figure("평가금액", money(total.value), null, a.positions?.length ? `${a.positions.length}종목` : "보유 없음"),
@@ -1067,7 +1069,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
       doc,
       "section",
       { class: "day", id: "sec-day" },
-      el(doc, "h2", null, "오늘 장 흐름", el(doc, "span", { class: "count" }, `${s.date ?? ""} ${label(PHASES, s.phase)}`.trim())),
+      el(doc, "h2", { lang: "en" }, "Today", el(doc, "span", { class: "count", lang: "ko" }, `${s.date ?? ""} ${label(PHASES, s.phase)}`.trim())),
       ruler,
     ),
   );
@@ -1098,7 +1100,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
     doc,
     "section",
     { id: "sec-holdings" },
-    headed(doc, "보유 종목", positions.length ? `${positions.length}종목` : null),
+    headed(doc, "Holdings", positions.length ? `${positions.length}종목` : null),
     el(doc, "p", { class: "note" }, accountLine),
     a.problem ? el(doc, "p", { class: "warn note" }, a.problem) : null,
     grid(doc, {
@@ -1121,7 +1123,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
     doc,
     "section",
     { id: "sec-orders" },
-    headed(doc, "당일 주문 내역", orders.length ? `${orders.length}건` : null),
+    headed(doc, "Orders", orders.length ? `${orders.length}건` : null),
     grid(doc, {
       label: "orders",
       columns: [
@@ -1155,7 +1157,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
     doc,
     "section",
     { id: "sec-fills" },
-    headed(doc, "당일 체결 내역", fills.length ? `${fills.length}건` : null),
+    headed(doc, "Fills", fills.length ? `${fills.length}건` : null),
     grid(doc, {
       label: "fills",
       columns: [
@@ -1303,8 +1305,8 @@ export function render(snapshot, root, now = new Date(), options = {}) {
           doc,
           "div",
           { class: "charts" },
-          chart(doc, { kind: "line", title: "평가금액 추이", points: chartSeries(series, "endEquity"), width: column, describe: money, link: chartLink, onDay: lightDay, onPick: pick, key: "chart-line" }),
-          chart(doc, { kind: "bars", title: "일별 실현손익", points: chartSeries(series, "realizedPnL"), width: column, describe: signedMoney, link: chartLink, onDay: lightDay, onPick: pick, key: "chart-bars" }),
+          chart(doc, { kind: "line", title: "Equity", points: chartSeries(series, "endEquity"), width: column, describe: money, link: chartLink, onDay: lightDay, onPick: pick, key: "chart-line" }),
+          chart(doc, { kind: "bars", title: "Realized P&L", points: chartSeries(series, "realizedPnL"), width: column, describe: signedMoney, link: chartLink, onDay: lightDay, onPick: pick, key: "chart-bars" }),
         ),
         table,
       ].filter(Boolean),
@@ -1318,7 +1320,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
     doc,
     "section",
     { class: "days", id: "sec-days" },
-    el(doc, "div", { class: "section-head" }, headed(doc, "일별 손익", null), rangeGroup),
+    el(doc, "div", { class: "section-head" }, headed(doc, "Daily P&L", null), rangeGroup),
     days.virtual ? el(doc, "p", { class: "note" }, "가상 체결 결과입니다 (DryRun, 실제 매매 아님).") : null,
     days.note ? el(doc, "p", { class: "muted note" }, days.note) : null,
     daysBody,
@@ -1359,7 +1361,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
         { class: "column" },
         section(
           doc,
-          "시장 정보",
+          "Market",
           { id: "sec-market" },
           kv(
             doc,
@@ -1381,7 +1383,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
         { class: "column" },
         section(
           doc,
-          "레시피",
+          "Recipe",
           { id: "sec-recipe" },
           kv(doc, recipeRows),
           r.evidence !== null && r.evidence !== undefined
@@ -1421,7 +1423,7 @@ export function redraw(output, snapshot, { previous = null, settled = false, sti
     again?.focus({ preventScroll: true });
   }
   doc.documentElement.setAttribute("data-mode", result.mode);
-  doc.title = `${result.mode === "live" ? "실제 주문 · " : ""}${result.fresh === "stale" ? "서버 응답 없음 · " : ""}stonk 서버 상태`;
+  doc.title = `${result.mode === "live" ? "LIVE TRADING · " : ""}${result.fresh === "stale" ? "Server not responding · " : ""}stonk status`;
   return result;
 }
 

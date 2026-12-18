@@ -71,8 +71,8 @@ body {
 html[data-mode="live"] body { border-top: 8px solid var(--live); }
 ::selection { background: var(--yellow); color: var(--ink); }
 
-h1 { font-size: 18px; font-weight: 700; margin: 0; letter-spacing: -0.02em; }
-h2 { font-size: var(--fs-head); font-weight: 700; margin: 0; line-height: 1.25; letter-spacing: -0.02em; }
+h1 { font-size: 18px; font-weight: 800; margin: 0; letter-spacing: 0.06em; text-transform: uppercase; }
+h2 { font-size: var(--fs-head); font-weight: 800; margin: 0; line-height: 1.25; letter-spacing: 0.03em; text-transform: uppercase; }
 h3 { font-size: var(--fs-body); font-weight: 700; margin: 0; }
 p { margin: 0; }
 .muted { color: var(--label); }
@@ -236,7 +236,7 @@ button.quiet:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--in
   background: var(--lilac);
   border: var(--edge) solid var(--ink);
 }
-.mode-title { font-size: var(--fs-mode); font-weight: 700; line-height: 1.1; letter-spacing: -0.035em; }
+.mode-title { font-size: var(--fs-mode); font-weight: 900; line-height: 1.05; letter-spacing: -0.01em; text-transform: uppercase; }
 .mode-detail { margin-top: 8px; max-width: 60ch; }
 .mode-kill { margin-top: 10px; font-weight: 700; color: var(--live); }
 .mode-live { background: var(--live); color: #fff; box-shadow: var(--offset) var(--offset) 0 var(--ink); padding-top: 34px; }
@@ -257,7 +257,8 @@ button.quiet:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--in
    a pale field and a hazard-striped offset (orange is a meaning colour here, never a decoration). */
 .fresh { padding: 18px 22px; box-shadow: var(--offset) var(--offset) 0 var(--mint); }
 .fresh-line { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 14px; row-gap: 4px; }
-.fresh-state { font-size: 18px; font-weight: 700; display: inline-flex; align-items: center; gap: 8px; }
+.fresh-note { font-size: 14px; font-weight: 400; margin-left: 6px; }
+.fresh-state { font-size: 18px; font-weight: 800; display: inline-flex; align-items: center; gap: 8px; }
 .fresh-state::before { content: ""; width: 12px; height: 12px; border-radius: 50%; background: var(--ink); flex: none; align-self: center; }
 .fresh-line button { margin-left: auto; align-self: center; }
 .fresh-explain { margin-top: 6px; font-weight: 700; }
@@ -288,6 +289,7 @@ button.quiet:active { transform: translate(2px, 2px); box-shadow: 0 0 0 var(--in
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   box-shadow: var(--offset) var(--offset) 0 var(--lilac);
 }
+.figures > h2 { grid-column: 1 / -1; padding: 10px 18px; border-bottom: var(--edge) solid var(--ink); background: var(--yellow); font-size: var(--fs-body); margin-right: 0; }
 .figure { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; padding: 14px 18px 16px; border-right: var(--edge) solid var(--ink); margin-right: calc(-1 * var(--edge)); min-width: 0; }
 .figure-label { font-size: var(--fs-small); color: var(--label); font-weight: 700; }
 .figure-note { font-weight: 400; }
@@ -375,7 +377,7 @@ td.changed::after { inset: auto 4px 4px 4px; height: 6px; }
 #sec-days h2::before { border-radius: 50%; background: var(--mint); }
 #sec-market h2::before { background: var(--yellow); transform: rotate(45deg) scale(0.85); }
 #sec-recipe h2::before { border-radius: 50%; background: var(--lilac); }
-.count { font-size: var(--fs-body); font-weight: 400; color: var(--label); letter-spacing: 0; margin-left: 10px; }
+.count { font-size: var(--fs-body); font-weight: 400; color: var(--label); letter-spacing: 0; text-transform: none; margin-left: 10px; }
 .column > section h2 .count { margin-left: 0; }
 .section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 section > h2 + *, .section-head + * { margin-top: 12px; }

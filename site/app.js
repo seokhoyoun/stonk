@@ -85,7 +85,7 @@ function forgetView() {
   lastOptions = {};
   output.viewState = undefined;
   document.documentElement.removeAttribute("data-mode");
-  document.title = "stonk 서버 상태";
+  document.title = "stonk status";
 }
 
 async function load() {
