@@ -24,11 +24,21 @@ public sealed partial class VirtualFillTests
         return path;
     }
 
-    private static RecipeStrategy RecipeRule(string path, OrderSubmissionGate gate, LogCollector logs) => new(
+    private static RecipeStrategy RecipeRule(string path, OrderSubmissionGate gate, LogCollector logs, IRecipeUseLog? useLog = null) => new(
         Options.Create(new RecipeOptions { FilePath = path }),
         gate,
         Options.Create(new RiskConfig()),
-        logs.For<RecipeStrategy>());
+        logs.For<RecipeStrategy>(),
+        useLog);
+
+    /// <summary>The loop's virtual account is made after the rule; this hands the rule's notes on to it.</summary>
+    private sealed class LateUseLog : IRecipeUseLog
+    {
+        public IRecipeUseLog? Target { get; set; }
+
+        public bool RecipeInUse(DateOnly marketDate, Recipe recipe, TimeOnly barTime) =>
+            Target?.RecipeInUse(marketDate, recipe, barTime) ?? false;
+    }
 
     [Theory]
     [InlineData("opening-range-breakout", false)]
@@ -54,7 +64,9 @@ public sealed partial class VirtualFillTests
 
         // The live loop in DryRun, reading the same file.
         var logs = new LogCollector();
-        var loop = LiveLoop.Create(this, RecipeRule(path, OrderSubmissionGate.DryRun, logs), OrderSubmissionGate.DryRun, [A, B], start: (9, 0), cash: cash);
+        var useLog = new LateUseLog();
+        var loop = LiveLoop.Create(this, RecipeRule(path, OrderSubmissionGate.DryRun, logs, useLog), OrderSubmissionGate.DryRun, [A, B], start: (9, 0), cash: cash);
+        useLog.Target = loop.Orders.Virtual;
         var signalsBeforeRestart = new List<TradeSignal>();
         try
         {
@@ -66,7 +78,9 @@ public sealed partial class VirtualFillTests
                 var time = loop.Time;
                 signalsBeforeRestart.AddRange(loop.Orders.Journal.Signals);
                 loop.Dispose();
-                loop = LiveLoop.Create(this, RecipeRule(path, OrderSubmissionGate.DryRun, logs), OrderSubmissionGate.DryRun, [A, B], time: time, cash: cash);
+                useLog = new LateUseLog();
+                loop = LiveLoop.Create(this, RecipeRule(path, OrderSubmissionGate.DryRun, logs, useLog), OrderSubmissionGate.DryRun, [A, B], time: time, cash: cash);
+                useLog.Target = loop.Orders.Virtual;
                 loop.Bars.Today[A] = bars[A];
                 loop.Bars.Today[B] = bars[B];
             }
@@ -101,6 +115,16 @@ public sealed partial class VirtualFillTests
             Assert.Equal(backtest.Trades.Sum(t => t.NetPnL), result.RealizedPnL);
             Assert.Equal(backtest.Days[0].EndCash, result.EndCash);
             Assert.Empty(result.PositionsLeft);
+
+            // The day's virtual result names the recipe it was traded by: its id and the file's hash,
+            // once, also across the restart.
+            var used = Assert.Single(result.Recipes!);
+            Assert.Equal(("test-recipe-1", recipe.Sha256, type), (used.Id, used.Sha256, used.RuleType));
+            Assert.Equal(recipe.Numbers, used.Numbers);
+            Assert.Equal(new TimeOnly(9, 0), used.FirstBar);
+            var written = Stonk.Worker.Virtual.VirtualAccount.ReadResult(loop.Orders.Virtual.ResultPath(Wednesday)!);
+            Assert.Equal(2, written.SchemaVersion);
+            Assert.Equal(recipe.Sha256, Assert.Single(written.Recipes!).Sha256);
         }
         finally
         {

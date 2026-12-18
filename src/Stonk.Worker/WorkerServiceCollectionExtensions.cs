@@ -61,6 +61,8 @@ public static class WorkerServiceCollectionExtensions
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<ILogger<OrderLedger>>()));
         services.AddSingleton<VirtualAccount>();
+        // The day's virtual result names the recipe it was traded by (docs/recipes.md).
+        services.AddSingleton<IRecipeUseLog>(sp => sp.GetRequiredService<VirtualAccount>());
         services.AddSingleton<OrderExecutor>();
         services.AddSingleton<OrderMonitor>();
         services.AddSingleton<EndOfDayFlattener>();

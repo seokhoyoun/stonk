@@ -1,0 +1,15 @@
+[Unit]
+Description=Fetch the current recipe once an hour
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/recipes.md
+
+[Timer]
+# The research machine publishes whenever it has run; once an hour is soon
+# enough, and a run with nothing new reads one small file. The worker swaps a
+# new recipe in only while its current rule holds nothing.
+OnCalendar=*-*-* *:50:00 Asia/Seoul
+RandomizedDelaySec=5min
+# A run missed while the server was off happens soon after boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

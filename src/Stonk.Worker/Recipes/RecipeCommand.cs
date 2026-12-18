@@ -13,7 +13,14 @@ namespace Stonk.Worker.Recipes;
 /// <c>Stonk.Worker recipe check [&lt;file&gt;]</c>: reads a recipe with the worker's own
 /// checks and says whether the worker would trade by it today, and if not, why.
 /// Without a file it reads the one the worker is set to (<c>Recipes:FilePath</c>).
-/// It never starts the trading loop and has no order code path.
+///
+/// <c>Stonk.Worker recipe verify &lt;file&gt;</c>: the check the server's recipe fetch
+/// (deploy/linux/stonk-recipe-fetch) runs on a download before it may replace the
+/// recipe in use: the worker's own <see cref="RecipeFile"/> check, and not already
+/// past its last valid day. It reads no settings and no environment (the fetch
+/// cannot see the worker's), and prints one line a script can read.
+///
+/// Neither starts the trading loop, and neither has an order code path.
 /// </summary>
 public static class RecipeCommand
 {
@@ -29,9 +36,14 @@ public static class RecipeCommand
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(error);
 
+        if (args.Length == 2 && args[0] == "verify")
+        {
+            return Verify(args[1], output, services?.GetService<TimeProvider>() ?? TimeProvider.System);
+        }
+
         if (args.Length == 0 || args[0] != "check" || args.Length > 2)
         {
-            error.WriteLine("사용법 오류: 쓸 수 있는 명령은 'recipe check [<레시피 파일>]' 입니다.");
+            error.WriteLine("사용법 오류: 쓸 수 있는 명령은 'recipe check [<레시피 파일>]', 'recipe verify <레시피 파일>' 입니다.");
             return ExitUsage;
         }
 
@@ -87,4 +99,36 @@ public static class RecipeCommand
             ownHost?.Dispose();
         }
     }
+
+    /// <summary>
+    /// One line: <c>ok id=… sha256=… rule=… valid=…..…</c> (exit 0), or <c>refused: …</c>
+    /// (exit 1). Today is the market's date in the default market time zone; a recipe
+    /// that starts later is accepted (the worker waits for its first day), one that
+    /// has already ended is not.
+    /// </summary>
+    private static int Verify(string path, TextWriter output, TimeProvider time)
+    {
+        var read = RecipeFile.Read(path);
+        if (read.Recipe is not { } recipe)
+        {
+            output.WriteLine($"refused: {OneLine(read.Problem)}");
+            return ExitNotUsable;
+        }
+
+        var today = DateOnly.FromDateTime(
+            TimeZoneInfo.ConvertTime(time.GetUtcNow(), MarketTimeZone.Resolve(new RiskConfig().MarketSession.TimeZoneId)).DateTime);
+        if (recipe.ValidTo < today)
+        {
+            output.WriteLine($"refused: recipe {recipe.Id} ended on {recipe.ValidTo:yyyy-MM-dd}, before today ({today:yyyy-MM-dd})");
+            return ExitNotUsable;
+        }
+
+        output.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"ok id={recipe.Id} sha256={recipe.Sha256} rule={recipe.RuleType} valid={recipe.ValidFrom:yyyy-MM-dd}..{recipe.ValidTo:yyyy-MM-dd}"));
+        return ExitOk;
+    }
+
+    private static string OneLine(string? text) =>
+        (text ?? "unreadable").ReplaceLineEndings(" ");
 }

@@ -7,6 +7,17 @@ namespace Stonk.Backtest.Search;
 public sealed record SearchFold(int Number, DateOnly SearchFrom, DateOnly SearchTo, int SearchDays, DateOnly CheckFrom, DateOnly CheckTo, int CheckDays);
 
 /// <summary>
+/// The whole cut of a search period: the folds on the earlier days, and the held-back
+/// stretch at the very end that neither the search nor the ranking ever reads. Only the
+/// chosen candidate runs on it, once, after the choice is made.
+/// </summary>
+public sealed record SearchPlan(IReadOnlyList<SearchFold> Folds, DateOnly HoldoutFrom, DateOnly HoldoutTo, int HoldoutDays)
+{
+    /// <summary>Last day the search and the ranking may read: the day before the held-back stretch.</summary>
+    public DateOnly RankingEnd => Folds[0].CheckTo;
+}
+
+/// <summary>
 /// How the period is cut into folds (docs/rule-search.md).
 ///
 /// The last <c>checkShare</c> of the trading days is the checked part, cut into
@@ -23,6 +34,50 @@ public static class FoldPlan
 
     /// <summary>The first fold's search part must have at least this many days.</summary>
     public const int MinSearchDays = 10;
+
+    /// <summary>The held-back stretch must have at least this many days.</summary>
+    public const int MinHoldoutDays = 5;
+
+    /// <summary>Throws <see cref="ArgumentException"/> for a fold count, check share or held-back share that can never work.</summary>
+    public static void CheckOptions(int folds, decimal checkShare, decimal holdoutShare)
+    {
+        CheckOptions(folds, checkShare);
+        if (holdoutShare <= 0m || holdoutShare >= 1m)
+        {
+            throw new ArgumentException("The held-back share of the period must be between 0 and 1.", nameof(holdoutShare));
+        }
+    }
+
+    /// <summary>
+    /// Holds back the last <paramref name="holdoutShare"/> of <paramref name="dates"/> and
+    /// cuts the days before it into folds (<see cref="Plan(IReadOnlyList{DateOnly}, int, decimal)"/>).
+    /// </summary>
+    /// <exception cref="ArgumentException">The period is too short.</exception>
+    public static SearchPlan Plan(IReadOnlyList<DateOnly> dates, int folds, decimal checkShare, decimal holdoutShare)
+    {
+        ArgumentNullException.ThrowIfNull(dates);
+        CheckOptions(folds, checkShare, holdoutShare);
+        var total = dates.Count;
+        var holdoutDays = (int)Math.Round(total * holdoutShare, MidpointRounding.AwayFromZero);
+        if (holdoutDays < MinHoldoutDays)
+        {
+            throw new ArgumentException(
+                $"The period has {total} trading days: {holdoutDays} to hold back. At least {MinHoldoutDays} held-back days are needed.");
+        }
+
+        var earlier = dates.Take(total - holdoutDays).ToList();
+        IReadOnlyList<SearchFold> plan;
+        try
+        {
+            plan = Plan(earlier, folds, checkShare);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException($"After holding back the last {holdoutDays} of {total} trading days: {ex.Message}", ex);
+        }
+
+        return new SearchPlan(plan, dates[total - holdoutDays], dates[^1], holdoutDays);
+    }
 
     /// <summary>Throws <see cref="ArgumentException"/> for a fold count or check share that can never work.</summary>
     public static void CheckOptions(int folds, decimal checkShare)

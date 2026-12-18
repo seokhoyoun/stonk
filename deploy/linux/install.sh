@@ -14,6 +14,10 @@
 # timer stays off until sync.env names a remote and the rclone login exists;
 # only then does this script enable it.
 #
+# The same account fetches the recipe the research machine publishes
+# (stonk-recipe-fetch, docs/recipes.md) into /var/lib/stonk/recipes, a folder it
+# owns and the worker can only read. Its timer goes on under the same condition.
+#
 # Running it again is safe: it never overwrites /etc/stonk/stonk.env or
 # /etc/stonk-updater/updater.conf, and it does not touch installed releases.
 set -euo pipefail
@@ -88,6 +92,10 @@ install -d -m 0755 -o root -g root /opt/stonk /opt/stonk/releases
 #   also mounts everything read-only (ProtectSystem=strict).
 install -d -m 0755 -o root -g root /var/lib/stonk /var/lib/stonk/feeds
 install -d -m 2775 -o root -g stonk-feed /var/lib/stonk/feeds/magic-formula
+# Recipes: stonk-recipe-fetch (as stonk-sync) writes them; the worker (stonk,
+# through the "other" bits) only reads them. Its unit also mounts everything
+# read-only (ProtectSystem=strict), and a recipe is applied only while DryRun is on.
+install -d -m 0755 -o stonk-sync -g stonk-sync /var/lib/stonk/recipes
 install -d -m 0700 -o root -g root /var/lib/stonk-updater
 install -d -m 0755 -o root -g root /etc/stonk-sync
 # rclone's config (the Google login) and its token refreshes: stonk-sync only.
@@ -117,19 +125,23 @@ fi
 
 install -m 0755 -o root -g root "$src/stonk-update" /usr/local/bin/stonk-update
 install -m 0755 -o root -g root "$src/stonk-data-sync" /usr/local/bin/stonk-data-sync
-for unit in stonk-worker.service stonk-update.service stonk-update.timer stonk-data-sync.service stonk-data-sync.timer; do
+install -m 0755 -o root -g root "$src/stonk-recipe-fetch" /usr/local/bin/stonk-recipe-fetch
+for unit in stonk-worker.service stonk-update.service stonk-update.timer stonk-data-sync.service stonk-data-sync.timer \
+  stonk-recipe-fetch.service stonk-recipe-fetch.timer; do
   install -m 0644 -o root -g root "$src/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync and the systemd units"
+echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync, /usr/local/bin/stonk-recipe-fetch and the systemd units"
 
 # The upload timer goes on only once a person has configured it; it never
 # touches the worker either way.
+# The same holds for the recipe fetch: it only ever replaces the recipe file with
+# one the worker's own check accepts, and never touches the worker.
 if grep -Eq '^STONK_SYNC_REMOTE=[A-Za-z0-9_]' /etc/stonk-sync/sync.env && [ -s /var/lib/stonk-sync/rclone.conf ]; then
-  systemctl enable --now stonk-data-sync.timer
-  echo "enabled stonk-data-sync.timer (sync.env names a remote and the rclone login exists)"
+  systemctl enable --now stonk-data-sync.timer stonk-recipe-fetch.timer
+  echo "enabled stonk-data-sync.timer and stonk-recipe-fetch.timer (sync.env names a remote and the rclone login exists)"
 else
-  echo "stonk-data-sync.timer left off (no remote in /etc/stonk-sync/sync.env or no rclone login yet; docs/data-sync.md)"
+  echo "stonk-data-sync.timer and stonk-recipe-fetch.timer left off (no remote in /etc/stonk-sync/sync.env or no rclone login yet; docs/data-sync.md)"
 fi
 
 if [ "$fetch" = true ]; then
@@ -144,6 +156,7 @@ Next steps (by hand):
   3. journalctl -u stonk-worker -n 50         # check Version, Mode and DryRun
   4. systemctl enable --now stonk-update.timer   # turn on automatic updates
   5. optional, price data to the research machine: docs/data-sync.md
+  6. optional, recipes from the research machine (DryRun only): docs/recipes.md
 
 If the worker was already running (this was a re-install): unit changes only
 take effect when it restarts.

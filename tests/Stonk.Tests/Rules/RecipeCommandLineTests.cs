@@ -149,6 +149,53 @@ public sealed class RecipeCommandLineTests : IDisposable
     }
 
     [Fact]
+    public void Verify_IsTheFetchsCheck_TheWorkersOwnRecipeFileCheck_AndNotEnded_WithoutAnySettings()
+    {
+        // No settings at all: the fetch cannot see the worker's. DryRun does not matter here.
+        var services = new ServiceCollection()
+            .AddSingleton<TimeProvider>(FakeTimeProvider.FromKst(2026, 12, 16, 20, 0))
+            .BuildServiceProvider();
+        (int ExitCode, string Output) Verify(string path)
+        {
+            var output = new StringWriter();
+            var exitCode = RecipeCommand.Run(["verify", path], output, new StringWriter(), services);
+            return (exitCode, output.ToString());
+        }
+
+        var goodPath = Recipe(Json());
+        var good = Verify(goodPath);
+        Assert.Equal(RecipeCommand.ExitOk, good.ExitCode);
+        var sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(goodPath)));
+        Assert.Equal($"ok id=test-recipe-1 sha256={sha} rule=opening-range-breakout valid=2026-12-01..2026-12-31", good.Output.TrimEnd());
+
+        // Starts later: accepted (the worker waits for its first day). Already ended: refused.
+        Assert.Equal(RecipeCommand.ExitOk, Verify(Recipe(Json(validFrom: "2027-01-04", validTo: "2027-01-15"))).ExitCode);
+        var ended = Verify(Recipe(Json(validFrom: "2026-12-01", validTo: "2026-12-15")));
+        Assert.Equal(RecipeCommand.ExitNotUsable, ended.ExitCode);
+        Assert.StartsWith("refused: recipe test-recipe-1 ended on 2026-12-15", ended.Output, StringComparison.Ordinal);
+
+        // Whatever RecipeFile refuses: one line, exit 1.
+        var refused = new[]
+        {
+            Recipe(Json(numbers: OrbNumbers.With("rangeMinutes", 500))),
+            Recipe(Json("follow-the-volume")),
+            Recipe(Json(edit: r => r["dryRun"] = false)),
+            Recipe("{ not json"),
+            Recipe(new string(' ', 64 * 1024) + Json()),
+            Path.Combine(_root, "missing.json")
+        };
+        foreach (var path in refused)
+        {
+            var result = Verify(path);
+            Assert.Equal(RecipeCommand.ExitNotUsable, result.ExitCode);
+            Assert.StartsWith("refused: ", result.Output, StringComparison.Ordinal);
+            Assert.Single(result.Output.TrimEnd().Split('\n'));
+        }
+
+        Assert.Equal(RecipeCommand.ExitUsage, RecipeCommand.Run(["verify"], new StringWriter(), new StringWriter(), services));
+    }
+
+    [Fact]
     public async Task TheWorker_RegistersTheRecipeRule_WithNoRecipeByDefault()
     {
         var collection = new ServiceCollection();

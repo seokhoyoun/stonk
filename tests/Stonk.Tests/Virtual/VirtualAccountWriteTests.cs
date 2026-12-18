@@ -18,21 +18,24 @@ public sealed class VirtualAccountWriteTests : IDisposable
     }
 
     [Fact]
-    public async Task AFileHeldForAMoment_IsStillWritten_AfterAShortRetry()
+    public void AFileHeldForAMoment_IsStillWritten_AfterAShortRetry()
     {
         var path = Path.Combine(_root, "virtual-account.json");
         File.WriteAllText(path, "old");
 
         // Another process holds the file (as a virus scanner may on Windows) and lets go soon.
+        // Its own thread, not the thread pool: other tests running at the same time must not
+        // be able to delay the release past the retry window.
         var holder = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
-        var release = Task.Run(async () =>
+        var release = new Thread(() =>
         {
-            await Task.Delay(60, TestContext.Current.CancellationToken);
-            await holder.DisposeAsync();
-        }, TestContext.Current.CancellationToken);
+            Thread.Sleep(60);
+            holder.Dispose();
+        });
+        release.Start();
 
         VirtualAccount.WriteAtomically(path, "new");
-        await release;
+        release.Join();
 
         Assert.Equal("new", File.ReadAllText(path));
         Assert.False(File.Exists(path + ".tmp"));

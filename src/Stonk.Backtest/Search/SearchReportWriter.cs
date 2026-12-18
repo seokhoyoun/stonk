@@ -46,6 +46,11 @@ public static class SearchReportWriter
         "과거의 좋은 성적은 앞으로의 성적을 약속하지 않습니다. 이 순위는 탐색이 숫자를 맞추지 않은 날들에서 " +
         "그 숫자가 어땠는지를 말할 뿐입니다. 그 날들도 지나간 날이고, 후보를 여럿 확인할수록 그중 1등은 운으로 좋아 보이기 쉽습니다.";
 
+    /// <summary>Said next to the held-back result in the recipe's evidence and the ranking JSON.</summary>
+    public const string TrustMost =
+        "holdout: the one run of the chosen candidate on the held-back last stretch, after the choice was made. " +
+        "The check result also chose the winner and so flatters it; the search result flatters it more.";
+
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
 
@@ -97,27 +102,35 @@ public static class SearchReportWriter
 
             json.WriteStartObject("evidence");
             json.WriteString("note", NoPromise);
-            json.WriteString("method", "genetic search of the rule numbers on the search part, ranked only by the later check part (walk-forward)");
+            json.WriteString(
+                "method",
+                "genetic search of the rule numbers on the search part, ranked only by the later check part (walk-forward), " +
+                "then the chosen candidate run once on a held-back last stretch that neither the search nor the ranking read");
             json.WriteBoolean("syntheticData", outcome.UsesSyntheticData);
             WritePeriod(json, "period", outcome.From, outcome.To);
             json.WriteNumber("candidatesTried", outcome.CandidatesTried);
             json.WriteNumber("rankedCandidates", outcome.Ranked.Count);
             json.WriteNumber("minTrades", outcome.Settings.MinTrades);
             json.WriteNumber("seed", outcome.Settings.Seed);
+            WritePeriod(json, "holdoutPeriod", outcome.HoldoutFrom, outcome.HoldoutTo);
             if (outcome.Chosen is { } chosen)
             {
+                json.WriteString("trustMost", TrustMost);
+                WritePart(json, "holdout", outcome.Holdout!);
                 json.WriteNumber("fold", chosen.Fold);
                 WritePart(json, "search", chosen.Search);
                 WritePart(json, "check", chosen.Check!);
             }
             else
             {
-                json.WriteString(
-                    "reason",
-                    outcome.Ranked.Count == 0
-                        ? "no candidate had enough trades and made money on its search part and had enough trades on its check part"
-                        : "no ranked candidate did better than doing nothing on its check part");
-                if (outcome.Ranked.FirstOrDefault() is { } best)
+                json.WriteString("reason", NoTradeReason(outcome));
+                if (outcome.Picked is { } picked)
+                {
+                    WritePart(json, "holdout", outcome.Holdout!);
+                    json.WritePropertyName("picked");
+                    WriteCandidate(json, picked, rank: 1);
+                }
+                else if (outcome.Ranked.FirstOrDefault() is { } best)
                 {
                     json.WritePropertyName("bestRanked");
                     WriteCandidate(json, best, rank: 1);
@@ -149,6 +162,7 @@ public static class SearchReportWriter
             json.WriteNumber("generations", outcome.Settings.Generations);
             json.WriteNumber("foldsWanted", outcome.Settings.Folds);
             json.WriteNumber("checkShare", outcome.Settings.CheckShare);
+            json.WriteNumber("holdoutShare", outcome.Settings.HoldoutShare);
             json.WriteNumber("minTrades", outcome.Settings.MinTrades);
             json.WriteNumber("keepPerType", outcome.Settings.KeepPerType);
             json.WriteNumber("initialCash", outcome.Backtest.InitialCash);
@@ -168,6 +182,8 @@ public static class SearchReportWriter
             }
 
             json.WriteEndArray();
+            WritePeriod(json, "holdoutPeriod", outcome.HoldoutFrom, outcome.HoldoutTo);
+            json.WriteNumber("holdoutDays", outcome.HoldoutDays);
             json.WriteNumber("candidatesTried", outcome.CandidatesTried);
             json.WriteNumber("backtestsRun", outcome.BacktestsRun);
             json.WriteStartArray("searchByFoldAndType");
@@ -187,7 +203,19 @@ public static class SearchReportWriter
             }
 
             json.WriteEndArray();
+            json.WriteString("picked", outcome.Picked?.Key);
+            if (outcome.Holdout is { } holdout)
+            {
+                json.WriteString("trustMost", TrustMost);
+                WritePart(json, "holdout", holdout);
+            }
+
             json.WriteString("chosen", outcome.Chosen?.Key ?? RuleCatalog.NoTrade);
+            if (outcome.Chosen is null)
+            {
+                json.WriteString("noTradeReason", NoTradeReason(outcome));
+            }
+
             json.WriteStartArray("ranked");
             for (var i = 0; i < outcome.Ranked.Count; i++)
             {
@@ -238,6 +266,10 @@ public static class SearchReportWriter
                 $"{Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)");
         }
 
+        b.AppendLine(
+            $"남겨 둔 기간: {Day(outcome.HoldoutFrom)} ~ {Day(outcome.HoldoutTo)} ({outcome.HoldoutDays}일). " +
+            "탐색도 순위도 이 날들을 읽지 않습니다. 고른 후보 하나만, 고른 뒤에 한 번 돌립니다.");
+
         b.AppendLine();
         b.AppendLine("순위 (확인 기간의 하루 평균 세후 수익률 순):");
         if (outcome.Ranked.Count == 0)
@@ -263,9 +295,22 @@ public static class SearchReportWriter
         }
 
         b.AppendLine();
+        if (outcome.Picked is { } picked && outcome.Holdout is { } held)
+        {
+            b.AppendLine($"남겨 둔 기간의 결과 (가장 믿을 만한 숫자): {picked.RuleType} {Numbers(picked.Numbers)}");
+            b.AppendLine(Inv(
+                $"       {Day(held.From)}~{Day(held.To)}: 하루 평균 {held.AverageDailyReturnRate:P3}, 합계 {held.TotalReturnRate:P2}, 최대 낙폭 {held.MaxDrawdownRate:P2}, 거래 {held.Trades}번, 이긴 비율 {held.WinRate:P0}"));
+            b.AppendLine("       확인 기간의 성적은 1등을 고르는 데도 썼으므로 그 1등에게 좋게 나옵니다. 이 숫자는 고른 뒤에 처음 본 날들의 것입니다.");
+            b.AppendLine();
+        }
+
         if (outcome.Chosen is { } chosen)
         {
-            b.AppendLine($"레시피: {chosen.RuleType} {Numbers(chosen.Numbers)} (1등. 확인 기간에서 아무것도 하지 않는 것보다 나았습니다).");
+            b.AppendLine($"레시피: {chosen.RuleType} {Numbers(chosen.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 아무것도 하지 않는 것보다 나았습니다).");
+        }
+        else if (outcome.Picked is not null)
+        {
+            b.AppendLine("레시피: no-trade (매매하지 않음). 1등이 남겨 둔 기간에서 아무것도 하지 않는 것(수익 0)보다 낫지 않았습니다.");
         }
         else
         {
@@ -278,6 +323,13 @@ public static class SearchReportWriter
         b.AppendLine("주의: " + NoPromiseKorean);
         return b.ToString();
     }
+
+    private static string NoTradeReason(SearchOutcome outcome) =>
+        outcome.Picked is not null
+            ? "the top ranked candidate did not make money on the held-back last stretch (not above zero)"
+            : outcome.Ranked.Count == 0
+                ? "no candidate had enough trades and made money on its search part and had enough trades on its check part"
+                : "no ranked candidate did better than doing nothing on its check part";
 
     private static void AppendCandidate(StringBuilder b, SearchCandidate c, string rank)
     {

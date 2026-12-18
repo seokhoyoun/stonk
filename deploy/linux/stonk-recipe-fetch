@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Fetch the current recipe from the remote with rclone and put it where the
+# worker reads it (docs/recipes.md, "레시피가 서버로 오는 길"). Run by
+# stonk-recipe-fetch.service from its timer, as the stonk-sync account.
+#
+# Everything on the remote is untrusted input:
+#   - at most 64 KB is read (rclone cat --count); a bigger file is refused;
+#   - the download is checked with the installed worker's own check
+#     (Stonk.Worker recipe verify: the RecipeFile check, and not already past
+#     its last valid day) before it may replace anything;
+#   - a refused, oversized, empty or missing download never replaces the recipe
+#     in place. It is logged; the current recipe stays.
+# A good download is written next to the recipe under a temporary name and
+# renamed over it, so the worker never reads half a file. The worker notices the
+# change by itself (it looks once a minute) and swaps only while the current
+# rule holds nothing; a recipe is still applied only while DryRun is on.
+#
+# It never starts, stops or restarts the worker and never touches its settings.
+# Not configured, rclone missing, no login, no recipe on the remote: one line,
+# exit 0. A failed fetch or a refused recipe: one line, non-zero exit (the unit
+# shows "failed"); the next timer run tries again. Either way trading goes on.
+#
+# Settings come from the environment (EnvironmentFile=/etc/stonk-sync/sync.env):
+#   STONK_SYNC_REMOTE         rclone remote name (configured once by a person)
+#   STONK_SYNC_FOLDER         folder on the remote (default stonk-data); the
+#                             recipe is <folder>/recipes/current.json
+#   STONK_SYNC_RCLONE_CONFIG  rclone config file (default /var/lib/stonk-sync/rclone.conf)
+#   STONK_RECIPE_FILE         where the worker reads the recipe
+#                             (default /var/lib/stonk/recipes/current.json;
+#                             the worker's Recipes__FilePath must be the same)
+#   STONK_RECIPE_VALIDATOR    the worker binary whose check is used
+#                             (default /opt/stonk/current/Stonk.Worker)
+#   STONK_RECIPE_STAGING      private folder for the download
+#                             (default /var/cache/stonk-sync/recipe)
+set -uo pipefail
+
+remote="${STONK_SYNC_REMOTE:-}"
+folder="${STONK_SYNC_FOLDER:-stonk-data}"
+config="${STONK_SYNC_RCLONE_CONFIG:-/var/lib/stonk-sync/rclone.conf}"
+target="${STONK_RECIPE_FILE:-/var/lib/stonk/recipes/current.json}"
+validator="${STONK_RECIPE_VALIDATOR:-/opt/stonk/current/Stonk.Worker}"
+staging="${STONK_RECIPE_STAGING:-/var/cache/stonk-sync/recipe}"
+
+# The worker's RecipeFile.MaxBytes.
+max_bytes=65536
+
+say() { echo "stonk-recipe-fetch: $*"; }
+
+# Printable text only, one line, at most 300 characters: what the remote or the
+# check says is shown in the log, never interpreted.
+clean() { tr -c '[:print:]' ' ' | cut -c1-300; }
+
+# Names the recipe in place (its sha256, first 12) for the log.
+describe_current() {
+  if [ -f "$target" ]; then
+    local sha
+    sha="$(sha256sum "$target" | cut -c1-12)"
+    echo "the recipe in place (sha256=$sha)"
+  else
+    echo "no recipe in place"
+  fi
+}
+
+if [ -z "$remote" ]; then
+  say "not configured (STONK_SYNC_REMOTE is empty in /etc/stonk-sync/sync.env); nothing fetched."
+  exit 0
+fi
+if ! [[ "$remote" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+  say "STONK_SYNC_REMOTE is not a plain rclone remote name; nothing fetched."
+  exit 0
+fi
+if ! [[ "$folder" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] || [[ "$folder" == *..* ]]; then
+  say "STONK_SYNC_FOLDER must be a plain folder path (letters, digits, _ . - /, no ..); nothing fetched."
+  exit 0
+fi
+folder="${folder%/}"
+
+if ! command -v rclone >/dev/null 2>&1; then
+  say "rclone is not installed; nothing fetched (docs/data-sync.md)."
+  exit 0
+fi
+if [ ! -r "$config" ]; then
+  say "rclone config $config is missing or unreadable (the one-time login in docs/data-sync.md); nothing fetched."
+  exit 0
+fi
+
+target_dir="$(dirname "$target")"
+if [ ! -d "$target_dir" ] || [ ! -w "$target_dir" ]; then
+  say "recipe folder $target_dir does not exist or is not writable for $(id -un) (run install.sh; docs/recipes.md); nothing fetched."
+  exit 0
+fi
+if [ ! -x "$validator" ]; then
+  say "the worker ($validator) is not installed, so a download cannot be checked; nothing fetched."
+  exit 0
+fi
+
+if ! mkdir -p "$staging" 2>/dev/null; then
+  say "cannot create the download folder $staging; nothing fetched."
+  exit 1
+fi
+download="$staging/download.json"
+rm -f "$download"
+
+source_path="$remote:$folder/recipes/current.json"
+
+# At most max_bytes + 1 bytes are read: one more than allowed tells a file that
+# is too big from one that just fits.
+rclone cat "$source_path" \
+  --config "$config" \
+  --count "$((max_bytes + 1))" \
+  --max-depth 1 \
+  --retries 3 \
+  --low-level-retries 5 \
+  --contimeout 30s \
+  --timeout 2m \
+  --log-level NOTICE > "$download"
+status=$?
+case "$status" in
+  0) ;;
+  3 | 4)
+    say "no recipe on the remote ($source_path); kept $(describe_current)."
+    rm -f "$download"
+    exit 0
+    ;;
+  *)
+    say "fetch failed (rclone exit $status); kept $(describe_current). The next run tries again. The trading worker is not affected."
+    rm -f "$download"
+    exit "$status"
+    ;;
+esac
+
+size="$(stat -c %s "$download")"
+if [ "$size" -gt "$max_bytes" ]; then
+  say "refused the recipe on the remote: larger than $max_bytes bytes; kept $(describe_current)."
+  rm -f "$download"
+  exit 1
+fi
+if [ "$size" -eq 0 ]; then
+  say "refused the recipe on the remote: the file is empty; kept $(describe_current)."
+  rm -f "$download"
+  exit 1
+fi
+
+if [ -f "$target" ] && cmp -s "$download" "$target"; then
+  say "unchanged: the remote has the recipe already in place (sha256=$(sha256sum "$target" | cut -c1-12))."
+  rm -f "$download"
+  exit 0
+fi
+
+# The worker's own check, from the installed release. It reads no settings and
+# no environment of the worker's; it only reads the file and prints one line.
+verdict="$(timeout 60 "$validator" recipe verify "$download" < /dev/null 2>&1)"
+check=$?
+verdict="$(printf '%s' "$verdict" | head -n 1 | clean)"
+if [ "$check" -ne 0 ] || [[ "$verdict" != "ok "* ]]; then
+  if [ "$check" -eq 1 ]; then
+    say "refused the recipe on the remote (${verdict:-no reason given}); kept $(describe_current)."
+  else
+    say "could not check the recipe on the remote (check exit $check: ${verdict:-no output}); kept $(describe_current)."
+  fi
+  rm -f "$download"
+  exit 1
+fi
+
+# The check read the file we are about to install: same bytes, same hash.
+sha="$(sha256sum "$download" | cut -d' ' -f1)"
+if [[ "$verdict" != *" sha256=$sha "* ]]; then
+  say "refused the recipe on the remote: the check reported another file hash ($verdict); kept $(describe_current)."
+  rm -f "$download"
+  exit 1
+fi
+
+before="$(describe_current)"
+temporary="$target_dir/.$(basename "$target").tmp.$$"
+if ! cp "$download" "$temporary" || ! chmod 0644 "$temporary" || ! mv -f "$temporary" "$target"; then
+  rm -f "$temporary" "$download"
+  say "could not put the recipe in place in $target_dir; kept $before."
+  exit 1
+fi
+rm -f "$download"
+say "installed the recipe from the remote: ${verdict#ok } (replaced $before). The worker takes it over once its current rule holds nothing, and only while DryRun is on."
