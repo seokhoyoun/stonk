@@ -129,7 +129,11 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 
 가짜 시세로 잰 예 (Release 빌드):
 
-TIMING_PLACEHOLDER
+| 시세 | 옵션 | 시도한 후보 | 걸린 시간 |
+| --- | --- | --- | --- |
+| 30종목 × 60거래일 (`generate-synthetic`, 봉 약 67만 개, 메모리에 올리는 데 1.6초) | 기본값 (접기 3, 규칙 종류 2, 세대마다 40개 × 15세대), 16코어 노트북 CPU, `--threads 16` | 3,070개 (검증 3,071번) | 7분 47초 |
+
+같은 PC에서 검증 한 번(60거래일 × 30종목)이 스레드 하나로 약 1~2.5초 걸렸다. 거래일 수에 거의 비례하므로, 같은 옵션으로 1년치(약 250거래일)는 30분쯤으로 어림한다. 코어가 절반이면 시간은 대략 두 배다.
 
 시간이 너무 길면 `--population`, `--generations`, `--types`를 줄이거나 `--from`으로 기간을 줄인다.
 
