@@ -5,8 +5,12 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- The name of the published research tool (docs/release.md). -->
+    <AssemblyName>stonk-research</AssemblyName>
+    <RootNamespace>Stonk.Backtest.Cli</RootNamespace>
   </PropertyGroup>
 
+  <!-- Stonk.Backtest and Stonk.Core only: no broker adapter, so no broker code in the research tool. -->
   <ItemGroup>
     <ProjectReference Include="..\Stonk.Backtest\Stonk.Backtest.csproj" />
   </ItemGroup>

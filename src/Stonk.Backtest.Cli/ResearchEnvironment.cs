@@ -1,0 +1,23 @@
+namespace Stonk.Backtest.Cli;
+
+/// <summary>What the research tool takes from outside: seams the tests replace.</summary>
+public sealed class ResearchEnvironment
+{
+    /// <summary>The newer-release check. Null means no check (tests, and the default for callers that do not ask).</summary>
+    public IUpdateChecker? UpdateChecker { get; init; }
+
+    public TimeProvider Time { get; init; } = TimeProvider.System;
+
+    /// <summary>The config file used when <c>--config</c> is not given. Null: <see cref="ResearchConfig.DefaultPath"/>.</summary>
+    public string? DefaultConfigPath { get; init; }
+
+    /// <summary>The program that stands for rclone when none is named. Null: <c>rclone</c> from the PATH.</summary>
+    public string? DefaultRcloneProgram { get; init; }
+
+    /// <summary>The running version, e.g. <c>1.2.3</c>. Null: read it from the assembly.</summary>
+    public string? CurrentVersion { get; init; }
+
+    /// <summary>True if the update check was turned off by the environment (STONK_RESEARCH_NO_UPDATE_CHECK).</summary>
+    public bool UpdateCheckDisabledByEnvironment { get; init; } =
+        !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(ResearchCommandLine.NoUpdateCheckVariable));
+}

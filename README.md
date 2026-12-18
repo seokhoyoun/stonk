@@ -21,7 +21,7 @@
 | 서버의 워커 | 장중에 감시 종목의 1분봉마다 규칙을 부르고, 주문을 내거나(DryRun이면 가상 체결) 시세를 기록 | [architecture.md](docs/architecture.md), [server-setup.md](docs/server-setup.md) |
 | 상태 페이지 | 서버가 암호화해 올린 상태 파일을 GitHub Pages에서 브라우저가 풀어 보여 줌 | [dashboard.md](docs/dashboard.md) |
 | 데이터 동기화 | 서버의 하루치 분봉을 구글 드라이브로 올려 연구용 PC가 받음 | [data-sync.md](docs/data-sync.md), [market-data.md](docs/market-data.md) |
-| 규칙 찾기 | 연구용 PC에서 과거 분봉으로 규칙의 숫자를 찾고 앞뒤 기간으로 확인해 레시피로 씀 | [rule-search.md](docs/rule-search.md), [backtest.md](docs/backtest.md) |
+| 규칙 찾기 | 연구용 PC에서 과거 분봉으로 규칙의 숫자를 찾고 앞뒤 기간으로 확인해 레시피로 씀. 릴리스의 `stonk-research` 하나로 받기(`sync`)부터 찾기(`search`)까지 | [rule-search.md](docs/rule-search.md), [backtest.md](docs/backtest.md) |
 | 레시피 전달 | 레시피를 구글 드라이브로 올리면 서버가 검사한 뒤 받아 놓음 | [recipes.md](docs/recipes.md) |
 | 마법공식 스크리너 | 서버가 평일 장 마감 뒤 감시 종목 피드(JSON)를 직접 만듦. 증권사를 부르지 않음 | [magic-formula.md](docs/magic-formula.md), [malphite-feed-spec.md](docs/malphite-feed-spec.md) |
 | 릴리스와 자동 업데이트 | `v*` 태그로 릴리스를 만들고 서버가 당겨 가 교체 | [release.md](docs/release.md) |
@@ -54,7 +54,7 @@ Stonk.sln
 │   ├── Stonk.Screener/      # 마법공식 피드 만들기 (magic-formula run): 네이버·WiseReport·다음·야후 수집, 공식, 순위, 원자적 쓰기 (증권사 접속 없음)
 │   ├── Stonk.Worker/        # .NET Generic Host 백그라운드 워커, DI 구성, 장중 루프, 시세 기록, 서버에서 돌리는 확인 명령
 │   ├── Stonk.Backtest/      # 매매 규칙 검증 엔진, 비용·체결 모델, 보고서, 가짜 시세 생성기 (증권사 접속 없음)
-│   └── Stonk.Backtest.Cli/  # 검증 도구의 실행 파일
+│   └── Stonk.Backtest.Cli/  # 연구용 PC 도구 `stonk-research`: 검증 명령, sync, recipe verify (릴리스로도 받을 수 있음)
 ├── tests/
 │   ├── Stonk.Tests/         # xUnit 단위 테스트 (RiskGuard, 토스증권 어댑터, 매매 루프, 시세 기록, 검증 틀 등). 증권사에 접속하지 않습니다
 │   └── deploy/              # 자동 업데이트 스크립트 시험 (가짜 릴리스 서버와 가짜/진짜 systemd, CI의 "Updater tests")
@@ -130,6 +130,22 @@ dotnet run --project src/Stonk.Worker
 dotnet run --project src/Stonk.Worker -- --version
 ```
 
+## 연구용 PC: 릴리스 받아 쓰기
+
+연구용 PC에는 .NET도 이 저장소도 필요 없습니다. **릴리스를 받고, `stonk-research sync`로 시세를 맞추고, `search`로 규칙의 숫자를 찾습니다.**
+
+1. [GitHub 릴리스](https://github.com/seokhoyoun/stonk/releases/latest)에서 `stonk-research-<tag>-win-x64.zip`(윈도우) 또는 `stonk-research-<tag>-linux-x64.tar.gz`(리눅스)를 받아 풀고, `.sha256`과 맞는지 확인합니다.
+2. rclone을 설치하고 로그인한 뒤, 작은 설정 파일에 원격 이름과 폴더를 적습니다 ([docs/data-sync.md](docs/data-sync.md#연구용-pc-받고-맞추기)). 원격 이름과 계정 정보는 이 저장소 어디에도 없습니다.
+3. 켤 때마다:
+
+```text
+stonk-research sync                 # 서버가 올린 하루 묶음을 받고 시세 폴더에 더함
+stonk-research search --data <시세 폴더> --out <결과 폴더> --cash <시작 금액> --risk-settings <서버의 Risk 값을 담은 파일>
+stonk-research recipe verify <결과 폴더>/recipe.json   # 서버가 받을 레시피인지 먼저 확인
+```
+
+`run`, `import-days`, `verify-bundle` 등 아래 "매매 규칙 검증"의 명령도 같은 파일에서 그대로 씁니다. 새 릴리스가 있으면 시작할 때 한 줄로 알려 주고(끄는 법은 [docs/release.md](docs/release.md#연구용-pc-도구)), 스스로 바꾸지는 않습니다. 소스에서 돌리고 싶으면 아래처럼 `dotnet run --project src/Stonk.Backtest.Cli --`를 앞에 붙이면 됩니다 (같은 명령, .NET 10 SDK 필요).
+
 ## 매매 규칙 검증 (백테스트)
 
 규칙을 실제 돈으로 재기 전에 과거 분봉으로 먼저 재는 도구입니다. 수수료, 거래세, 호가 차이를 뺀 결과를 날짜별로 내고 하루 수익률 잣대와 견줍니다. 파일만 읽고 쓰며 증권사 API에 접속하지 않습니다. 자세한 내용(전략 인터페이스, 체결과 비용의 가정, 보고서 읽는 법)은 [docs/backtest.md](docs/backtest.md), 시세 파일 형식은 [docs/minute-bar-format.md](docs/minute-bar-format.md)를 참고하세요.
@@ -174,4 +190,4 @@ dotnet run --project src/Stonk.Backtest.Cli -- run --data <묶음 파일> --out 
 
 ## 릴리스
 
-`main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 `linux-x64`, `linux-arm64` 자체 포함 묶음과 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 기본 설정에서는 장중에도 바로 교체합니다 (교체는 매매 프로그램의 재시작입니다. 주문 기록은 파일에 남으므로 낸 주문과 보유는 잊지 않습니다). 교체 금지 시간과 승인은 선택 기능입니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요. 서버 설치와 자동 업데이트 스크립트(`deploy/linux/`)는 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.
+`main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 서버용 `linux-x64`, `linux-arm64` 자체 포함 묶음, 연구용 PC 도구(`stonk-research`의 `win-x64` zip과 `linux-x64` tar.gz), 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 기본 설정에서는 장중에도 바로 교체합니다 (교체는 매매 프로그램의 재시작입니다. 주문 기록은 파일에 남으므로 낸 주문과 보유는 잊지 않습니다). 교체 금지 시간과 승인은 선택 기능입니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요. 서버 설치와 자동 업데이트 스크립트(`deploy/linux/`)는 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.

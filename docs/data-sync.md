@@ -238,7 +238,13 @@ rclone copy /var/lib/stonk-worker/outbox <remote>:<folder>/daily \
 
 ## 연구용 PC: 받고 맞추기
 
-요구 사항: rclone과 .NET 10 SDK(저장소의 다른 부분과 같습니다), 이 저장소. 폴더 이름은 예입니다. **저장소 밖에** 두십시오.
+요구 사항: rclone, 그리고 [릴리스](release.md)에서 받은 `stonk-research` 실행 파일 (.NET 설치가 필요 없습니다). 소스에서 돌리려면 대신 .NET 10 SDK와 이 저장소가 필요합니다 (아래 "소스에서 돌리기"). 폴더 이름은 예입니다. **저장소 밖에** 두십시오.
+
+### 한 번: 도구 받기
+
+1. [GitHub 릴리스](https://github.com/seokhoyoun/stonk/releases/latest)에서 `stonk-research-<tag>-win-x64.zip`(윈도우) 또는 `stonk-research-<tag>-linux-x64.tar.gz`(리눅스)를 받아 풉니다. 같은 이름의 `.sha256` 파일(또는 `SHA256SUMS`)로 확인합니다.
+2. 푼 폴더의 `stonk-research`(윈도우는 `stonk-research.exe`)를 쓰기 편한 곳에 둡니다. 윈도우에서 처음 실행할 때 "알 수 없는 게시자" 경고가 나올 수 있습니다 (서명하지 않은 파일입니다). 위 해시를 확인했다면 "추가 정보 → 실행"으로 넘어갈 수 있습니다.
+3. `stonk-research --version`이 버전을 보여 주면 됩니다.
 
 ### 한 번: rclone 설치와 로그인
 
@@ -260,27 +266,76 @@ rclone config
 
 로그인 토큰은 윈도우에서는 `%APPDATA%\rclone\rclone.conf`, 리눅스에서는 `~/.config/rclone/rclone.conf`에 들어갑니다. 이 파일이 있으면 누구나 그 드라이브를 읽을 수 있으니 다른 사람과 나누지 마십시오.
 
+### 한 번: 설정 파일
+
+`sync`가 매번 같은 값을 묻지 않도록 작은 설정 파일에 적어 둡니다. 저장소 **밖**에 두는 파일이고, 비밀값은 없습니다 (rclone 로그인은 rclone 자신의 설정에 있습니다). 이 저장소의 어디에도 원격 이름이 적혀 있지 않습니다. 원격 이름은 위 `rclone config`에서 정한 이름이고, 아래의 `<remote>`는 그 이름입니다.
+
+| 운영체제 | 기본 위치 |
+| --- | --- |
+| 윈도우 | `%APPDATA%\stonk-research\config.json` |
+| 리눅스 | `~/.config/stonk-research/config.json` (`XDG_CONFIG_HOME`이 있으면 그 아래) |
+
+다른 곳에 두려면 `--config <파일>` 또는 환경변수 `STONK_RESEARCH_CONFIG`로 알립니다.
+
+```json
+{
+  "remote": "<remote>",
+  "folder": "stonk-data",
+  "archives": "C:\\stonk-research\\archives",
+  "data": "C:\\stonk-research\\data"
+}
+```
+
+- `remote`는 필수이고 기본값이 없습니다. `folder`는 원격 안의 폴더로 기본 `stonk-data`입니다. `archives`는 받은 묶음을 둘 폴더, `data`는 시세 폴더입니다. 리눅스에서는 `"~/stonk-research/archives"`처럼 `~`를 쓸 수 있습니다.
+- 그 밖에 `"rclone"`(rclone이 PATH에 없을 때의 경로), `"checkForUpdates": false`(아래 "새 릴리스 안내 끄기")가 있습니다. `//` 주석과 끝의 쉼표는 허용합니다.
+- 같은 값을 명령줄 옵션(`--remote`, `--folder`, `--archives`, `--data`, `--rclone`)으로 줄 수도 있고, 옵션이 설정 파일보다 먼저입니다.
+
 ### 켤 때마다: 받고, 맞추고, 돌리기
 
-윈도우 (PowerShell, 저장소 폴더에서):
+윈도우와 리눅스에서 같은 명령입니다.
+
+```text
+stonk-research sync
+stonk-research run --data <시세 폴더> --out <결과 폴더> --recipe <레시피 파일> --cash <시작 금액>
+```
+
+설정 파일 없이 옵션만으로도 됩니다.
+
+```text
+stonk-research sync --remote <remote> --archives <묶음 폴더> --data <시세 폴더>
+```
+
+`sync`는 두 가지를 차례로 합니다.
+
+1. `rclone copy <remote>:<folder>/daily <묶음 폴더> --include "stonk-day-*.tar.gz"` (rclone을 직접 실행합니다. 셸을 거치지 않으므로 두 운영체제에서 같게 돕니다.)
+2. `import-days --archives <묶음 폴더> --data <시세 폴더>` (아래 설명 그대로)
+
+- rclone이 PATH에 없으면 "rclone을 실행할 수 없습니다"라고 알리고 **끝 코드 3**으로 끝납니다. 아무것도 가져오지 않습니다. rclone이 실패하면(로그인 만료, 네트워크 등) 그 메시지를 보여 주고 끝 코드 1로 끝나며, 받기가 끝나지 않았으므로 가져오기는 하지 않습니다.
+- 이미 받아 둔 묶음만 가져오려면 `--no-download`를 붙입니다 (`import-days`와 같습니다).
+- `rclone copy`는 받은 묶음 폴더에 없거나 바뀐 묶음만 받습니다. 받은 묶음은 지우지 않아도 되고 지워도 됩니다 (지우면 다음에 다시 받습니다).
+- 끝 코드: 0 성공, 1 실패(거절한 묶음이 있을 때 포함), 2 사용법 오류, 3 rclone 없음.
+- 같은 시세 폴더로 규칙의 숫자를 찾는 `search` 명령은 [rule-search.md](rule-search.md)에, 그 결과(`recipe.json`)를 서버로 보내는 명령은 [recipes.md의 "연구용 PC: 레시피 올리기"](recipes.md#연구용-pc-레시피-올리기)에 있습니다.
+
+#### 소스에서 돌리기 (대신 쓸 수 있는 길)
+
+릴리스 대신 저장소를 받아 .NET 10 SDK로 돌려도 같습니다. 명령 이름과 옵션이 같고, 앞부분만 `dotnet run --project src/Stonk.Backtest.Cli --`로 바뀝니다. 먼저 `rclone copy`를 손으로 한 뒤 `import-days`를 해도 됩니다 (`sync`가 하는 일이 그것입니다).
 
 ```powershell
-rclone copy <remote>:stonk-data/daily C:\stonk-research\archives --include "stonk-day-*.tar.gz"
-dotnet run --project src/Stonk.Backtest.Cli -- import-days --archives C:\stonk-research\archives --data C:\stonk-research\data
-dotnet run --project src/Stonk.Backtest.Cli -- run --data C:\stonk-research\data --out C:\stonk-research\out --recipe <레시피 파일> --cash <시작 금액>
+# 윈도우 (PowerShell, 저장소 폴더에서)
+dotnet run --project src/Stonk.Backtest.Cli -c Release -- sync --remote <remote> --archives C:\stonk-research\archives --data C:\stonk-research\data
 ```
-
-리눅스 (저장소 폴더에서):
 
 ```bash
+# 리눅스 (저장소 폴더에서)
+dotnet run --project src/Stonk.Backtest.Cli -c Release -- sync --remote <remote> --archives ~/stonk-research/archives --data ~/stonk-research/data
+# 같은 일을 손으로:
 rclone copy <remote>:stonk-data/daily ~/stonk-research/archives --include 'stonk-day-*.tar.gz'
-dotnet run --project src/Stonk.Backtest.Cli -- import-days --archives ~/stonk-research/archives --data ~/stonk-research/data
-dotnet run --project src/Stonk.Backtest.Cli -- run --data ~/stonk-research/data --out ~/stonk-research/out --recipe <레시피 파일> --cash <시작 금액>
+dotnet run --project src/Stonk.Backtest.Cli -c Release -- import-days --archives ~/stonk-research/archives --data ~/stonk-research/data
 ```
 
-- `rclone copy`는 받은 묶음 폴더에 없거나 바뀐 묶음만 받습니다. 받은 묶음은 지우지 않아도 되고 지워도 됩니다 (지우면 다음에 다시 받습니다).
-- `import-days`는 두 운영체제에서 같은 명령입니다.
-- 같은 시세 폴더로 규칙의 숫자를 찾는 `search` 명령은 [rule-search.md](rule-search.md)에, 그 결과(`recipe.json`)를 서버로 보내는 명령은 [recipes.md의 "연구용 PC: 레시피 올리기"](recipes.md#연구용-pc-레시피-올리기)에 있습니다.
+#### 새 릴리스 안내 끄기
+
+`stonk-research`는 명령을 시작할 때 GitHub에 "더 새 릴리스가 있는가"를 한 번 묻고(인증 없이, 3초 안에), 있으면 명령이 끝난 뒤 한 줄로 알려 줍니다. 자동으로 바꾸지 않습니다. 묻지 못해도(오프라인 등) 명령은 그대로 끝납니다. 이 호출은 이 저장소의 공개 릴리스 주소 하나만 부르고, 사용자나 컴퓨터에 대한 정보를 보내지 않습니다. 끄는 법 셋 중 하나: 명령에 `--no-update-check`, 환경변수 `STONK_RESEARCH_NO_UPDATE_CHECK=1`, 설정 파일의 `"checkForUpdates": false`. 소스에서 돌린 것(버전 0.0.0)은 묻지 않고 알리지도 않습니다.
 
 `import-days`가 하는 일:
 

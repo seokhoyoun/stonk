@@ -15,27 +15,26 @@
 
 ## 돌리는 법
 
-`import-days`로 시세 폴더를 맞춘 뒤 ([data-sync.md](data-sync.md)), 같은 폴더에 돌린다.
+릴리스에서 받은 `stonk-research`로 시세 폴더를 맞춘 뒤 ([data-sync.md](data-sync.md): 도구 받기, 설정 파일), 같은 폴더에 돌린다. 윈도우와 리눅스에서 같은 명령이다.
 
-윈도우 (PowerShell, 저장소 폴더에서):
-
-```powershell
-dotnet run --project src/Stonk.Backtest.Cli -c Release -- import-days --archives C:\stonk-research\archives --data C:\stonk-research\data
-dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data C:\stonk-research\data --out C:\stonk-research\search `
-  --cash <시작 금액> --risk-settings <서버의 Risk 값을 담은 파일>
+```text
+stonk-research sync
+stonk-research search --data <시세 폴더> --out <결과 폴더> --cash <시작 금액> --risk-settings <서버의 Risk 값을 담은 파일>
 ```
 
-리눅스 (저장소 폴더에서):
+(`sync`는 서버가 올린 하루 묶음을 받고 `import-days`까지 한다. 설정 파일 없이 하려면 `--remote --archives --data`를 준다.) 릴리스의 실행 파일은 이미 Release로 빌드돼 있다.
+
+**소스에서 돌리기**: 저장소를 받아 .NET 10 SDK로 돌려도 같다. 앞부분만 `dotnet run --project src/Stonk.Backtest.Cli -c Release --`로 바뀐다.
 
 ```bash
-dotnet run --project src/Stonk.Backtest.Cli -c Release -- import-days --archives ~/stonk-research/archives --data ~/stonk-research/data
+dotnet run --project src/Stonk.Backtest.Cli -c Release -- sync --remote <remote> --archives ~/stonk-research/archives --data ~/stonk-research/data
 dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-research/data --out ~/stonk-research/search \
   --cash <시작 금액> --risk-settings <서버의 Risk 값을 담은 파일>
 ```
 
-`-c Release`를 붙인다 (Debug 빌드는 몇 배 느리다).
+윈도우 PowerShell에서는 줄 이음이 `\` 대신 백틱(`` ` ``)이다. 소스에서는 `-c Release`를 붙인다 (Debug 빌드는 몇 배 느리다).
 
-옵션 (`stonk-backtest --help`에도 있다):
+옵션 (`stonk-research --help`에도 있다):
 
 | 옵션 | 기본값 | 뜻 |
 | --- | --- | --- |
