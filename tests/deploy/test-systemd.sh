@@ -374,7 +374,7 @@ fi
 
 echo "== price-data upload (stonk-data-sync)"
 id stonk-sync > /dev/null 2>&1 && pass "install created the stonk-sync account" || bad "no stonk-sync account"
-id -nG stonk-sync | grep -qw stonk && bad "stonk-sync is a permanent member of the stonk group" || pass "stonk-sync is not a permanent member of the stonk group"
+id -nG stonk-sync | tr ' ' '\n' | grep -qx stonk && bad "stonk-sync is a permanent member of the stonk group" || pass "stonk-sync is not a permanent member of the stonk group"
 [ "$(stat -c '%a %U' /etc/stonk-sync/sync.env)" = "600 root" ] && pass "sync.env is 0600 root" || bad "sync.env permissions $(stat -c '%a %U' /etc/stonk-sync/sync.env)"
 [ "$(stat -c '%a %U' /var/lib/stonk-sync)" = "700 stonk-sync" ] && pass "/var/lib/stonk-sync is 0700 stonk-sync" || bad "/var/lib/stonk-sync $(stat -c '%a %U' /var/lib/stonk-sync)"
 [ "$(systemctl is-enabled stonk-data-sync.timer 2>/dev/null || true)" = disabled ] && pass "upload timer left off without a remote" || bad "upload timer enabled without a remote"
