@@ -1,0 +1,13 @@
+[Unit]
+Description=Upload the magic-formula reports twice each weekday evening
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/magic-formula.md
+
+[Timer]
+# After the screener's 16:00 run (it takes some minutes), and once more later
+# in case that run was slow or the upload failed. Runs with nothing new are cheap.
+OnCalendar=Mon..Fri *-*-* 16:50,19:50:00 Asia/Seoul
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

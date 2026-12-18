@@ -14,6 +14,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Stonk.Core\Stonk.Core.csproj" />
     <ProjectReference Include="..\Stonk.Broker.Toss\Stonk.Broker.Toss.csproj" />
+    <ProjectReference Include="..\Stonk.Screener\Stonk.Screener.csproj" />
   </ItemGroup>
 
   <!-- Lets the unit tests drive one trading-loop cycle directly. -->

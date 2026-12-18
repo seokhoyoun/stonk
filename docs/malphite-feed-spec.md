@@ -6,6 +6,8 @@ This document defines the canonical JSON feed contract produced by the **말파�
 
 `malphite` periodically runs the Korean stock Magic Formula screen and publishes the ranked universe to a shared filesystem directory readable by `stonk`.
 
+The same feed can also be produced on the server by `stonk` itself (`Stonk.Worker magic-formula run`, run by `stonk-magic-formula.service`; see [magic-formula.md](magic-formula.md)). It writes exactly this `v1.0` format with `producer: "stonk"`, to `/var/lib/stonk/feeds/magic-formula/latest.json` and `history/YYYY-MM-DD.json`, with the same atomic-write rule.
+
 | Purpose | Path | Write Semantics |
 | --- | --- | --- |
 | Latest active feed | `/home/hatch/shared/stonk-feeds/magic-formula/latest.json` | **Atomic write**: write to a temp file in the same directory (e.g. `latest.json.tmp.<pid>`) and `rename(2)` over `latest.json` so `stonk` never reads a partial file. |
@@ -36,7 +38,7 @@ All files MUST be UTF-8 encoded JSON objects using `camelCase` property names.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `schemaVersion` | `string` | Yes | Contract version in `MAJOR.MINOR` format. Current value: `"1.0"`. |
-| `producer` | `string` | Yes | Producer identifier. Expected value: `"malphite"`. |
+| `producer` | `string` | Yes | Producer identifier: `"malphite"` (the outside bot), or `"stonk"` when the server's own `stonk-magic-formula` unit wrote the feed ([magic-formula.md](magic-formula.md)). Consumers only require a non-empty string. |
 | `methodology` | `string` | Yes | Screening methodology identifier. Expected value: `"selffund-4196-classic-magic-formula"`. |
 | `asOfDate` | `string` | Yes | Market data reference date in ISO-8601 date format (`YYYY-MM-DD`, KST). |
 | `generatedAt` | `string` | Yes | Feed generation timestamp in ISO-8601 format with explicit UTC offset (e.g. `2026-12-16T08:15:00+09:00`). |

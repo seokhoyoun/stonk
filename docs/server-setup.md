@@ -12,7 +12,7 @@
 | `/opt/stonk/current` | 지금 쓰는 버전으로 가는 링크 | stonk-update |
 | `/etc/stonk/stonk.env` | 비밀값과 서버 설정 (root, 0600) | 사람. systemd가 워커에 넘김. **stonk-update는 읽지 못한다** (유닛에서 막음) |
 | `/etc/stonk-updater/updater.conf` | 자동 업데이트 스크립트 설정 (비밀값 없음) | 사람 |
-| `/var/lib/stonk/feeds/magic-formula/` | 말파이트 피드 (`latest.json`). root:stonk-feed 2775 | 쓰기: `stonk-feed` 그룹(앞으로 피드를 가져다 놓는 쪽). 워커는 읽기만 |
+| `/var/lib/stonk/feeds/magic-formula/` | 마법공식 피드 (`latest.json`, `history/`). root:stonk-feed 2775 | 쓰기: `stonk-feed` 그룹 (`stonk-magic-formula` 유닛, 또는 바깥에서 피드를 가져다 놓는 쪽). 워커는 읽기만 |
 | `/var/lib/stonk-updater/` | 자동 업데이트 스크립트 상태 (멈춤 표시, 직전 버전, 재시도 금지 목록, 승인) | stonk-update |
 | `/var/lib/stonk-worker/` | 워커의 상태 폴더. `market-data/` 아래에 기록한 분봉이 쌓이고 ([market-data.md](market-data.md)), `toss/token.json`에 토스증권 접근 토큰을 둔다 (0600). `stonk:stonk` 0750 | 워커. 폴더는 systemd가 만든다 (유닛의 `StateDirectory=stonk-worker`). 워커가 쓸 수 있는 곳은 여기뿐이다 |
 | `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
@@ -197,7 +197,7 @@ journalctl -u stonk-worker --since today --no-pager | grep -E "DRY-RUN|ORDER|ref
 
 ## 말파이트 피드
 
-**피드는 뮤즈가 서버의 피드 경로로 보낸다** (소유자 결정, 2026-12-17). 보내는 쪽은 이 저장소 밖이다. 서버가 받는 조건은 다음과 같다.
+**피드는 서버가 스스로 만들 수 있다** ([magic-formula.md](magic-formula.md), 이슈 #28): `stonk-magic-formula.timer`를 켜면 평일 16:00에 세 곳에서 숫자를 모아 순위를 매기고 이 경로에 쓴다. 기본은 꺼져 있다. 켜기 전에는 (그리고 그 대신) 뮤즈가 서버의 피드 경로로 보낸다 (소유자 결정, 2026-12-17). 보내는 쪽은 이 저장소 밖이다. **두 쪽을 함께 켜지 않는다**: 같은 파일을 번갈아 덮게 된다. 피드를 쓰는 쪽이 지킬 조건은 다음과 같다.
 
 | 조건 | 값 |
 | --- | --- |

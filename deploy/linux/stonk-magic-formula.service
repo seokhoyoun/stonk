@@ -1,0 +1,66 @@
+[Unit]
+Description=Collect, rank and publish the magic-formula feed (one run)
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/magic-formula.md
+Wants=network-online.target
+After=network-online.target
+# Deliberately no Requires=, After= or PartOf= on stonk-worker.service: this
+# unit never starts, stops, restarts or waits for the worker, and the worker
+# does not know it exists. It only replaces the feed file the worker reads,
+# and only with one the worker's own feed reader accepts. It never calls the
+# broker: the broker allows one valid token per client, and that is the worker's.
+
+[Service]
+Type=oneshot
+# Its own account. It writes the feed through the stonk-feed group (given only
+# to this unit); the worker reads the feed through the "other" bits.
+User=stonk-screener
+Group=stonk-screener
+SupplementaryGroups=stonk-feed
+# No EnvironmentFile: it needs no secret, and the worker's /etc/stonk/stonk.env
+# (broker keys) is not visible here at all (InaccessiblePaths below).
+Environment=HOME=/var/lib/stonk-screener
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+# The installed worker binary's "magic-formula run" command: it dispatches
+# before the worker builds anything, reads no worker setting, and has no
+# broker or order code path.
+ExecStart=/opt/stonk/current/Stonk.Worker magic-formula run --feed-dir /var/lib/stonk/feeds/magic-formula --report-dir /var/lib/stonk-screener/reports
+# Exit 1 is a bad day: the feed in place stays and the unit shows "failed".
+# Never in the way of the worker: low CPU and disk priority, a CPU cap, and a
+# hard time limit. A failure here is a log line, nothing more.
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=768M
+TimeoutStartSec=60min
+
+# Its own folder (the daily reports); the upload unit reads it through the
+# stonk-screener group.
+StateDirectory=stonk-screener
+StateDirectoryMode=0750
+# The one place outside its own folder it may write.
+ReadWritePaths=-/var/lib/stonk/feeds/magic-formula
+# /opt/stonk stays readable (the binary). The worker's settings and data, the
+# Google login and the other units' settings are not visible.
+InaccessiblePaths=-/etc/stonk -/var/lib/stonk-worker -/var/lib/stonk-updater -/etc/stonk-sync -/var/lib/stonk-sync -/etc/stonk-status -/etc/stonk-updater
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+# MemoryDenyWriteExecute is left off on purpose: the .NET JIT needs W+X pages.
