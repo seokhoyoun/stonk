@@ -3,7 +3,7 @@
 // request this page makes is the GET of the encrypted file.
 import { STATUS_URL } from "./config.js";
 import { decryptStatus, StatusError } from "./status-crypto.js";
-import { render } from "./status-view.js";
+import { redraw, wireKeys } from "./status-view.js";
 
 const REMEMBER_KEY = "stonk-status-passphrase";
 const REFRESH_MS = 60 * 1000;
@@ -21,7 +21,9 @@ const refresh = $("refresh");
 let passphrase = null;
 let timer = null;
 let shown = null; // the last snapshot on screen, to redraw the charts at a new width
+let base = null; // the snapshot before it: what changed since is said and marked
 let lastWidth = 0;
+let lastOptions = {}; // how the snapshot on screen was drawn (to draw it again at a new width, as it was)
 
 // Preview with a local made-up file: ?file=sample.enc.json (same folder only; docs/dashboard.md).
 function statusUrl() {
@@ -63,22 +65,27 @@ async function fetchEnvelope() {
 }
 
 /**
- * Draws the snapshot again without losing the reader's place: a chart that has keyboard focus keeps
- * it (and its day), and tables pushed sideways stay where they were.
+ * Puts a snapshot on screen. A new one (the server wrote again) is compared with the one shown before
+ * it; the same file again keeps the marks of the last change without moving them again.
  */
-function draw(snapshot) {
-  const charts = () => [...output.querySelectorAll("svg.plot")];
-  const focused = charts().indexOf(document.activeElement);
-  const day = focused >= 0 ? output.querySelectorAll(".readout")[focused]?.firstChild?.textContent.trim() : null;
-  const scrolls = [...output.querySelectorAll(".scroll")].map((box) => box.scrollLeft);
-  render(snapshot, output);
-  output.querySelectorAll(".scroll").forEach((box, i) => {
-    if (scrolls[i]) box.scrollLeft = scrolls[i];
-  });
-  if (focused >= 0 && charts()[focused]) {
-    if (day) output.showDay?.(day);
-    charts()[focused].focus({ preventScroll: true });
+function show(snapshot) {
+  if (shown && snapshot.generatedAt !== shown.generatedAt) {
+    base = shown;
+    lastOptions = { previous: base };
+  } else {
+    lastOptions = { previous: base, settled: Boolean(shown) };
   }
+  redraw(output, snapshot, lastOptions);
+  shown = snapshot;
+}
+
+function forgetView() {
+  shown = null;
+  base = null;
+  lastOptions = {};
+  output.viewState = undefined;
+  document.documentElement.removeAttribute("data-mode");
+  document.title = "stonk 서버 상태";
 }
 
 async function load() {
@@ -92,8 +99,7 @@ async function load() {
     const text = await fetchEnvelope();
     const snapshot = await decryptStatus(text, passphrase);
     output.hidden = false;
-    draw(snapshot);
-    shown = snapshot;
+    show(snapshot);
     lastWidth = output.clientWidth;
     form.hidden = true;
     controls.hidden = false;
@@ -102,7 +108,7 @@ async function load() {
     const known = error instanceof StatusError;
     if (known && error.code === "wrong-passphrase") {
       passphrase = null;
-      shown = null;
+      forgetView();
       storage()?.removeItem(REMEMBER_KEY);
       output.hidden = true;
       output.replaceChildren();
@@ -110,6 +116,8 @@ async function load() {
       controls.hidden = true;
       input.focus();
     }
+    // Still showing the last status: its age and the stale warning go on counting from the device's clock.
+    if (shown && !output.hidden) redraw(output, shown, { ...lastOptions, still: true });
     say(known ? error.message : "알 수 없는 오류로 상태를 표시하지 못했습니다.");
   } finally {
     busy.textContent = "";
@@ -132,10 +140,11 @@ form.addEventListener("submit", (event) => {
 });
 
 refresh.addEventListener("click", () => load());
+wireKeys(document, { output, refresh: () => !refresh.disabled && load(), keysToggle: $("keys-toggle"), keysPanel: $("keys") });
 $("forget").addEventListener("click", () => {
   storage()?.removeItem(REMEMBER_KEY);
   passphrase = null;
-  shown = null;
+  forgetView();
   output.hidden = true;
   output.replaceChildren();
   controls.hidden = true;
@@ -150,7 +159,7 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(() => {
     if (!shown || output.hidden || output.clientWidth === lastWidth) return;
     lastWidth = output.clientWidth;
-    draw(shown);
+    redraw(output, shown, { ...lastOptions, still: true });
   }, 200);
 });
 

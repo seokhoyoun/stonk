@@ -17,10 +17,24 @@
     <h1>stonk 서버 상태</h1>
     <div id="controls" class="controls" hidden>
       <span id="busy" class="busy" role="status"></span>
-      <button id="refresh" type="button">새로고침</button>
+      <button id="refresh" type="button" aria-keyshortcuts="R">새로고침</button>
+      <button id="keys-toggle" type="button" aria-expanded="false" aria-controls="keys" aria-keyshortcuts="Shift+/">단축키</button>
       <button id="forget" type="button">암호 삭제</button>
     </div>
   </header>
+
+  <div id="keys" class="keys" hidden>
+    <table>
+      <caption class="muted small">키보드 단축키</caption>
+      <tbody>
+        <tr><th scope="row"><kbd>R</kbd></th><td>새로고침</td></tr>
+        <tr><th scope="row"><kbd>1</kbd> ~ <kbd>4</kbd></th><td>오늘 장 흐름 · 보유 종목 · 당일 주문 내역 · 일별 손익으로 이동</td></tr>
+        <tr><th scope="row"><kbd>←</kbd> <kbd>→</kbd></th><td>장 흐름과 차트에서 주문·날짜 이동 (Enter: 그 종목 선택, 그날 자세히)</td></tr>
+        <tr><th scope="row"><kbd>Esc</kbd></th><td>종목 선택 해제, 이 표 닫기</td></tr>
+        <tr><th scope="row"><kbd>?</kbd></th><td>이 표 열기·닫기</td></tr>
+      </tbody>
+    </table>
+  </div>
 
   <main>
     <form id="unlock" autocomplete="off">
