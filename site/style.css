@@ -1,0 +1,136 @@
+/* Light and dark by the device's setting. System fonts only: nothing is loaded from elsewhere. */
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --text: #16181d;
+  --muted: #5b6270;
+  --line: #dde1e7;
+  --dryrun-bg: #e7f0ff;
+  --dryrun-fg: #0b3f91;
+  --live-bg: #ffe6e3;
+  --live-fg: #9c1a0f;
+  --ok: #17663a;
+  --warn: #8a5300;
+  --stale-bg: #fff4d6;
+  --stale-fg: #6b4200;
+  --up: #c62828;   /* Korean convention: gains in red */
+  --down: #1e5bc6; /* losses in blue */
+  --virtual-bg: #e9e3ff;
+  --virtual-fg: #4a2ea0;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111317;
+    --card: #1b1e24;
+    --text: #e8eaee;
+    --muted: #9aa2b1;
+    --line: #2d323b;
+    --dryrun-bg: #13284a;
+    --dryrun-fg: #a9c8ff;
+    --live-bg: #4a1712;
+    --live-fg: #ffb4a9;
+    --ok: #7fd4a0;
+    --warn: #ffc670;
+    --stale-bg: #3d2e08;
+    --stale-fg: #ffd98a;
+    --up: #ff8a80;
+    --down: #8ab4ff;
+    --virtual-bg: #2c2350;
+    --virtual-fg: #cbbcff;
+  }
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0 auto;
+  max-width: 960px;
+  padding: 16px;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+}
+
+h1 { font-size: 1.25rem; margin: 0 0 4px; }
+h2 { font-size: 1.05rem; margin: 0 0 8px; }
+.muted { color: var(--muted); }
+.small { font-size: 0.85rem; }
+
+form, .card, .fresh, .mode {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px;
+  margin: 12px 0;
+}
+
+form { display: grid; gap: 10px; max-width: 420px; }
+form .check { font-size: 0.9rem; display: flex; gap: 8px; align-items: center; }
+input[type="password"] {
+  font: inherit;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+}
+button {
+  font: inherit;
+  padding: 10px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--dryrun-fg);
+  background: var(--dryrun-fg);
+  color: var(--card);
+  cursor: pointer;
+}
+button.secondary { background: transparent; color: var(--text); border-color: var(--line); }
+.controls { display: flex; gap: 8px; }
+
+.message { padding: 10px 12px; border-radius: 8px; }
+.message.error { background: var(--live-bg); color: var(--live-fg); }
+.message.info { color: var(--muted); }
+
+.mode { text-align: center; border-width: 2px; }
+.mode-title { font-size: clamp(1.8rem, 7vw, 2.6rem); font-weight: 800; margin: 0; letter-spacing: -0.02em; }
+.mode-detail { margin: 4px 0 0; }
+.mode-dryrun { background: var(--dryrun-bg); color: var(--dryrun-fg); border-color: var(--dryrun-fg); }
+.mode-live { background: var(--live-bg); color: var(--live-fg); border-color: var(--live-fg); }
+.mode-kill { margin: 8px 0 0; font-weight: 700; }
+
+.fresh p { margin: 2px 0; }
+.fresh-age { font-size: 1.15rem; font-weight: 700; }
+.fresh-fresh { border-left: 6px solid var(--ok); }
+.fresh-stale, .fresh-stopped, .fresh-unknown { background: var(--stale-bg); color: var(--stale-fg); border-left: 6px solid var(--warn); }
+
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.ok { color: var(--ok); font-weight: 600; }
+.warn { color: var(--warn); font-weight: 600; }
+.up { color: var(--up); }
+.down { color: var(--down); }
+.buy { color: var(--up); }
+.sell { color: var(--down); }
+.hash { font-size: 0.8rem; overflow-wrap: anywhere; }
+
+.tag { display: inline-block; font-size: 0.75rem; font-weight: 700; padding: 1px 6px; border-radius: 6px; }
+.tag.virtual { background: var(--virtual-bg); color: var(--virtual-fg); }
+.tag.real { background: var(--live-bg); color: var(--live-fg); }
+
+.scroll { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; }
+.empty { color: var(--muted); margin: 8px 0 0; }
+pre { overflow-x: auto; font-size: 0.8rem; background: var(--bg); padding: 8px; border-radius: 8px; }
+details { margin-top: 8px; }
+.reasons { padding-left: 18px; font-size: 0.85rem; }
+
+@media (max-width: 520px) {
+  body { padding: 10px; }
+  .facts { grid-template-columns: 1fr; gap: 0; }
+  .facts dd { margin-bottom: 6px; }
+}

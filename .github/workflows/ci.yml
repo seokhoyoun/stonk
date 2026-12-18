@@ -56,6 +56,14 @@ jobs:
       - name: Build
         run: dotnet build Stonk.sln --configuration Release --no-restore
 
+      # The dashboard page's own tests (docs/dashboard.md). The .NET tests below also
+      # run the page's decrypt code under node on a file the worker encrypted.
+      - name: Page tests (node)
+        working-directory: site
+        run: |
+          node --version
+          node --test
+
       - name: Test
         run: >-
           dotnet test

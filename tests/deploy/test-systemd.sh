@@ -27,9 +27,11 @@ REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="$(mktemp -d)"
 chmod 0755 "$WORK"
 SERVER_PID=""
+GH_PID=""
 cleanup() {
-  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer 2>/dev/null || true
+  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer stonk-status-publish.timer 2>/dev/null || true
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
+  if [ -n "$GH_PID" ]; then kill "$GH_PID" 2>/dev/null || true; fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -535,6 +537,78 @@ fi
   && pass "the worker kept running, not restarted, through every recipe fetch" || bad "the worker was stopped or restarted by the recipe fetch"
 rm -f /usr/local/bin/rclone /var/lib/stonk/recipes/current.json
 rm -rf /opt/fake-remote
+
+echo "== status publish (stonk-status-publish)"
+id stonk-status > /dev/null 2>&1 && pass "install created the stonk-status account" || bad "no stonk-status account"
+id -nG stonk-status | tr ' ' '\n' | grep -qx stonk && bad "stonk-status is a permanent member of the stonk group" || pass "stonk-status is not a permanent member of the stonk group"
+[ "$(stat -c '%a %U' /etc/stonk-status/status.env)" = "600 root" ] && pass "status.env is 0600 root" || bad "status.env permissions $(stat -c '%a %U' /etc/stonk-status/status.env)"
+[ "$(systemctl is-enabled stonk-status-publish.timer 2>/dev/null || true)" = disabled ] && pass "publish timer left off without a repository and token" || bad "publish timer enabled without configuration"
+
+# Runs stonk-status-publish.service once; prints its log, then "exit=<0|1>".
+run_publish() {
+  local cursor rc=0
+  cursor="$(journal_cursor)"
+  systemctl start stonk-status-publish.service || rc=1
+  journalctl --no-pager -o cat -u stonk-status-publish.service --after-cursor="$cursor" | sed 's/^/    | /' >&2
+  journalctl --no-pager -o cat -u stonk-status-publish.service --after-cursor="$cursor"
+  echo "exit=$rc"
+}
+
+out="$(run_publish)"
+grep -q 'not configured' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "not configured: one line, success" || bad "unconfigured publish: $out"
+
+# A stand-in for the GitHub API on 127.0.0.1, and a made-up token for it.
+gh_token="github_pat_madeUpForCi_0123456789"
+mkdir -p "$WORK/gh"
+FAKE_GH_TOKEN="$gh_token" python3 "$HERE/fake_github_api.py" "$WORK/gh" "$WORK/gh-port" &
+GH_PID=$!
+for _ in $(seq 1 100); do
+  [ -s "$WORK/gh-port" ] && break
+  sleep 0.1
+done
+{
+  echo "STONK_STATUS_REPO=example-owner/example-status"
+  echo "STONK_STATUS_TOKEN=$gh_token"
+  echo "STONK_STATUS_API=http://127.0.0.1:$(cat "$WORK/gh-port")"
+} >> /etc/stonk-status/status.env
+
+out="$(run_publish)"
+grep -q 'no status file' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "no status file yet: one line, success" || bad "publish without a file: $out"
+
+# The status folder as the worker leaves it: folder 0750, file 0640, owner stonk. Made-up envelope.
+install -d -m 0750 -o stonk -g stonk /var/lib/stonk-worker/status
+printf '{"format": "stonk-status-encrypted", "version": 1, "kdf": "PBKDF2-SHA256", "iterations": 600000, "salt": "AAAAAAAAAAAAAAAAAAAAAA==", "cipher": "AES-256-GCM", "nonce": "AAAAAAAAAAAAAAAA", "data": "bWFkZS11cA=="}\n' \
+  > /var/lib/stonk-worker/status/status.enc.json
+chown stonk:stonk /var/lib/stonk-worker/status/status.enc.json
+chmod 0640 /var/lib/stonk-worker/status/status.enc.json
+
+out="$(run_publish)"
+grep -q 'published status.enc.json to example-owner/example-status' <<< "$out" && grep -q 'exit=0' <<< "$out" \
+  && pass "the publisher reads the status file in its sandbox and publishes it" || bad "publish: $out"
+cmp -s /var/lib/stonk-worker/status/status.enc.json "$WORK/gh/published/status.enc.json" && pass "the published file is the worker's file" || bad "published file differs"
+[ "$(stat -c '%a %U' /var/lib/stonk-status)" = "700 stonk-status" ] && pass "/var/lib/stonk-status is 0700 stonk-status" || bad "/var/lib/stonk-status $(stat -c '%a %U' /var/lib/stonk-status)"
+
+# What the unit can see: only the status folder of the worker's state, not stonk.env.
+for hidden in /var/lib/stonk-worker/market-data/kept /etc/stonk/stonk.env /etc/stonk-sync/sync.env; do
+  echo "STONK_STATUS_FILE=$hidden" >> /etc/stonk-status/status.env
+  out="$(run_publish)"
+  grep -q 'no status file' <<< "$out" && pass "the publisher cannot see $hidden" || bad "the publisher can see $hidden: $out"
+  sed -i '/^STONK_STATUS_FILE=/d' /etc/stonk-status/status.env
+done
+
+printf '{"format": "stonk-status-encrypted", "version": 1, "kdf": "PBKDF2-SHA256", "iterations": 600000, "salt": "AAAAAAAAAAAAAAAAAAAAAA==", "cipher": "AES-256-GCM", "nonce": "AAAAAAAAAAAAAAAA", "data": "c2Vjb25k"}\n' \
+  > /var/lib/stonk-worker/status/status.enc.json
+echo tree > "$WORK/gh/fail"
+out="$(run_publish)"
+grep -q 'publish failed at writing the tree' <<< "$out" && grep -q 'exit=1' <<< "$out" && pass "a failed publish is logged and the unit fails" || bad "failed publish: $out"
+rm -f "$WORK/gh/fail"
+[ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
+  && pass "the worker kept running, not restarted, through every publish run" || bad "the worker was stopped or restarted by the publisher"
+
+bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch > /dev/null
+[ "$(systemctl is-enabled stonk-status-publish.timer 2>/dev/null || true)" = enabled ] && pass "install.sh enables the publish timer once it is configured" || bad "publish timer not enabled after configuration"
+systemctl disable --now stonk-status-publish.timer stonk-data-sync.timer stonk-recipe-fetch.timer > /dev/null 2>&1 || true
+rm -rf /var/lib/stonk-worker/status
 
 echo "== stonk-update status"
 /usr/local/bin/stonk-update status
