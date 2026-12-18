@@ -78,6 +78,8 @@ public static class MagicFormulaCommand
             }
         }
 
+        // The reasons are sentences of their own; the line adds its own full stop.
+        var reason = result.Reason.TrimEnd('.', ' ');
         var c = result.Coverage;
         var coverage = c is null
             ? ""
@@ -85,14 +87,14 @@ public static class MagicFormulaCommand
         switch (result.Outcome)
         {
             case ScreenerOutcome.Published:
-                output.WriteLine($"stonk-magic-formula: published {result.FeedPath} for {result.Date:yyyy-MM-dd}: {result.Reason}.{coverage}");
+                output.WriteLine($"stonk-magic-formula: published {result.FeedPath} for {result.Date:yyyy-MM-dd}: {reason}.{coverage}");
                 return ExitOk;
             case ScreenerOutcome.KeptNotTradingDay:
             case ScreenerOutcome.KeptTooEarly:
-                output.WriteLine($"stonk-magic-formula: nothing to do: {result.Reason}. The feed in place stays.");
+                output.WriteLine($"stonk-magic-formula: nothing to do: {reason}. The feed in place stays.");
                 return ExitOk;
             default:
-                output.WriteLine($"stonk-magic-formula: kept the feed in place (bad day): {result.Reason}.{coverage} The trading worker is not affected.");
+                output.WriteLine($"stonk-magic-formula: kept the feed in place (bad day): {reason}.{coverage} The trading worker is not affected.");
                 return ExitKept;
         }
     }
