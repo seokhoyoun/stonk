@@ -21,7 +21,14 @@ namespace Stonk.Worker.MarketData;
 /// - A day is written again only when its files changed since (the backfill added a
 ///   symbol, or replaced bars collected during the session with final ones).
 /// - The archive appears under its final name only when complete.
-/// - The outbox is kept under <see cref="DataOutboxOptions.MaxTotalMegabytes"/>.
+/// - Upload receipts (<see cref="DataOutboxOptions.UploadReceiptsFile"/>, written by the
+///   upload unit after it checked the remote) confirm archives by name and SHA-256. A
+///   confirmed archive is deleted from the outbox, and the day counts as uploaded for as
+///   long as its files stay as they were (<see cref="IsUploaded"/>). Only then may the
+///   market-data service free the day's bars from the server.
+/// - An archive not confirmed is never deleted: above <see cref="DataOutboxOptions.MaxTotalMegabytes"/>
+///   no new archive is written until uploads are confirmed. An archive lost before it was
+///   confirmed is written again.
 ///
 /// Disk only: no broker call, no network. One call writes at most one archive.
 /// </summary>
@@ -53,6 +60,10 @@ public sealed class DataOutbox
     private bool _loggedStart;
     private string? _loggedProblem;
     private DateTimeOffset _retryAfter = DateTimeOffset.MinValue;
+    private long? _outboxBytes;
+    private bool _loggedFull;
+    private DateTime? _receiptsReadAt;
+    private bool _loggedReceiptsProblem;
 
     public DataOutbox(
         IOptions<DataOutboxOptions> options,
@@ -103,6 +114,11 @@ public sealed class DataOutbox
                 PrepareFolder();
                 Plan(today, todayIsFinal);
                 _planKey = planKey;
+            }
+
+            if (IsFull())
+            {
+                return false;
             }
 
             while (_queue.Count > 0)
@@ -198,7 +214,18 @@ public sealed class DataOutbox
             }
 
             var fingerprint = Fingerprint(store, date);
-            if (fingerprint is null || ledger.Days.GetValueOrDefault(Format(date)) == fingerprint)
+            if (fingerprint is null)
+            {
+                continue;
+            }
+
+            var key = Format(date);
+            var written = ledger.Days.GetValueOrDefault(key) == fingerprint;
+            var uploaded = ledger.Uploaded.GetValueOrDefault(key)?.Fingerprint == fingerprint;
+
+            // Written from these files and either confirmed or still waiting in the outbox:
+            // nothing to do. An archive lost before its upload was confirmed is written again.
+            if (written && (uploaded || File.Exists(Path.Combine(_options.Directory, DailyArchive.FileName(date)))))
             {
                 continue;
             }
@@ -243,6 +270,12 @@ public sealed class DataOutbox
 
         var ledger = LoadLedger();
         ledger.Days[Format(date)] = fingerprint;
+        ledger.Archives[Format(date)] = new ArchiveEntry
+        {
+            Fingerprint = fingerprint,
+            Sha256 = Sha256OfFile(path),
+            Bytes = new FileInfo(path).Length
+        };
         SaveLedger(ledger);
 
         if (_plannedCount <= 1)
@@ -258,15 +291,18 @@ public sealed class DataOutbox
         return true;
     }
 
-    /// <summary>Keeps the outbox under its cap by deleting the oldest days' archives, and clears old temporary files.</summary>
+    /// <summary>
+    /// Clears old temporary files and measures the outbox. Archives that are not confirmed
+    /// uploaded are never deleted here: above the cap, writing waits instead (<see cref="IsFull"/>).
+    /// </summary>
     private void Prune(DateOnly justWritten, DateTimeOffset now)
     {
-        var archives = new List<(DateOnly Date, FileInfo File)>();
+        long total = 0;
         foreach (var file in new DirectoryInfo(_options.Directory).EnumerateFiles())
         {
-            if (DailyArchive.TryParseFileName(file.Name, out var date))
+            if (DailyArchive.TryParseFileName(file.Name, out _))
             {
-                archives.Add((date, file));
+                total += file.Length;
             }
             else if (file.Name.StartsWith('.') && file.Name.EndsWith(".tmp", StringComparison.Ordinal)
                      && now.UtcDateTime - file.LastWriteTimeUtc > TimeSpan.FromHours(1))
@@ -275,36 +311,182 @@ public sealed class DataOutbox
             }
         }
 
+        _outboxBytes = total;
+    }
+
+    /// <summary>
+    /// The archives waiting in the outbox (not yet confirmed uploaded) are at the cap: no new
+    /// archive until uploads are confirmed. Said once each time it starts.
+    /// </summary>
+    private bool IsFull()
+    {
         if (_options.MaxTotalMegabytes <= 0)
         {
-            return;
+            return false;
         }
 
-        var cap = _options.MaxTotalMegabytes * 1024L * 1024L;
-        var total = archives.Sum(a => a.File.Length);
-        foreach (var (date, file) in archives.OrderBy(a => a.Date))
+        _outboxBytes ??= Directory.Exists(_options.Directory)
+            ? new DirectoryInfo(_options.Directory).EnumerateFiles()
+                .Where(f => DailyArchive.TryParseFileName(f.Name, out _)).Sum(f => f.Length)
+            : 0;
+        var full = _outboxBytes >= _options.MaxTotalMegabytes * 1024L * 1024L;
+        if (full && !_loggedFull)
         {
-            if (total <= cap)
+            _logger.LogWarning(
+                "Data outbox: the archives waiting for upload take {Megabytes} MB, at DataOutbox:MaxTotalMegabytes={Cap}. No new archive is written until stonk-data-sync confirms uploads " +
+                "(archives are never deleted before that). Is stonk-data-sync.timer running? The trading loop is not affected.",
+                _outboxBytes / (1024 * 1024), _options.MaxTotalMegabytes);
+        }
+
+        _loggedFull = full;
+        return full;
+    }
+
+    /// <summary>
+    /// Reads the upload receipts when they changed since the last look (or when <paramref name="force"/>):
+    /// archives confirmed by name and SHA-256 count as uploaded, and are deleted from the outbox.
+    /// Returns how many days became confirmed. Never throws for a disk or data problem.
+    /// </summary>
+    public int RefreshUploads(bool force = false)
+    {
+        if (!_options.Enabled || string.IsNullOrWhiteSpace(_options.UploadReceiptsFile))
+        {
+            return 0;
+        }
+
+        try
+        {
+            if (!File.Exists(_options.UploadReceiptsFile))
             {
-                break;
+                return 0;
             }
 
-            if (date == justWritten)
+            var writtenAt = File.GetLastWriteTimeUtc(_options.UploadReceiptsFile);
+            if (!force && _receiptsReadAt == writtenAt)
+            {
+                return 0;
+            }
+
+            var receipts = UploadReceipts.Parse(File.ReadAllText(_options.UploadReceiptsFile));
+            _receiptsReadAt = writtenAt;
+            _loggedReceiptsProblem = false;
+
+            var ledger = LoadLedger();
+            var changed = AdoptArchivesWithoutHash(ledger);
+            var confirmed = 0;
+            foreach (var (key, archive) in ledger.Archives.ToList())
+            {
+                if (!DateOnly.TryParseExact(key, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                {
+                    continue;
+                }
+
+                var name = DailyArchive.FileName(date);
+                if (!receipts.TryGetValue(name, out var receipt)
+                    || receipt.Sha256 != archive.Sha256
+                    || receipt.Bytes != archive.Bytes)
+                {
+                    continue;
+                }
+
+                if (ledger.Uploaded.GetValueOrDefault(key) is not { } known || known.Sha256 != archive.Sha256)
+                {
+                    ledger.Uploaded[key] = archive;
+                    confirmed++;
+                    changed = true;
+                }
+            }
+
+            // An archive in the outbox that is exactly the one confirmed: the remote has it,
+            // the outbox need not keep it.
+            if (Directory.Exists(_options.Directory))
+            {
+                foreach (var file in new DirectoryInfo(_options.Directory).EnumerateFiles())
+                {
+                    if (receipts.TryGetValue(file.Name, out var receipt)
+                        && receipt.Bytes == file.Length
+                        && Sha256OfFile(file.FullName) == receipt.Sha256)
+                    {
+                        file.Delete();
+                        _outboxBytes = null;
+                    }
+                }
+            }
+
+            if (changed)
+            {
+                SaveLedger(ledger);
+            }
+
+            if (confirmed > 0)
+            {
+                _logger.LogInformation(
+                    "Data outbox: {Count} daily archive(s) confirmed uploaded by stonk-data-sync; deleted from the outbox.", confirmed);
+            }
+
+            return confirmed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException)
+        {
+            if (!_loggedReceiptsProblem)
+            {
+                _logger.LogWarning(
+                    "Data outbox: the upload receipts {File} could not be read: {Error} No recorded day is freed until they can. The trading loop is not affected.",
+                    _options.UploadReceiptsFile, ex.Message);
+                _loggedReceiptsProblem = true;
+            }
+
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// The day's archive was confirmed uploaded and its files have not changed since:
+    /// Google Drive holds exactly what the server holds, so the server may free the day.
+    /// </summary>
+    public bool IsUploaded(DateOnly date) => UploadedCheck()(date);
+
+    /// <summary><see cref="IsUploaded"/> for many days, reading the ledger once.</summary>
+    public Func<DateOnly, bool> UploadedCheck()
+    {
+        if (!_options.Enabled)
+        {
+            return _ => false;
+        }
+
+        var ledger = LoadLedger();
+        var store = _storage.Store;
+        return date => ledger.Uploaded.GetValueOrDefault(Format(date)) is { } uploaded
+                       && uploaded.Fingerprint == Fingerprint(store, date);
+    }
+
+    /// <summary>Archives written before the ledger kept hashes: hash them where they still are.</summary>
+    private bool AdoptArchivesWithoutHash(Ledger ledger)
+    {
+        var changed = false;
+        foreach (var (key, fingerprint) in ledger.Days)
+        {
+            if (ledger.Archives.ContainsKey(key)
+                || !DateOnly.TryParseExact(key, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
             {
                 continue;
             }
 
-            total -= file.Length;
-            var recent = now.UtcDateTime - file.LastWriteTimeUtc < TimeSpan.FromDays(2);
-            file.Delete();
-            if (recent)
+            var path = Path.Combine(_options.Directory, DailyArchive.FileName(date));
+            if (File.Exists(path))
             {
-                _logger.LogWarning(
-                    "Data outbox: deleted {File}, written less than two days ago, to stay under DataOutbox:MaxTotalMegabytes={Cap}. " +
-                    "It may not have been uploaded; raise the cap if this repeats.",
-                    file.Name, _options.MaxTotalMegabytes);
+                ledger.Archives[key] = new ArchiveEntry { Fingerprint = fingerprint, Sha256 = Sha256OfFile(path), Bytes = new FileInfo(path).Length };
+                changed = true;
             }
         }
+
+        return changed;
+    }
+
+    private static string Sha256OfFile(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexStringLower(SHA256.HashData(stream));
     }
 
     /// <summary>What the day's files look like now (names, sizes, write times), or <c>null</c> when it has no bars.</summary>
@@ -335,7 +517,15 @@ public sealed class DataOutbox
         }
 
         var ledger = JsonSerializer.Deserialize<Ledger>(File.ReadAllText(LedgerPath), JsonOptions);
-        return ledger is { Version: 1, Days: not null } ? ledger : new Ledger();
+        if (ledger is not { Version: 1, Days: not null })
+        {
+            return new Ledger();
+        }
+
+        // Ledgers written before these two existed have neither.
+        ledger.Archives ??= new Dictionary<string, ArchiveEntry>(StringComparer.Ordinal);
+        ledger.Uploaded ??= new Dictionary<string, ArchiveEntry>(StringComparer.Ordinal);
+        return ledger;
     }
 
     private void SaveLedger(Ledger ledger)
@@ -357,11 +547,29 @@ public sealed class DataOutbox
 
     private static string Format(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-    /// <summary>Which days are in the outbox, with the fingerprint of the files each was written from.</summary>
+    /// <summary>
+    /// Which days are in the outbox, with the fingerprint of the files each was written from.
+    /// Still version 1: the two later dictionaries are optional, and an older worker skips them.
+    /// </summary>
     private sealed class Ledger
     {
         public int Version { get; set; } = 1;
 
         public Dictionary<string, string> Days { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>The last archive written for each day.</summary>
+        public Dictionary<string, ArchiveEntry> Archives { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>The last archive of each day the upload receipts confirmed.</summary>
+        public Dictionary<string, ArchiveEntry> Uploaded { get; set; } = new(StringComparer.Ordinal);
+    }
+
+    private sealed class ArchiveEntry
+    {
+        public string Fingerprint { get; set; } = string.Empty;
+
+        public string Sha256 { get; set; } = string.Empty;
+
+        public long Bytes { get; set; }
     }
 }

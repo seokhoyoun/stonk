@@ -22,6 +22,7 @@ internal sealed class MarketDataHarness : IDisposable
         bool withCredentials = true,
         bool createParent = true,
         Action<DataOutboxOptions>? outbox = null,
+        string? feedFile = null,
         params string[] symbols)
     {
         Root = Path.Combine(Path.GetTempPath(), $"stonk-market-data-tests-{Guid.NewGuid():N}");
@@ -33,7 +34,14 @@ internal sealed class MarketDataHarness : IDisposable
 
         Options = new MarketDataOptions { DataDirectory = Path.Combine(parent, "market-data"), MinFreeMegabytes = 0 };
         configure?.Invoke(Options);
-        OutboxOptions = new DataOutboxOptions { Directory = Path.Combine(parent, "outbox") };
+        OutboxOptions = new DataOutboxOptions
+        {
+            Directory = Path.Combine(parent, "outbox"),
+            UploadReceiptsFile = Path.Combine(Root, "sync-receipts", "uploaded.tsv")
+        };
+        FeedOptions = feedFile is null
+            ? new MagicFormulaFeedOptions { Enabled = false }
+            : new MagicFormulaFeedOptions { Enabled = true, FeedFilePath = feedFile };
         outbox?.Invoke(OutboxOptions);
         Broker = new FakeBrokerInfo(withCredentials);
         Symbols = symbols.Length == 0 ? [A] : [.. symbols];
@@ -47,6 +55,17 @@ internal sealed class MarketDataHarness : IDisposable
     public MarketDataOptions Options { get; }
 
     public DataOutboxOptions OutboxOptions { get; }
+
+    public MagicFormulaFeedOptions FeedOptions { get; }
+
+    /// <summary>Free room the disk guard sees; <c>null</c> means unknown (enough).</summary>
+    public long? FreeBytes { get; set; }
+
+    public CapturingLogger<MarketDataDiskGuard> DiskLog { get; } = new();
+
+    public MarketDataWatchlist Watchlist { get; private set; } = null!;
+
+    public DataOutbox Outbox { get; private set; } = null!;
 
     public TradingDayLog DayLog { get; private set; } = null!;
 
@@ -111,7 +130,7 @@ internal sealed class MarketDataHarness : IDisposable
     private MarketDataService CreateService()
     {
         var options = Microsoft.Extensions.Options.Options.Create(Options);
-        var feedOptions = Microsoft.Extensions.Options.Options.Create(new MagicFormulaFeedOptions { Enabled = false });
+        var feedOptions = Microsoft.Extensions.Options.Options.Create(FeedOptions);
         Log = new CapturingLogger<MarketDataService>();
         Storage = new MarketDataStorage(options);
         Recorder = new MinuteBarRecorder(options, new CapturingLogger<MinuteBarRecorder>());
@@ -119,7 +138,9 @@ internal sealed class MarketDataHarness : IDisposable
             new JsonMagicFormulaFeedProvider(feedOptions, new CapturingLogger<JsonMagicFormulaFeedProvider>(), Time),
             feedOptions,
             Microsoft.Extensions.Options.Options.Create(new WorkerOptions { WatchSymbols = Symbols }),
-            Time);
+            Time,
+            options);
+        Watchlist = watchlist;
         DayLog = new TradingDayLog(Storage, new CapturingLogger<TradingDayLog>());
         OutboxLog = new CapturingLogger<DataOutbox>();
         var outbox = new DataOutbox(
@@ -130,6 +151,7 @@ internal sealed class MarketDataHarness : IDisposable
             Microsoft.Extensions.Options.Options.Create(Risk),
             Time,
             OutboxLog);
+        Outbox = outbox;
         return new MarketDataService(
             options,
             Broker,
@@ -143,6 +165,7 @@ internal sealed class MarketDataHarness : IDisposable
             Time,
             Log,
             DayLog,
-            outbox);
+            outbox,
+            new MarketDataDiskGuard(options, Storage, DiskLog, () => FreeBytes));
     }
 }

@@ -10,12 +10,17 @@ namespace Stonk.Worker.MarketData;
 /// Records minute bars on the server (docs/market-data.md). One call to
 /// <see cref="TickAsync"/> does, in this order:
 ///   1. writes the finished bars the trading loop got from the broker since the last call;
-///   2. once a day, deletes what is past the retention period or above the size cap;
-///   3. during the session, notes the day's watchlist and session (<see cref="TradingDayLog"/>);
+///   2. keeps the server's window: with the daily archives off, once a day it deletes what is
+///      past the retention period or above the size cap; with them on, while the market is
+///      closed it frees only days whose archive the upload receipts confirm (oldest first);
+///   3. during the session, notes the day's trading and recording lists and session (<see cref="TradingDayLog"/>);
 ///   4. only while the market is closed, one step: first the whole of today once more
 ///      from the broker (after the close, for the final values), then one daily archive
 ///      into the outbox when that is on (<see cref="DataOutbox"/>, disk only), then the
 ///      next missing symbol-day of the past from the broker.
+/// The symbols are the recording list (<see cref="MarketDataWatchlist"/>). Below the free-disk
+/// floor (<see cref="MarketDataDiskGuard"/>) the backfill and the after-close fetch of the
+/// symbols that are not traded pause; the trading list's are still fetched.
 /// It makes no broker call of its own while the market is or may be open, none
 /// without credentials, and none that is not a read-only candle or calendar
 /// query. Every failure ends in a log line; nothing here can stop the trading loop.
@@ -38,7 +43,13 @@ public sealed class MarketDataService
     private readonly TimeZoneInfo _zone;
     private readonly TradingDayLog? _dayLog;
     private readonly DataOutbox? _outbox;
+    private readonly MarketDataDiskGuard? _diskGuard;
     private DateOnly? _todayFinalFor;
+    private ReleasedDays? _released;
+    private DateOnly? _releasedOn;
+    private long? _minuteBytes;
+    private bool _loggedBackfillWaiting;
+    private DateOnly? _warnedWaitingOn;
     private bool _loggedWatchlistProblem;
 
     private bool _loggedNoCredentials;
@@ -74,7 +85,8 @@ public sealed class MarketDataService
         TimeProvider timeProvider,
         ILogger<MarketDataService> logger,
         TradingDayLog? dayLog = null,
-        DataOutbox? outbox = null)
+        DataOutbox? outbox = null,
+        MarketDataDiskGuard? diskGuard = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _brokerInfo = brokerInfo ?? throw new ArgumentNullException(nameof(brokerInfo));
@@ -90,7 +102,14 @@ public sealed class MarketDataService
         _zone = MarketTimeZone.Resolve(_riskConfig.MarketSession.TimeZoneId);
         _dayLog = dayLog;
         _outbox = outbox;
+        _diskGuard = diskGuard;
     }
+
+    /// <summary>
+    /// The daily archives are on: Google Drive and the research machine are the long-term
+    /// store, and a recorded day leaves the server only once its upload is confirmed.
+    /// </summary>
+    public bool DeletesOnlyUploadedDays => _outbox is { Enabled: true };
 
     /// <summary>The market date right now.</summary>
     public DateOnly Today => DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), _zone).DateTime);
@@ -151,7 +170,11 @@ public sealed class MarketDataService
 
         if (_retentionDoneOn != today)
         {
-            RunRetention(today, now);
+            if (!DeletesOnlyUploadedDays)
+            {
+                RunRetention(today, now);
+            }
+
             _retentionDoneOn = today;
         }
 
@@ -163,6 +186,9 @@ public sealed class MarketDataService
             return false;
         }
 
+        // Disk only: what the upload receipts confirm may leave the server.
+        ReleaseUploadedDays(today, now);
+
         if (now < _pausedUntil)
         {
             return StepOutbox(today);
@@ -170,10 +196,11 @@ public sealed class MarketDataService
 
         try
         {
-            var symbols = await _watchlist.ResolveAsync(cancellationToken).ConfigureAwait(false);
-            var worked = await FetchTodayStepAsync(store, symbols, today, local, cancellationToken).ConfigureAwait(false)
+            var lists = await _watchlist.ResolveListsAsync(cancellationToken).ConfigureAwait(false);
+            var lowDisk = _diskGuard?.IsLow() == true;
+            var worked = await FetchTodayStepAsync(store, lists, lowDisk, today, local, cancellationToken).ConfigureAwait(false)
                          || StepOutbox(today)
-                         || await BackfillStepAsync(store, symbols, today, cancellationToken).ConfigureAwait(false);
+                         || (!lowDisk && await BackfillStepAsync(store, lists.Recording, today, cancellationToken).ConfigureAwait(false));
             if (worked)
             {
                 _consecutiveErrors = 0;
@@ -220,11 +247,21 @@ public sealed class MarketDataService
 
         var store = _storage.Store;
         var today = Today;
+        var released = ReleasedDays.Load(_storage.StateDirectory);
         int written = 0, empty = 0, skipped = 0;
         for (var date = to; date >= from; date = date.AddDays(-1))
         {
             if (date > today || IsWeekend(date))
             {
+                continue;
+            }
+
+            // Uploaded and freed: a file added now would go out as an archive of part of the
+            // day and replace the whole day on the research machine.
+            if (released.Contains(date))
+            {
+                skipped += symbols.Count;
+                report($"{date:yyyy-MM-dd}: 올라간 것을 확인하고 서버에서 비운 날이라 건너뜀");
                 continue;
             }
 
@@ -275,8 +312,8 @@ public sealed class MarketDataService
 
         try
         {
-            var (symbols, origin) = await _watchlist.ResolveWithOriginAsync(cancellationToken).ConfigureAwait(false);
-            _dayLog.Observe(day, symbols, origin, _riskConfig.MarketSession.TimeZoneId, now);
+            var lists = await _watchlist.ResolveListsAsync(cancellationToken).ConfigureAwait(false);
+            _dayLog.Observe(day, lists.Trading, lists.Origin, _riskConfig.MarketSession.TimeZoneId, now, lists.Recording);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -406,7 +443,8 @@ public sealed class MarketDataService
     /// </summary>
     private async Task<bool> FetchTodayStepAsync(
         MinuteBarStore store,
-        IReadOnlyList<string> symbols,
+        MarketDataWatchlist.Lists lists,
+        bool lowDisk,
         DateOnly today,
         DateTimeOffset local,
         CancellationToken cancellationToken)
@@ -446,8 +484,16 @@ public sealed class MarketDataService
             _todayChecksFor = today;
         }
 
-        foreach (var symbol in symbols.Concat(store.ListSymbols(today)).Distinct(StringComparer.Ordinal))
+        // Below the free-disk floor only the trading list's day is fetched again; the others
+        // keep the bars collected during the session (the backfill finishes them later).
+        var trading = new HashSet<string>(lists.Trading, StringComparer.Ordinal);
+        foreach (var symbol in lists.Recording.Concat(store.ListSymbols(today)).Distinct(StringComparer.Ordinal))
         {
+            if (lowDisk && !trading.Contains(symbol))
+            {
+                continue;
+            }
+
             if (!_todayChecked.Add(symbol))
             {
                 continue;
@@ -530,7 +576,17 @@ public sealed class MarketDataService
             return false;
         }
 
+        if (BackfillMustWait(today))
+        {
+            return false;
+        }
+
         var (date, symbol) = _backfillQueue.Dequeue();
+        if (DeletesOnlyUploadedDays && Released.Contains(date))
+        {
+            return true; // freed after upload while waiting in the queue: not fetched again
+        }
+
         IReadOnlyList<MinuteBar> bars;
         try
         {
@@ -550,6 +606,10 @@ public sealed class MarketDataService
         else
         {
             store.Write(date, symbol, MinuteBarFile.SourceTossCandles, bars);
+            if (_minuteBytes is not null)
+            {
+                _minuteBytes += new FileInfo(store.GetPath(date, symbol)).Length;
+            }
         }
 
         _backfillFetched++;
@@ -593,9 +653,11 @@ public sealed class MarketDataService
         }
 
         var valid = symbols.Where(MinuteBarFile.IsValidSymbol).ToList();
+        var released = DeletesOnlyUploadedDays ? Released : null;
         for (var date = today.AddDays(-1); date >= oldest; date = date.AddDays(-1))
         {
-            if (IsWeekend(date))
+            // A day freed after its upload is on Google Drive and the research machine.
+            if (IsWeekend(date) || released?.Contains(date) == true)
             {
                 continue;
             }
@@ -624,6 +686,104 @@ public sealed class MarketDataService
         {
             _logger.LogInformation("Backfill of past minute bars: nothing to fetch.");
             _backfillCompleteLogged = true;
+        }
+    }
+
+    private ReleasedDays Released => _released ??= ReleasedDays.Load(_storage.StateDirectory);
+
+    /// <summary>
+    /// With the daily archives on: while the recorded bars are at <c>MarketData:MaxTotalMegabytes</c>,
+    /// the backfill waits until uploads are confirmed and old days are freed (said once each time).
+    /// </summary>
+    private bool BackfillMustWait(DateOnly today)
+    {
+        if (!DeletesOnlyUploadedDays || _options.MaxTotalMegabytes <= 0)
+        {
+            return false;
+        }
+
+        _minuteBytes ??= MarketDataRetention.TotalBytes(_storage.MinuteDirectory, _timeProvider.GetUtcNow().UtcDateTime);
+        var cap = _options.MaxTotalMegabytes * 1024L * 1024L;
+        var wait = _minuteBytes >= cap;
+        if (wait && !_loggedBackfillWaiting)
+        {
+            _logger.LogInformation(
+                "Backfill of past minute bars is waiting: the recorded bars take {Megabytes} MB, at MarketData:MaxTotalMegabytes={Cap}. " +
+                "Old days are freed once stonk-data-sync confirms their upload, then it goes on ({Remaining} symbol-day(s) to go). The trading loop is not affected.",
+                _minuteBytes / (1024 * 1024), _options.MaxTotalMegabytes, _backfillQueue.Count);
+        }
+
+        _loggedBackfillWaiting = wait;
+        return wait;
+    }
+
+    /// <summary>
+    /// With the daily archives on, while the market is closed: reads the upload receipts and,
+    /// when they confirmed something new (or the day changed), frees the days outside the
+    /// window whose upload is confirmed, oldest first. Disk only; never throws.
+    /// </summary>
+    private void ReleaseUploadedDays(DateOnly today, DateTimeOffset now)
+    {
+        if (!DeletesOnlyUploadedDays)
+        {
+            return;
+        }
+
+        try
+        {
+            var confirmed = _outbox!.RefreshUploads();
+            if (confirmed == 0 && _releasedOn == today)
+            {
+                return;
+            }
+
+            _releasedOn = today;
+            var released = Released;
+            var freedAny = false;
+            var result = MarketDataRetention.ReleaseUploaded(
+                _storage.MinuteDirectory,
+                _options.KeepDays,
+                _options.RetentionDays,
+                _options.MaxTotalMegabytes * 1024L * 1024L,
+                today,
+                now.UtcDateTime,
+                _outbox.UploadedCheck(),
+                (date, files) =>
+                {
+                    // Noted before the files go, so the backfill never fetches the day again.
+                    released.Add(date, files);
+                    released.Save();
+                    freedAny = true;
+                },
+                out var waiting);
+            _minuteBytes = result.BytesAfter;
+
+            if (result.DeletedDates.Count > 0)
+            {
+                _logger.LogInformation(
+                    "Freed {Count} recorded day(s) from the server ({First:yyyy-MM-dd} to {Last:yyyy-MM-dd}): their archives are confirmed uploaded. {BeforeMegabytes} MB -> {AfterMegabytes} MB.",
+                    result.DeletedDates.Count, result.DeletedDates[0], result.DeletedDates[^1],
+                    result.BytesBefore / (1024 * 1024), result.BytesAfter / (1024 * 1024));
+            }
+
+            if (waiting > 0 && _warnedWaitingOn != today
+                && _options.MaxTotalMegabytes > 0 && result.BytesAfter > _options.MaxTotalMegabytes * 1024L * 1024L)
+            {
+                _warnedWaitingOn = today;
+                _logger.LogWarning(
+                    "The recorded bars take {Megabytes} MB, above MarketData:MaxTotalMegabytes={Cap}, and {Waiting} old day(s) wait for stonk-data-sync to confirm their upload. " +
+                    "Nothing is deleted before that. Is stonk-data-sync.timer running (docs/data-sync.md)? The trading loop is not affected.",
+                    result.BytesAfter / (1024 * 1024), _options.MaxTotalMegabytes, waiting);
+            }
+
+            if (freedAny)
+            {
+                _backfillPlanKey = null; // the plan no longer holds the freed days
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger.LogWarning("Freeing uploaded days failed: {Error} The trading loop is not affected.", ex.Message);
         }
     }
 

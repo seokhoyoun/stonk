@@ -73,7 +73,7 @@ Stonk.sln
 
 ## 말파이트(Malphite) 마법공식 피드 연동
 
-`stonk`는 마법공식 스크리닝 결과 JSON 피드를 읽어 상위 `TopN`(기본 `30`)개 종목을 감시 유니버스로 자동 로드합니다. 상세 스키마와 버전 호환 규칙은 [docs/malphite-feed-spec.md](docs/malphite-feed-spec.md)를 참고하세요. 피드는 말파이트 봇이 만들거나, 서버의 별도 유닛(`Stonk.Worker magic-formula run`, 기본 꺼짐, 증권사를 부르지 않음)이 평일 장 마감 뒤 네이버 금융·WiseReport, 다음 금융, Yahoo Finance에서 모아 직접 만듭니다 ([docs/magic-formula.md](docs/magic-formula.md)).
+`stonk`는 마법공식 스크리닝 결과 JSON 피드를 읽어 상위 `TopN`(기본 `30`)개 종목을 감시 유니버스로 자동 로드합니다. 분봉은 그보다 넓은 상위 `MarketData:RecordTopN`(기본 `200`)개 종목을 기록하고, 서버에는 최근 날만 두며 오래된 날은 구글 드라이브에 올라간 것이 확인된 뒤 비웁니다 ([docs/market-data.md](docs/market-data.md)). 상세 스키마와 버전 호환 규칙은 [docs/malphite-feed-spec.md](docs/malphite-feed-spec.md)를 참고하세요. 피드는 말파이트 봇이 만들거나, 서버의 별도 유닛(`Stonk.Worker magic-formula run`, 기본 꺼짐, 증권사를 부르지 않음)이 평일 장 마감 뒤 네이버 금융·WiseReport, 다음 금융, Yahoo Finance에서 모아 직접 만듭니다 ([docs/magic-formula.md](docs/magic-formula.md)).
 
 - **기본 피드 경로**: `/home/hatch/shared/stonk-feeds/magic-formula/latest.json` (`MalphiteFeed:FeedFilePath` 또는 환경변수 `MALPHITE_FEED_PATH`로 재정의 가능)
 - **자동 리로드 & 안전 폴백**: 피드 파일의 수정 시각/날짜 변경 시 자동으로 다시 읽으며, 파일이 아직 없거나 스키마 검증에 실패해도 워커가 중단되지 않고 경고 로그와 함께 `Worker:WatchSymbols`로 폴백합니다.

@@ -125,6 +125,11 @@ install -d -m 2775 -o root -g stonk-feed /var/lib/stonk/feeds/magic-formula
 # through the "other" bits) only reads them. Its unit also mounts everything
 # read-only (ProtectSystem=strict), and a recipe is applied only while DryRun is on.
 install -d -m 0755 -o stonk-sync -g stonk-sync /var/lib/stonk/recipes
+# Upload receipts: stonk-data-sync (as stonk-sync) writes which archives it has
+# checked on the remote; the worker (stonk, through the "other" bits) only reads
+# them, and frees a recorded day from this server only once its archive is listed
+# (docs/data-sync.md). The upload unit still cannot read the worker's other files.
+install -d -m 0755 -o stonk-sync -g stonk-sync /var/lib/stonk/sync-receipts
 install -d -m 0700 -o root -g root /var/lib/stonk-updater
 install -d -m 0755 -o root -g root /etc/stonk-sync
 # rclone's config (the Google login) and its token refreshes: stonk-sync only.

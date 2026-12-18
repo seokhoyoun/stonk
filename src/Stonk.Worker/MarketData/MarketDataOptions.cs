@@ -17,13 +17,40 @@ public sealed class MarketDataOptions
     /// </summary>
     public string DataDirectory { get; set; } = "/var/lib/stonk-worker/market-data";
 
-    /// <summary>Trading days older than this many calendar days are deleted. 0 keeps everything.</summary>
+    /// <summary>
+    /// Trading days older than this many calendar days are deleted (with the daily archives on:
+    /// only once their archive is confirmed uploaded). It is also how far back the backfill goes
+    /// at most. 0 keeps everything.
+    /// </summary>
     public int RetentionDays { get; set; } = 1500;
 
-    /// <summary>When the recorded bars take more room than this, the oldest days are deleted. 0 means no cap.</summary>
+    /// <summary>
+    /// The size of the server's window of recorded bars. With the daily archives on
+    /// (<c>DataOutbox:Enabled</c>), the oldest days whose archive is confirmed uploaded are freed
+    /// to stay under it, a day not confirmed is never deleted, and the backfill waits while the
+    /// folder is at this size. With the archives off, the oldest days are simply deleted.
+    /// 0 means no cap. docs/market-data.md has the size math (calculated, not measured).
+    /// </summary>
     public int MaxTotalMegabytes { get; set; } = 2048;
 
-    /// <summary>Nothing is written while the disk has less free room than this.</summary>
+    /// <summary>
+    /// With the daily archives on: days older than this many calendar days are freed from the
+    /// server once their archive is confirmed uploaded (Google Drive and the research machine
+    /// keep them). The last 7 days always stay. 0 frees by size only (<see cref="MaxTotalMegabytes"/>).
+    /// </summary>
+    public int KeepDays { get; set; } = 90;
+
+    /// <summary>
+    /// Below this much free disk, the backfill, the recording of the symbols that are not traded
+    /// and their after-close fetch pause (said once). The trading list's bars are still recorded
+    /// and trading is never affected. 0 turns this off.
+    /// </summary>
+    public int LowDiskFreeMegabytes { get; set; } = 1024;
+
+    /// <summary>
+    /// Last resort: nothing at all is written while the disk has less free room than this
+    /// (the trading loop still trades). Keep it below <see cref="LowDiskFreeMegabytes"/>.
+    /// </summary>
     public int MinFreeMegabytes { get; set; } = 200;
 
     /// <summary>
@@ -54,6 +81,21 @@ public sealed class MarketDataOptions
     /// in milliseconds. These fetches are never urgent.
     /// </summary>
     public int FetchPauseMilliseconds { get; set; } = 300;
+
+    /// <summary>
+    /// How many of the Malphite feed's top symbols are recorded. The trading list
+    /// (<c>MalphiteFeed:TopN</c>) is always recorded whatever this says, and trading itself
+    /// never looks at this setting. Without a usable feed only the trading list is recorded.
+    /// 0 records only the trading list.
+    /// </summary>
+    public int RecordTopN { get; set; } = 200;
+
+    /// <summary>
+    /// During the session, how many candle queries for the recording-only symbols may be in
+    /// flight at once. All of them still wait for the same candle rate limit (half of the
+    /// documented 20 per second); this only keeps a slow answer from leaving that limit unused.
+    /// </summary>
+    public int RecordParallelQueries { get; set; } = 3;
 
     /// <summary>Seconds between two checks for work while there is none.</summary>
     public int IdleSeconds { get; set; } = 5;

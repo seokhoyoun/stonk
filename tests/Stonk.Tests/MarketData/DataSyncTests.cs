@@ -319,7 +319,7 @@ public sealed class DataSyncTests : IDisposable
     }
 
     [Fact]
-    public async Task TheOutboxStaysUnderItsCap_ByDeletingTheOldestArchives()
+    public async Task AtItsCap_TheOutboxWaitsForUploads_AndNeverDeletesAnArchiveThatIsNotConfirmed()
     {
         using var h = Server(o =>
         {
@@ -337,10 +337,33 @@ public sealed class DataSyncTests : IDisposable
         WriteSyntheticDays(h, Monday, 1);
         h.Time.SetKst(2026, 12, 16, 20, 0);
         await h.TickUntilIdleAsync();
+        await h.TickUntilIdleAsync();
+
+        // Nothing deleted, nothing new: the two waiting archives fill the outbox.
+        Assert.True(File.Exists(oldest));
+        Assert.True(File.Exists(older));
+        Assert.False(File.Exists(Path.Combine(h.OutboxOptions.Directory, DailyArchive.FileName(Monday))));
+        Assert.Single(h.OutboxLog.Entries, e => e.Message.Contains("No new archive is written until stonk-data-sync confirms uploads", StringComparison.Ordinal));
+
+        // The upload unit confirms them: they leave the outbox and Monday's archive follows.
+        WriteReceipts(h, oldest, older);
+        h.Time.Advance(TimeSpan.FromMinutes(1));
+        await h.TickUntilIdleAsync();
 
         Assert.False(File.Exists(oldest));
-        Assert.True(File.Exists(older));
+        Assert.False(File.Exists(older));
         Assert.True(File.Exists(Path.Combine(h.OutboxOptions.Directory, DailyArchive.FileName(Monday))));
+    }
+
+    /// <summary>What stonk-data-sync writes after its check: name, size, SHA-256, time.</summary>
+    internal static void WriteReceipts(MarketDataHarness h, params string[] archives)
+    {
+        var lines = archives.Select(path =>
+            $"{Path.GetFileName(path)}\t{new FileInfo(path).Length}\t{Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)))}\t2026-12-16T11:20:00Z\n");
+        Directory.CreateDirectory(Path.GetDirectoryName(h.OutboxOptions.UploadReceiptsFile)!);
+        var existing = File.Exists(h.OutboxOptions.UploadReceiptsFile) ? File.ReadAllText(h.OutboxOptions.UploadReceiptsFile) : string.Empty;
+        File.WriteAllText(h.OutboxOptions.UploadReceiptsFile, existing + string.Concat(lines));
+        File.SetLastWriteTimeUtc(h.OutboxOptions.UploadReceiptsFile, DateTime.UtcNow.AddSeconds(existing.Length + lines.Count()));
     }
 
     [Fact]

@@ -80,6 +80,12 @@ manifest.json                   # 목록: 파일마다 크기와 SHA-256, 그리
     "origin": "feed 2026-12-15",
     "firstSeenAt": "2026-12-16T00:00:04+00:00",
     "changes": []
+  },
+  "recorded": {
+    "symbols": ["005930", "000660", "035420"],
+    "origin": "feed 2026-12-15",
+    "firstSeenAt": "2026-12-16T00:00:04+00:00",
+    "changes": []
   }
 }
 ```
@@ -93,8 +99,11 @@ manifest.json                   # 목록: 파일마다 크기와 SHA-256, 그리
 | `watchlist.origin` | `feed <피드의 기준일>` 또는 `watch-symbols` (피드가 없어 `Worker:WatchSymbols`를 쓴 날) |
 | `watchlist.changes` | 장중에 목록이 바뀌었으면 그 시각과 새 목록 |
 | `watchlist` 전체가 `null` | 그날 워커가 장중에 돌지 않았던 날 (예: 꺼져 있던 동안의 날을 과거 분봉 받기가 채운 날) |
+| `recorded` | 그날 워커가 분봉을 기록한 종목 (기록 종목, 피드 상위 `MarketData:RecordTopN`, [market-data.md](market-data.md#감시-종목과-피드)). 모양은 `watchlist`와 같고 `watchlist`의 종목을 언제나 담습니다. 이것이 생기기 전의 날과 워커가 장중에 돌지 않았던 날에는 없거나 `null`입니다 |
 
-워커는 장중(정규장 시간이고 장 운영 정보가 "열림"인 동안)에 매매 루프와 같은 방법으로 감시 종목을 정하고([market-data.md의 "감시 종목과 피드"](market-data.md#감시-종목과-피드)), 처음 본 목록과 바뀐 것을 서버의 `/var/lib/stonk-worker/market-data/state/days/YYYY-MM-DD.json`에 적습니다. 목록이 바뀔 때만 씁니다. 이 기록은 묶음을 끈 서버에서도 쌓이므로, 나중에 묶음을 켜면 그 전의 날에도 감시 종목이 들어갑니다.
+**`watchlist`는 예전 그대로 매매 종목(30)입니다.** 검증은 `watchlist`를 그날의 감시 종목으로 쓰므로, 기록 종목이 200으로 늘어도 검증이 보는 종목은 늘지 않습니다. `recorded`는 무엇이 기록되었는지 알리는 것일 뿐 검증이 읽지 않습니다. `recorded`를 더하면서 `day.json`의 `version`(1)과 묶음의 버전(2)은 올리지 않았습니다: 없어도 되는 항목이라 예전 파일이 그대로 읽히고, 그것을 모르는 예전 검증 도구(`import-days`, `run`)는 건너뜁니다 (시험이 둘 다 확인합니다).
+
+워커는 장중(정규장 시간이고 장 운영 정보가 "열림"인 동안)에 매매 루프와 같은 방법으로 감시 종목(매매 종목)과 기록 종목을 정하고([market-data.md의 "감시 종목과 피드"](market-data.md#감시-종목과-피드)), 처음 본 목록과 바뀐 것을 서버의 `/var/lib/stonk-worker/market-data/state/days/YYYY-MM-DD.json`에 적습니다. 목록이 바뀔 때만 씁니다. 이 기록은 묶음을 끈 서버에서도 쌓이므로, 나중에 묶음을 켜면 그 전의 날에도 감시 종목이 들어갑니다.
 
 버전 1 묶음(`market-data export`)은 그대로 읽힙니다. 버전 2를 모르는 예전 검증 도구는 `day.json`을 "들어 있으면 안 되는 항목"으로 보고 거절합니다.
 
@@ -104,14 +113,19 @@ manifest.json                   # 목록: 파일마다 크기와 SHA-256, 그리
 | --- | --- | --- |
 | `DataOutbox__Enabled` | `false` | 켜면 하루 묶음을 씁니다 |
 | `DataOutbox__Directory` | `/var/lib/stonk-worker/outbox` | 묶음 폴더. 그 위 폴더(`StateDirectory`)는 워커가 만들지 않습니다 |
-| `DataOutbox__MaxTotalMegabytes` | `1024` | 묶음 폴더의 합이 이를 넘으면 가장 오래된 날의 묶음부터 지웁니다. `0`이면 한도 없음. 기록한 분봉은 지우지 않습니다 |
+| `DataOutbox__MaxTotalMegabytes` | `1024` | 올라가기를 기다리는 묶음의 합이 이에 닿으면 업로드가 확인될 때까지 새 묶음을 쓰지 않습니다 (한 번 알림). 확인되지 않은 묶음은 지우지 않습니다. `0`이면 한도 없음 |
+| `DataOutbox__UploadReceiptsFile` | `/var/lib/stonk/sync-receipts/uploaded.tsv` | 올리는 유닛이 쓰는 업로드 영수증. 워커는 읽기만 합니다 |
+
+**하루 묶음을 켜면 서버의 분봉은 올라간 것이 확인된 뒤에만 지워집니다.** 서버는 최근 날의 창(`MarketData__KeepDays`, 기본 90일)과 용량 한도(`MarketData__MaxTotalMegabytes`, 기본 2,048MB)만 두고, 그 밖의 날은 업로드 영수증이 그 묶음을 확인한 뒤에 비웁니다. 구글 드라이브와 연구용 PC가 오래 두는 곳입니다. 자세한 규칙과 디스크 여유 하한은 [market-data.md의 "서버에 두는 기간"](market-data.md#서버에-두는-기간)에 있습니다.
 
 언제 무엇을 쓰는가:
 
 - **오늘**: 장이 끝나고 그날의 최종 분봉을 모두 받은 뒤(`MarketData:AfterCloseDelayMinutes`, 기본 장 마감 40분 뒤부터). 장 마감 뒤 다시 받기를 끈 서버(`MarketData__ExactBarsAfterClose=false`)에서는 그 시각이 되면 씁니다.
 - **지난날**: 분봉이 있는데 아직 묶음으로 쓰지 않은 모든 날. 그래서 워커가 꺼져 있던 동안의 날, 묶음을 켜기 전의 날도 따라잡습니다 (처음 켜면 쌓인 날 전부를 최근 날부터 씁니다).
 - **다시 쓰기**: 이미 쓴 날의 파일이 그 뒤에 바뀌면(과거 분봉 받기가 종목을 더했거나, 장중에 모은 봉을 최종 봉으로 바꿨으면) 그날을 다시 씁니다. 같은 이름이므로 rclone이 원격의 것을 바꾸고, 연구용 PC는 더 새 묶음으로 그날을 바꿉니다.
-- **같은 일을 두 번 하지 않습니다.** 어느 날을 어떤 파일들로 썼는지 `/var/lib/stonk-worker/market-data/state/outbox.json`에 적습니다(파일 이름, 크기, 쓴 시각의 지문). 바뀐 것이 없으면 다시 쓰지 않습니다. 용량 한도로 묶음 폴더에서 지운 날도 다시 쓰지 않습니다.
+- **같은 일을 두 번 하지 않습니다.** 어느 날을 어떤 파일들로 썼는지 `/var/lib/stonk-worker/market-data/state/outbox.json`에 적습니다(파일 이름, 크기, 쓴 시각의 지문, 그리고 묶음의 SHA-256과 크기). 바뀐 것이 없으면 다시 쓰지 않습니다.
+- **올라간 것이 확인된 묶음은 묶음 폴더에서 지웁니다.** 원격에 같은 것이 있으므로 서버에 둘 까닭이 없습니다. 확인되기 전에 묶음이 사라졌으면(손으로 지웠거나 예전 워커가 한도로 지웠으면) 그날을 다시 씁니다.
+- 예전 워커가 쓴 묶음(장부에 SHA-256이 없는 것)은 묶음 폴더에 남아 있으면 처음 영수증을 읽을 때 해시를 재어 장부에 넣으므로, 다음 업로드 확인에 함께 확인됩니다.
 - 장중에는 쓰지 않습니다. 장 밖에서도 한 번에 묶음 하나씩, 오늘의 최종 분봉 받기 뒤, 과거 분봉 받기 앞에 씁니다.
 - 묶음은 같은 폴더의 임시 이름(`.stonk-day-….tmp`)으로 다 쓴 뒤 이름을 바꿉니다. 올리는 쪽은 `stonk-day-*.tar.gz`만 올리므로 반쯤 쓴 파일은 올라가지 않습니다.
 - 권한: 묶음 폴더는 `0750`, 묶음은 `0640`, 둘 다 `stonk:stonk`입니다. 올리는 유닛이 `stonk` 그룹으로 이것만 읽습니다. 워커의 다른 파일(분봉, 토큰, 가상 계좌)은 `0700`/`0600`이라 읽지 못합니다.
@@ -120,12 +134,14 @@ manifest.json                   # 목록: 파일마다 크기와 SHA-256, 그리
 
 ```text
 Data outbox is on: each trading day is written as one archive into /var/lib/stonk-worker/outbox after its final bars are stored (cap 1024 MB).
-Data outbox: wrote stonk-day-2026-12-16.tar.gz (30 symbol(s), 11730 bars, watchlist 30 symbol(s), session open).
+Data outbox: wrote stonk-day-2026-12-16.tar.gz (200 symbol(s), 78200 bars, watchlist 30 symbol(s), session open).
+Data outbox: 3 daily archive(s) confirmed uploaded by stonk-data-sync; deleted from the outbox.
+Freed 1 recorded day(s) from the server (2026-09-16 to 2026-09-16): their archives are confirmed uploaded. 1850 MB -> 1847 MB.
 ```
 
 처음 켰을 때처럼 여러 날을 따라잡을 때는 `Data outbox: N trading day(s) to write as archives …`와 끝났을 때의 한 줄만 남깁니다. 묶음 폴더에 쓰지 못하면 `Data outbox: could not write into … Trying again in 30 minutes. The trading loop is not affected.`가 남습니다.
 
-크기의 어림: 하루 30종목의 분봉 파일은 0.5MB쯤이고 gzip으로 몇 분의 일이 됩니다. 4년 치를 모두 따라잡아도 기본 한도 1,024MB 안에 듭니다. **이 크기는 가짜 시세로 잰 것이 아니라 계산한 값입니다.** 한도에 걸려 쓴 지 이틀이 안 된 묶음을 지우면 "올라가지 않았을 수 있다"는 경고가 남습니다. 그때는 한도를 올리십시오.
+크기의 어림: 하루 200종목의 분봉 파일은 3MB쯤이고 gzip으로 1/3~1/5(0.6~1MB)쯤으로 어림합니다. 확인된 묶음은 지워지므로 묶음 폴더에는 올라가기를 기다리는 것만 있고, 기본 한도 1,024MB는 그런 묶음 1,000~1,700일 치입니다. 구글 드라이브에는 4년 치가 0.6~1GB, 그 뒤 해마다 150~250MB쯤 쌓입니다. **이 크기는 가짜 시세로 잰 것이 아니라 계산한 값입니다.** 실제 서버에서 첫 묶음의 크기를 보십시오. 한도에 닿으면 `Data outbox: the archives waiting for upload take N MB … Is stonk-data-sync.timer running?`가 한 번 남습니다. 올리는 타이머가 도는지 보십시오.
 
 ## 서버: 올리는 쪽 (stonk-data-sync)
 
@@ -133,9 +149,10 @@ Data outbox: wrote stonk-day-2026-12-16.tar.gz (30 symbol(s), 11730 bars, watchl
 
 | 파일 | 하는 일 |
 | --- | --- |
-| `/usr/local/bin/stonk-data-sync` | 아래의 `rclone copy`를 한 번 돌립니다 |
+| `/usr/local/bin/stonk-data-sync` | 아래의 `rclone copy`를 한 번 돌리고, `rclone check`로 원격을 확인해 업로드 영수증을 씁니다 |
 | `stonk-data-sync.service` | 위 스크립트를 `stonk-sync` 계정으로, 가장 낮은 CPU·디스크 우선순위(`Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=25%`)와 45분 제한으로 돌립니다. 워커의 유닛과 어떤 의존도 없습니다 |
-| `stonk-data-sync.timer` | 매일 17:20, 19:20, 21:20, 23:20 (한국 시간, 10분 안의 무작위 지연). 서버가 꺼져 있어 놓친 실행은 켜진 뒤 곧 합니다 |
+| `stonk-data-sync.timer` | 장 밖 시간에 2시간마다: 17:20, 19:20, 21:20, 23:20, 01:20, 03:20, 05:20, 07:20 (한국 시간, 10분 안의 무작위 지연). 서버가 꺼져 있어 놓친 실행은 켜진 뒤 곧 합니다. 워커는 업로드가 확인되어야 오래된 날을 비우므로, 긴 과거 분봉 받기는 이 실행마다 한 걸음씩 나아갑니다 |
+| `/var/lib/stonk/sync-receipts/uploaded.tsv` | 업로드 영수증 (`stonk-sync`, 0644, 폴더 0755). 이 유닛이 쓰는 유일한 바깥 자리(`ReadWritePaths`)이고, 워커는 읽기만 합니다 |
 | `/etc/stonk-sync/sync.env` | 원격 이름과 폴더 (root, 0600). 비밀값은 없습니다 |
 | `/var/lib/stonk-sync/rclone.conf` | rclone의 설정과 구글 로그인 토큰 (`stonk-sync`, 0600). rclone이 씁니다 |
 
@@ -150,9 +167,10 @@ rclone copy /var/lib/stonk-worker/outbox <remote>:<folder>/daily \
 ```
 
 - `copy`이고 `sync`가 아닙니다. 원격의 파일은 서버에서 지워지지 않습니다.
+- **업로드 영수증.** 복사가 성공하면 `rclone check <outbox> <remote>:<folder>/daily --one-way --include 'stonk-day-*.tar.gz' --match <임시 파일>`로 원격에 같은 크기와 해시로 있는 묶음을 고릅니다. 복사 전에 잰 SHA-256과 그때 다시 잰 SHA-256이 같은 묶음만 `이름<탭>크기<탭>SHA-256<탭>UTC 시각` 한 줄로 영수증에 적습니다 (그사이 워커가 그 묶음을 다시 썼으면 적지 않습니다). 이름마다 가장 새 줄 하나만 두고, 파일은 임시 이름으로 다 쓴 뒤 이름을 바꿉니다. 끝에 `done; N of M archive(s) confirmed on the remote`가 남습니다. 영수증 폴더가 없으면(재설치 전) 그렇다고 한 줄 남기고 영수증 없이 끝납니다. 그러면 워커는 어떤 날도 비우지 않습니다.
 - 원격에 같은 크기와 시각의 파일이 있으면 다시 올리지 않으므로, 새 것이 없는 실행은 원격 폴더 목록을 한 번 보는 것으로 끝납니다.
 - 원격 이름이 비어 있으면 `not configured`, rclone이 없으면 `rclone is not installed`, 로그인 파일이 없으면 `rclone config … is missing`, 묶음 폴더가 아직 없으면 `outbox … does not exist yet`을 한 줄 남기고 성공으로 끝납니다. rclone이 실패하면 `upload failed (rclone exit N)`을 남기고 유닛이 실패로 끝납니다. 다음 타이머에 다시 합니다.
-- 유닛은 워커의 `/etc/stonk/stonk.env`(증권사 키)를 읽지 않고 볼 수도 없습니다(`InaccessiblePaths`). 증권사 키가 rclone에 넘어가지 않습니다.
+- 유닛은 워커의 `/etc/stonk/stonk.env`(증권사 키)를 읽지 않고 볼 수도 없습니다(`InaccessiblePaths`). 증권사 키가 rclone에 넘어가지 않습니다. 워커의 다른 파일(분봉, 토큰, 주문 기록)도 예전처럼 읽지 못합니다. 쓸 수 있는 바깥 자리는 영수증 폴더 하나뿐입니다.
 
 ## 서버에서 한 번 해야 하는 일
 
@@ -392,12 +410,15 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- import-days --archives
 - 워커가 꺼져 있던 동안의 날을 따라잡고, 과거 분봉 받기가 바꾼 날은 그날만 다시 쓰고, 연구용 PC는 그날을 더 새 묶음으로 바꿉니다.
 - 잘린 묶음, 해시가 맞지 않는 묶음, 시세 폴더에 아직 없는 날의 깨진 묶음을 거절하고 시세 폴더를 바꾸지 않습니다.
 - 두 번째 실행은 서버의 묶음 폴더도 연구용 시세 폴더도 바꾸지 않습니다.
-- 묶음 쓰기는 기본으로 꺼져 있고, 용량 한도를 넘으면 가장 오래된 묶음을 지웁니다.
-- 올리는 유닛은 CI의 진짜 systemd에서 돌려 봅니다 (`tests/deploy/test-systemd.sh`, 가짜 rclone): 설정이 없을 때와 rclone이 없을 때 한 줄로 성공, 묶음 폴더는 읽고 워커의 다른 파일과 `stonk.env`는 못 읽음, 증권사 키가 넘어가지 않음, 실패하면 유닛만 실패하고 워커는 재시작되지 않음, 설정한 뒤에만 `install.sh`가 타이머를 켬.
+- 묶음 쓰기는 기본으로 꺼져 있고, 한도에 닿으면 새 묶음을 쓰지 않고 기다리며, 확인되지 않은 묶음은 지우지 않습니다. 영수증이 확인한 묶음만 지웁니다.
+- 영수증이 묶음을 확인하기 전에는 아무리 오래된 날도 서버에서 지우지 않고, 해시가 다르거나 그 뒤 파일이 바뀐 날도 비우지 않으며, 최근 7일은 한도를 넘어도 둡니다. 한도에 닿으면 과거 분봉 받기가 기다렸다가 오래된 날이 비워지면 이어 가고, 비운 날은 다시 받지 않습니다. 디스크 여유 하한 아래에서는 과거 분봉 받기와 매매하지 않는 종목의 장 마감 뒤 다시 받기가 멈추고 매매 종목은 받습니다 (`tests/Stonk.Tests/MarketData/ServerWindowTests.cs`).
+- `day.json`의 `recorded`가 없는 예전 파일이 읽히고, `recorded`가 든 파일을 그것을 모르는 읽는 쪽이 건너뜁니다.
+- 올리는 유닛은 CI의 진짜 systemd에서 돌려 봅니다 (`tests/deploy/test-systemd.sh`, 가짜 rclone): 설정이 없을 때와 rclone이 없을 때 한 줄로 성공, 묶음 폴더는 읽고 워커의 다른 파일과 `stonk.env`는 못 읽음, 증권사 키가 넘어가지 않음, 실패하면 유닛만 실패하고 워커는 재시작되지 않음, 설정한 뒤에만 `install.sh`가 타이머를 켬, 영수증이 묶음의 크기와 SHA-256으로 0644로 쓰이고 워커 계정은 읽되 그 폴더에 쓰지 못함, 두 번 돌아도 묶음마다 한 줄.
 
 확인하지 못한 것:
 
 - **진짜 구글 드라이브와 진짜 rclone으로 올리고 받아 보지 않았습니다.** 위의 명령과 rclone 설정 물음의 순서는 rclone 문서를 따른 것이고 서버에서 돌려 보지 않았습니다. 처음 할 때 확인이 필요합니다.
 - `scope`를 `drive.file`(rclone이 만든 파일만 보는 좁은 권한)로 두면 서버와 연구용 PC가 서로의 파일을 볼 수 있는지 확인하지 않았습니다. 그래서 `drive`를 적었습니다.
 - 하루 묶음의 크기는 계산한 값입니다. 실제 서버에서 첫 묶음의 크기를 보십시오.
+- **진짜 `rclone check`가 구글 드라이브에 대해 `--match` 파일을 위의 모양(한 줄에 파일 이름 하나)으로 쓰는지**는 CI의 가짜 rclone으로만 확인했습니다. 첫 실행 뒤 `cat /var/lib/stonk/sync-receipts/uploaded.tsv`로 줄이 생겼는지 보십시오. 줄이 없으면 워커는 아무 날도 비우지 않습니다 (안전한 쪽입니다).
 - 진짜 서버의 워커가 장중에 `state/days/`에 감시 종목을 적는지는 첫 장이 지난 뒤 확인이 필요합니다 (`ls /var/lib/stonk-worker/market-data/state/days/`).
