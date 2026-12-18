@@ -149,11 +149,13 @@ search → recipe.json                       <폴더>/recipes/                  
 
 `search`가 쓴 `recipe.json`을 올린다 ([rule-search.md](rule-search.md)). 먼저 `history/`에 날짜를 붙여 남기고, 그다음 `current.json`을 바꾼다. 그래서 지난 레시피는 원격에 그대로 남는다. `<remote>`는 [data-sync.md](data-sync.md#한-번-rclone-설치와-로그인)에서 만든 이름이고 폴더는 기본 `stonk-data`다.
 
-윈도우 (PowerShell, 저장소 폴더에서):
+검사는 릴리스의 `stonk-research recipe verify`로 한다 ([release.md](release.md#연구용-pc-도구)). 워커의 `recipe verify`와 같은 검사, 같은 한 줄이고, 증권사 코드가 없는 도구라 연구용 PC에서 그대로 돈다. 소스에서 돌리려면 `dotnet run --project src/Stonk.Backtest.Cli -- recipe verify <파일>`(또는 서버 쪽 `dotnet run --project src/Stonk.Worker -- recipe verify <파일>`)이다.
+
+윈도우 (PowerShell):
 
 ```powershell
 # 1. (권할 일) 서버와 같은 검사로 먼저 본다. "ok id=... sha256=..." 한 줄이 나와야 한다.
-dotnet run --project src/Stonk.Worker -- recipe verify C:\stonk-research\search\recipe.json
+stonk-research recipe verify C:\stonk-research\search\recipe.json
 
 # 2. 올린다: 지난 것으로 남기고, 지금 것으로 바꾼다.
 $stamp = Get-Date -Format yyyyMMdd-HHmmss
@@ -161,11 +163,11 @@ rclone copyto C:\stonk-research\search\recipe.json "<remote>:stonk-data/recipes/
 rclone copyto C:\stonk-research\search\recipe.json "<remote>:stonk-data/recipes/current.json"
 ```
 
-리눅스 (저장소 폴더에서):
+리눅스:
 
 ```bash
 # 1. (권할 일) 서버와 같은 검사로 먼저 본다.
-dotnet run --project src/Stonk.Worker -- recipe verify ~/stonk-research/search/recipe.json
+stonk-research recipe verify ~/stonk-research/search/recipe.json
 
 # 2. 올린다.
 stamp="$(date +%Y%m%d-%H%M%S)"

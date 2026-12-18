@@ -1,0 +1,163 @@
+using System.Reflection;
+using System.Text.Json;
+
+namespace Stonk.Backtest.Cli;
+
+public sealed class ResearchUsageException(string message) : Exception(message);
+
+/// <summary>
+/// The research tool's command line: every backtest command exactly as <see cref="BacktestCommandLine"/>
+/// has it (run, search, import-days, verify-bundle, generate-synthetic, strategies), plus
+/// <c>sync</c>, <c>recipe verify</c> and <c>--version</c>, and the optional newer-release notice.
+/// </summary>
+public static class ResearchCommandLine
+{
+    public const string NoUpdateCheckVariable = "STONK_RESEARCH_NO_UPDATE_CHECK";
+    private const string NoUpdateCheckFlag = "--no-update-check";
+
+    public static async Task<int> RunAsync(
+        string[] args,
+        TextWriter output,
+        TextWriter error,
+        ResearchEnvironment? environment = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        environment ??= new ResearchEnvironment();
+        var currentVersion = environment.CurrentVersion ?? CurrentVersionFromAssembly();
+
+        if (args.Length == 1 && args[0] == "--version")
+        {
+            output.WriteLine(InformationalVersion());
+            return BacktestCommandLine.ExitOk;
+        }
+
+        var noUpdateCheck = args.Contains(NoUpdateCheckFlag, StringComparer.Ordinal);
+        if (noUpdateCheck)
+        {
+            args = args.Where(a => a != NoUpdateCheckFlag).ToArray();
+        }
+
+        var command = args.Length > 0 ? args[0] : null;
+        var isHelp = command is null or "help" or "--help" or "-h";
+
+        // Start the release check first and show its answer after the command, so a slow
+        // network never delays the work. It cannot fail the command.
+        Task<string?>? latest = null;
+        if (!isHelp && !noUpdateCheck && !environment.UpdateCheckDisabledByEnvironment && environment.UpdateChecker is { } checker
+            && UpdateCheckAllowedByConfig(environment))
+        {
+            latest = Task.Run(() => checker.GetLatestTagAsync(cancellationToken), CancellationToken.None);
+        }
+
+        int exit;
+        try
+        {
+            exit = await DispatchAsync(args, command, isHelp, output, error, environment, cancellationToken).ConfigureAwait(false);
+        }
+        catch (ResearchUsageException ex)
+        {
+            error.WriteLine("사용법 오류: " + ex.Message);
+            error.WriteLine("도움말: stonk-research --help");
+            exit = BacktestCommandLine.ExitUsage;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            error.WriteLine("중단됨.");
+            exit = BacktestCommandLine.ExitFailed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
+        {
+            error.WriteLine("실패: " + ex.Message);
+            exit = BacktestCommandLine.ExitFailed;
+        }
+
+        if (latest is not null)
+        {
+            try
+            {
+                var tag = await latest.WaitAsync(GitHubUpdateChecker.Timeout + TimeSpan.FromSeconds(1), CancellationToken.None).ConfigureAwait(false);
+                if (UpdateNotice.Build(tag, currentVersion) is { } notice)
+                {
+                    error.WriteLine(notice);
+                }
+            }
+            catch (Exception)
+            {
+                // The notice is a courtesy; nothing about it may change the result.
+            }
+        }
+
+        return exit;
+    }
+
+    private static async Task<int> DispatchAsync(
+        string[] args,
+        string? command,
+        bool isHelp,
+        TextWriter output,
+        TextWriter error,
+        ResearchEnvironment environment,
+        CancellationToken cancellationToken)
+    {
+        if (isHelp)
+        {
+            output.Write(BacktestCommandLine.HelpText);
+            output.Write(ExtraHelp);
+            return args.Length == 0 ? BacktestCommandLine.ExitUsage : BacktestCommandLine.ExitOk;
+        }
+
+        return command switch
+        {
+            "sync" => await SyncCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
+            "recipe" => RecipeVerifyCommand.Run(args[1..], output, error, environment.Time),
+            _ => await BacktestCommandLine.RunAsync(args, output, error, cancellationToken: cancellationToken).ConfigureAwait(false)
+        };
+    }
+
+    private static bool UpdateCheckAllowedByConfig(ResearchEnvironment environment)
+    {
+        try
+        {
+            var path = environment.DefaultConfigPath ?? ResearchConfig.DefaultPath();
+            return ResearchConfig.Load(path, mustExist: false).CheckForUpdates != false;
+        }
+        catch (Exception)
+        {
+            return true; // a broken config file is reported by the command that needs it, not here
+        }
+    }
+
+    private static string InformationalVersion() =>
+        typeof(ResearchCommandLine).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? "0.0.0";
+
+    private static string CurrentVersionFromAssembly()
+    {
+        var text = InformationalVersion();
+        var plus = text.IndexOf('+');
+        return plus < 0 ? text : text[..plus];
+    }
+
+    public const string ExtraHelp = """
+
+        stonk-research 만의 명령 (위의 명령은 그대로 쓸 수 있습니다):
+          sync                rclone으로 서버가 올린 하루 묶음을 받고, 이어서 import-days 를 한 번에 합니다.
+                              --archives <받은 묶음 폴더> --data <시세 폴더> --remote <rclone 원격 이름>
+                              [--folder <원격 안의 폴더, 기본 stonk-data>] [--config <설정 파일>]
+                              [--rclone <rclone 경로>] [--no-download (받기는 건너뛰고 가져오기만)]
+                              옵션을 주지 않으면 설정 파일(JSON: remote, folder, archives, data, rclone,
+                              checkForUpdates)에서 읽습니다. 기본 위치는 윈도우 %APPDATA%\stonk-research\config.json,
+                              리눅스 ~/.config/stonk-research/config.json (STONK_RESEARCH_CONFIG 로 바꿈).
+                              rclone이 없으면 끝 코드 3 (docs/data-sync.md).
+          recipe verify <파일>
+                              서버가 레시피를 받을 때 하는 검사를 먼저 해 봅니다 (워커의 recipe verify 와 같음).
+                              "ok id=... sha256=..." 한 줄이면 서버가 받습니다.
+          --version           버전을 보여 주고 끝냅니다.
+
+        새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.
+        자동으로 바꾸지 않고, 실패해도 명령은 그대로 끝납니다. 끄기: --no-update-check,
+        환경변수 STONK_RESEARCH_NO_UPDATE_CHECK=1, 또는 설정 파일의 "checkForUpdates": false.
+
+        """;
+}

@@ -194,9 +194,128 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ needs.verify.outputs.is_release == 'true' && 7 || 3 }}
 
+  # The research-PC tool (docs/release.md): one archive per target, built on a
+  # Linux runner for both (publishing for another OS needs no extra tools), then
+  # run on a runner of the target's own OS. It holds no broker code.
+  package-research:
+    name: Package research tool ${{ matrix.rid }}
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        rid: [win-x64, linux-x64]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+
+      - name: Check the checkout is the verified commit
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED_COMMIT" ]; then
+            echo "::error::Checked out $actual but verify ran on $EXPECTED_COMMIT."
+            exit 1
+          fi
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-research-${{ runner.os }}-${{ matrix.rid }}-${{ hashFiles('**/*.csproj', 'global.json') }}
+          restore-keys: |
+            nuget-research-${{ runner.os }}-${{ matrix.rid }}-
+
+      - name: Publish and pack
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          RID: ${{ matrix.rid }}
+        run: scripts/package-research.sh "$VERSION" "$COMMIT" "$RID" "$RUNNER_TEMP/dist"
+
+      # Runs only "--version" and "strategies": no network, no files, and the
+      # release check turned off.
+      - name: Smoke test (linux-x64)
+        if: ${{ matrix.rid == 'linux-x64' }}
+        shell: bash
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          RID: ${{ matrix.rid }}
+        run: |
+          name="stonk-research-v${VERSION}-${RID}"
+          work="$RUNNER_TEMP/smoke"
+          mkdir -p "$work"
+          (cd "$RUNNER_TEMP/dist" && sha256sum --check "$name.tar.gz.sha256")
+          tar -xzf "$RUNNER_TEMP/dist/$name.tar.gz" -C "$work"
+          actual="$(cd "$work/$name" && env -i PATH=/usr/bin:/bin HOME="$work" STONK_RESEARCH_NO_UPDATE_CHECK=1 timeout 30 ./stonk-research --version)"
+          expected="${VERSION}+${COMMIT}"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Expected '$expected' but the binary printed '$actual'."
+            exit 1
+          fi
+          (cd "$work/$name" && env -i PATH=/usr/bin:/bin HOME="$work" STONK_RESEARCH_NO_UPDATE_CHECK=1 timeout 30 ./stonk-research strategies | grep -q framework-check-do-nothing)
+          echo "Smoke test (\`--version\`) on $RID: \`$actual\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-research-${{ matrix.rid }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: ${{ needs.verify.outputs.is_release == 'true' && 7 || 3 }}
+
+  # The Windows archive, run on Windows: unpack it as a user would and start it.
+  smoke-research-windows:
+    name: Smoke test research tool (win-x64)
+    needs: [verify, package-research]
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download the Windows archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-research-win-x64
+          path: dist
+
+      - name: Check, unpack and run
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          STONK_RESEARCH_NO_UPDATE_CHECK: "1"
+        run: |
+          $name = "stonk-research-v$($env:VERSION)-win-x64"
+          $zip = Join-Path dist "$name.zip"
+          $expectedHash = (Get-Content "$zip.sha256").Split(" ")[0]
+          $actualHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actualHash -ne $expectedHash) { throw "SHA-256 mismatch: $actualHash vs $expectedHash" }
+          Expand-Archive $zip -DestinationPath unpacked
+          $exe = Join-Path unpacked "$name/stonk-research.exe"
+          $actual = (& $exe --version)
+          $expected = "$($env:VERSION)+$($env:COMMIT)"
+          if ($actual -ne $expected) { throw "Expected '$expected' but the binary printed '$actual'." }
+          $strategies = (& $exe strategies) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $strategies -notmatch "framework-check-do-nothing") { throw "strategies failed" }
+          "Smoke test (``--version``) on win-x64: ``$actual``" >> $env:GITHUB_STEP_SUMMARY
+
   release:
     name: Create GitHub release
-    needs: [verify, package]
+    needs: [verify, package, package-research, smoke-research-windows]
     if: ${{ needs.verify.outputs.is_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -218,11 +337,15 @@ jobs:
         working-directory: dist
         run: |
           shopt -s nullglob
-          bundles=(stonk-worker-*.tar.gz)
-          if [ ${#bundles[@]} -eq 0 ]; then
-            echo "::error::No bundles were downloaded."
-            exit 1
-          fi
+          bundles=(stonk-worker-*.tar.gz stonk-research-*.zip stonk-research-*.tar.gz)
+          # Every target must be there: 2 worker bundles and 2 research archives.
+          for want in stonk-worker-*-linux-x64.tar.gz stonk-worker-*-linux-arm64.tar.gz \
+                      stonk-research-*-win-x64.zip stonk-research-*-linux-x64.tar.gz; do
+            if ! compgen -G "$want" > /dev/null; then
+              echo "::error::Missing release asset matching $want."
+              exit 1
+            fi
+          done
           for b in "${bundles[@]}"; do
             sha256sum --check "$b.sha256"
           done
@@ -233,7 +356,10 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/stonk-worker-*.tar.gz
+          subject-path: |
+            dist/stonk-worker-*.tar.gz
+            dist/stonk-research-*.zip
+            dist/stonk-research-*.tar.gz
 
       - name: Create release
         shell: bash
@@ -244,9 +370,9 @@ jobs:
           COMMIT: ${{ needs.verify.outputs.commit }}
           PRERELEASE: ${{ needs.verify.outputs.prerelease }}
         run: |
-          notes="Stonk.Worker ${TAG} built from ${COMMIT}.
+          notes="Stonk ${TAG} built from ${COMMIT}.
 
-          Assets: one self-contained bundle per target (stonk-worker-${TAG}-<rid>.tar.gz), a .sha256 file for each, and SHA256SUMS for all of them. See docs/release.md for how servers should install a release."
+          Assets: the server worker (stonk-worker-${TAG}-<rid>.tar.gz), the research-PC tool (stonk-research-${TAG}-win-x64.zip, stonk-research-${TAG}-linux-x64.tar.gz), a .sha256 file for each, and SHA256SUMS for all of them. See docs/release.md for how servers install a release and how to use the research tool."
           flags=(--verify-tag --title "$TAG" --notes "$notes")
           if [ "$PRERELEASE" = "true" ]; then
             flags+=(--prerelease --latest=false)
@@ -254,7 +380,10 @@ jobs:
             flags+=(--latest)
           fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" \
-            stonk-worker-*.tar.gz stonk-worker-*.tar.gz.sha256 SHA256SUMS
+            stonk-worker-*.tar.gz stonk-worker-*.tar.gz.sha256 \
+            stonk-research-*.zip stonk-research-*.zip.sha256 \
+            stonk-research-*.tar.gz stonk-research-*.tar.gz.sha256 \
+            SHA256SUMS
           {
             echo "## Release ${TAG}"
             echo ""

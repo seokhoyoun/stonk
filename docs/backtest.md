@@ -19,7 +19,7 @@
 들어 있는 것:
 
 - `src/Stonk.Backtest`: 검증 엔진, 보고서, 가짜 시세 생성기, 명령줄 처리. `Stonk.Core`만 참조합니다.
-- `src/Stonk.Backtest.Cli`: 위를 실행 파일로 감싼 것 (`Program.cs` 세 줄).
+- `src/Stonk.Backtest.Cli`: 위를 실행 파일(`stonk-research`)로 감싼 것. 연구용 PC용 `sync`(rclone으로 받고 `import-days`), `recipe verify`, 새 릴리스 안내(GitHub에 한 번 묻는 것이 이 도구의 유일한 네트워크 호출. 끌 수 있음)가 여기에 있고, `Stonk.Backtest` 자체에는 네트워크 코드가 없습니다. 릴리스로 받아 쓰는 법은 [release.md](release.md#연구용-pc-도구).
 - `Stonk.Core`에 더한 공유 코드: 전략 입력(`StrategyContext`), 분봉(`MinuteBar`), 시세 파일 형식(`MinuteBarFile`, [docs/minute-bar-format.md](minute-bar-format.md)), KRX 호가 단위(`KrxTickSize`), 체결과 비용(`Stonk.Core/Trading/Simulation`의 `SimulatedAccount`, `CostModel`). 체결과 비용은 워커의 가상 체결(DryRun)도 같은 클래스로 셈합니다 ([docs/architecture.md](architecture.md)의 "가상 체결").
 
 없는 것:

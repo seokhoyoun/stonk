@@ -22,6 +22,7 @@
     <ProjectReference Include="..\..\src\Stonk.Broker.Toss\Stonk.Broker.Toss.csproj" />
     <ProjectReference Include="..\..\src\Stonk.Worker\Stonk.Worker.csproj" />
     <ProjectReference Include="..\..\src\Stonk.Backtest\Stonk.Backtest.csproj" />
+    <ProjectReference Include="..\..\src\Stonk.Backtest.Cli\Stonk.Backtest.Cli.csproj" />
     <ProjectReference Include="..\..\src\Stonk.Screener\Stonk.Screener.csproj" />
   </ItemGroup>
 
