@@ -1,8 +1,30 @@
 # stonk
 
-토스증권 Open API 기반 국내 주식 데이트레이딩(단타) 자동매매 시스템입니다 (C#, .NET 10). 매매 규칙은 레시피(규칙의 종류와 숫자를 적은 파일)로 정하고, 레시피는 지금 가상 체결(DryRun)에서만 씁니다. 기본 설정에서는 주문을 보내지 않습니다 (DryRun).
+토스증권 Open API 기반 국내 주식 데이트레이딩(단타) 자동매매 시스템입니다 (C#, .NET 10).
 
-> **토스증권에는 모의투자 서버가 없습니다.** 모든 호출이 실전 계좌의 API로 갑니다. 주문이 나가지 않게 막는 것은 DryRun 하나이고 기본으로 켜져 있습니다. 실전에 필요한 기능(체결 확인, 주문 기록의 보존, 실현손익 계산, 장 마감 전 정리)이 아직 없으므로 **지금은 DryRun을 끄지 않습니다.** 자세한 것은 [docs/architecture.md](docs/architecture.md)의 "주문이 나가기까지"와 "아직 없는 것".
+**상태 페이지: <https://seokhoyoun.github.io/stonk/>** — 암호를 입력하면 서버의 현재 상태(DryRun 여부, 쓰는 레시피, 동작 여부, 가상 매매 내역)를 볼 수 있습니다 ([docs/dashboard.md](docs/dashboard.md)).
+
+## 지금 상태
+
+- 최신 릴리스는 **v0.4.0**입니다.
+- **기본 설정에서는 주문을 보내지 않습니다 (DryRun).** 대신 실제 분봉으로 가상 체결을 돌립니다 ([가상 체결](docs/architecture.md#가상-체결-dryrun)). 체결 확인, 주문 기록, 실현손익 계산, 15:15 장 마감 전 정리는 들어와 있습니다.
+- 매매 규칙은 레시피(규칙의 종류와 숫자를 적은 파일)로 정하고, **레시피는 DryRun에서만 씁니다.** DryRun을 끄면 레시피를 쓰지 않으므로 매매하지 않습니다.
+- **아직 없는 것**: 실제 주문에 쓸 레시피의 승인. 그리고 토스증권의 주문 조회·취소가 실제 응답과 맞는지 서버에서 확인하는 일(공식 명세의 예시로만 시험했습니다). 어느 규칙도 돈을 번다고 확인된 것이 아닙니다. 자세한 것은 [docs/architecture.md](docs/architecture.md)의 "아직 없는 것".
+- DryRun을 끄는 것은 소유자의 별도 결정입니다. 지금은 끄지 않습니다.
+
+> **토스증권에는 모의투자 서버가 없습니다.** 모든 호출이 실전 계좌의 API로 갑니다. 주문이 나가지 않게 막는 것은 DryRun 하나이고 기본으로 켜져 있습니다.
+
+## 구성 한눈에 보기
+
+| 부분 | 하는 일 | 문서 |
+| --- | --- | --- |
+| 서버의 워커 | 장중에 감시 종목의 1분봉마다 규칙을 부르고, 주문을 내거나(DryRun이면 가상 체결) 시세를 기록 | [architecture.md](docs/architecture.md), [server-setup.md](docs/server-setup.md) |
+| 상태 페이지 | 서버가 암호화해 올린 상태 파일을 GitHub Pages에서 브라우저가 풀어 보여 줌 | [dashboard.md](docs/dashboard.md) |
+| 데이터 동기화 | 서버의 하루치 분봉을 구글 드라이브로 올려 연구용 PC가 받음 | [data-sync.md](docs/data-sync.md), [market-data.md](docs/market-data.md) |
+| 규칙 찾기 | 연구용 PC에서 과거 분봉으로 규칙의 숫자를 찾고 앞뒤 기간으로 확인해 레시피로 씀 | [rule-search.md](docs/rule-search.md), [backtest.md](docs/backtest.md) |
+| 레시피 전달 | 레시피를 구글 드라이브로 올리면 서버가 검사한 뒤 받아 놓음 | [recipes.md](docs/recipes.md) |
+| 마법공식 스크리너 | 서버가 평일 장 마감 뒤 감시 종목 피드(JSON)를 직접 만듦. 증권사를 부르지 않음 | [magic-formula.md](docs/magic-formula.md), [malphite-feed-spec.md](docs/malphite-feed-spec.md) |
+| 릴리스와 자동 업데이트 | `v*` 태그로 릴리스를 만들고 서버가 당겨 가 교체 | [release.md](docs/release.md) |
 
 ## 저장소 구조
 
@@ -10,7 +32,7 @@
 
 ```text
 Stonk.sln
-├── deploy/linux/            # 서버 쪽: systemd 유닛, 자동 업데이트 스크립트(stonk-update), 설치 스크립트
+├── deploy/linux/            # 서버 쪽: systemd 유닛과 타이머(워커, 자동 업데이트, 데이터 동기화, 레시피 받기, 마법공식, 상태 올리기), 설치 스크립트
 ├── docs/
 │   ├── architecture.md      # 전체 흐름도 (개발 PC → 릴리스 → 서버, 말파이트 피드, 매매 주기, 주문이 나가기까지)
 │   ├── backtest.md          # 매매 규칙 검증 틀: 돌리는 법, 전략 인터페이스, 체결과 비용의 가정
@@ -40,33 +62,14 @@ Stonk.sln
 └── .gitignore               # 빌드 산출물 및 비밀정보(.env, Local appsettings, 키 파일 등) 차단
 ```
 
-### 주요 컴포넌트
+### 서버에서 쓰는 명령
 
-- **`Stonk.Core`**
-  - 도메인 모델: `StockQuote`, `OrderRequest`, `OrderSide`, `OrderType`, `OrderResult`, `Position`, `AccountBalance`, `TradeSignal`, `MarketSessionConfig`, `RiskConfig`, `MinuteBar`, `StrategyContext`
-  - 인터페이스: `IBrokerClient`, `IMinuteBarClient`, `IMarketCalendar`, `IBrokerInfo`, `ITradingStrategy`, `IRiskGuard`, `ITradeJournal` (`IMarketDataStream`은 계약만 있고 구현이 없습니다)
-  - `RiskGuard`:
-    - 전역 킬 스위치 (`TradingEnabled`)
-    - 단일 주문 최대 금액 한도 (`MaxSingleOrderAmount`)
-    - 일일 실현 + 평가 손실 한도 (`MaxDailyLoss`)
-    - 동일 종목/방향 중복 주문 방지 쿨다운 (`DuplicateOrderCooldown`)
-    - KRX 정규장 시간(09:00~15:30 KST)과 거래일(증권사의 장 운영 정보. 모르는 날은 닫힌 날), 신규 매수 컷오프(기본 15:10 KST) 가드 (`TimeProvider` 주입으로 결정적 테스트 지원)
-  - `OrderSubmissionGate`, `DryRunBrokerClient`: 증권사와 무관한 DryRun. 켜져 있으면 주문이 증권사 어댑터에 닿지 않습니다
-  - `LiveBarTracker`: 끝난 1분봉 가운데 규칙에 물을 봉을 고릅니다 (봉 하나에 한 번, 방금 끝난 봉만)
-- **`Stonk.Broker.Toss`**
-  - `TossTokenManager`, `TossTokenStore`: OAuth2 토큰 발급(`POST /oauth2/token`), 만료 전 갱신, 서버의 모든 프로세스가 파일 하나로 같은 토큰을 씀 (클라이언트당 유효한 토큰이 하나이기 때문)
-  - `TossBrokerClient`: 현재가(여러 종목 한 번에), 잔고와 보유, 수수료율, 주문. 주문에는 언제나 식별값(`clientOrderId`)을 붙이고, 답을 받지 못한 주문은 같은 요청만 다시 보냅니다
-  - `TossMinuteBarClient`: 1분봉 조회. 끝난 봉만, 정규장의 봉만, 수정주가 미적용으로 돌려줍니다
-  - `TossMarketCalendar`: 장 운영 정보(거래일, 휴장일, 정규장 시간)
-  - `TossRateLimiter`: 호출 한도 묶음별 간격, 429의 `Retry-After`
-- **`Stonk.Worker`**
-  - `TradingHostedService`: 장중 루프. 말파이트 마법공식 피드 기반 감시 종목 로드(미존재/검증 실패 시 `Worker:WatchSymbols`로 안전 폴백), 규칙은 레시피 파일이 정하는 `RecipeStrategy` (DryRun일 때만. 쓸 수 있는 레시피가 없으면 신호를 내지 않음, [docs/recipes.md](docs/recipes.md)). 전략은 감시 종목의 1분봉이 하나 끝날 때마다 한 번 불립니다
-  - `MarketDataHostedService`: 감시 종목의 분봉을 서버에 쌓는 시세 기록 (기본 켜짐, 증권사 키가 없으면 기록하지 않음). 아래 "서버의 시세 기록" 참고
-  - `Stonk.Worker recipe check`: 레시피를 워커와 같은 검사로 읽고 오늘 그것으로 가상 매매하는지 말하는 명령 (주문 없음)
-  - `Stonk.Worker recipe verify`: 서버의 레시피 받기(`stonk-recipe-fetch`)가 받은 파일을 놓기 전에 쓰는 같은 검사 (설정 없음, 한 줄 출력)
-  - `Stonk.Worker broker check`: 서버에서 토스증권 연결을 확인하는 명령 (조회만, 주문 없음). [docs/server-setup.md](docs/server-setup.md#토스증권-연결-확인)
-- **`Stonk.Backtest`**, **`Stonk.Backtest.Cli`**
-  - 분 단위 시세 파일로 매매 규칙을 돌려 세후 결과를 내는 검증 도구. 실전과 같은 전략 인터페이스와 같은 `RiskGuard`를 씁니다. 아래 "매매 규칙 검증" 참고
+- `Stonk.Worker broker check`: 토스증권 연결 확인 (조회만, 주문 없음). [docs/server-setup.md](docs/server-setup.md#토스증권-연결-확인)
+- `Stonk.Worker recipe check`: 레시피를 워커와 같은 검사로 읽고 오늘 그것으로 가상 매매하는지 말함 (주문 없음)
+- `Stonk.Worker market-data status` / `export`: 시세 기록 확인과 내보내기 (아래 "서버의 시세 기록")
+- `Stonk.Worker magic-formula run`: 마법공식 피드 만들기 ([docs/magic-formula.md](docs/magic-formula.md))
+
+각 클래스와 매매 주기, 주문이 나가는 길은 [docs/architecture.md](docs/architecture.md)에 있습니다.
 
 ## 말파이트(Malphite) 마법공식 피드 연동
 
@@ -91,7 +94,7 @@ Stonk.sln
 
 - 토스증권에는 모의투자 서버가 없으므로 워커의 시작 로그는 언제나 `Mode=LIVE`입니다. 주문이 나가는지는 같은 줄의 `DryRun=True/False`가 말합니다.
 - 예전 한국투자증권 설정(`KIS_DRY_RUN`, `KIS_IS_PAPER` 등)은 더 읽지 않습니다. 남아 있어도 주문을 열지 못합니다.
-- DryRun을 끄더라도, 오늘의 실현손익을 알 수 없는 지금의 빌드는 모든 주문을 거부합니다 (일일 손실 한도가 실현 손실을 볼 수 없기 때문입니다).
+- DryRun을 끄더라도 오늘의 실현손익을 모르면 주문을 거부합니다. 실현손익은 서버의 주문 기록(`/var/lib/stonk-worker/orders`)에서 계산하며, 재시작해도 잊지 않습니다.
 
 > **보안 주의사항 (공개 저장소)**
 > 이 저장소는 공개(Public) 저장소입니다. **절대** 실제 클라이언트 아이디, 시크릿, 접근 토큰, 계좌번호를 코드나 `appsettings.json`에 하드코딩하거나 커밋하지 마세요. `.env`, `appsettings.Development.json`, `appsettings.Local.json` 등은 `.gitignore`에 의해 차단됩니다.
@@ -171,4 +174,4 @@ dotnet run --project src/Stonk.Backtest.Cli -- run --data <묶음 파일> --out 
 
 ## 릴리스
 
-`main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 `linux-x64`, `linux-arm64` 자체 포함 묶음과 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 기본 설정에서는 장중에도 바로 교체합니다 (교체는 매매 프로그램의 재시작이고, 지금 매매 프로그램은 중복 주문 방지 기록을 메모리에만 두므로 재시작하면 잊습니다). 교체 금지 시간과 승인은 선택 기능입니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요. 서버 설치와 자동 업데이트 스크립트(`deploy/linux/`)는 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.
+`main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 `linux-x64`, `linux-arm64` 자체 포함 묶음과 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 기본 설정에서는 장중에도 바로 교체합니다 (교체는 매매 프로그램의 재시작입니다. 주문 기록은 파일에 남으므로 낸 주문과 보유는 잊지 않습니다). 교체 금지 시간과 승인은 선택 기능입니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요. 서버 설치와 자동 업데이트 스크립트(`deploy/linux/`)는 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.
