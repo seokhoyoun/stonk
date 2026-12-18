@@ -2,6 +2,8 @@
 
 서버의 매매 프로그램은 감시 종목의 분봉을 날마다 쌓습니다 ([market-data.md](market-data.md)). 연구용 PC는 필요할 때만 켜고, 켤 때마다 자기 사본을 최신으로 맞춰야 합니다 ([이슈 #19](https://github.com/seokhoyoun/stonk/issues/19)의 3단계). 이 문서는 그 길을 다룹니다.
 
+서버가 만든 마법공식 피드의 날마다의 성적표도 같은 로그인과 같은 폴더(`magic-formula/`)로 올라갑니다 ([magic-formula.md](magic-formula.md#성적표와-업로드)).
+
 반대 방향, 곧 연구용 PC가 찾은 레시피를 같은 폴더의 `recipes/`에 올리고 서버가 받아 가는 길은 [recipes.md의 "레시피가 서버로 오는 길"](recipes.md#레시피가-서버로-오는-길)에 있습니다. 같은 rclone 로그인과 같은 `sync.env`를 씁니다.
 
 - [한눈에](#한눈에)
@@ -37,10 +39,12 @@
 ├── daily/                            # 서버 → 연구용 PC. 서버만 씁니다
 │   ├── stonk-day-2026-12-15.tar.gz
 │   └── stonk-day-2026-12-16.tar.gz
-└── recipes/                          # 연구용 PC → 서버. 연구용 PC만 씁니다
-    ├── current.json                  # 서버가 받아 가는 레시피 (stonk-recipe-fetch)
-    └── history/                      # 지난 레시피. 서버는 읽지 않습니다
-        └── recipe-20261218-180000.json
+├── recipes/                          # 연구용 PC → 서버. 연구용 PC만 씁니다
+│   ├── current.json                  # 서버가 받아 가는 레시피 (stonk-recipe-fetch)
+│   └── history/                      # 지난 레시피. 서버는 읽지 않습니다
+│       └── recipe-20261218-180000.json
+└── magic-formula/                    # 서버 → 사람. 마법공식 성적표 (stonk-magic-formula-upload, magic-formula.md)
+    └── magic-formula-2026-12-18.md
 ```
 
 - 서버는 `daily/`에만 씁니다. `rclone copy`는 원격의 파일을 지우지 않으므로 서버의 묶음 폴더가 용량 한도로 오래된 날을 지워도 원격에는 남습니다.

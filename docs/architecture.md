@@ -35,6 +35,7 @@ flowchart LR
     subgraph SRV["서버 (Oracle Cloud, 리눅스)"]
         updater["자동 업데이트 스크립트 stonk-update<br/>15분마다 최신 릴리스 확인<br/>기본: 장중에도 바로 교체<br/>(교체 금지 시간은 서버 설정으로 켜는 선택 기능)<br/>재시작 뒤 확인, 실패하면 되돌림"]
         worker["매매 프로그램<br/>stonk-worker"]
+        screener["마법공식 피드 만들기<br/>stonk-magic-formula (평일 16:00, 기본 꺼짐)<br/>증권사를 부르지 않음"]
         feed["피드 파일<br/>/var/lib/stonk/feeds/magic-formula/latest.json"]
         bars["시세 기록 (분봉)<br/>/var/lib/stonk-worker/market-data"]
     end
@@ -47,7 +48,10 @@ flowchart LR
     updater -- "당겨 옴 (pull)" --> rel
     updater -- "교체, 재시작" --> worker
     malphite --> gdoc
-    muse -. "JSON 피드를 서버로 보냄<br/>(저장소 밖)" .-> feed
+    muse -. "JSON 피드를 서버로 보냄<br/>(저장소 밖, 마법공식 유닛을 켜기 전)" .-> feed
+    sites["네이버 금융·WiseReport<br/>다음 금융·Yahoo Finance<br/>(공식 API 아님)"] -- "시세·재무" --> screener
+    screener -- "원자적으로 씀<br/>(나쁜 날·휴장일에는 그대로 둠)" --> feed
+    screener -. "성적표 (rclone, stonk-sync 계정)" .-> gdoc
     feed -- "읽기" --> worker
     worker <-- "분봉, 휴장일, 잔고, 주문" --> toss
     worker -- "분봉 기록<br/>(장 마감 뒤 그날을 다시 받고, 장 밖에 과거 분봉을 받음)" --> bars
@@ -55,12 +59,12 @@ flowchart LR
     muse -- "설치·관리" --> SRV
 
     classDef outside fill:#eeeeee,stroke:#999999,color:#333333
-    class malphite,gdoc outside
+    class malphite,gdoc,sites outside
 ```
 
 - **병합만으로는 서버에 가지 않는다.** 릴리스는 태그를 찍을 때만 낸다. `main`에 병합하면 CI와 Deploy scripts 검사만 돈다. 사람이 `main`의 커밋에 `v*` 태그를 푸시해야 릴리스 워크플로(`.github/workflows/release.yml`)가 빌드, 시험, 묶기를 하고 GitHub 릴리스를 만든다. 프리릴리스(`v1.2.3-rc.1` 같은 태그)는 서버가 당겨 가지 않는다. 자세한 것은 [release.md](release.md).
 - **서버 교체는 서버의 자동 업데이트 스크립트가 스스로 받아 온다 (pull).** GitHub도 뮤즈도 서버에 새 버전을 밀어 넣지 않는다. 뮤즈는 서버를 처음 설치하고(`deploy/linux/install.sh`) 관리한다. 서버의 `stonk-update.timer`가 15분마다 `stonk-update`를 실행하고, 이 스크립트가 최신 정식 릴리스를 받아 체크섬을 확인한 뒤 교체한다. 기본은 장중에도 바로 교체한다. 교체는 매매 프로그램의 재시작이다. 주문 기록은 `/var/lib/stonk-worker/orders`에 남으므로 재시작해도 낸 주문, 보유, 오늘의 실현손익을 잊지 않는다. 교체 금지 시간은 서버 설정(`/etc/stonk-updater/updater.conf`의 `STONK_BLACKOUT_DAYS`, 예: 평일 08:30~15:40)으로 켜는 선택 기능이고, 켜면 그 시간에는 받아 두기만 하고 끝난 뒤 바꾼다. 재시작 뒤 워커가 시작 로그를 남기고 일정 시간 살아 있지 않으면 직전 버전으로 되돌린다. 기본값은 사람 승인 없이 자동 교체(`STONK_APPROVAL=none`)다. 설치와 운영은 [server-setup.md](server-setup.md).
-- **피드는 뮤즈가 서버의 피드 경로로 보낸다** (소유자 결정, 2026-12-17). 보내는 쪽은 이 저장소 밖이라 여기에 코드가 없다. 서버가 받는 조건(경로, `stonk-feed` 그룹, 임시 이름으로 쓴 뒤 이름 바꾸기, 형식)은 [server-setup.md](server-setup.md#말파이트-피드)에 있다.
+- **피드는 서버가 스스로 만들 수 있다** (이슈 #28). `stonk-magic-formula` 유닛(자기 계정 `stonk-screener`, 기본 꺼짐)이 평일 16:00에 네이버 금융·WiseReport, 다음 금융, Yahoo Finance에서 숫자를 모아 서로 맞춰 보고, 원론적 마법공식으로 순위를 매겨 피드를 원자적으로 바꾼다. 증권사는 부르지 않는다(토큰은 클라이언트마다 하나라 매매 프로그램의 것이다). 휴장일이나 소스가 실패한 날은 있던 피드를 그대로 둔다. 날마다의 성적표는 `stonk-sync` 계정의 rclone이 구글 드라이브에 올린다. 자세한 것은 [magic-formula.md](magic-formula.md). 그 유닛을 켜기 전에는 뮤즈가 서버의 피드 경로로 보낸다 (소유자 결정, 2026-12-17, 저장소 밖). 피드를 쓰는 쪽의 조건(경로, `stonk-feed` 그룹, 임시 이름으로 쓴 뒤 이름 바꾸기, 형식)은 [server-setup.md](server-setup.md#말파이트-피드)에 있다.
 - **매매 프로그램은 서버의 로컬 피드 파일만 읽는다.** 경로는 `MalphiteFeed:FeedFilePath`(환경변수 `MALPHITE_FEED_PATH`)이고, 서버에서는 `stonk.env`가 `/var/lib/stonk/feeds/magic-formula/latest.json`으로 정한다. 구글 드라이브에서 읽는 코드는 없다. 파일이 없거나 형식이 틀리면 `Worker:WatchSymbols`(기본 `005930`)로 대신한다. 피드 형식은 [malphite-feed-spec.md](malphite-feed-spec.md).
 - **시세 기록**: 매매 프로그램은 감시 종목의 분봉을 서버의 `/var/lib/stonk-worker/market-data`에 쌓는다. 기본으로 켜져 있고, 증권사 키가 없으면 아무것도 기록하지 않는다. 장중에는 매매 루프가 증권사에서 받은 끝난 1분봉을 그대로 적고(규칙이 본 봉과 같은 봉), 장이 끝난 뒤 그날을 다시 받아 최종 값으로 바꾸고, 장 밖 시간에 과거의 분봉을 받는다. 이 폴더는 유닛의 `StateDirectory`가 만들므로 이미 설치한 서버는 `install.sh`를 한 번 다시 돌려야 쌓이기 시작한다. 쌓인 시세는 서버에서 명령 한 줄로 묶음 파일 하나로 만들 수 있고, 설정을 켜면 장 마감 뒤 날마다 하루 묶음을 묶음 폴더에 쓴다. 그것을 구글 드라이브로 올리는 일은 워커가 아닌 별도 유닛(`stonk-data-sync`, rclone)이 하고, 연구용 PC가 받아 맞춘다. 자세한 것은 [market-data.md](market-data.md)와 [data-sync.md](data-sync.md).
 - **상태 페이지**: 설정을 켜면 매매 프로그램은 몇 분마다 자기 상태(DryRun인지, 레시피, 보유, 오늘의 주문, 지난 가상 결과)를 **암호화한** 파일 하나를 상태 폴더에 쓴다 (디스크만, 읽기만). 그것을 공개 저장소 `stonk-status`에 올리는 일은 워커가 아닌 별도 유닛(`stonk-status-publish`, 자기 계정과 자기 토큰)이 하고, GitHub Pages의 페이지(`site/`)가 브라우저 안에서 소유자의 암호로 푼다. 자세한 것은 [dashboard.md](dashboard.md).
@@ -194,7 +198,7 @@ flowchart TD
 - **실전 주문 전에 서버에서 확인할 것.** 실현손익, 체결 확인, 주문 기록, 장 마감 전 정리, 주문 횟수 한도는 들어왔다. 하지만 주문 조회와 취소는 공식 명세의 예시로만 시험했으므로, DryRun을 끄기 전에 서버에서 실제 응답으로 확인한다: 미체결 목록에 방금 접수한 주문이 언제 보이는지, 끝난 주문의 상태 값(`PARTIAL_FILLED`로 끝난 주문이 어떻게 보이는지), 결과를 모르는 주문을 주문 목록에서 찾는 방법(답에 `clientOrderId`가 없어 종목·방향·수량·가격·시각으로 맞춘다)이 맞는지.
   - **가상 체결**은 들어왔다 (위 "가상 체결"). 실제 체결과 얼마나 다른지는 실전 주문을 내 봐야 안다.
 - **실전 전환**: 위의 것들이 들어온 뒤에도 DryRun을 끄는 것은 소유자의 별도 결정이다.
-- **피드를 서버로 보내기**: 방식은 정해졌다. 뮤즈가 JSON 피드를 서버의 피드 경로로 보낸다 (소유자 결정, 2026-12-17). 보내는 쪽 구현은 이 저장소 밖이라 여기서는 확인할 수 없다. 매매 프로그램은 서버의 로컬 파일만 읽는다. 피드가 서버에 오기 전까지 매매 프로그램은 기본 종목(`Worker:WatchSymbols`) 하나만 보고, 시세도 그 종목만 기록한다.
+- **피드를 서버에 두기**: 서버가 스스로 만드는 유닛(`stonk-magic-formula`)이 있지만 기본으로 꺼져 있고, 서버(클라우드)의 주소에서 세 곳이 답하는지는 처음 켜는 날 안다 ([magic-formula.md](magic-formula.md#확인한-것과-확인하지-못한-것)). 켜기 전에는 뮤즈가 JSON 피드를 서버의 피드 경로로 보낸다 (소유자 결정, 2026-12-17, 저장소 밖). 매매 프로그램은 서버의 로컬 파일만 읽는다. 피드가 서버에 오기 전까지 매매 프로그램은 기본 종목(`Worker:WatchSymbols`) 하나만 보고, 시세도 그 종목만 기록한다.
 - **말파이트가 구글 드라이브에 올리는 문서**: 이 저장소 밖의 일이라 이 저장소의 코드로는 확인할 수 없다. 그 문서가 [malphite-feed-spec.md](malphite-feed-spec.md)의 JSON 피드와 같은 것인지도 이 저장소에는 적혀 있지 않다.
 - **매매 규칙**: 규칙의 종류 둘(장 초반 고가 돌파, 과하게 빠진 뒤의 반등)과 레시피 형식, 서버가 레시피를 읽는 것은 있다 ([recipes.md](recipes.md)). 숫자를 찾는 탐색은 연구용 PC의 명령줄에만 있다 ([rule-search.md](rule-search.md)). 레시피는 연구용 PC가 구글 드라이브에 올리고 서버의 `stonk-recipe-fetch`가 받아 놓는다 ([recipes.md](recipes.md#레시피가-서버로-오는-길)). **실제 주문용 레시피의 승인**은 아직 없다 (이슈 #19의 뒤 단계). 그래서 DryRun을 끄면 워커는 레시피를 쓰지 않고 매매하지 않는다. 어느 규칙도 돈을 번다고 확인된 것이 아니다.
 - **서버에서 처음 돌려 봐야 아는 것**: 토스증권 연동은 공식 명세의 예시 응답으로만 시험했다. 이 저장소의 시험과 개발 PC는 토스증권에 접속하지 않는다 (허용 IP가 아니다). 실제 응답이 명세와 같은지, 봉이 분이 끝난 뒤 몇 초 만에 보이는지, 호출 한도 안에서 감시 종목 30개를 매분 조회할 수 있는지는 서버에서 처음 돌린 날 확인한다. 확인 절차는 [server-setup.md](server-setup.md#토스증권-연결-확인).

@@ -29,7 +29,8 @@ chmod 0755 "$WORK"
 SERVER_PID=""
 GH_PID=""
 cleanup() {
-  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer stonk-status-publish.timer 2>/dev/null || true
+  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer stonk-status-publish.timer \
+    stonk-magic-formula.timer stonk-magic-formula-upload.timer 2>/dev/null || true
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   if [ -n "$GH_PID" ]; then kill "$GH_PID" 2>/dev/null || true; fi
   rm -rf "$WORK"
@@ -609,6 +610,135 @@ bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch > /dev/null
 [ "$(systemctl is-enabled stonk-status-publish.timer 2>/dev/null || true)" = enabled ] && pass "install.sh enables the publish timer once it is configured" || bad "publish timer not enabled after configuration"
 systemctl disable --now stonk-status-publish.timer stonk-data-sync.timer stonk-recipe-fetch.timer > /dev/null 2>&1 || true
 rm -rf /var/lib/stonk-worker/status
+
+echo "== magic-formula screen (stonk-magic-formula)"
+id stonk-screener > /dev/null 2>&1 && pass "install created the stonk-screener account" || bad "no stonk-screener account"
+id -nG stonk-screener | tr ' ' '\n' | grep -qx stonk-feed && bad "stonk-screener is a permanent member of stonk-feed" || pass "stonk-screener is not a permanent member of stonk-feed (only its unit is)"
+id -nG stonk | tr ' ' '\n' | grep -qx stonk-feed && bad "the worker account is in stonk-feed" || pass "the worker account cannot write the feed folder"
+[ "$(systemctl is-enabled stonk-magic-formula.timer 2>/dev/null || true)" = disabled ] && pass "install.sh leaves the screen's timer off" || bad "screen timer enabled by install.sh"
+worker_pid="$(systemctl show -p MainPID --value stonk-worker.service)"
+feed=/var/lib/stonk/feeds/magic-formula/latest.json
+
+# Runs stonk-magic-formula.service once; prints its log, then "exit=<0|1>".
+run_screen() {
+  local cursor rc=0
+  cursor="$(journal_cursor)"
+  systemctl start stonk-magic-formula.service || rc=1
+  journalctl --no-pager -o cat -u stonk-magic-formula.service --after-cursor="$cursor" | sed 's/^/    | /' >&2
+  journalctl --no-pager -o cat -u stonk-magic-formula.service --after-cursor="$cursor"
+  echo "exit=$rc"
+}
+
+# 1. A stand-in for the binary reports what the unit's sandbox allows, and
+#    writes the feed the way the screen does (temporary name, then rename).
+cat > /usr/local/bin/fake-screener <<'FAKE_SCREENER'
+#!/usr/bin/env bash
+dir=/var/lib/stonk/feeds/magic-formula
+tmp="$dir/latest.json.tmp.$$"
+if printf '{"fake": true}\n' > "$tmp" && chmod 0664 "$tmp" && mv -f "$tmp" "$dir/latest.json"; then echo "fake screener: feed written"; else echo "fake screener: feed NOT writable"; fi
+if mkdir -p /var/lib/stonk-screener/reports && echo report > /var/lib/stonk-screener/reports/magic-formula-2026-12-18.md \
+  && chmod 0640 /var/lib/stonk-screener/reports/magic-formula-2026-12-18.md; then echo "fake screener: report written"; fi
+if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "fake screener: stonk.env READABLE"; else echo "fake screener: stonk.env not readable"; fi
+if ls /var/lib/stonk-worker > /dev/null 2>&1; then echo "fake screener: worker data READABLE"; else echo "fake screener: worker data not readable"; fi
+if cat /var/lib/stonk-sync/rclone.conf > /dev/null 2>&1; then echo "fake screener: rclone login READABLE"; else echo "fake screener: rclone login not readable"; fi
+if touch /var/lib/stonk/recipes/probe 2> /dev/null; then echo "fake screener: recipes WRITABLE"; else echo "fake screener: recipes not writable"; fi
+if [ -n "${TOSS_CLIENT_SECRET:-}" ]; then echo "fake screener: BROKER KEY IN ENVIRONMENT"; fi
+exit 0
+FAKE_SCREENER
+chmod 0755 /usr/local/bin/fake-screener
+mkdir -p /etc/systemd/system/stonk-magic-formula.service.d
+printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/fake-screener\n' > /etc/systemd/system/stonk-magic-formula.service.d/ci.conf
+systemctl daemon-reload
+
+out="$(run_screen)"
+grep -q 'fake screener: feed written' <<< "$out" && pass "the screen can write the feed folder (stonk-feed, given only to its unit)" || bad "the screen cannot write the feed: $out"
+grep -q 'report written' <<< "$out" && pass "the screen can write its report folder" || bad "the screen cannot write its reports: $out"
+grep -q 'READABLE\|WRITABLE\|BROKER KEY' <<< "$out" && bad "the screen can see the worker's settings, data, the rclone login or the recipes: $out" \
+  || pass "the screen cannot see stonk.env, the worker's data, the rclone login or the broker key, nor write the recipes"
+[ "$(stat -c '%G' "$feed")" = stonk-feed ] && pass "the feed belongs to the stonk-feed group (setgid folder)" || bad "feed group $(stat -c '%G' "$feed")"
+runuser -u stonk -- cat "$feed" > /dev/null && pass "the worker account can read the feed" || bad "the worker account cannot read the feed"
+runuser -u stonk -- touch "$feed" 2> /dev/null && bad "the worker account can write the feed" || pass "the worker account cannot write the feed"
+[ "$(stat -c '%a %U' /var/lib/stonk-screener)" = "750 stonk-screener" ] && pass "/var/lib/stonk-screener is 0750 stonk-screener" || bad "/var/lib/stonk-screener $(stat -c '%a %U' /var/lib/stonk-screener)"
+rm -f /var/lib/stonk/recipes/probe
+
+# 2. The real binary in the unit's sandbox, with the network cut: whatever the
+#    clock says (before the close, a weekend, or a day the sources cannot be
+#    reached), the feed in place must stay as it is, and the worker must not notice.
+if [ -n "${REAL_BUNDLE:-}" ]; then
+  screen_dir=/opt/stonk-mf-check
+  rm -rf "$screen_dir"
+  mkdir -p "$screen_dir"
+  tar -xzf "$REAL_BUNDLE" -C "$screen_dir" --strip-components=1 --no-same-owner
+  printf '[Service]\nExecStart=\nExecStart=%s/Stonk.Worker magic-formula run --feed-dir /var/lib/stonk/feeds/magic-formula --report-dir /var/lib/stonk-screener/reports\nIPAddressDeny=any\n' "$screen_dir" \
+    > /etc/systemd/system/stonk-magic-formula.service.d/ci.conf
+  systemctl daemon-reload
+  before="$(sha256sum "$feed")"
+  out="$(run_screen)"
+  if grep -q 'stonk-magic-formula: nothing to do' <<< "$out" && grep -q 'exit=0' <<< "$out"; then
+    pass "the real binary runs in the screen's sandbox (outside the run hours here: nothing to do)"
+  elif grep -q 'kept the feed in place (bad day)' <<< "$out" && grep -q 'exit=1' <<< "$out"; then
+    pass "the real binary runs in the screen's sandbox; with no network it keeps the feed, logs why and the unit fails"
+  else
+    bad "real screen run: $out"
+  fi
+  [ "$(sha256sum "$feed")" = "$before" ] && pass "the feed in place is unchanged after a run that could not publish" || bad "the feed changed"
+  ls /var/lib/stonk/feeds/magic-formula/*.tmp.* > /dev/null 2>&1 && bad "a temporary feed file was left behind" || pass "no temporary feed file is left behind"
+  grep -qi 'toss' <<< "$out" && bad "the screen's log mentions the broker: $out" || pass "the screen's log does not mention the broker"
+  rm -rf "$screen_dir"
+else
+  bad "REAL_BUNDLE is not set"
+fi
+rm -rf /etc/systemd/system/stonk-magic-formula.service.d
+systemctl daemon-reload
+[ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
+  && pass "the worker kept running, not restarted, through every screen run" || bad "the worker was stopped or restarted by the screen"
+
+echo "== magic-formula report upload (stonk-magic-formula-upload)"
+[ "$(systemctl is-enabled stonk-magic-formula-upload.timer 2>/dev/null || true)" = disabled ] || systemctl disable --now stonk-magic-formula-upload.timer > /dev/null 2>&1 || true
+run_report_upload() {
+  local cursor rc=0
+  cursor="$(journal_cursor)"
+  systemctl start stonk-magic-formula-upload.service || rc=1
+  journalctl --no-pager -o cat -u stonk-magic-formula-upload.service --after-cursor="$cursor" | sed 's/^/    | /' >&2
+  journalctl --no-pager -o cat -u stonk-magic-formula-upload.service --after-cursor="$cursor"
+  echo "exit=$rc"
+}
+sed -i 's/^STONK_SYNC_REMOTE=.*/STONK_SYNC_REMOTE=/' /etc/stonk-sync/sync.env
+out="$(run_report_upload)"
+grep -q 'not configured' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "report upload not configured: one line, success" || bad "unconfigured report upload: $out"
+sed -i 's/^STONK_SYNC_REMOTE=.*/STONK_SYNC_REMOTE=testremote/' /etc/stonk-sync/sync.env
+printf '[testremote]\ntype = local\n' > /var/lib/stonk-sync/rclone.conf
+chown stonk-sync:stonk-sync /var/lib/stonk-sync/rclone.conf
+chmod 0600 /var/lib/stonk-sync/rclone.conf
+cat > /usr/local/bin/rclone <<'FAKE_RCLONE'
+#!/usr/bin/env bash
+echo "fake rclone: $1 $2 $3"
+if cat "$2"/magic-formula-*.md > /dev/null; then echo "fake rclone: reports readable"; else echo "fake rclone: reports NOT readable"; fi
+if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "fake rclone: stonk.env READABLE"; fi
+if ls /var/lib/stonk-worker > /dev/null 2>&1; then echo "fake rclone: worker data READABLE"; fi
+if [ -n "${TOSS_CLIENT_SECRET:-}" ]; then echo "fake rclone: BROKER KEY IN ENVIRONMENT"; fi
+exit "${FAKE_RCLONE_EXIT:-0}"
+FAKE_RCLONE
+chmod 0755 /usr/local/bin/rclone
+out="$(run_report_upload)"
+grep -q 'fake rclone: copy /var/lib/stonk-screener/reports testremote:stonk-data/magic-formula' <<< "$out" && pass "rclone copies the reports to <remote>:<folder>/magic-formula" || bad "report upload arguments: $out"
+grep -q 'reports readable' <<< "$out" && pass "the upload can read the screen's reports" || bad "the upload cannot read the reports: $out"
+grep -q 'READABLE\|BROKER KEY' <<< "$out" && bad "the report upload can see the worker's settings or data: $out" || pass "the report upload cannot see stonk.env, the worker's data or the broker key"
+grep -q 'exit=0' <<< "$out" && pass "report upload succeeded" || bad "report upload failed: $out"
+echo 'FAKE_RCLONE_EXIT=1' >> /etc/stonk-sync/sync.env
+out="$(run_report_upload)"
+grep -q 'upload failed' <<< "$out" && grep -q 'exit=1' <<< "$out" && pass "a failed report upload is logged and the unit fails" || bad "failed report upload: $out"
+sed -i '/^FAKE_RCLONE_EXIT=/d' /etc/stonk-sync/sync.env
+
+bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch > /dev/null
+[ "$(systemctl is-enabled stonk-magic-formula-upload.timer 2>/dev/null || true)" = enabled ] && pass "install.sh enables the report upload timer once rclone is configured" || bad "report upload timer not enabled after configuration"
+[ "$(systemctl is-enabled stonk-magic-formula.timer 2>/dev/null || true)" = disabled ] && pass "install.sh still leaves the screen's timer off" || bad "screen timer enabled by install.sh"
+systemctl enable stonk-magic-formula.timer > /dev/null 2>&1
+bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch > /dev/null
+[ "$(systemctl is-enabled stonk-magic-formula.timer 2>/dev/null || true)" = enabled ] && pass "a re-install leaves the screen's timer on once a person turned it on" || bad "re-install turned the screen timer off"
+systemctl disable --now stonk-magic-formula.timer stonk-magic-formula-upload.timer stonk-data-sync.timer stonk-recipe-fetch.timer stonk-status-publish.timer > /dev/null 2>&1 || true
+rm -rf /var/lib/stonk-screener/reports /usr/local/bin/fake-screener
+rm -f "$feed"
 
 echo "== stonk-update status"
 /usr/local/bin/stonk-update status

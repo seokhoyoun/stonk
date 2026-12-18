@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Upload the magic-formula reports to the remote with rclone
+# (docs/magic-formula.md). Run by stonk-magic-formula-upload.service from its
+# timer, as the stonk-sync account, with the same rclone login and the same
+# sync.env as the price-data upload (docs/data-sync.md).
+#
+# It only copies the reports the screener writes
+# (/var/lib/stonk-screener/reports/magic-formula-YYYY-MM-DD.md) to
+# <remote>:<folder>/magic-formula. It never touches the worker, the screener
+# or the feed. Not configured, rclone missing, or no report folder yet: it
+# says so in one line and exits 0. A failed upload exits non-zero (the unit
+# shows "failed"); the next timer run tries again. Either way trading goes on.
+#
+# Settings come from the environment (EnvironmentFile=/etc/stonk-sync/sync.env):
+#   STONK_SYNC_REMOTE         rclone remote name (configured once by a person)
+#   STONK_SYNC_FOLDER         folder on the remote (default stonk-data)
+#   STONK_SYNC_RCLONE_CONFIG  rclone config file (default /var/lib/stonk-sync/rclone.conf)
+#   STONK_MF_REPORTS          report folder (default /var/lib/stonk-screener/reports)
+set -uo pipefail
+
+remote="${STONK_SYNC_REMOTE:-}"
+folder="${STONK_SYNC_FOLDER:-stonk-data}"
+config="${STONK_SYNC_RCLONE_CONFIG:-/var/lib/stonk-sync/rclone.conf}"
+reports="${STONK_MF_REPORTS:-/var/lib/stonk-screener/reports}"
+
+say() { echo "stonk-magic-formula-upload: $*"; }
+
+if [ -z "$remote" ]; then
+  say "not configured (STONK_SYNC_REMOTE is empty in /etc/stonk-sync/sync.env); nothing uploaded."
+  exit 0
+fi
+if ! [[ "$remote" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+  say "STONK_SYNC_REMOTE is not a plain rclone remote name; nothing uploaded."
+  exit 0
+fi
+if ! [[ "$folder" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] || [[ "$folder" == *..* ]]; then
+  say "STONK_SYNC_FOLDER must be a plain folder path (letters, digits, _ . - /, no ..); nothing uploaded."
+  exit 0
+fi
+folder="${folder%/}"
+
+if ! command -v rclone >/dev/null 2>&1; then
+  say "rclone is not installed; nothing uploaded (docs/data-sync.md)."
+  exit 0
+fi
+if [ ! -r "$config" ]; then
+  say "rclone config $config is missing or unreadable (the one-time login in docs/data-sync.md); nothing uploaded."
+  exit 0
+fi
+if [ ! -d "$reports" ]; then
+  say "report folder $reports does not exist yet (stonk-magic-formula.timer is off or has not run, docs/magic-formula.md); nothing uploaded."
+  exit 0
+fi
+
+count="$(find "$reports" -maxdepth 1 -type f -name 'magic-formula-*.md' | wc -l)"
+say "copying $count report(s) from $reports to $remote:$folder/magic-formula"
+
+# copy, never sync: nothing on the remote is ever deleted from here.
+# Only finished reports: the screener's temporary files end in .tmp.<pid>.
+rclone copy "$reports" "$remote:$folder/magic-formula" \
+  --config "$config" \
+  --include 'magic-formula-*.md' \
+  --max-depth 1 \
+  --transfers 2 \
+  --checkers 4 \
+  --retries 3 \
+  --low-level-retries 5 \
+  --contimeout 30s \
+  --timeout 5m \
+  --stats 0 \
+  --stats-one-line \
+  --log-level NOTICE
+status=$?
+if [ "$status" -ne 0 ]; then
+  say "upload failed (rclone exit $status); the next run tries again. The trading worker is not affected."
+  exit "$status"
+fi
+say "done."

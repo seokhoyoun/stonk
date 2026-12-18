@@ -15,6 +15,7 @@ Stonk.sln
 │   ├── architecture.md      # 전체 흐름도 (개발 PC → 릴리스 → 서버, 말파이트 피드, 매매 주기, 주문이 나가기까지)
 │   ├── backtest.md          # 매매 규칙 검증 틀: 돌리는 법, 전략 인터페이스, 체결과 비용의 가정
 │   ├── malphite-feed-spec.md # 말파이트 마법공식 JSON 피드 계약 명세 (v1.0)
+│   ├── magic-formula.md     # 서버가 마법공식 피드를 스스로 만들기: 세 소스, 공식, 교차 보정, 나쁜 날, 성적표 업로드, 한 번 할 일
 │   ├── market-data.md       # 서버의 시세 기록(분봉), 과거 분봉 받기, 묶음으로 내보내고 가져오기
 │   ├── data-sync.md         # 가격 데이터를 서버에서 연구용 PC로 (하루 묶음, 구글 드라이브, rclone, import-days)
 │   ├── dashboard.md         # 상태 페이지: 서버가 암호화한 상태 파일, 올리는 유닛, GitHub Pages의 페이지, 한 번 할 일
@@ -28,6 +29,7 @@ Stonk.sln
 ├── src/
 │   ├── Stonk.Core/          # 도메인 모델, 핵심 인터페이스, 리스크 가드(RiskGuard), 주문을 막는 문(DryRun), 마법공식 피드 로더(Feeds), 분봉과 시세 파일 형식(MarketData)
 │   ├── Stonk.Broker.Toss/   # 토스증권 Open API 어댑터: 토큰, 시세·분봉·장 운영 정보, 잔고, 주문, 호출 한도
+│   ├── Stonk.Screener/      # 마법공식 피드 만들기 (magic-formula run): 네이버·WiseReport·다음·야후 수집, 공식, 순위, 원자적 쓰기 (증권사 접속 없음)
 │   ├── Stonk.Worker/        # .NET Generic Host 백그라운드 워커, DI 구성, 장중 루프, 시세 기록, 서버에서 돌리는 확인 명령
 │   ├── Stonk.Backtest/      # 매매 규칙 검증 엔진, 비용·체결 모델, 보고서, 가짜 시세 생성기 (증권사 접속 없음)
 │   └── Stonk.Backtest.Cli/  # 검증 도구의 실행 파일
@@ -68,7 +70,7 @@ Stonk.sln
 
 ## 말파이트(Malphite) 마법공식 피드 연동
 
-`stonk`는 말파이트 봇이 생성하는 마법공식 스크리닝 결과 JSON 피드를 읽어 상위 `TopN`(기본 `30`)개 종목을 감시 유니버스로 자동 로드합니다. 상세 스키마와 버전 호환 규칙은 [docs/malphite-feed-spec.md](docs/malphite-feed-spec.md)를 참고하세요.
+`stonk`는 마법공식 스크리닝 결과 JSON 피드를 읽어 상위 `TopN`(기본 `30`)개 종목을 감시 유니버스로 자동 로드합니다. 상세 스키마와 버전 호환 규칙은 [docs/malphite-feed-spec.md](docs/malphite-feed-spec.md)를 참고하세요. 피드는 말파이트 봇이 만들거나, 서버의 별도 유닛(`Stonk.Worker magic-formula run`, 기본 꺼짐, 증권사를 부르지 않음)이 평일 장 마감 뒤 네이버 금융·WiseReport, 다음 금융, Yahoo Finance에서 모아 직접 만듭니다 ([docs/magic-formula.md](docs/magic-formula.md)).
 
 - **기본 피드 경로**: `/home/hatch/shared/stonk-feeds/magic-formula/latest.json` (`MalphiteFeed:FeedFilePath` 또는 환경변수 `MALPHITE_FEED_PATH`로 재정의 가능)
 - **자동 리로드 & 안전 폴백**: 피드 파일의 수정 시각/날짜 변경 시 자동으로 다시 읽으며, 파일이 아직 없거나 스키마 검증에 실패해도 워커가 중단되지 않고 경고 로그와 함께 `Worker:WatchSymbols`로 폴백합니다.

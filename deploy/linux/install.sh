@@ -23,6 +23,13 @@
 # GitHub token for the status repository, nowhere else) and its unit and timer.
 # Its timer stays off until status.env names the repository and a token.
 #
+# And the magic-formula screen (stonk-magic-formula, docs/magic-formula.md): the
+# stonk-screener account, which writes the feed the worker reads through the
+# stonk-feed group, and its unit and timer. This script never turns that timer
+# on: a person does, once (systemctl enable --now stonk-magic-formula.timer).
+# Its reports are uploaded by stonk-magic-formula-upload (the stonk-sync
+# account and rclone login), whose timer goes on with stonk-data-sync's.
+#
 # Running it again is safe: it never overwrites /etc/stonk/stonk.env,
 # /etc/stonk-sync/sync.env, /etc/stonk-status/status.env or
 # /etc/stonk-updater/updater.conf, and it does not touch installed releases.
@@ -93,13 +100,21 @@ fi
 
 if ! getent group stonk-feed >/dev/null 2>&1; then
   groupadd --system stonk-feed
-  echo "created group stonk-feed (for whatever later copies the feed here)"
+  echo "created group stonk-feed (writes the magic-formula feed)"
+fi
+
+# The magic-formula screen runs as its own account. It writes the feed through
+# the stonk-feed group (given only to its unit, SupplementaryGroups=stonk-feed)
+# and never sees the worker's settings. It needs no secret.
+if ! id stonk-screener >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$nologin" stonk-screener
+  echo "created user stonk-screener (collects, ranks and publishes the magic-formula feed, docs/magic-formula.md)"
 fi
 
 install -d -m 0755 -o root -g root /opt/stonk /opt/stonk/releases
-# Malphite feed: the worker only reads it; a future feed copier writes it.
+# Magic-formula feed: the worker only reads it; stonk-magic-formula writes it.
 #   /var/lib/stonk/feeds/magic-formula  root:stonk-feed 2775
-# - Members of stonk-feed (the copier's account, not the worker) can write;
+# - Members of stonk-feed (the screener's unit, not the worker) can write;
 #   setgid keeps new files in that group.
 # - The worker (stonk, not in stonk-feed) reads through the "other" bits. The
 #   feed is not secret, and the worker cannot change its own input. Its unit
@@ -149,22 +164,34 @@ install -m 0755 -o root -g root "$src/stonk-update" /usr/local/bin/stonk-update
 install -m 0755 -o root -g root "$src/stonk-data-sync" /usr/local/bin/stonk-data-sync
 install -m 0755 -o root -g root "$src/stonk-recipe-fetch" /usr/local/bin/stonk-recipe-fetch
 install -m 0755 -o root -g root "$src/stonk-status-publish" /usr/local/bin/stonk-status-publish
+install -m 0755 -o root -g root "$src/stonk-magic-formula-upload" /usr/local/bin/stonk-magic-formula-upload
 for unit in stonk-worker.service stonk-update.service stonk-update.timer stonk-data-sync.service stonk-data-sync.timer \
-  stonk-recipe-fetch.service stonk-recipe-fetch.timer stonk-status-publish.service stonk-status-publish.timer; do
+  stonk-recipe-fetch.service stonk-recipe-fetch.timer stonk-status-publish.service stonk-status-publish.timer \
+  stonk-magic-formula.service stonk-magic-formula.timer stonk-magic-formula-upload.service stonk-magic-formula-upload.timer; do
   install -m 0644 -o root -g root "$src/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync, /usr/local/bin/stonk-recipe-fetch, /usr/local/bin/stonk-status-publish and the systemd units"
+echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync, /usr/local/bin/stonk-recipe-fetch, /usr/local/bin/stonk-status-publish, /usr/local/bin/stonk-magic-formula-upload and the systemd units"
 
 # The upload timer goes on only once a person has configured it; it never
 # touches the worker either way.
 # The same holds for the recipe fetch: it only ever replaces the recipe file with
 # one the worker's own check accepts, and never touches the worker.
+# The magic-formula report upload uses the same login; with no reports yet it
+# only says so.
 if grep -Eq '^STONK_SYNC_REMOTE=[A-Za-z0-9_]' /etc/stonk-sync/sync.env && [ -s /var/lib/stonk-sync/rclone.conf ]; then
-  systemctl enable --now stonk-data-sync.timer stonk-recipe-fetch.timer
-  echo "enabled stonk-data-sync.timer and stonk-recipe-fetch.timer (sync.env names a remote and the rclone login exists)"
+  systemctl enable --now stonk-data-sync.timer stonk-recipe-fetch.timer stonk-magic-formula-upload.timer
+  echo "enabled stonk-data-sync.timer, stonk-recipe-fetch.timer and stonk-magic-formula-upload.timer (sync.env names a remote and the rclone login exists)"
 else
-  echo "stonk-data-sync.timer and stonk-recipe-fetch.timer left off (no remote in /etc/stonk-sync/sync.env or no rclone login yet; docs/data-sync.md)"
+  echo "stonk-data-sync.timer, stonk-recipe-fetch.timer and stonk-magic-formula-upload.timer left off (no remote in /etc/stonk-sync/sync.env or no rclone login yet; docs/data-sync.md)"
+fi
+
+# The magic-formula screen replaces the feed the worker trades from, so it is
+# only ever turned on by a person (docs/magic-formula.md).
+if [ "$(systemctl is-enabled stonk-magic-formula.timer 2>/dev/null || true)" = enabled ]; then
+  echo "stonk-magic-formula.timer is on (left as it was)"
+else
+  echo "stonk-magic-formula.timer left off (turn it on by hand: docs/magic-formula.md)"
 fi
 
 # The status publisher goes on only once status.env names the repository and a
@@ -191,6 +218,7 @@ Next steps (by hand):
   5. optional, price data to the research machine: docs/data-sync.md
   6. optional, recipes from the research machine (DryRun only): docs/recipes.md
   7. optional, the status dashboard (encrypted, on GitHub Pages): docs/dashboard.md
+  8. optional, the magic-formula feed made on this server: docs/magic-formula.md
 
 If the worker was already running (this was a re-install): unit changes only
 take effect when it restarts.

@@ -42,6 +42,15 @@ if (args.Length >= 1 && args[0] == RecipeCommand.Name)
     return RecipeCommand.Run(args[1..], Console.Out, Console.Error);
 }
 
+// "magic-formula run" collects, ranks and publishes the magic-formula feed
+// (docs/magic-formula.md), run by its own systemd unit on its own account. It reads no
+// worker setting, builds none of the worker's services and never calls the broker.
+if (args.Length >= 1 && args[0] == Stonk.Screener.MagicFormulaCommand.Name)
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    return await Stonk.Screener.MagicFormulaCommand.RunAsync(args[1..], Console.Out, Console.Error);
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 builder.Configuration

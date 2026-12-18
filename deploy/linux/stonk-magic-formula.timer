@@ -1,0 +1,15 @@
+[Unit]
+Description=Collect, rank and publish the magic-formula feed on weekdays after the close
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/magic-formula.md
+
+[Timer]
+# Weekdays at 16:00 Korean time, after the regular session (15:30) closes. On a
+# holiday the run sees that the sources' last trade date is not today and keeps
+# the feed in place. A run missed while the server was off happens soon after
+# boot; before 15:40 it does nothing.
+OnCalendar=Mon..Fri *-*-* 16:00:00 Asia/Seoul
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

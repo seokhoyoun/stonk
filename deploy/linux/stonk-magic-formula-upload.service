@@ -1,0 +1,59 @@
+[Unit]
+Description=Upload the magic-formula reports with rclone (one run)
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/magic-formula.md
+Wants=network-online.target
+After=network-online.target
+# Deliberately no Requires=, After= or PartOf= on stonk-worker.service: this
+# unit never starts, stops, restarts or waits for the worker or the screener,
+# and neither knows it exists. It only reads the screener's report folder.
+
+[Service]
+Type=oneshot
+# The upload's account and its rclone login (docs/data-sync.md); the screener's
+# group only to read the reports (0750/0640).
+User=stonk-sync
+Group=stonk-sync
+SupplementaryGroups=stonk-screener
+# Remote name and folder. The worker's /etc/stonk/stonk.env (broker keys) is
+# not read here and not visible at all.
+EnvironmentFile=-/etc/stonk-sync/sync.env
+Environment=RCLONE_CACHE_DIR=/var/cache/stonk-sync
+Environment=HOME=/var/lib/stonk-sync
+ExecStart=/usr/local/bin/stonk-magic-formula-upload
+# Never in the way of the worker: lowest CPU and disk priority, a CPU cap,
+# and a hard time limit. A failure here is a log line, nothing more.
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+CPUQuota=25%
+MemoryMax=512M
+TimeoutStartSec=15min
+
+# rclone's config (with the Google login) lives in the state folder: rclone
+# refreshes its access token and rewrites the file there.
+StateDirectory=stonk-sync
+StateDirectoryMode=0700
+CacheDirectory=stonk-sync
+CacheDirectoryMode=0700
+InaccessiblePaths=-/etc/stonk -/opt/stonk -/var/lib/stonk-worker -/var/lib/stonk-updater
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
