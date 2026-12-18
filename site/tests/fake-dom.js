@@ -40,6 +40,10 @@ class Element extends Node {
     this.attributes[name] = String(value);
     if (name === "class") this.className = String(value);
   }
+  removeAttribute(name) {
+    delete this.attributes[name];
+    if (name === "class") this.className = "";
+  }
   getAttribute(name) {
     return name in this.attributes ? this.attributes[name] : null;
   }

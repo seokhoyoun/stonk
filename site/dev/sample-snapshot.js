@@ -55,10 +55,14 @@ export function sampleSnapshot({ now = new Date(), live = false, stopping = fals
     },
     orders: [
       { virtual: !live, decidedAt: `${date}T09:16:00+09:00`, symbol: "000001", name: "예시전자", side: "Buy", type: "Market", quantity: 10, price: 0, purpose: "Signal", outcome: live ? "Filled" : "filled", filledQuantity: live ? 10 : null, filledAmount: live ? 500000 : null, reason: "recipe example-orb-0001 (opening-range-breakout): EXAMPLE" },
+      { virtual: !live, decidedAt: `${date}T09:22:00+09:00`, symbol: "000003", name: "예시바이오", side: "Buy", type: "Market", quantity: 5, price: 0, purpose: "Signal", outcome: live ? "Filled" : "filled", filledQuantity: live ? 5 : null, filledAmount: live ? 100000 : null, reason: null },
       { virtual: !live, decidedAt: `${date}T09:31:00+09:00`, symbol: "000002", name: null, side: "Buy", type: "Market", quantity: 5, price: 0, purpose: "Signal", outcome: live ? "Canceled" : "lapsed", filledQuantity: null, filledAmount: null, reason: null },
+      { virtual: !live, decidedAt: `${date}T09:51:00+09:00`, symbol: "000003", name: "예시바이오", side: "Sell", type: "Market", quantity: 5, price: 0, purpose: "Signal", outcome: live ? "Filled" : "filled", filledQuantity: live ? 5 : null, filledAmount: live ? 104500 : null, reason: null },
     ],
     fills: live ? [] : [
       { virtual: true, time: "09:17", symbol: "000001", name: "예시전자", side: "Buy", quantity: 10, price: 50000, amount: 500000, commission: 250, tax: 0, netPnL: null },
+      { virtual: true, time: "09:23", symbol: "000003", name: "예시바이오", side: "Buy", quantity: 5, price: 20000, amount: 100000, commission: 50, tax: 0, netPnL: null },
+      { virtual: true, time: "09:52", symbol: "000003", name: "예시바이오", side: "Sell", quantity: 5, price: 20900, amount: 104500, commission: 52, tax: 77, netPnL: 4321 },
     ],
     days: live
       ? { virtual: false, note: "DryRun이 꺼져 있어 가상 결과를 읽지 않습니다. 실제 주문의 날마다 결과는 아직 따로 기록하지 않습니다.", list: [] }
@@ -92,4 +96,29 @@ export function madeUpDays(today, n) {
     };
   });
   return list.reverse(); // newest first
+}
+
+/**
+ * The next MADE-UP update after `snapshot` (for the preview's 새로고침 and the tests): a few minutes
+ * later, a new order and its fill, a new holding, a moved price, today's result changed.
+ */
+export function nextSampleSnapshot(snapshot, step = 1) {
+  const next = structuredClone(snapshot);
+  const at = new Date(new Date(snapshot.generatedAt).getTime() + 5 * 60000);
+  next.generatedAt = `${new Date(at.getTime() + 9 * 3600000).toISOString().slice(0, 19)}+09:00`;
+  next.session.marketTime = next.generatedAt;
+  const date = next.session.date;
+  const minute = 10 * 60 + 2 + step * 7; // EXAMPLE ONLY
+  const hhmm = `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
+  const symbol = String(100 + step).padStart(6, "0");
+  const virtual = next.mode.dryRun !== false;
+  next.orders.push({ virtual, decidedAt: `${date}T${hhmm}:00+09:00`, symbol, name: `예시화학${step}`, side: "Buy", type: "Market", quantity: 3, price: 0, purpose: "Signal", outcome: virtual ? "filled" : "Filled", filledQuantity: virtual ? null : 3, filledAmount: virtual ? null : 90000, reason: null });
+  if (virtual) {
+    next.fills.push({ virtual: true, time: hhmm, symbol, name: `예시화학${step}`, side: "Buy", quantity: 3, price: 30000, amount: 90000, commission: 45, tax: 0, netPnL: null });
+    next.account.realizedToday = (next.account.realizedToday ?? 0) - 45;
+    next.account.cash = (next.account.cash ?? 0) - 90045;
+  }
+  next.account.positions.push({ symbol, name: `예시화학${step}`, quantity: 3, averagePrice: 30000, lastPrice: 30150 });
+  next.account.positions[0].lastPrice += 100 * step;
+  return next;
 }

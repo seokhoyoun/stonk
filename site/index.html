@@ -8,18 +8,38 @@
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
   <meta name="color-scheme" content="light">
-  <title>stonk 서버 상태</title>
+  <title>stonk status</title>
   <link rel="stylesheet" href="style.css">
   <link rel="icon" href="data:,">
 </head>
 <body>
   <header>
-    <h1>stonk 서버 상태</h1>
-    <p class="muted small">암호화된 상태 파일을 받아 이 브라우저에서만 복호화합니다. 암호는 외부로 전송되지 않습니다.</p>
+    <h1 lang="en">stonk status</h1>
+    <div id="controls" class="controls" hidden>
+      <span id="busy" class="busy" role="status"></span>
+      <button id="refresh" type="button" aria-keyshortcuts="R">새로고침</button>
+      <button id="keys-toggle" type="button" aria-expanded="false" aria-controls="keys" aria-keyshortcuts="Shift+/">단축키</button>
+      <button id="forget" type="button">암호 삭제</button>
+    </div>
+    <p id="dateline" class="dateline" hidden></p>
   </header>
+
+  <div id="keys" class="keys" hidden>
+    <table>
+      <caption class="muted small">키보드 단축키</caption>
+      <tbody>
+        <tr><th scope="row"><kbd>R</kbd></th><td>새로고침</td></tr>
+        <tr><th scope="row"><kbd>1</kbd> ~ <kbd>4</kbd></th><td>오늘 장 흐름 · 보유 종목 · 당일 주문 내역 · 일별 손익으로 이동</td></tr>
+        <tr><th scope="row"><kbd>←</kbd> <kbd>→</kbd></th><td>장 흐름과 차트에서 주문·날짜 이동 (Enter: 그 종목 선택, 그날 자세히)</td></tr>
+        <tr><th scope="row"><kbd>Esc</kbd></th><td>종목 선택 해제, 이 표 닫기</td></tr>
+        <tr><th scope="row"><kbd>?</kbd></th><td>이 표 열기·닫기</td></tr>
+      </tbody>
+    </table>
+  </div>
 
   <main>
     <form id="unlock" autocomplete="off">
+      <p class="lead">암호화된 상태 파일을 받아 이 브라우저에서만 복호화합니다. 암호는 외부로 전송되지 않습니다.</p>
       <label for="passphrase">암호</label>
       <input id="passphrase" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" required>
       <label class="check"><input id="remember" type="checkbox"> 이 브라우저에 암호 저장 (개인 기기에서만)</label>
@@ -29,11 +49,6 @@
     <p id="message" class="message" role="status" hidden></p>
 
     <div id="status" hidden></div>
-
-    <div id="controls" class="controls" hidden>
-      <button id="refresh" type="button">새로고침</button>
-      <button id="forget" type="button" class="secondary">암호 삭제</button>
-    </div>
   </main>
 
   <footer class="muted small">
