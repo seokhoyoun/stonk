@@ -91,3 +91,8 @@ backtest-results/
 # Bundles of recorded bars brought from the server, and folders they were unpacked into.
 stonk-bars-*.tar.gz
 stonk-bars-*/
+# Daily archives from the server's outbox (docs/data-sync.md), the research folders, and rclone configs.
+stonk-day-*.tar.gz
+stonk-research/
+outbox/
+rclone.conf

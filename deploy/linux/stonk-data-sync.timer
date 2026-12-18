@@ -1,0 +1,14 @@
+[Unit]
+Description=Upload the daily price archives a few times each evening
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/data-sync.md
+
+[Timer]
+# After the worker has stored the day's final bars (from about 16:10 Korean
+# time) and outside the regular session. Runs with nothing new are cheap.
+OnCalendar=*-*-* 17,19,21,23:20:00 Asia/Seoul
+RandomizedDelaySec=10min
+# A run missed while the server was off happens soon after boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

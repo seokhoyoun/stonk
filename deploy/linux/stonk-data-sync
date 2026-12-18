@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Upload the worker's daily price archives to the remote with rclone
+# (docs/data-sync.md). Run by stonk-data-sync.service from its timer.
+#
+# It only copies files out of the outbox folder the worker writes
+# (/var/lib/stonk-worker/outbox): it never touches the worker, its unit, its
+# settings or its recorded bars. Not configured, rclone missing, or an
+# outbox that does not exist yet: it says so in one line and exits 0. A
+# failed upload exits non-zero (the unit shows "failed"); the next timer run
+# tries again. Either way the trading worker is not affected.
+#
+# Settings come from the environment (EnvironmentFile=/etc/stonk-sync/sync.env):
+#   STONK_SYNC_REMOTE      rclone remote name (configured once by a person)
+#   STONK_SYNC_FOLDER      folder on the remote (default stonk-data)
+#   STONK_SYNC_OUTBOX      outbox folder (default /var/lib/stonk-worker/outbox)
+#   STONK_SYNC_BWLIMIT     rclone --bwlimit (default 2M)
+#   STONK_SYNC_RCLONE_CONFIG  rclone config file (default /var/lib/stonk-sync/rclone.conf)
+set -uo pipefail
+
+remote="${STONK_SYNC_REMOTE:-}"
+folder="${STONK_SYNC_FOLDER:-stonk-data}"
+outbox="${STONK_SYNC_OUTBOX:-/var/lib/stonk-worker/outbox}"
+bwlimit="${STONK_SYNC_BWLIMIT:-2M}"
+config="${STONK_SYNC_RCLONE_CONFIG:-/var/lib/stonk-sync/rclone.conf}"
+
+say() { echo "stonk-data-sync: $*"; }
+
+if [ -z "$remote" ]; then
+  say "not configured (STONK_SYNC_REMOTE is empty in /etc/stonk-sync/sync.env); nothing uploaded."
+  exit 0
+fi
+
+# A remote name and a folder, nothing that rclone could read as a flag or a path trick.
+if ! [[ "$remote" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+  say "STONK_SYNC_REMOTE is not a plain rclone remote name; nothing uploaded."
+  exit 0
+fi
+if ! [[ "$folder" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] || [[ "$folder" == *..* ]]; then
+  say "STONK_SYNC_FOLDER must be a plain folder path (letters, digits, _ . - /, no ..); nothing uploaded."
+  exit 0
+fi
+folder="${folder%/}"
+
+if ! command -v rclone >/dev/null 2>&1; then
+  say "rclone is not installed; nothing uploaded (docs/data-sync.md)."
+  exit 0
+fi
+if [ ! -r "$config" ]; then
+  say "rclone config $config is missing or unreadable (the one-time login in docs/data-sync.md); nothing uploaded."
+  exit 0
+fi
+if [ ! -d "$outbox" ]; then
+  say "outbox $outbox does not exist yet (DataOutbox__Enabled=true in /etc/stonk/stonk.env, docs/data-sync.md); nothing uploaded."
+  exit 0
+fi
+
+count="$(find "$outbox" -maxdepth 1 -type f -name 'stonk-day-*.tar.gz' | wc -l)"
+say "copying $count archive(s) from $outbox to $remote:$folder/daily"
+
+# copy, never sync: nothing on the remote is ever deleted from here.
+# Only finished archives: the worker's temporary files start with a dot.
+rclone copy "$outbox" "$remote:$folder/daily" \
+  --config "$config" \
+  --include 'stonk-day-*.tar.gz' \
+  --max-depth 1 \
+  --bwlimit "$bwlimit" \
+  --transfers 2 \
+  --checkers 4 \
+  --retries 3 \
+  --low-level-retries 5 \
+  --contimeout 30s \
+  --timeout 5m \
+  --stats 0 \
+  --stats-one-line \
+  --log-level NOTICE
+status=$?
+if [ "$status" -ne 0 ]; then
+  say "upload failed (rclone exit $status); the next run tries again. The trading worker is not affected."
+  exit "$status"
+fi
+say "done."

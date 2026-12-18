@@ -16,7 +16,13 @@ public static class MarketDataServiceCollectionExtensions
             .AddOptions<MarketDataOptions>()
             .Bind(configuration.GetSection(MarketDataOptions.SectionName));
 
+        services
+            .AddOptions<DataOutboxOptions>()
+            .Bind(configuration.GetSection(DataOutboxOptions.SectionName));
+
         services.AddSingleton<MarketDataStorage>();
+        services.AddSingleton<TradingDayLog>();
+        services.AddSingleton<DataOutbox>();
         services.AddSingleton<MinuteBarRecorder>();
         services.AddSingleton<IMinuteBarSink>(sp => sp.GetRequiredService<MinuteBarRecorder>());
         services.AddSingleton<MarketDataWatchlist>();

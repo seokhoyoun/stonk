@@ -67,7 +67,7 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 
 ### 실제 시세로 돌리기
 
-실제 시세는 서버의 매매 프로그램이 쌓고, 서버에서 묶음 파일 하나로 내보냅니다 ([docs/market-data.md](market-data.md)). 그 묶음 파일을 `--data`에 그대로 주면 됩니다. 검증 도구는 묶음의 목록(`manifest.json`)과 해시를 먼저 확인하고, 빠지거나 깨진 파일이 있으면 돌리지 않습니다.
+실제 시세는 서버의 매매 프로그램이 쌓고, 서버에서 묶음 파일 하나로 내보냅니다 ([docs/market-data.md](market-data.md)). 날마다 하루 묶음을 받아 연구용 시세 폴더를 맞추는 길(`import-days`)은 [docs/data-sync.md](data-sync.md)에 있습니다. 그 묶음 파일을 `--data`에 그대로 주면 됩니다. 검증 도구는 묶음의 목록(`manifest.json`)과 해시를 먼저 확인하고, 빠지거나 깨진 파일이 있으면 돌리지 않습니다.
 
 ```bash
 # 받은 묶음이 온전한지만 확인
@@ -202,7 +202,8 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 
 - `--feed-history <폴더>`: 폴더의 피드 파일(`*.json`, [docs/malphite-feed-spec.md](malphite-feed-spec.md))을 워커와 같은 로더와 검증으로 읽습니다. 거래일마다 **그날 장 시작(기본 09:00) 전에 만들어진(`generatedAt`) 가장 새 피드**의 상위 `--top-n` 종목을 씁니다. 더 나중에 만들어진 피드는 그날에 쓰지 않습니다. 피드 파일 하나라도 검증에 실패하면 멈춥니다.
 - `--symbols`: 고정 목록. `--feed-history`와 함께 주면 피드가 없는 날에만 씁니다.
-- 둘 다 없으면 그날 시세 파일이 있는 모든 종목을 봅니다.
+- `--feed-history`가 없고 시세 폴더에 서버가 기록한 그날의 감시 종목(`<날짜>/day.json`, 하루 묶음과 `import-days`가 넣음, [data-sync.md](data-sync.md))이 있으면 날마다 그 목록을 씁니다. 그날 장이 열릴 때 워커가 실제로 보던 종목입니다. 기록이 없는 날은 `--symbols`, 그것도 없으면 아래와 같습니다.
+- 모두 없으면 그날 시세 파일이 있는 모든 종목을 봅니다.
 
 고정 목록이나 "파일이 있는 모든 종목"은 그 목록 자체가 나중에 정해진 것일 수 있습니다. 예를 들어 오늘의 상위 종목 목록으로 지난 몇 달의 시세를 받아 돌리면, 그 종목들이 그때도 상위였는지는 알 수 없습니다. 보고서의 "감시 종목" 줄과 `daily.csv`의 `watchlist_origin`에 어떤 목록을 썼는지 적히니 결과를 읽을 때 함께 보십시오.
 

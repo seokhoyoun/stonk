@@ -162,3 +162,65 @@ public sealed class DatedFeedWatchlist : IWatchlistSource
                $"그날 장 시작 전에 만들어진 가장 새 피드의 상위 {_topN}종목. {fallback}";
     }
 }
+
+/// <summary>
+/// The watchlist the worker recorded on each day (<c>&lt;data&gt;/YYYY-MM-DD/day.json</c>,
+/// carried by the daily archives, docs/data-sync.md): the symbols it watched from the
+/// start of that day's session. Days without a record use the fallback.
+/// </summary>
+public sealed class RecordedDayWatchlist : IWatchlistSource
+{
+    private readonly string _barsDirectory;
+    private readonly IWatchlistSource _fallback;
+    private readonly int _recordedDays;
+
+    private RecordedDayWatchlist(string barsDirectory, IWatchlistSource fallback, int recordedDays)
+    {
+        _barsDirectory = barsDirectory;
+        _fallback = fallback;
+        _recordedDays = recordedDays;
+    }
+
+    public int RecordedDays => _recordedDays;
+
+    /// <summary>
+    /// The recorded watchlists of the bar folder, or <c>null</c> when no day in it has one.
+    /// A record that cannot be read stops the run, as a broken bar file does.
+    /// </summary>
+    public static RecordedDayWatchlist? TryLoad(string barsDirectory, IWatchlistSource fallback)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(barsDirectory);
+        ArgumentNullException.ThrowIfNull(fallback);
+        var store = new MinuteBarStore(barsDirectory);
+        var recorded = store.ListDates().Count(date => Read(barsDirectory, date)?.Watchlist is not null);
+        return recorded == 0 ? null : new RecordedDayWatchlist(barsDirectory, fallback, recorded);
+    }
+
+    public WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData)
+    {
+        if (Read(_barsDirectory, tradingDate)?.Watchlist is { } watchlist)
+        {
+            return new WatchlistSelection(watchlist.Symbols, "recorded " + watchlist.Origin);
+        }
+
+        var fallback = _fallback.GetWatchlist(tradingDate, symbolsWithData);
+        return fallback with { Origin = $"no-record/{fallback.Origin}" };
+    }
+
+    public string Describe() =>
+        $"서버가 기록한 그날의 감시 종목 ({_recordedDays}일): 그날 장이 열릴 때 워커가 보던 종목. " +
+        "기록이 없는 날은 다음을 씁니다: " + _fallback.Describe();
+
+    private static TradingDayRecord? Read(string barsDirectory, DateOnly date)
+    {
+        var path = Path.Combine(barsDirectory, date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), TradingDayRecord.FileName);
+        try
+        {
+            return TradingDayRecordFile.TryRead(path, date);
+        }
+        catch (FormatException ex)
+        {
+            throw new InvalidOperationException($"그날의 기록 '{path}'를 읽을 수 없습니다: {ex.Message}", ex);
+        }
+    }
+}

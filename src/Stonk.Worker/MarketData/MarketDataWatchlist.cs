@@ -16,6 +16,7 @@ public sealed class MarketDataWatchlist
     private readonly TimeProvider _timeProvider;
 
     private IReadOnlyList<string>? _cached;
+    private string _cachedOrigin = OriginWatchSymbols;
     private DateTime? _cachedLastWriteUtc;
     private DateOnly _cachedOn;
 
@@ -31,7 +32,17 @@ public sealed class MarketDataWatchlist
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
     }
 
-    public async Task<IReadOnlyList<string>> ResolveAsync(CancellationToken cancellationToken = default)
+    /// <summary>Origin of a list that came from <c>Worker:WatchSymbols</c>.</summary>
+    public const string OriginWatchSymbols = "watch-symbols";
+
+    public async Task<IReadOnlyList<string>> ResolveAsync(CancellationToken cancellationToken = default) =>
+        (await ResolveWithOriginAsync(cancellationToken).ConfigureAwait(false)).Symbols;
+
+    /// <summary>
+    /// The symbols and where they came from: <c>feed YYYY-MM-DD</c> (the feed's as-of date)
+    /// or <see cref="OriginWatchSymbols"/>.
+    /// </summary>
+    public async Task<(IReadOnlyList<string> Symbols, string Origin)> ResolveWithOriginAsync(CancellationToken cancellationToken = default)
     {
         IReadOnlyList<string> fallback = _workerOptions.WatchSymbols
             .Where(s => !string.IsNullOrWhiteSpace(s))
@@ -40,7 +51,7 @@ public sealed class MarketDataWatchlist
             .ToList();
         if (!_feedOptions.Enabled)
         {
-            return fallback;
+            return (fallback, OriginWatchSymbols);
         }
 
         DateTime? lastWriteUtc = null;
@@ -53,16 +64,17 @@ public sealed class MarketDataWatchlist
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return fallback;
+            return (fallback, OriginWatchSymbols);
         }
 
         var today = DateOnly.FromDateTime(_timeProvider.GetUtcNow().UtcDateTime);
         if (_cached is not null && _cachedLastWriteUtc == lastWriteUtc && _cachedOn == today)
         {
-            return _cached;
+            return (_cached, _cachedOrigin);
         }
 
         IReadOnlyList<string> symbols = fallback;
+        var origin = OriginWatchSymbols;
         try
         {
             var feed = await _feedProvider.LoadLatestAsync(cancellationToken).ConfigureAwait(false);
@@ -70,6 +82,7 @@ public sealed class MarketDataWatchlist
             if (top is { Count: > 0 })
             {
                 symbols = top;
+                origin = "feed " + feed!.AsOfDate.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -82,8 +95,9 @@ public sealed class MarketDataWatchlist
         }
 
         _cached = symbols;
+        _cachedOrigin = origin;
         _cachedLastWriteUtc = lastWriteUtc;
         _cachedOn = today;
-        return symbols;
+        return (symbols, origin);
     }
 }

@@ -11,7 +11,7 @@ using Stonk.Core.Rules;
 namespace Stonk.Backtest.Cli;
 
 /// <summary>
-/// The backtest command line: <c>run</c>, <c>verify-bundle</c>, <c>generate-synthetic</c>,
+/// The backtest command line: <c>run</c>, <c>verify-bundle</c>, <c>import-days</c>, <c>generate-synthetic</c>,
 /// <c>strategies</c>. It reads and writes files only.
 /// </summary>
 public static class BacktestCommandLine
@@ -49,6 +49,8 @@ public static class BacktestCommandLine
                     return await RunBacktestAsync(options, registry, output, cancellationToken).ConfigureAwait(false);
                 case "verify-bundle":
                     return VerifyBundle(options, output);
+                case "import-days":
+                    return ImportDays(options, output);
                 case "generate-synthetic":
                     return GenerateSynthetic(options, output);
                 case "strategies":
@@ -223,6 +225,14 @@ public static class BacktestCommandLine
         }
 
         using var data = OpenedData.Open(dataPath, output);
+
+        // The watchlists the worker recorded per day (daily archives, docs/data-sync.md)
+        // are used unless a feed history is given.
+        if (feedHistory is null && RecordedDayWatchlist.TryLoad(data.BarsDirectory, watchlist) is { } recorded)
+        {
+            watchlist = recorded;
+        }
+
         var engine = new BacktestEngine(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings);
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
 
@@ -253,6 +263,60 @@ public static class BacktestCommandLine
 
         output.WriteLine("묶음이 온전합니다.");
         return ExitOk;
+    }
+
+    private static int ImportDays(Options options, TextWriter output)
+    {
+        var archives = options.Required("archives");
+        var dataDirectory = options.Required("data");
+        options.RejectUnknown();
+        if (!Directory.Exists(archives))
+        {
+            throw new UsageException($"묶음 폴더 '{archives}'가 없습니다.");
+        }
+
+        var result = DailyArchiveImporter.Import(archives, dataDirectory);
+        foreach (var item in result.Results.Where(r => r.Outcome != DailyArchiveOutcome.Unchanged))
+        {
+            var label = item.Outcome switch
+            {
+                DailyArchiveOutcome.Added => "더함",
+                DailyArchiveOutcome.Updated => "바꿈",
+                DailyArchiveOutcome.Kept => "둠",
+                _ => "거절"
+            };
+            output.WriteLine($"  {label}  {item.FileName}: {item.Detail}");
+        }
+
+        output.WriteLine(
+            $"묶음 {result.Results.Count}개: 더함 {result.Count(DailyArchiveOutcome.Added)}, 바꿈 {result.Count(DailyArchiveOutcome.Updated)}, " +
+            $"이미 있음 {result.Count(DailyArchiveOutcome.Unchanged)}, 둠 {result.Count(DailyArchiveOutcome.Kept)}, 거절 {result.Count(DailyArchiveOutcome.Refused)}.");
+        output.WriteLine(result.LocalDays.Count == 0
+            ? $"시세 폴더 '{dataDirectory}'에 거래일이 없습니다."
+            : $"시세 폴더 '{dataDirectory}': 거래일 {result.LocalDays.Count}일 ({result.LocalDays[0].ToString("yyyy-MM-dd", Invariant)} ~ {result.LocalDays[^1].ToString("yyyy-MM-dd", Invariant)}).");
+        output.WriteLine(result.MissingTradingDays.Count == 0
+            ? "빠진 거래일: 없음 (서버의 장 운영 정보가 거래일이라고 한 날 가운데)."
+            : $"빠진 거래일 {result.MissingTradingDays.Count}일: {FormatDates(result.MissingTradingDays)}");
+        if (result.UnknownWeekdays.Count > 0)
+        {
+            output.WriteLine(
+                $"시세가 없고 휴장일인지 모르는 평일 {result.UnknownWeekdays.Count}일 (휴장일이거나 서버가 기록하지 못한 날): {FormatDates(result.UnknownWeekdays)}");
+        }
+
+        if (result.Count(DailyArchiveOutcome.Refused) > 0)
+        {
+            output.WriteLine("거절한 묶음은 시세 폴더를 바꾸지 않았습니다. 다시 받아 같은 명령을 돌리십시오.");
+            return ExitFailed;
+        }
+
+        return ExitOk;
+    }
+
+    private static string FormatDates(IReadOnlyList<DateOnly> dates)
+    {
+        const int shown = 30;
+        var text = string.Join(", ", dates.Take(shown).Select(d => d.ToString("yyyy-MM-dd", Invariant)));
+        return dates.Count > shown ? $"{text} 외 {dates.Count - shown}일" : text;
     }
 
     /// <summary>
@@ -559,6 +623,11 @@ public static class BacktestCommandLine
           run                 규칙을 돌리고 보고서를 씁니다.
           verify-bundle       서버에서 가져온 시세 묶음이 빠지거나 깨지지 않았는지 확인합니다.
                               --bundle <묶음 파일 또는 푼 폴더>
+          import-days         서버가 올린 하루 묶음(stonk-day-YYYY-MM-DD.tar.gz)들을 시세 폴더에
+                              더합니다. 목록과 해시를 확인하고, 없는 날만 풀고, 깨진 묶음은
+                              거절하며(시세 폴더는 그대로), 아직 빠진 거래일을 알려 줍니다.
+                              --archives <받은 묶음 폴더> --data <시세 폴더>
+                              (docs/data-sync.md)
           generate-synthetic  가짜 시세 파일을 만듭니다 (도구가 도는지 볼 때만 씁니다).
           strategies          쓸 수 있는 규칙 이름을 보여 줍니다.
 
@@ -577,7 +646,9 @@ public static class BacktestCommandLine
           --feed-history <폴더>      날짜별 말파이트 피드(*.json) 폴더. 날마다 그날 장 시작 전에
                                      만들어진 가장 새 피드를 씁니다. --symbols 를 함께 주면 피드가
                                      없는 날에 그 목록을 씁니다.
-                                     둘 다 없으면 그날 시세 파일이 있는 모든 종목을 봅니다.
+                                     --feed-history 가 없고 시세 폴더에 서버가 기록한 그날의 감시
+                                     종목(day.json, import-days 가 넣음)이 있으면 그것을 씁니다.
+                                     모두 없으면 그날 시세 파일이 있는 모든 종목을 봅니다.
           --top-n <N>                피드에서 볼 상위 종목 수 (기본 30).
           --commission-rate <비율>   매수·매도 수수료율 (기본 0.0005 = 0.05%).
           --sell-tax-rate <비율>     매도 금액의 거래세율 (기본 0.002 = 0.20%).
