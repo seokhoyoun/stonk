@@ -41,6 +41,7 @@ jobs:
           shellcheck --shell=bash --severity=style --external-sources
           deploy/linux/stonk-update
           deploy/linux/install.sh
+          deploy/linux/stonk-data-sync
           tests/deploy/test-updater.sh
           tests/deploy/test-systemd.sh
           tests/deploy/fakes/systemctl
@@ -53,19 +54,24 @@ jobs:
           # systemd-analyze checks that ExecStart exists and the User exists,
           # so give it placeholders in this throwaway runner.
           sudo useradd --system --no-create-home --shell /usr/sbin/nologin stonk
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin stonk-sync
           sudo install -d /opt/stonk/releases/v0.0.0
           sudo install -m 0755 /bin/true /opt/stonk/releases/v0.0.0/Stonk.Worker
           sudo ln -sfn releases/v0.0.0 /opt/stonk/current
           sudo install -m 0755 deploy/linux/stonk-update /usr/local/bin/stonk-update
+          sudo install -m 0755 deploy/linux/stonk-data-sync /usr/local/bin/stonk-data-sync
           dir="$(mktemp -d)"
           cp deploy/linux/*.service deploy/linux/*.timer "$dir/"
-          systemd-analyze verify "$dir"/stonk-worker.service "$dir"/stonk-update.service "$dir"/stonk-update.timer
+          systemd-analyze verify "$dir"/stonk-worker.service "$dir"/stonk-update.service "$dir"/stonk-update.timer \
+            "$dir"/stonk-data-sync.service "$dir"/stonk-data-sync.timer
+          systemd-analyze calendar '*-*-* 17,19,21,23:20:00 Asia/Seoul' > /dev/null
           echo "### systemd-analyze security (informational)" >> "$GITHUB_STEP_SUMMARY"
-          for unit in stonk-worker.service stonk-update.service; do
+          for unit in stonk-worker.service stonk-update.service stonk-data-sync.service; do
             score="$(systemd-analyze security --offline=yes "$dir/$unit" 2>/dev/null | tail -n 1 || true)"
             echo "- $unit: $score" >> "$GITHUB_STEP_SUMMARY"
           done
-          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update
+          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update /usr/local/bin/stonk-data-sync
+          sudo userdel stonk-sync
           sudo userdel stonk
 
       - name: Updater tests (fake systemd)

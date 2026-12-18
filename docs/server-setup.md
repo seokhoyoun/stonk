@@ -17,6 +17,8 @@
 | `/var/lib/stonk-worker/` | 워커의 상태 폴더. `market-data/` 아래에 기록한 분봉이 쌓이고 ([market-data.md](market-data.md)), `toss/token.json`에 토스증권 접근 토큰을 둔다 (0600). `stonk:stonk` 0750 | 워커. 폴더는 systemd가 만든다 (유닛의 `StateDirectory=stonk-worker`). 워커가 쓸 수 있는 곳은 여기뿐이다 |
 | `stonk-worker.service` | 워커. `stonk` 계정, 보호 옵션, 실패 시 재시작 (10분에 5번까지) | systemd |
 | `stonk-update.timer` / `.service` | 15분마다 자동 업데이트 스크립트 한 번 실행 | systemd |
+| `stonk-data-sync.timer` / `.service` | 하루 묶음을 rclone으로 구글 드라이브에 올림. `stonk-sync` 계정. 설정하기 전에는 꺼져 있다 ([data-sync.md](data-sync.md)) | systemd |
+| `/etc/stonk-sync/sync.env`, `/var/lib/stonk-sync/` | 올리는 곳의 이름(비밀값 없음, root 0600)과 rclone 설정·구글 로그인(`stonk-sync` 0700) | 사람, rclone |
 
 ## 처음 설치 (Oracle Cloud, x64와 ARM 공통)
 

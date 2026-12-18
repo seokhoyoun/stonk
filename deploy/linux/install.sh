@@ -9,6 +9,11 @@
 # nothing: fill in /etc/stonk/stonk.env, then start the worker and the timer
 # by hand (see docs/server-setup.md).
 #
+# It also installs the price-data upload (stonk-data-sync, docs/data-sync.md):
+# the stonk-sync account, /etc/stonk-sync/sync.env and the unit and timer. The
+# timer stays off until sync.env names a remote and the rclone login exists;
+# only then does this script enable it.
+#
 # Running it again is safe: it never overwrites /etc/stonk/stonk.env or
 # /etc/stonk-updater/updater.conf, and it does not touch installed releases.
 set -euo pipefail
@@ -61,6 +66,13 @@ if ! id stonk >/dev/null 2>&1; then
   echo "created user stonk"
 fi
 
+# The price-data upload runs as its own account. It reads the worker's outbox
+# through the stonk group (given only to its unit, SupplementaryGroups=stonk).
+if ! id stonk-sync >/dev/null 2>&1; then
+  useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "$nologin" stonk-sync
+  echo "created user stonk-sync (uploads the price archives, docs/data-sync.md)"
+fi
+
 if ! getent group stonk-feed >/dev/null 2>&1; then
   groupadd --system stonk-feed
   echo "created group stonk-feed (for whatever later copies the feed here)"
@@ -77,6 +89,9 @@ install -d -m 0755 -o root -g root /opt/stonk /opt/stonk/releases
 install -d -m 0755 -o root -g root /var/lib/stonk /var/lib/stonk/feeds
 install -d -m 2775 -o root -g stonk-feed /var/lib/stonk/feeds/magic-formula
 install -d -m 0700 -o root -g root /var/lib/stonk-updater
+install -d -m 0755 -o root -g root /etc/stonk-sync
+# rclone's config (the Google login) and its token refreshes: stonk-sync only.
+install -d -m 0700 -o stonk-sync -g stonk-sync /var/lib/stonk-sync
 install -d -m 0700 -o root -g root /etc/stonk
 install -d -m 0755 -o root -g root /etc/stonk-updater
 
@@ -93,12 +108,29 @@ else
   echo "kept existing /etc/stonk-updater/updater.conf"
 fi
 
+if [ ! -e /etc/stonk-sync/sync.env ]; then
+  install -m 0600 -o root -g root "$src/sync.env.template" /etc/stonk-sync/sync.env
+  echo "created /etc/stonk-sync/sync.env (no remote yet: nothing is uploaded)"
+else
+  echo "kept existing /etc/stonk-sync/sync.env"
+fi
+
 install -m 0755 -o root -g root "$src/stonk-update" /usr/local/bin/stonk-update
-for unit in stonk-worker.service stonk-update.service stonk-update.timer; do
+install -m 0755 -o root -g root "$src/stonk-data-sync" /usr/local/bin/stonk-data-sync
+for unit in stonk-worker.service stonk-update.service stonk-update.timer stonk-data-sync.service stonk-data-sync.timer; do
   install -m 0644 -o root -g root "$src/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-echo "installed /usr/local/bin/stonk-update and the systemd units (nothing enabled or started)"
+echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync and the systemd units"
+
+# The upload timer goes on only once a person has configured it; it never
+# touches the worker either way.
+if grep -Eq '^STONK_SYNC_REMOTE=[A-Za-z0-9_]' /etc/stonk-sync/sync.env && [ -s /var/lib/stonk-sync/rclone.conf ]; then
+  systemctl enable --now stonk-data-sync.timer
+  echo "enabled stonk-data-sync.timer (sync.env names a remote and the rclone login exists)"
+else
+  echo "stonk-data-sync.timer left off (no remote in /etc/stonk-sync/sync.env or no rclone login yet; docs/data-sync.md)"
+fi
 
 if [ "$fetch" = true ]; then
   /usr/local/bin/stonk-update check
@@ -111,6 +143,7 @@ Next steps (by hand):
   2. systemctl enable --now stonk-worker      # start the worker
   3. journalctl -u stonk-worker -n 50         # check Version, Mode and DryRun
   4. systemctl enable --now stonk-update.timer   # turn on automatic updates
+  5. optional, price data to the research machine: docs/data-sync.md
 
 If the worker was already running (this was a re-install): unit changes only
 take effect when it restarts.

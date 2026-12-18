@@ -11,9 +11,11 @@ namespace Stonk.Worker.MarketData;
 /// <see cref="TickAsync"/> does, in this order:
 ///   1. writes the finished bars the trading loop got from the broker since the last call;
 ///   2. once a day, deletes what is past the retention period or above the size cap;
-///   3. only while the market is closed, one fetch from the broker: first the whole
-///      of today once more (after the close, for the final values), then the next
-///      missing symbol-day of the past.
+///   3. during the session, notes the day's watchlist and session (<see cref="TradingDayLog"/>);
+///   4. only while the market is closed, one step: first the whole of today once more
+///      from the broker (after the close, for the final values), then one daily archive
+///      into the outbox when that is on (<see cref="DataOutbox"/>, disk only), then the
+///      next missing symbol-day of the past from the broker.
 /// It makes no broker call of its own while the market is or may be open, none
 /// without credentials, and none that is not a read-only candle or calendar
 /// query. Every failure ends in a log line; nothing here can stop the trading loop.
@@ -34,6 +36,10 @@ public sealed class MarketDataService
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<MarketDataService> _logger;
     private readonly TimeZoneInfo _zone;
+    private readonly TradingDayLog? _dayLog;
+    private readonly DataOutbox? _outbox;
+    private DateOnly? _todayFinalFor;
+    private bool _loggedWatchlistProblem;
 
     private bool _loggedNoCredentials;
     private bool _storageReady;
@@ -66,7 +72,9 @@ public sealed class MarketDataService
         IMarketCalendar calendar,
         IRiskGuard riskGuard,
         TimeProvider timeProvider,
-        ILogger<MarketDataService> logger)
+        ILogger<MarketDataService> logger,
+        TradingDayLog? dayLog = null,
+        DataOutbox? outbox = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _brokerInfo = brokerInfo ?? throw new ArgumentNullException(nameof(brokerInfo));
@@ -80,6 +88,8 @@ public sealed class MarketDataService
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _zone = MarketTimeZone.Resolve(_riskConfig.MarketSession.TimeZoneId);
+        _dayLog = dayLog;
+        _outbox = outbox;
     }
 
     /// <summary>The market date right now.</summary>
@@ -147,15 +157,22 @@ public sealed class MarketDataService
 
         // Fetches of its own only while the market is closed: during the session the
         // candle queries belong to the trading loop.
-        if (MarketMayBeOpen(now) || now < _pausedUntil)
+        if (MarketMayBeOpen(now))
         {
+            await ObserveTradingDayAsync(today, now, cancellationToken).ConfigureAwait(false);
             return false;
+        }
+
+        if (now < _pausedUntil)
+        {
+            return StepOutbox(today);
         }
 
         try
         {
             var symbols = await _watchlist.ResolveAsync(cancellationToken).ConfigureAwait(false);
             var worked = await FetchTodayStepAsync(store, symbols, today, local, cancellationToken).ConfigureAwait(false)
+                         || StepOutbox(today)
                          || await BackfillStepAsync(store, symbols, today, cancellationToken).ConfigureAwait(false);
             if (worked)
             {
@@ -239,6 +256,55 @@ public sealed class MarketDataService
         }
 
         return (written, empty, skipped);
+    }
+
+    /// <summary>
+    /// The final bars of <paramref name="today"/> are stored: the after-close fetch has
+    /// gone through every symbol (or is off and its time has come).
+    /// </summary>
+    public bool IsTodayFinal(DateOnly today) => _todayFinalFor == today;
+
+    /// <summary>During the session: notes the day's watchlist and session times. Disk only.</summary>
+    private async Task ObserveTradingDayAsync(DateOnly today, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var day = _calendar.GetDay(today);
+        if (_dayLog is null || day.Status != TradingDayStatus.Open || !_riskGuard.IsWithinSessionHours(now))
+        {
+            return;
+        }
+
+        try
+        {
+            var (symbols, origin) = await _watchlist.ResolveWithOriginAsync(cancellationToken).ConfigureAwait(false);
+            _dayLog.Observe(day, symbols, origin, _riskConfig.MarketSession.TimeZoneId, now);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (!_loggedWatchlistProblem)
+            {
+                _logger.LogWarning("The day's watchlist could not be noted: {Error} The trading loop is not affected.", ex.Message);
+                _loggedWatchlistProblem = true;
+            }
+        }
+    }
+
+    /// <summary>One daily archive into the outbox, when that is on. Disk only; never throws.</summary>
+    private bool StepOutbox(DateOnly today)
+    {
+        if (_outbox is null || !_outbox.Enabled)
+        {
+            return false;
+        }
+
+        try
+        {
+            return _outbox.Step(today, IsTodayFinal(today), backfillIdle: _backfillPlanKey is not null && _backfillQueue.Count == 0);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Unexpected error in the data outbox. Continuing; the trading loop is not affected.");
+            return false;
+        }
     }
 
     private bool EnsureStorage()
@@ -346,10 +412,15 @@ public sealed class MarketDataService
         CancellationToken cancellationToken)
     {
         var session = _riskConfig.MarketSession;
-        if (!_options.ExactBarsAfterClose
-            || IsWeekend(today)
+        if (IsWeekend(today)
             || local.TimeOfDay < session.MarketCloseTime.ToTimeSpan() + TimeSpan.FromMinutes(Math.Max(0, _options.AfterCloseDelayMinutes)))
         {
+            return false;
+        }
+
+        if (!_options.ExactBarsAfterClose)
+        {
+            _todayFinalFor = today; // the bars collected during the session are all there will be
             return false;
         }
 
@@ -430,6 +501,8 @@ public sealed class MarketDataService
             return true;
         }
 
+        // Every symbol of today has been through the after-close fetch.
+        _todayFinalFor = today;
         return false;
     }
 

@@ -28,7 +28,7 @@ WORK="$(mktemp -d)"
 chmod 0755 "$WORK"
 SERVER_PID=""
 cleanup() {
-  systemctl stop stonk-worker.service stonk-update.service 2>/dev/null || true
+  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer 2>/dev/null || true
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   rm -rf "$WORK"
 }
@@ -371,6 +371,75 @@ if [ -n "${REAL_BUNDLE:-}" ]; then
 else
   bad "REAL_BUNDLE is not set"
 fi
+
+echo "== price-data upload (stonk-data-sync)"
+id stonk-sync > /dev/null 2>&1 && pass "install created the stonk-sync account" || bad "no stonk-sync account"
+id -nG stonk-sync | grep -qw stonk && bad "stonk-sync is a permanent member of the stonk group" || pass "stonk-sync is not a permanent member of the stonk group"
+[ "$(stat -c '%a %U' /etc/stonk-sync/sync.env)" = "600 root" ] && pass "sync.env is 0600 root" || bad "sync.env permissions $(stat -c '%a %U' /etc/stonk-sync/sync.env)"
+[ "$(stat -c '%a %U' /var/lib/stonk-sync)" = "700 stonk-sync" ] && pass "/var/lib/stonk-sync is 0700 stonk-sync" || bad "/var/lib/stonk-sync $(stat -c '%a %U' /var/lib/stonk-sync)"
+[ "$(systemctl is-enabled stonk-data-sync.timer 2>/dev/null || true)" = disabled ] && pass "upload timer left off without a remote" || bad "upload timer enabled without a remote"
+worker_pid="$(systemctl show -p MainPID --value stonk-worker.service)"
+
+# Runs stonk-data-sync.service once; prints its log, then "exit=<0|1>".
+run_sync() {
+  local cursor rc=0
+  cursor="$(journal_cursor)"
+  systemctl start stonk-data-sync.service || rc=1
+  journalctl --no-pager -o cat -u stonk-data-sync.service --after-cursor="$cursor" | sed 's/^/    | /' >&2
+  journalctl --no-pager -o cat -u stonk-data-sync.service --after-cursor="$cursor"
+  echo "exit=$rc"
+}
+
+out="$(run_sync)"
+grep -q 'not configured' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "not configured: one line, success" || bad "unconfigured run: $out"
+
+# The outbox as the worker leaves it: folder 0750, archives 0640, owner stonk.
+install -d -m 0750 -o stonk -g stonk /var/lib/stonk-worker/outbox
+echo 'not a real archive' > /var/lib/stonk-worker/outbox/stonk-day-2026-12-16.tar.gz
+chown stonk:stonk /var/lib/stonk-worker/outbox/stonk-day-2026-12-16.tar.gz
+chmod 0640 /var/lib/stonk-worker/outbox/stonk-day-2026-12-16.tar.gz
+printf '[testremote]\ntype = local\n' > /var/lib/stonk-sync/rclone.conf
+chown stonk-sync:stonk-sync /var/lib/stonk-sync/rclone.conf
+chmod 0600 /var/lib/stonk-sync/rclone.conf
+sed -i 's/^STONK_SYNC_REMOTE=.*/STONK_SYNC_REMOTE=testremote/' /etc/stonk-sync/sync.env
+
+if ! command -v rclone > /dev/null 2>&1; then
+  out="$(run_sync)"
+  grep -q 'rclone is not installed' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "rclone missing: one line, success" || bad "run without rclone: $out"
+fi
+
+# A stand-in for rclone: it reports what the unit's sandbox lets it read.
+cat > /usr/local/bin/rclone <<'FAKE_RCLONE'
+#!/usr/bin/env bash
+echo "fake rclone: $1 $2 $3"
+if cat "$2"/stonk-day-*.tar.gz > /dev/null; then echo "fake rclone: outbox readable"; else echo "fake rclone: outbox NOT readable"; fi
+if cat /var/lib/stonk-worker/market-data/kept > /dev/null 2>&1; then echo "fake rclone: worker data READABLE"; else echo "fake rclone: worker data not readable"; fi
+if cat /etc/stonk/stonk.env > /dev/null 2>&1; then echo "fake rclone: stonk.env READABLE"; else echo "fake rclone: stonk.env not readable"; fi
+if [ -n "${TOSS_CLIENT_SECRET:-}" ]; then echo "fake rclone: BROKER KEY IN ENVIRONMENT"; fi
+exit "${FAKE_RCLONE_EXIT:-0}"
+FAKE_RCLONE
+chmod 0755 /usr/local/bin/rclone
+
+out="$(run_sync)"
+grep -q 'fake rclone: copy /var/lib/stonk-worker/outbox testremote:stonk-data/daily' <<< "$out" && pass "rclone copies the outbox to <remote>:<folder>/daily" || bad "rclone arguments: $out"
+grep -q 'outbox readable' <<< "$out" && pass "the upload can read the outbox" || bad "the upload cannot read the outbox"
+grep -q 'worker data not readable' <<< "$out" && pass "the upload cannot read the worker's other files" || bad "the upload can read the worker's other files"
+grep -q 'stonk.env not readable' <<< "$out" && pass "the upload cannot read stonk.env" || bad "the upload can read stonk.env"
+grep -q 'BROKER KEY' <<< "$out" && bad "the broker key reached the upload" || pass "the broker key does not reach the upload"
+grep -q 'exit=0' <<< "$out" && pass "upload run succeeded" || bad "upload run failed: $out"
+
+echo 'FAKE_RCLONE_EXIT=1' >> /etc/stonk-sync/sync.env
+out="$(run_sync)"
+grep -q 'upload failed' <<< "$out" && grep -q 'exit=1' <<< "$out" && pass "a failed upload is logged and the unit fails" || bad "failed upload: $out"
+sed -i '/^FAKE_RCLONE_EXIT=/d' /etc/stonk-sync/sync.env
+[ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
+  && pass "the worker kept running, not restarted, through every upload run" || bad "the worker was stopped or restarted by the upload"
+
+bash "$REPO_ROOT/deploy/linux/install.sh" --no-fetch > /dev/null
+[ "$(systemctl is-enabled stonk-data-sync.timer 2>/dev/null || true)" = enabled ] && pass "install.sh enables the upload timer once it is configured" || bad "upload timer not enabled after configuration"
+systemctl disable --now stonk-data-sync.timer > /dev/null 2>&1 || true
+rm -f /usr/local/bin/rclone
+rm -rf /var/lib/stonk-worker/outbox
 
 echo "== stonk-update status"
 /usr/local/bin/stonk-update status

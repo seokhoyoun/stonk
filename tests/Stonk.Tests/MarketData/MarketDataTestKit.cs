@@ -21,6 +21,7 @@ internal sealed class MarketDataHarness : IDisposable
         Action<MarketDataOptions>? configure = null,
         bool withCredentials = true,
         bool createParent = true,
+        Action<DataOutboxOptions>? outbox = null,
         params string[] symbols)
     {
         Root = Path.Combine(Path.GetTempPath(), $"stonk-market-data-tests-{Guid.NewGuid():N}");
@@ -32,6 +33,8 @@ internal sealed class MarketDataHarness : IDisposable
 
         Options = new MarketDataOptions { DataDirectory = Path.Combine(parent, "market-data"), MinFreeMegabytes = 0 };
         configure?.Invoke(Options);
+        OutboxOptions = new DataOutboxOptions { Directory = Path.Combine(parent, "outbox") };
+        outbox?.Invoke(OutboxOptions);
         Broker = new FakeBrokerInfo(withCredentials);
         Symbols = symbols.Length == 0 ? [A] : [.. symbols];
         Time = FakeTimeProvider.FromKst(2026, 12, 16, 10, 0); // a Wednesday, market open
@@ -42,6 +45,12 @@ internal sealed class MarketDataHarness : IDisposable
     public string Root { get; }
 
     public MarketDataOptions Options { get; }
+
+    public DataOutboxOptions OutboxOptions { get; }
+
+    public TradingDayLog DayLog { get; private set; } = null!;
+
+    public CapturingLogger<DataOutbox> OutboxLog { get; private set; } = new();
 
     public FakeBrokerInfo Broker { get; }
 
@@ -111,6 +120,16 @@ internal sealed class MarketDataHarness : IDisposable
             feedOptions,
             Microsoft.Extensions.Options.Options.Create(new WorkerOptions { WatchSymbols = Symbols }),
             Time);
+        DayLog = new TradingDayLog(Storage, new CapturingLogger<TradingDayLog>());
+        OutboxLog = new CapturingLogger<DataOutbox>();
+        var outbox = new DataOutbox(
+            Microsoft.Extensions.Options.Options.Create(OutboxOptions),
+            Storage,
+            DayLog,
+            Calendar,
+            Microsoft.Extensions.Options.Options.Create(Risk),
+            Time,
+            OutboxLog);
         return new MarketDataService(
             options,
             Broker,
@@ -122,6 +141,8 @@ internal sealed class MarketDataHarness : IDisposable
             Calendar,
             new RiskGuard(Risk, Time, Calendar),
             Time,
-            Log);
+            Log,
+            DayLog,
+            outbox);
     }
 }
