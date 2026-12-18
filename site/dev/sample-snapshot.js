@@ -1,6 +1,8 @@
 // A MADE-UP status snapshot for previewing the page and for the tests. Every value
 // here is invented: no real holdings, orders, results or amounts (docs/dashboard.md).
 // The stock names are made up too ("예시..."); 000002 has none, to show a code alone.
+// The 30 past days are made up by a fixed formula (no random numbers), so the charts show
+// something and the tests see the same days every run.
 export function sampleSnapshot({ now = new Date(), live = false, stopping = false, minutesOld = 0 } = {}) {
   const at = new Date(now.getTime() - minutesOld * 60000);
   const kst = (d) => {
@@ -63,10 +65,31 @@ export function sampleSnapshot({ now = new Date(), live = false, stopping = fals
       : {
           virtual: true,
           note: null,
-          list: [
-            { date: "2026-12-17", realizedPnL: -1200, commission: 500, tax: 1000, startEquity: 10000000, endEquity: 9998800, endCash: 9998800, ordersSubmitted: 4, ordersFilled: 4, ordersLapsed: 0, ordersRefused: 0, positionsLeft: 0, recipeIds: ["example-orb-0001"] },
-            { date: "2026-12-16", realizedPnL: 2500, commission: 500, tax: 1000, startEquity: 9997500, endEquity: 10000000, endCash: 10000000, ordersSubmitted: 2, ordersFilled: 2, ordersLapsed: 0, ordersRefused: 0, positionsLeft: 0, recipeIds: [] },
-          ],
+          list: madeUpDays(date, 30),
         },
   };
+}
+
+/** n made-up weekdays before `today` (YYYY-MM-DD), newest first, as the worker lists them. */
+export function madeUpDays(today, n) {
+  const days = [];
+  const d = new Date(`${today}T00:00:00Z`);
+  while (days.length < n) {
+    d.setUTCDate(d.getUTCDate() - 1);
+    if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6) days.push(d.toISOString().slice(0, 10));
+  }
+  days.reverse(); // oldest first, to add the results up
+  let equity = 10000000;
+  const list = days.map((date, i) => {
+    const pnl = Math.round((Math.sin(i * 1.7) * 9000 + Math.cos(i * 0.6) * 4000 + 1500) / 10) * 10; // EXAMPLE ONLY
+    const start = equity;
+    equity += pnl;
+    const orders = (i % 3) + 1;
+    return {
+      date, realizedPnL: pnl, commission: 250 * orders, tax: pnl > 0 ? 500 : 0, startEquity: start, endEquity: equity, endCash: equity,
+      ordersSubmitted: orders * 2, ordersFilled: orders * 2 - (i % 4 === 0 ? 1 : 0), ordersLapsed: i % 4 === 0 ? 1 : 0, ordersRefused: 0,
+      positionsLeft: 0, recipeIds: i % 5 === 2 ? [] : ["example-orb-0001"],
+    };
+  });
+  return list.reverse(); // newest first
 }

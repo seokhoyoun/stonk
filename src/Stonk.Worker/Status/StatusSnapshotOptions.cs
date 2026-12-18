@@ -25,8 +25,8 @@ public sealed class StatusSnapshotOptions
     /// <summary>A new snapshot at least this often (minutes, 1 to 60). More on the day's open and close.</summary>
     public int IntervalMinutes { get; set; } = 5;
 
-    /// <summary>How many of the last virtual days the snapshot lists (0 to 60).</summary>
-    public int RecentDays { get; set; } = 10;
+    /// <summary>How many of the last virtual days the snapshot lists (0 to 60). The page draws its two charts from this list.</summary>
+    public int RecentDays { get; set; } = 60;
 
     /// <summary>
     /// The passphrase the file is encrypted with (<c>StatusSnapshot__Passphrase</c> in

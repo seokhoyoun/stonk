@@ -235,6 +235,32 @@ public sealed class StatusSnapshotTests : IDisposable
     }
 
     [Fact]
+    public void TheDaysList_HoldsUpTo60Days_NewestFirst_ForThePagesCharts()
+    {
+        Assert.Equal(60, new StatusSnapshotOptions().RecentDays);
+
+        var time = FakeTimeProvider.FromKst(2026, 12, 22, 10, 5);
+        using var provider = Build(Settings(dryRun: true), time);
+        TradeAVirtualDay(provider, time);
+
+        // 70 made-up result files, copies of the real one with their dates changed.
+        var directory = Path.Combine(_root, "virtual");
+        var template = File.ReadAllText(Path.Combine(directory, VirtualAccount.ResultFilePrefix + "2026-12-21.json"));
+        var first = new DateOnly(2026, 9, 1);
+        for (var i = 0; i < 70; i++)
+        {
+            var date = first.AddDays(i).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+            File.WriteAllText(Path.Combine(directory, VirtualAccount.ResultFilePrefix + date + ".json"), template.Replace("2026-12-21", date, StringComparison.Ordinal));
+        }
+
+        using var document = JsonDocument.Parse(SnapshotJson(provider));
+        var list = document.RootElement.GetProperty("days").GetProperty("list");
+        Assert.Equal(60, list.GetArrayLength());
+        Assert.Equal("2026-12-21", list[0].GetProperty("date").GetString());
+        Assert.Equal(first.AddDays(70 - 59).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), list[59].GetProperty("date").GetString());
+    }
+
+    [Fact]
     public void StockNames_ComeFromTheWatchlistFeed_AndAreNullWhenNoneIsKnown()
     {
         var time = FakeTimeProvider.FromKst(2026, 12, 22, 10, 5);

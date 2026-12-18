@@ -24,7 +24,7 @@ export class StatusError extends Error {
 function subtle() {
   const c = globalThis.crypto;
   if (!c || !c.subtle) {
-    throw new StatusError("no-crypto", "이 브라우저에서는 암호를 풀 수 없습니다 (WebCrypto 없음. https 주소로 여십시오).");
+    throw new StatusError("no-crypto", "이 브라우저에서는 복호화할 수 없습니다 (WebCrypto 미지원. https 주소로 접속해 주세요).");
   }
   return c.subtle;
 }
@@ -46,27 +46,27 @@ export function parseEnvelope(input) {
     try {
       envelope = JSON.parse(input);
     } catch {
-      throw new StatusError("bad-file", "상태 파일이 JSON이 아닙니다.");
+      throw new StatusError("bad-file", "상태 파일 형식이 올바르지 않습니다 (JSON 아님).");
     }
   }
   if (!envelope || typeof envelope !== "object") {
     throw new StatusError("bad-file", "상태 파일이 비어 있습니다.");
   }
   if (envelope.format !== FORMAT || envelope.version !== VERSION) {
-    throw new StatusError("bad-file", "알아볼 수 없는 상태 파일입니다 (형식이나 버전이 다름).");
+    throw new StatusError("bad-file", "지원하지 않는 상태 파일 형식 또는 버전입니다.");
   }
   if (envelope.kdf !== "PBKDF2-SHA256" || envelope.cipher !== "AES-256-GCM") {
-    throw new StatusError("bad-file", "상태 파일의 암호 방식이 이 페이지가 아는 것과 다릅니다.");
+    throw new StatusError("bad-file", "지원하지 않는 암호화 방식입니다.");
   }
   const iterations = envelope.iterations;
   if (!Number.isInteger(iterations) || iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
-    throw new StatusError("bad-file", "상태 파일의 반복 횟수가 허용 범위 밖입니다.");
+    throw new StatusError("bad-file", "상태 파일의 반복 횟수가 허용 범위를 벗어났습니다.");
   }
   const salt = fromBase64(envelope.salt, "salt");
   const nonce = fromBase64(envelope.nonce, "nonce");
   const data = fromBase64(envelope.data, "data");
   if (salt.length < 16 || nonce.length !== 12 || data.length < 16) {
-    throw new StatusError("bad-file", "상태 파일의 길이가 맞지 않습니다.");
+    throw new StatusError("bad-file", "상태 파일의 길이가 올바르지 않습니다.");
   }
   return { iterations, salt, nonce, data };
 }
@@ -97,7 +97,7 @@ async function deriveKey(passphrase, salt, iterations, usages) {
 export async function decryptStatus(input, passphrase) {
   const { iterations, salt, nonce, data } = parseEnvelope(input);
   if (typeof passphrase !== "string" || passphrase.length === 0) {
-    throw new StatusError("wrong-passphrase", "암호를 넣으십시오.");
+    throw new StatusError("wrong-passphrase", "암호를 입력해 주세요.");
   }
   const key = await deriveKey(passphrase, salt, iterations, ["decrypt"]);
   let plain;
@@ -108,16 +108,16 @@ export async function decryptStatus(input, passphrase) {
       data,
     );
   } catch {
-    throw new StatusError("wrong-passphrase", "암호가 맞지 않습니다 (또는 파일이 중간에 바뀌었습니다).");
+    throw new StatusError("wrong-passphrase", "암호가 올바르지 않습니다 (또는 파일이 변조되었습니다).");
   }
   let snapshot;
   try {
     snapshot = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plain));
   } catch {
-    throw new StatusError("bad-file", "풀린 내용이 JSON이 아닙니다.");
+    throw new StatusError("bad-file", "복호화한 내용이 JSON이 아닙니다.");
   }
   if (!snapshot || snapshot.kind !== "stonk-status") {
-    throw new StatusError("bad-file", "풀린 내용이 상태 스냅숏이 아닙니다.");
+    throw new StatusError("bad-file", "복호화한 내용이 상태 파일이 아닙니다.");
   }
   return snapshot;
 }

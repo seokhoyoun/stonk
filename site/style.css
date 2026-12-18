@@ -1,13 +1,15 @@
-/* A plain printed report: white paper, near-black text, thin horizontal rules, aligned
-   numbers. Light only. Installed fonts only: nothing is loaded from elsewhere.
+/* A plain printed report: white paper, near-black text, tables with a thin grey border
+   on every cell (label cells very light grey), aligned numbers. Light only. Installed fonts only: nothing is loaded from elsewhere.
    Colour only where it means something: real orders, a stale report, and buy/sell and
    profit/loss in the Korean convention (up and buy red, down and sell blue). */
 :root {
   color-scheme: light;
   --text: #111;
   --label: #6b6b6b;
-  --rule: #111;
   --hairline: #dcdcdc;
+  --cell: #cfcfcf;   /* every table cell's border */
+  --label-bg: #f6f6f6; /* label and header cells */
+  --axis: #8a8a8a;  /* chart axis text and ticks */
   --live: #c4001a;  /* real orders: a warning */
   --stale: #a14d00; /* an old report */
   --up: #d1001f;    /* gains, buys */
@@ -28,9 +30,10 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Sizes: 26 (the mode), 15 (headings), 14 (text), 12 (labels and notes). */
+/* Sizes: 26 (the mode), 15 (headings), 14 (text and chart titles), 12 (labels and notes). */
 h1 { font-size: 15px; font-weight: 700; margin: 0; }
-h2 { font-size: 15px; font-weight: 700; margin: 0; padding-bottom: 4px; border-bottom: 1px solid var(--rule); }
+h2 { font-size: 15px; font-weight: 700; margin: 0; }
+h3 { font-size: 14px; font-weight: 700; margin: 0; }
 p { margin: 0; }
 .muted { color: var(--label); }
 .small { font-size: 12px; }
@@ -82,10 +85,6 @@ section.mode { margin-top: 0; }
 section.fresh { margin-top: 14px; }
 .note { margin-top: 6px; }
 
-/* Label and value, side by side. */
-.facts { display: grid; grid-template-columns: max-content 1fr; gap: 2px 24px; margin: 8px 0 0; }
-.facts dt { color: var(--label); }
-.facts dd { margin: 0; overflow-wrap: anywhere; }
 .warn { color: var(--stale); font-weight: 700; }
 .hash { font: 12px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
 
@@ -93,16 +92,42 @@ section.fresh { margin-top: 14px; }
 .down, .sell { color: var(--down); }
 .real { color: var(--live); font-weight: 700; }
 
-/* Tables: thin horizontal lines only, numbers on the right. */
+/* Tables: a 1px grey border on every cell, square corners, label and header cells very
+   light grey, numbers on the right. */
 .scroll { overflow-x: auto; margin-top: 8px; }
-table { border-collapse: collapse; width: 100%; }
-th, td { padding: 4px 0 4px 16px; border-bottom: 1px solid var(--hairline); text-align: left; white-space: nowrap; vertical-align: baseline; }
-th:first-child, td:first-child { padding-left: 0; }
-th { font-size: 12px; font-weight: 400; color: var(--label); border-bottom-color: var(--rule); }
+table { border-collapse: collapse; }
+table.grid { width: 100%; }
+th, td { padding: 5px 8px; border: 1px solid var(--cell); text-align: left; white-space: nowrap; vertical-align: top; }
+th { font-weight: 400; color: var(--label); background: var(--label-bg); }
+thead th { font-size: 12px; }
 th.num, td.num { text-align: right; }
+
+/* Label | value tables (시장 정보, 레시피, 보유 종목). */
+table.kv { width: 100%; margin-top: 8px; }
+.kv th { width: 1%; }
+.kv td { white-space: normal; overflow-wrap: anywhere; }
+.line { display: block; }
+
 .code { color: var(--label); font-size: 12px; margin-left: 4px; }
 .code:first-child { margin-left: 0; color: inherit; font-size: inherit; }
 .empty { color: var(--label); margin-top: 8px; }
+
+/* Charts: inline SVG, one unit one pixel. Thin lines, no fill under the line, no animation. */
+.chart { margin-top: 16px; }
+.chart-area { margin-top: 6px; overflow: hidden; }
+.plot { display: block; max-width: 100%; height: auto; }
+.plot .axis { font-size: 11px; fill: var(--axis); }
+.plot .tick { stroke: #ececec; stroke-width: 1; }
+.plot .zero { stroke: var(--axis); stroke-width: 1; }
+.plot .line { fill: none; stroke: var(--text); stroke-width: 1.5; stroke-linejoin: round; }
+.plot .dot { fill: #fff; stroke: var(--text); stroke-width: 1.5; }
+.plot .value { font-size: 12px; fill: var(--text); paint-order: stroke; stroke: #fff; stroke-width: 4px; stroke-linejoin: round; }
+.plot .guide { stroke: #bdbdbd; stroke-width: 1; stroke-dasharray: 2 2; }
+.plot .bar.up { fill: var(--up); }
+.plot .bar.down { fill: var(--down); }
+.plot .bar.flat { fill: var(--axis); }
+.plot .hit { fill: transparent; cursor: crosshair; }
+.readout { font-size: 12px; margin-top: 2px; min-height: 18px; }
 
 details { margin-top: 8px; }
 summary { cursor: pointer; color: var(--label); font-size: 12px; }
@@ -112,6 +137,6 @@ pre { overflow-x: auto; margin: 4px 0 0; font: 12px/1.5 ui-monospace, Consolas, 
 @media (max-width: 560px) {
   body { padding: 16px 12px 32px; }
   .mode-title { font-size: 22px; }
-  .facts { grid-template-columns: 1fr; gap: 0; }
-  .facts dd { margin-bottom: 6px; }
+  th, td { padding: 4px 6px; }
+  .kv th { white-space: normal; width: 34%; }
 }

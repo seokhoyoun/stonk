@@ -28,14 +28,27 @@ class Text extends Node {
 }
 
 class Element extends Node {
-  constructor(doc, tag) {
+  constructor(doc, tag, namespace = null) {
     super(doc);
-    this.tagName = tag.toUpperCase();
+    this.tagName = namespace ? tag : tag.toUpperCase(); // SVG keeps its case, as in a browser
+    this.namespaceURI = namespace;
     this.attributes = {};
     this.className = "";
+    this.listeners = {};
   }
   setAttribute(name, value) {
     this.attributes[name] = String(value);
+    if (name === "class") this.className = String(value);
+  }
+  getAttribute(name) {
+    return name in this.attributes ? this.attributes[name] : null;
+  }
+  addEventListener(type, listener) {
+    (this.listeners[type] ||= []).push(listener);
+  }
+  /** Calls the listeners of one event type, as a pointer or a tap would. */
+  fire(type) {
+    for (const listener of this.listeners[type] || []) listener({ type, target: this });
   }
   /** All descendants (elements only) matching a predicate. */
   findAll(predicate, found = []) {
@@ -52,11 +65,15 @@ class Element extends Node {
 export function fakeDocument() {
   const doc = {
     createElement: (tag) => new Element(doc, tag),
+    createElementNS: (namespace, tag) => new Element(doc, tag, namespace),
     createTextNode: (text) => new Text(doc, text),
   };
   return doc;
 }
 
-export function fakeRoot() {
-  return fakeDocument().createElement("div");
+/** The status area. width: its clientWidth (a browser's layout width; none by default). */
+export function fakeRoot(width) {
+  const root = fakeDocument().createElement("div");
+  if (width !== undefined) root.clientWidth = width;
+  return root;
 }

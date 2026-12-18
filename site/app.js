@@ -18,6 +18,8 @@ const controls = $("controls");
 
 let passphrase = null;
 let timer = null;
+let shown = null; // the last snapshot on screen, to redraw the charts at a new width
+let lastWidth = 0;
 
 // Preview with a local made-up file: ?file=sample.enc.json (same folder only; docs/dashboard.md).
 function statusUrl() {
@@ -47,13 +49,13 @@ async function fetchEnvelope() {
   try {
     response = await fetch(url, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" });
   } catch {
-    throw new StatusError("network", "상태 파일을 받지 못했습니다 (네트워크). 잠시 뒤 다시 해 보십시오.");
+    throw new StatusError("network", "상태 파일을 받지 못했습니다 (네트워크 오류). 잠시 후 다시 시도해 주세요.");
   }
   if (response.status === 404) {
-    throw new StatusError("missing", "상태 파일이 아직 없습니다. 서버가 아직 올리지 않았거나, 상태 저장소의 위치(config.js)가 다릅니다.");
+    throw new StatusError("missing", "상태 파일이 없습니다. 서버가 아직 업로드하지 않았거나 상태 저장소 위치(config.js)가 다릅니다.");
   }
   if (!response.ok) {
-    throw new StatusError("network", `상태 파일을 받지 못했습니다 (HTTP ${response.status}).`);
+    throw new StatusError("network", `상태 파일을 받지 못했습니다 (HTTP ${response.status}). 잠시 후 다시 시도해 주세요.`);
   }
   return response.text();
 }
@@ -64,8 +66,10 @@ async function load() {
   try {
     const text = await fetchEnvelope();
     const snapshot = await decryptStatus(text, passphrase);
-    render(snapshot, output);
     output.hidden = false;
+    render(snapshot, output);
+    shown = snapshot;
+    lastWidth = output.clientWidth;
     form.hidden = true;
     controls.hidden = false;
     say("");
@@ -73,6 +77,7 @@ async function load() {
     const known = error instanceof StatusError;
     if (known && error.code === "wrong-passphrase") {
       passphrase = null;
+      shown = null;
       storage()?.removeItem(REMEMBER_KEY);
       output.hidden = true;
       output.replaceChildren();
@@ -80,7 +85,7 @@ async function load() {
       controls.hidden = true;
       input.focus();
     }
-    say(known ? error.message : "알 수 없는 오류로 상태를 보이지 못했습니다.");
+    say(known ? error.message : "알 수 없는 오류로 상태를 표시하지 못했습니다.");
   }
 }
 
@@ -88,7 +93,7 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   const value = input.value;
   if (!value) {
-    say("암호를 넣으십시오.");
+    say("암호를 입력해 주세요.");
     return;
   }
   passphrase = value;
@@ -102,11 +107,23 @@ $("refresh").addEventListener("click", () => load());
 $("forget").addEventListener("click", () => {
   storage()?.removeItem(REMEMBER_KEY);
   passphrase = null;
+  shown = null;
   output.hidden = true;
   output.replaceChildren();
   controls.hidden = true;
   form.hidden = false;
-  say("이 브라우저에서 암호를 지웠습니다.", "info");
+  say("이 브라우저에 저장된 암호를 삭제했습니다.", "info");
+});
+
+// The charts are drawn at the status area's width: redraw them when that changes (a phone turned, a window resized).
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (!shown || output.hidden || output.clientWidth === lastWidth) return;
+    lastWidth = output.clientWidth;
+    render(shown, output);
+  }, 200);
 });
 
 // Refresh every minute while the page is in front.
