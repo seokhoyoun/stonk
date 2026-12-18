@@ -729,7 +729,13 @@ public sealed class VirtualAccount
         }
     }
 
-    private static void WriteAtomically(string path, string content)
+    /// <summary>Waits between attempts to rename the file into place; their sum bounds the retry (about a third of a second).</summary>
+    internal static readonly TimeSpan[] MoveRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(20), TimeSpan.FromMilliseconds(40), TimeSpan.FromMilliseconds(80), TimeSpan.FromMilliseconds(160)
+    ];
+
+    internal static void WriteAtomically(string path, string content)
     {
         var temporary = path + ".tmp";
         using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -739,7 +745,20 @@ public sealed class VirtualAccount
             stream.Flush(flushToDisk: true);
         }
 
-        File.Move(temporary, path, overwrite: true);
+        // On Windows another process (a virus scanner, an indexer, an editor) may hold the
+        // file for a moment, and the rename then fails. Try again a few times before giving up.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(temporary, path, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < MoveRetryDelays.Length)
+            {
+                Thread.Sleep(MoveRetryDelays[attempt]);
+            }
+        }
     }
 
     private static string Money(decimal value) => value.ToString("0.##", CultureInfo.InvariantCulture);

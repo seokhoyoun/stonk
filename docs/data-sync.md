@@ -271,6 +271,7 @@ dotnet run --project src/Stonk.Backtest.Cli -- run --data ~/stonk-research/data 
 
 - `rclone copy`는 받은 묶음 폴더에 없거나 바뀐 묶음만 받습니다. 받은 묶음은 지우지 않아도 되고 지워도 됩니다 (지우면 다음에 다시 받습니다).
 - `import-days`는 두 운영체제에서 같은 명령입니다.
+- 같은 시세 폴더로 규칙의 숫자를 찾는 `search` 명령은 [rule-search.md](rule-search.md)에 있습니다.
 
 `import-days`가 하는 일:
 

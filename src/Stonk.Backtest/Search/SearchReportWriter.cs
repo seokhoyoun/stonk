@@ -1,0 +1,350 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using Stonk.Core.Rules;
+
+namespace Stonk.Backtest.Search;
+
+/// <summary>The recipe's own fields that do not come from the search.</summary>
+/// <param name="ValidFrom">First trading day the server may use it (inclusive).</param>
+/// <param name="ValidTo">Last trading day the server may use it (inclusive).</param>
+public sealed record RecipeStamp(string Id, DateTimeOffset CreatedAt, DateOnly ValidFrom, DateOnly ValidTo)
+{
+    /// <summary>Days a recipe stays valid when no end is given: two weeks from its first day.</summary>
+    public const int DefaultValidCalendarDays = 14;
+
+    /// <summary>The first weekday after <paramref name="lastDataDay"/>: the next day the market may open.</summary>
+    public static DateOnly NextWeekday(DateOnly lastDataDay)
+    {
+        var day = lastDataDay.AddDays(1);
+        while (day.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
+        {
+            day = day.AddDays(1);
+        }
+
+        return day;
+    }
+}
+
+/// <summary>
+/// Writes a search's outcome: a readable report, the ranking as JSON, and the chosen
+/// candidate (or <c>no-trade</c>) as a recipe file <see cref="RecipeFile"/> accepts.
+/// </summary>
+public static class SearchReportWriter
+{
+    public const string ReportFile = "search-report.txt";
+    public const string RankingFile = "search-ranking.json";
+    public const string RecipeFileName = "recipe.json";
+
+    /// <summary>Said in the report, the JSON and the recipe's evidence.</summary>
+    public const string NoPromise =
+        "A good result on past days is not a promise of any result on later days. " +
+        "The ranking only says how these numbers did on days the search did not fit them on.";
+
+    public const string NoPromiseKorean =
+        "과거의 좋은 성적은 앞으로의 성적을 약속하지 않습니다. 이 순위는 탐색이 숫자를 맞추지 않은 날들에서 " +
+        "그 숫자가 어땠는지를 말할 뿐입니다. 그 날들도 지나간 날이고, 후보를 여럿 확인할수록 그중 1등은 운으로 좋아 보이기 쉽습니다.";
+
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+
+    /// <summary>Writes the three files and returns the report text.</summary>
+    public static string WriteAll(string directory, SearchOutcome outcome, RecipeStamp stamp)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        ArgumentNullException.ThrowIfNull(outcome);
+        ArgumentNullException.ThrowIfNull(stamp);
+        Directory.CreateDirectory(directory);
+
+        var recipe = FormatRecipe(outcome, stamp);
+        var check = RecipeFile.Parse(recipe);
+        if (check.Recipe is null)
+        {
+            // Never leave a recipe behind that the worker would refuse.
+            throw new InvalidOperationException($"The search made a recipe RecipeFile refuses: {check.Problem}");
+        }
+
+        var report = FormatReport(outcome, stamp);
+        File.WriteAllText(Path.Combine(directory, ReportFile), report, Utf8NoBom);
+        File.WriteAllText(Path.Combine(directory, RankingFile), FormatRanking(outcome), Utf8NoBom);
+        File.WriteAllBytes(Path.Combine(directory, RecipeFileName), recipe);
+        return report;
+    }
+
+    public static byte[] FormatRecipe(SearchOutcome outcome, RecipeStamp stamp)
+    {
+        using var stream = new MemoryStream();
+        using (var json = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
+        {
+            json.WriteStartObject();
+            json.WriteString("kind", RecipeFile.Kind);
+            json.WriteNumber("formatVersion", RecipeFile.FormatVersion);
+            json.WriteString("id", stamp.Id);
+            json.WriteString("createdAt", stamp.CreatedAt.ToString("yyyy-MM-dd'T'HH:mm:sszzz", Invariant));
+            json.WriteString("validFrom", Day(stamp.ValidFrom));
+            json.WriteString("validTo", Day(stamp.ValidTo));
+            json.WriteStartObject("rule");
+            json.WriteString("type", outcome.Chosen?.RuleType ?? RuleCatalog.NoTrade);
+            json.WriteStartObject("numbers");
+            foreach (var (name, value) in outcome.Chosen?.Numbers ?? new Dictionary<string, decimal>())
+            {
+                json.WriteNumber(name, value);
+            }
+
+            json.WriteEndObject();
+            json.WriteEndObject();
+
+            json.WriteStartObject("evidence");
+            json.WriteString("note", NoPromise);
+            json.WriteString("method", "genetic search of the rule numbers on the search part, ranked only by the later check part (walk-forward)");
+            json.WriteBoolean("syntheticData", outcome.UsesSyntheticData);
+            WritePeriod(json, "period", outcome.From, outcome.To);
+            json.WriteNumber("candidatesTried", outcome.CandidatesTried);
+            json.WriteNumber("rankedCandidates", outcome.Ranked.Count);
+            json.WriteNumber("minTrades", outcome.Settings.MinTrades);
+            json.WriteNumber("seed", outcome.Settings.Seed);
+            if (outcome.Chosen is { } chosen)
+            {
+                json.WriteNumber("fold", chosen.Fold);
+                WritePart(json, "search", chosen.Search);
+                WritePart(json, "check", chosen.Check!);
+            }
+            else
+            {
+                json.WriteString(
+                    "reason",
+                    outcome.Ranked.Count == 0
+                        ? "no candidate had enough trades and made money on its search part and had enough trades on its check part"
+                        : "no ranked candidate did better than doing nothing on its check part");
+                if (outcome.Ranked.FirstOrDefault() is { } best)
+                {
+                    json.WritePropertyName("bestRanked");
+                    WriteCandidate(json, best, rank: 1);
+                }
+            }
+
+            json.WriteEndObject();
+            json.WriteEndObject();
+        }
+
+        stream.WriteByte((byte)'\n');
+        return stream.ToArray();
+    }
+
+    public static string FormatRanking(SearchOutcome outcome)
+    {
+        using var stream = new MemoryStream();
+        using (var json = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
+        {
+            json.WriteStartObject();
+            json.WriteString("kind", "stonk-rule-search");
+            json.WriteString("note", NoPromise);
+            json.WriteBoolean("syntheticData", outcome.UsesSyntheticData);
+            WritePeriod(json, "period", outcome.From, outcome.To);
+            json.WriteNumber("tradingDays", outcome.TradingDays);
+            json.WriteStartObject("settings");
+            json.WriteNumber("seed", outcome.Settings.Seed);
+            json.WriteNumber("population", outcome.Settings.Population);
+            json.WriteNumber("generations", outcome.Settings.Generations);
+            json.WriteNumber("foldsWanted", outcome.Settings.Folds);
+            json.WriteNumber("checkShare", outcome.Settings.CheckShare);
+            json.WriteNumber("minTrades", outcome.Settings.MinTrades);
+            json.WriteNumber("keepPerType", outcome.Settings.KeepPerType);
+            json.WriteNumber("initialCash", outcome.Backtest.InitialCash);
+            json.WriteNumber("budgetPerBuy", outcome.Backtest.Risk.MaxSingleOrderAmount);
+            json.WriteEndObject();
+            json.WriteString("watchlist", outcome.WatchlistDescription);
+            json.WriteStartArray("folds");
+            foreach (var fold in outcome.Folds)
+            {
+                json.WriteStartObject();
+                json.WriteNumber("fold", fold.Number);
+                WritePeriod(json, "searchPeriod", fold.SearchFrom, fold.SearchTo);
+                json.WriteNumber("searchDays", fold.SearchDays);
+                WritePeriod(json, "checkPeriod", fold.CheckFrom, fold.CheckTo);
+                json.WriteNumber("checkDays", fold.CheckDays);
+                json.WriteEndObject();
+            }
+
+            json.WriteEndArray();
+            json.WriteNumber("candidatesTried", outcome.CandidatesTried);
+            json.WriteNumber("backtestsRun", outcome.BacktestsRun);
+            json.WriteStartArray("searchByFoldAndType");
+            foreach (var item in outcome.FoldTypes)
+            {
+                json.WriteStartObject();
+                json.WriteNumber("fold", item.Fold);
+                json.WriteString("ruleType", item.RuleType);
+                json.WriteNumber("tried", item.Evaluated);
+                json.WriteNumber("keptForCheck", item.KeptForCheck);
+                if (item.BestSearchReturnRate is { } best)
+                {
+                    json.WriteNumber("bestSearchTotalReturnRate", Math.Round(best, 6));
+                }
+
+                json.WriteEndObject();
+            }
+
+            json.WriteEndArray();
+            json.WriteString("chosen", outcome.Chosen?.Key ?? RuleCatalog.NoTrade);
+            json.WriteStartArray("ranked");
+            for (var i = 0; i < outcome.Ranked.Count; i++)
+            {
+                WriteCandidate(json, outcome.Ranked[i], i + 1);
+            }
+
+            json.WriteEndArray();
+            json.WriteStartArray("excluded");
+            foreach (var candidate in outcome.Excluded)
+            {
+                WriteCandidate(json, candidate, rank: null);
+            }
+
+            json.WriteEndArray();
+            json.WriteEndObject();
+        }
+
+        return Utf8NoBom.GetString(stream.ToArray()) + "\n";
+    }
+
+    public static string FormatReport(SearchOutcome outcome, RecipeStamp stamp)
+    {
+        var b = new StringBuilder();
+        b.AppendLine("규칙 탐색 결과");
+        b.AppendLine("==============");
+        b.AppendLine();
+        b.AppendLine("주의: " + NoPromiseKorean);
+        if (outcome.UsesSyntheticData)
+        {
+            b.AppendLine("주의: 가짜 시세(source=synthetic)로 돌렸습니다. 이 결과는 도구가 도는지만 보여 주며 아무 뜻이 없습니다.");
+        }
+
+        b.AppendLine();
+        b.AppendLine($"기간: {Day(outcome.From)} ~ {Day(outcome.To)} (거래일 {outcome.TradingDays}일)");
+        b.AppendLine($"감시 종목: {outcome.WatchlistDescription}");
+        b.AppendLine(Inv($"시작 금액 {outcome.Backtest.InitialCash:N0}원, 매수 한 번의 한도 {outcome.Backtest.Risk.MaxSingleOrderAmount:N0}원 (탐색이 바꾸지 않습니다)."));
+        b.AppendLine(Inv(
+            $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대, 규칙 종류 {string.Join(", ", outcome.Settings.Types().Select(t => t.Name))}."));
+        b.AppendLine(Inv(
+            $"시도한 후보 {outcome.CandidatesTried}개 (모든 접기를 합해, 서로 다른 규칙과 숫자), 돌린 검증 {outcome.BacktestsRun}번, 걸린 시간 {outcome.Elapsed.TotalSeconds:0.0}초."));
+        b.AppendLine(Inv($"거래가 {outcome.Settings.MinTrades}번보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각)."));
+        b.AppendLine();
+        b.AppendLine("접기 (찾는 기간 -> 확인 기간; 확인 기간은 그 접기의 탐색이 보지 않은 날들):");
+        foreach (var fold in outcome.Folds)
+        {
+            b.AppendLine(
+                $"  {fold.Number}: {Day(fold.SearchFrom)} ~ {Day(fold.SearchTo)} ({fold.SearchDays}일) -> " +
+                $"{Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)");
+        }
+
+        b.AppendLine();
+        b.AppendLine("순위 (확인 기간의 하루 평균 세후 수익률 순):");
+        if (outcome.Ranked.Count == 0)
+        {
+            b.AppendLine("  순위에 든 후보가 없습니다.");
+        }
+
+        const int shown = 20;
+        for (var i = 0; i < Math.Min(shown, outcome.Ranked.Count); i++)
+        {
+            AppendCandidate(b, outcome.Ranked[i], (i + 1).ToString(Invariant));
+        }
+
+        if (outcome.Ranked.Count > shown)
+        {
+            b.AppendLine($"  ... 외 {outcome.Ranked.Count - shown}개 ({RankingFile}에 모두 있습니다)");
+        }
+
+        if (outcome.Excluded.Count > 0)
+        {
+            b.AppendLine();
+            b.AppendLine($"확인 기간의 거래가 적어 뺀 후보 {outcome.Excluded.Count}개 ({RankingFile}의 excluded).");
+        }
+
+        b.AppendLine();
+        if (outcome.Chosen is { } chosen)
+        {
+            b.AppendLine($"레시피: {chosen.RuleType} {Numbers(chosen.Numbers)} (1등. 확인 기간에서 아무것도 하지 않는 것보다 나았습니다).");
+        }
+        else
+        {
+            b.AppendLine("레시피: no-trade (매매하지 않음). 확인 기간에서 아무것도 하지 않는 것(수익 0)보다 나은 후보가 없었습니다.");
+        }
+
+        b.AppendLine($"  id {stamp.Id}, 쓸 수 있는 날 {Day(stamp.ValidFrom)} ~ {Day(stamp.ValidTo)}.");
+        b.AppendLine("  레시피는 가상 체결(DryRun)에서만 씁니다. 실제 주문에 쓰는 승인 절차는 아직 없습니다 (docs/recipes.md).");
+        b.AppendLine();
+        b.AppendLine("주의: " + NoPromiseKorean);
+        return b.ToString();
+    }
+
+    private static void AppendCandidate(StringBuilder b, SearchCandidate c, string rank)
+    {
+        var check = c.Check!;
+        b.AppendLine($"  {rank,3}. {c.RuleType} {Numbers(c.Numbers)} (접기 {c.Fold})");
+        b.AppendLine(Inv(
+            $"       확인 {Day(check.From)}~{Day(check.To)}: 하루 평균 {check.AverageDailyReturnRate:P3}, 합계 {check.TotalReturnRate:P2}, 최대 낙폭 {check.MaxDrawdownRate:P2}, 거래 {check.Trades}번, 이긴 비율 {check.WinRate:P0}"));
+        b.AppendLine(Inv(
+            $"       찾기 {Day(c.Search.From)}~{Day(c.Search.To)}: 하루 평균 {c.Search.AverageDailyReturnRate:P3}, 합계 {c.Search.TotalReturnRate:P2}, 최대 낙폭 {c.Search.MaxDrawdownRate:P2}, 거래 {c.Search.Trades}번"));
+    }
+
+    private static void WriteCandidate(Utf8JsonWriter json, SearchCandidate candidate, int? rank)
+    {
+        json.WriteStartObject();
+        if (rank is { } r)
+        {
+            json.WriteNumber("rank", r);
+        }
+
+        json.WriteString("ruleType", candidate.RuleType);
+        json.WriteStartObject("numbers");
+        foreach (var (name, value) in candidate.Numbers)
+        {
+            json.WriteNumber(name, value);
+        }
+
+        json.WriteEndObject();
+        json.WriteNumber("fold", candidate.Fold);
+        WritePart(json, "search", candidate.Search);
+        if (candidate.Check is { } check)
+        {
+            WritePart(json, "check", check);
+        }
+
+        if (candidate.Excluded is { } reason)
+        {
+            json.WriteString("excluded", reason);
+        }
+
+        json.WriteEndObject();
+    }
+
+    private static void WritePart(Utf8JsonWriter json, string name, PartResult part)
+    {
+        json.WriteStartObject(name);
+        WritePeriod(json, "period", part.From, part.To);
+        json.WriteNumber("days", part.Days);
+        json.WriteNumber("totalReturnRate", Math.Round(part.TotalReturnRate, 6));
+        json.WriteNumber("averageDailyReturnRate", Math.Round(part.AverageDailyReturnRate, 6));
+        json.WriteNumber("netPnL", Math.Round(part.NetPnL, 0));
+        json.WriteNumber("maxDrawdownRate", Math.Round(part.MaxDrawdownRate, 6));
+        json.WriteNumber("trades", part.Trades);
+        json.WriteNumber("winRate", Math.Round(part.WinRate, 4));
+        json.WriteEndObject();
+    }
+
+    private static void WritePeriod(Utf8JsonWriter json, string name, DateOnly from, DateOnly to)
+    {
+        json.WriteStartArray(name);
+        json.WriteStringValue(Day(from));
+        json.WriteStringValue(Day(to));
+        json.WriteEndArray();
+    }
+
+    private static string Numbers(IReadOnlyDictionary<string, decimal> numbers) =>
+        "[" + string.Join(", ", numbers.Select(n => $"{n.Key}={n.Value.ToString("0.###", Invariant)}")) + "]";
+
+    private static string Day(DateOnly date) => date.ToString("yyyy-MM-dd", Invariant);
+
+    private static string Inv(FormattableString text) => text.ToString(Invariant);
+}
