@@ -83,7 +83,7 @@ jobs:
           systemd-analyze calendar '*-*-* *:50:00 Asia/Seoul' > /dev/null
           systemd-analyze calendar '*:0/5:30' > /dev/null
           systemd-analyze calendar 'Mon..Fri *-*-* 16:00:00 Asia/Seoul' > /dev/null
-          systemd-analyze calendar 'Mon..Fri *-*-* 16:50,19:50:00 Asia/Seoul' > /dev/null
+          systemd-analyze calendar 'Mon..Fri *-*-* 16,19:50:00 Asia/Seoul' > /dev/null
           echo "### systemd-analyze security (informational)" >> "$GITHUB_STEP_SUMMARY"
           for unit in stonk-worker.service stonk-update.service stonk-data-sync.service stonk-recipe-fetch.service stonk-status-publish.service \
             stonk-magic-formula.service stonk-magic-formula-upload.service; do
