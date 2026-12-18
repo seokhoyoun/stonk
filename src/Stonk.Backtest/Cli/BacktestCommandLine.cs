@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Stonk.Backtest.Data;
 using Stonk.Backtest.Reporting;
+using Stonk.Backtest.Search;
 using Stonk.Backtest.Synthetic;
 using Stonk.Core.Feeds;
 using Stonk.Core.MarketData;
@@ -11,10 +12,10 @@ using Stonk.Core.Rules;
 namespace Stonk.Backtest.Cli;
 
 /// <summary>
-/// The backtest command line: <c>run</c>, <c>verify-bundle</c>, <c>import-days</c>, <c>generate-synthetic</c>,
+/// The backtest command line: <c>run</c>, <c>search</c>, <c>verify-bundle</c>, <c>import-days</c>, <c>generate-synthetic</c>,
 /// <c>strategies</c>. It reads and writes files only.
 /// </summary>
-public static class BacktestCommandLine
+public static partial class BacktestCommandLine
 {
     public const int ExitOk = 0;
     public const int ExitFailed = 1;
@@ -47,6 +48,8 @@ public static class BacktestCommandLine
             {
                 case "run":
                     return await RunBacktestAsync(options, registry, output, cancellationToken).ConfigureAwait(false);
+                case "search":
+                    return await SearchAsync(options, output, cancellationToken).ConfigureAwait(false);
                 case "verify-bundle":
                     return VerifyBundle(options, output);
                 case "import-days":
@@ -99,43 +102,11 @@ public static class BacktestCommandLine
         var cash = options.RequiredDecimal("cash");
         var from = options.Date("from");
         var to = options.Date("to");
-        var symbols = options.Value("symbols");
-        var feedHistory = options.Value("feed-history");
-        var topN = options.Int("top-n") ?? new MagicFormulaFeedOptions().TopN;
-        var riskSettingsPath = options.Value("risk-settings");
-
-        var defaults = new BacktestSettings { InitialCash = 1m };
-        var costs = new CostSettings
-        {
-            CommissionRate = options.Decimal("commission-rate") ?? defaults.Costs.CommissionRate,
-            SellTaxRate = options.Decimal("sell-tax-rate") ?? defaults.Costs.SellTaxRate,
-            Rounding = options.Choice("cost-rounding", new Dictionary<string, CostRounding>
-            {
-                ["ceiling"] = CostRounding.Ceiling,
-                ["floor"] = CostRounding.Floor
-            }) ?? defaults.Costs.Rounding
-        };
-        var fills = new FillSettings
-        {
-            SpreadTicks = options.Int("spread-ticks") ?? defaults.Fills.SpreadTicks,
-            SlippageTicks = options.Int("slippage-ticks") ?? defaults.Fills.SlippageTicks
-        };
-        var proceeds = options.Choice("proceeds", new Dictionary<string, SaleProceedsUse>
-        {
-            ["same-day"] = SaleProceedsUse.SameDay,
-            ["next-day"] = SaleProceedsUse.NextTradingDay
-        }) ?? defaults.ProceedsUse;
-        var target = options.Decimal("target-daily-return") ?? defaults.TargetDailyReturn;
-
-        var flattenText = options.Value("flatten-at");
+        var common = CommonOptions.Read(options);
 
         var parameters = options.Parameters();
         options.RejectUnknown();
-
-        if (topN <= 0)
-        {
-            throw new UsageException("--top-n 은 1 이상이어야 합니다.");
-        }
+        common.Validate();
 
         if ((strategyName is null) == (recipePath is null))
         {
@@ -154,7 +125,7 @@ public static class BacktestCommandLine
             throw new UsageException($"시세 폴더나 묶음 파일 '{dataPath}'가 없습니다.");
         }
 
-        var risk = riskSettingsPath is null ? new RiskConfig() : LoadRiskConfig(riskSettingsPath);
+        var risk = common.LoadRisk();
 
         // A recipe is read with the worker's own checks; one the worker would refuse is refused here too.
         Recipe? recipe = null;
@@ -169,28 +140,11 @@ public static class BacktestCommandLine
             recipe = read.Recipe ?? throw new InvalidOperationException($"레시피를 쓸 수 없습니다: {read.Problem}");
         }
 
-        // The flatten time is one of the settings the live worker and the backtest share
-        // (Risk:MarketSession:FlattenBeforeClose and FlattenTime). --flatten-at overrides it for one run.
-        var flattenAt = flattenText is null
-            ? risk.MarketSession.EffectiveFlattenTime
-            : flattenText == "off" ? null : ParseTime(flattenText, "flatten-at");
         BacktestSettings settings;
         Core.Interfaces.ITradingStrategy strategy;
         try
         {
-            settings = new BacktestSettings
-            {
-                InitialCash = cash,
-                Costs = costs,
-                Fills = fills,
-                FlattenAt = flattenAt,
-                ProceedsUse = proceeds,
-                TargetDailyReturn = target,
-                Risk = risk,
-                From = from,
-                To = to
-            };
-            settings.Validate();
+            settings = common.Settings(cash, risk, from, to);
             strategy = recipe is not null
                 ? recipe.CreateRule(RuleSettings.FromRisk(risk))
                 : registration!.Create(parameters);
@@ -200,19 +154,7 @@ public static class BacktestCommandLine
             throw new UsageException(ex.Message);
         }
 
-        var zone = MarketTimeZone.Resolve(risk.MarketSession.TimeZoneId);
-        IWatchlistSource? fixedList = symbols is null ? null : CreateFixedWatchlist(symbols);
-        IWatchlistSource watchlist;
-        if (feedHistory is not null)
-        {
-            watchlist = await DatedFeedWatchlist
-                .LoadAsync(feedHistory, topN, fixedList, zone, risk.MarketSession.MarketOpenTime, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        else
-        {
-            watchlist = fixedList ?? new AllDataSymbolsWatchlist();
-        }
+        var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
 
         // A bundle (or an unpacked bundle) is checked against its manifest before anything runs.
         if (recipe is not null)
@@ -226,12 +168,7 @@ public static class BacktestCommandLine
 
         using var data = OpenedData.Open(dataPath, output);
 
-        // The watchlists the worker recorded per day (daily archives, docs/data-sync.md)
-        // are used unless a feed history is given.
-        if (feedHistory is null && RecordedDayWatchlist.TryLoad(data.BarsDirectory, watchlist) is { } recorded)
-        {
-            watchlist = recorded;
-        }
+        watchlist = common.WithRecordedDays(watchlist, data.BarsDirectory);
 
         var engine = new BacktestEngine(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings);
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
@@ -245,6 +182,235 @@ public static class BacktestCommandLine
             $"{ReportWriter.SignalsFile}, {ReportWriter.FillsFile}, {ReportWriter.TradesFile}, {ReportWriter.RejectedOrdersFile}");
         return ExitOk;
     }
+
+    /// <summary>
+    /// The options <c>run</c> and <c>search</c> share: costs, fills, the flatten time,
+    /// the risk settings and where the watchlist comes from. Both commands turn them
+    /// into the same <see cref="BacktestSettings"/> and watchlist.
+    /// </summary>
+    private sealed class CommonOptions
+    {
+        private CommonOptions()
+        {
+        }
+
+        public required string? Symbols { get; init; }
+
+        public required string? FeedHistory { get; init; }
+
+        public required int TopN { get; init; }
+
+        public required string? RiskSettingsPath { get; init; }
+
+        public required CostSettings Costs { get; init; }
+
+        public required FillSettings Fills { get; init; }
+
+        public required SaleProceedsUse Proceeds { get; init; }
+
+        public required decimal TargetDailyReturn { get; init; }
+
+        public required string? FlattenText { get; init; }
+
+        public static CommonOptions Read(Options options)
+        {
+            var defaults = new BacktestSettings { InitialCash = 1m };
+            return new CommonOptions
+            {
+                Symbols = options.Value("symbols"),
+                FeedHistory = options.Value("feed-history"),
+                TopN = options.Int("top-n") ?? new MagicFormulaFeedOptions().TopN,
+                RiskSettingsPath = options.Value("risk-settings"),
+                Costs = new CostSettings
+                {
+                    CommissionRate = options.Decimal("commission-rate") ?? defaults.Costs.CommissionRate,
+                    SellTaxRate = options.Decimal("sell-tax-rate") ?? defaults.Costs.SellTaxRate,
+                    Rounding = options.Choice("cost-rounding", new Dictionary<string, CostRounding>
+                    {
+                        ["ceiling"] = CostRounding.Ceiling,
+                        ["floor"] = CostRounding.Floor
+                    }) ?? defaults.Costs.Rounding
+                },
+                Fills = new FillSettings
+                {
+                    SpreadTicks = options.Int("spread-ticks") ?? defaults.Fills.SpreadTicks,
+                    SlippageTicks = options.Int("slippage-ticks") ?? defaults.Fills.SlippageTicks
+                },
+                Proceeds = options.Choice("proceeds", new Dictionary<string, SaleProceedsUse>
+                {
+                    ["same-day"] = SaleProceedsUse.SameDay,
+                    ["next-day"] = SaleProceedsUse.NextTradingDay
+                }) ?? defaults.ProceedsUse,
+                TargetDailyReturn = options.Decimal("target-daily-return") ?? defaults.TargetDailyReturn,
+                FlattenText = options.Value("flatten-at")
+            };
+        }
+
+        public void Validate()
+        {
+            if (TopN <= 0)
+            {
+                throw new UsageException("--top-n 은 1 이상이어야 합니다.");
+            }
+        }
+
+        public RiskConfig LoadRisk() => RiskSettingsPath is null ? new RiskConfig() : LoadRiskConfig(RiskSettingsPath);
+
+        /// <summary>The backtest settings. Throws <see cref="ArgumentException"/> for values the engine refuses.</summary>
+        public BacktestSettings Settings(decimal cash, RiskConfig risk, DateOnly? from, DateOnly? to)
+        {
+            // The flatten time is one of the settings the live worker and the backtest share
+            // (Risk:MarketSession:FlattenBeforeClose and FlattenTime). --flatten-at overrides it for one run.
+            var flattenAt = FlattenText is null
+                ? risk.MarketSession.EffectiveFlattenTime
+                : FlattenText == "off" ? null : ParseTime(FlattenText, "flatten-at");
+            var settings = new BacktestSettings
+            {
+                InitialCash = cash,
+                Costs = Costs,
+                Fills = Fills,
+                FlattenAt = flattenAt,
+                ProceedsUse = Proceeds,
+                TargetDailyReturn = TargetDailyReturn,
+                Risk = risk,
+                From = from,
+                To = to
+            };
+            settings.Validate();
+            return settings;
+        }
+
+        /// <summary>The watchlist from --feed-history and --symbols; all symbols with data when neither is given.</summary>
+        public async Task<IWatchlistSource> LoadWatchlistAsync(RiskConfig risk, CancellationToken cancellationToken)
+        {
+            var zone = MarketTimeZone.Resolve(risk.MarketSession.TimeZoneId);
+            IWatchlistSource? fixedList = Symbols is null ? null : CreateFixedWatchlist(Symbols);
+            if (FeedHistory is not null)
+            {
+                return await DatedFeedWatchlist
+                    .LoadAsync(FeedHistory, TopN, fixedList, zone, risk.MarketSession.MarketOpenTime, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            return fixedList ?? new AllDataSymbolsWatchlist();
+        }
+
+        /// <summary>
+        /// The watchlists the worker recorded per day (daily archives, docs/data-sync.md)
+        /// are used unless a feed history is given.
+        /// </summary>
+        public IWatchlistSource WithRecordedDays(IWatchlistSource watchlist, string barsDirectory) =>
+            FeedHistory is null && RecordedDayWatchlist.TryLoad(barsDirectory, watchlist) is { } recorded ? recorded : watchlist;
+    }
+
+    /// <summary>
+    /// Searches the numbers of the known rule types, ranks them by days the search did
+    /// not see, and writes the ranking and a recipe (docs/rule-search.md). Every
+    /// candidate is an ordinary backtest with the same settings <c>run</c> would use.
+    /// </summary>
+    private static async Task<int> SearchAsync(Options options, TextWriter output, CancellationToken cancellationToken)
+    {
+        var dataPath = options.Required("data");
+        var outDirectory = options.Required("out");
+        var cash = options.RequiredDecimal("cash");
+        var from = options.Date("from");
+        var to = options.Date("to");
+        var common = CommonOptions.Read(options);
+        var defaults = new SearchSettings();
+        var typesText = options.Value("types");
+        var search = new SearchSettings
+        {
+            Seed = options.Int("seed") ?? defaults.Seed,
+            Population = options.Int("population") ?? defaults.Population,
+            Generations = options.Int("generations") ?? defaults.Generations,
+            Folds = options.Int("folds") ?? defaults.Folds,
+            CheckShare = options.Decimal("check-share") ?? defaults.CheckShare,
+            MinTrades = options.Int("min-trades") ?? defaults.MinTrades,
+            KeepPerType = options.Int("keep") ?? defaults.KeepPerType,
+            Threads = options.Int("threads") ?? defaults.Threads,
+            RuleTypes = typesText is null ? null : SplitList(typesText)
+        };
+        var recipeId = options.Value("recipe-id");
+        var validFrom = options.Date("valid-from");
+        var validTo = options.Date("valid-to");
+        options.RejectUnknown();
+        common.Validate();
+
+        if (recipeId is not null && !RecipeIdPattern().IsMatch(recipeId))
+        {
+            throw new UsageException("--recipe-id 는 영문자, 숫자, '.', '_', '-' 1~64자여야 합니다.");
+        }
+
+        if (!Directory.Exists(dataPath) && !File.Exists(dataPath))
+        {
+            throw new UsageException($"시세 폴더나 묶음 파일 '{dataPath}'가 없습니다.");
+        }
+
+        var risk = common.LoadRisk();
+        BacktestSettings settings;
+        try
+        {
+            settings = common.Settings(cash, risk, from, to);
+            search.Validate();
+            FoldPlan.CheckOptions(search.Folds, search.CheckShare);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new UsageException(ex.Message);
+        }
+
+        var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
+        using var data = OpenedData.Open(dataPath, output);
+        watchlist = common.WithRecordedDays(watchlist, data.BarsDirectory);
+
+        // The bars are read once; every backtest of the search reads them from memory.
+        var loading = System.Diagnostics.Stopwatch.StartNew();
+        var bars = PreloadedMinuteBarSource.Load(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), from, to);
+        var frozen = FrozenWatchlist.Freeze(watchlist, bars);
+        output.WriteLine(
+            $"시세를 메모리에 올렸습니다: 파일 {bars.FileCount.ToString(Invariant)}개, 봉 {bars.BarCount.ToString(Invariant)}개 " +
+            $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개.");
+        output.WriteLine($"감시 종목: {frozen.Describe()}");
+        output.WriteLine();
+
+        var periodDays = bars.ListDates().Where(d => (from is null || d >= from) && (to is null || d <= to)).ToList();
+        try
+        {
+            FoldPlan.Plan(periodDays, search.Folds, search.CheckShare);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidOperationException("기간이 탐색에 너무 짧습니다: " + ex.Message, ex);
+        }
+
+        var outcome = await new RuleSearch(bars, frozen, settings, search)
+            .RunAsync(e => output.WriteLine(e.Message), cancellationToken)
+            .ConfigureAwait(false);
+
+        var firstDay = validFrom ?? RecipeStamp.NextWeekday(outcome.To);
+        var lastDay = validTo ?? firstDay.AddDays(RecipeStamp.DefaultValidCalendarDays - 1);
+        if (lastDay < firstDay)
+        {
+            throw new UsageException("--valid-to 가 --valid-from(또는 기본값인 기간 끝 다음 평일)보다 이릅니다.");
+        }
+
+        var zone = MarketTimeZone.Resolve(risk.MarketSession.TimeZoneId);
+        var stamp = new RecipeStamp(
+            recipeId ?? $"search-{outcome.To.ToString("yyyyMMdd", Invariant)}-seed{search.Seed.ToString(Invariant)}",
+            TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone),
+            firstDay,
+            lastDay);
+        var report = SearchReportWriter.WriteAll(outDirectory, outcome, stamp);
+        output.WriteLine();
+        output.Write(report);
+        output.WriteLine();
+        output.WriteLine($"결과 폴더: {outDirectory}");
+        output.WriteLine($"  {SearchReportWriter.ReportFile}, {SearchReportWriter.RankingFile}, {SearchReportWriter.RecipeFileName}");
+        return ExitOk;
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
+    private static partial System.Text.RegularExpressions.Regex RecipeIdPattern();
 
     private static int VerifyBundle(Options options, TextWriter output)
     {
@@ -621,6 +787,8 @@ public static class BacktestCommandLine
 
         명령:
           run                 규칙을 돌리고 보고서를 씁니다.
+          search              알려진 규칙 종류의 숫자를 찾고, 찾는 데 쓰지 않은 뒤 기간의 성적으로
+                              순위를 매겨, 1등(또는 no-trade)을 레시피로 씁니다 (docs/rule-search.md).
           verify-bundle       서버에서 가져온 시세 묶음이 빠지거나 깨지지 않았는지 확인합니다.
                               --bundle <묶음 파일 또는 푼 폴더>
           import-days         서버가 올린 하루 묶음(stonk-day-YYYY-MM-DD.tar.gz)들을 시세 폴더에
@@ -662,6 +830,22 @@ public static class BacktestCommandLine
           --risk-settings <파일>     "Risk" 항목이 든 JSON (워커의 appsettings.json 과 같은 꼴).
                                      없으면 워커의 코드 기본값을 씁니다.
           --param <이름=값>          규칙에 넘길 값 (여러 번 쓸 수 있음). --recipe 와 함께 쓰지 않습니다.
+
+        search 의 옵션 (run 의 --data --cash --from --to --symbols --feed-history --top-n,
+        비용·체결·정리·--risk-settings 옵션을 그대로 받습니다. --strategy, --recipe, --param 은 없습니다):
+          --out <폴더>               search-report.txt, search-ranking.json, recipe.json 을 쓸 폴더. 필수.
+          --seed <정수>              탐색의 씨앗 (기본 1). 같은 씨앗, 같은 시세, 같은 옵션이면 같은 순위.
+          --population <N>           세대마다 후보 수 (규칙 종류마다, 접기마다; 기본 40).
+          --generations <N>          세대 수 (기본 15).
+          --folds <N>                앞뒤 기간 나눔(접기) 수 (기본 3. 기간이 짧으면 줄입니다).
+          --check-share <비율>       기간 끝에서 확인에만 쓰는 몫 (기본 0.3).
+          --min-trades <N>           찾는 기간과 확인 기간 각각에 필요한 최소 거래 수 (기본 20).
+          --keep <N>                 접기마다 규칙 종류마다 확인으로 넘기는 후보 수 (기본 5).
+          --threads <N>              동시에 돌리는 검증 수 (기본 CPU 코어 수).
+          --types <a,b>              찾을 규칙 종류 (기본 숫자가 있는 모든 종류).
+          --recipe-id <id>           레시피 id (기본 search-<기간 끝 YYYYMMDD>-seed<씨앗>).
+          --valid-from, --valid-to <YYYY-MM-DD>
+                                     레시피를 쓸 수 있는 날 (기본: 기간 끝 다음 평일부터 14일).
 
         generate-synthetic 의 옵션 (모두 필수):
           --out <폴더> --symbols <a,b,c> --from <YYYY-MM-DD> --days <거래일 수> --seed <정수>

@@ -1,0 +1,543 @@
+using System.Diagnostics;
+using System.Globalization;
+using Stonk.Backtest.Data;
+using Stonk.Core.Rules;
+
+namespace Stonk.Backtest.Search;
+
+/// <summary>How the search runs (docs/rule-search.md). None of these change how a backtest is calculated.</summary>
+public sealed record SearchSettings
+{
+    /// <summary>Seed of the genetic search. The same seed, data and settings give the same ranking.</summary>
+    public int Seed { get; init; } = 1;
+
+    /// <summary>Candidates per generation, per rule type, per fold.</summary>
+    public int Population { get; init; } = 40;
+
+    /// <summary>Generations per rule type, per fold (the first is random).</summary>
+    public int Generations { get; init; } = 15;
+
+    /// <summary>Walk-forward folds wanted; fewer are used when the period is short (<see cref="FoldPlan"/>).</summary>
+    public int Folds { get; init; } = 3;
+
+    /// <summary>Share of the period's trading days, at its end, used only to check (0.3 = the last 30%).</summary>
+    public decimal CheckShare { get; init; } = 0.3m;
+
+    /// <summary>
+    /// Fewest closed trades a candidate needs, on its search part to be kept and on
+    /// its check part to be ranked. A result from a handful of trades is mostly luck.
+    /// </summary>
+    public int MinTrades { get; init; } = 20;
+
+    /// <summary>Best candidates of each rule type, per fold, that go on to be checked.</summary>
+    public int KeepPerType { get; init; } = 5;
+
+    /// <summary>Backtests run at the same time.</summary>
+    public int Threads { get; init; } = Environment.ProcessorCount;
+
+    /// <summary>Rule types to search; <c>null</c> for every type in <see cref="RuleCatalog"/> that has numbers.</summary>
+    public IReadOnlyList<string>? RuleTypes { get; init; }
+
+    public void Validate()
+    {
+        if (Population < 2)
+        {
+            throw new ArgumentException("The population must be at least 2.");
+        }
+
+        if (Generations < 1)
+        {
+            throw new ArgumentException("There must be at least 1 generation.");
+        }
+
+        if (MinTrades < 1)
+        {
+            throw new ArgumentException("The minimum number of trades must be at least 1.");
+        }
+
+        if (KeepPerType < 1)
+        {
+            throw new ArgumentException("At least 1 candidate per rule type must be kept.");
+        }
+
+        if (Threads < 1)
+        {
+            throw new ArgumentException("At least 1 thread is needed.");
+        }
+
+        foreach (var name in RuleTypes ?? [])
+        {
+            if (!RuleCatalog.TryGet(name, out var type) || type.Numbers.Count == 0)
+            {
+                throw new ArgumentException(
+                    $"'{name}' is not a rule type with numbers to search. Types: {string.Join(", ", Searchable().Select(t => t.Name))}");
+            }
+        }
+    }
+
+    /// <summary>The rule types this search covers, in catalog order.</summary>
+    public IReadOnlyList<RuleType> Types() =>
+        Searchable().Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
+
+    private static IEnumerable<RuleType> Searchable() => RuleCatalog.All.Where(t => t.Numbers.Count > 0);
+}
+
+/// <summary>How one candidate did on one stretch of days, from the backtest engine's own result.</summary>
+/// <param name="TotalReturnRate">Equity at the end over the starting cash, minus 1, after every cost.</param>
+/// <param name="AverageDailyReturnRate">Mean of the daily returns: comparable between stretches of different lengths.</param>
+/// <param name="MaxDrawdownRate">Largest fall of end-of-day equity from a peak, as a fraction of the peak.</param>
+/// <param name="Trades">Closed trades (sales matched against purchases).</param>
+public sealed record PartResult(
+    DateOnly From,
+    DateOnly To,
+    int Days,
+    decimal TotalReturnRate,
+    decimal AverageDailyReturnRate,
+    decimal NetPnL,
+    decimal MaxDrawdownRate,
+    int Trades,
+    decimal WinRate)
+{
+    public static PartResult Of(BacktestSummary summary, DateOnly from, DateOnly to)
+    {
+        ArgumentNullException.ThrowIfNull(summary);
+        return new PartResult(
+            from,
+            to,
+            summary.TradingDays,
+            summary.TotalReturnRate,
+            summary.AverageDailyReturnRate,
+            summary.NetPnL,
+            summary.MaxDrawdownRate,
+            summary.ClosedTradeCount,
+            summary.WinRate);
+    }
+}
+
+/// <summary>A rule type with numbers, and how it did where it was found and where it was checked.</summary>
+/// <param name="Fold">The fold whose search found it; its check part is that fold's.</param>
+/// <param name="Check">The result on the check part, or <c>null</c> when it was not checked.</param>
+/// <param name="Excluded">Why it is left out of the ranking, or <c>null</c> when it is ranked.</param>
+public sealed record SearchCandidate(
+    string RuleType,
+    IReadOnlyDictionary<string, decimal> Numbers,
+    int Fold,
+    PartResult Search,
+    PartResult? Check,
+    string? Excluded)
+{
+    public string Key => RuleSearch.KeyOf(RuleType, Numbers);
+}
+
+/// <summary>What one rule type's search in one fold did.</summary>
+public sealed record FoldTypeSummary(int Fold, string RuleType, int Evaluated, int KeptForCheck, decimal? BestSearchReturnRate);
+
+/// <summary>The whole outcome of a search.</summary>
+/// <param name="Ranked">Candidates with enough trades on their check part, best first by the check part.</param>
+/// <param name="Excluded">Candidates that were checked but left out, with the reason.</param>
+/// <param name="CandidatesTried">Distinct rule-and-numbers settings backtested on a search part, over all folds.</param>
+/// <param name="Chosen">The top ranked candidate when it beat doing nothing on its check part; <c>null</c> means no-trade.</param>
+public sealed record SearchOutcome(
+    DateOnly From,
+    DateOnly To,
+    int TradingDays,
+    SearchSettings Settings,
+    BacktestSettings Backtest,
+    IReadOnlyList<SearchFold> Folds,
+    IReadOnlyList<FoldTypeSummary> FoldTypes,
+    IReadOnlyList<SearchCandidate> Ranked,
+    IReadOnlyList<SearchCandidate> Excluded,
+    int CandidatesTried,
+    int BacktestsRun,
+    SearchCandidate? Chosen,
+    bool UsesSyntheticData,
+    string WatchlistDescription,
+    TimeSpan Elapsed);
+
+public enum SearchEventKind
+{
+    FoldSearchStarted = 0,
+    GenerationDone = 1,
+    FoldSearchFinished = 2,
+    FoldCheckStarted = 3,
+    FoldCheckFinished = 4
+}
+
+/// <summary>Progress of a search, reported on the calling thread between batches of backtests.</summary>
+public sealed record SearchEvent(SearchEventKind Kind, int Fold, string? RuleType, int Generation, string Message);
+
+/// <summary>
+/// Searches the numbers of the known rule types with a genetic algorithm, each
+/// candidate judged by the backtest engine as it is, and ranks what it found by the
+/// days its search never saw (walk-forward). docs/rule-search.md explains the method
+/// and its limits. It only reads bars; it places no order and changes no setting.
+/// </summary>
+public sealed class RuleSearch
+{
+    private const int TournamentSize = 3;
+    private const double MutationChance = 0.3;
+    private const double MutationScale = 0.15;
+    private const decimal DecimalStep = 0.1m;
+
+    private readonly IMinuteBarSource _source;
+    private readonly IWatchlistSource _watchlist;
+    private readonly BacktestSettings _backtest;
+    private readonly SearchSettings _settings;
+    private readonly RuleSettings _ruleSettings;
+    private int _backtestsRun;
+    private bool _synthetic;
+
+    /// <param name="source">The bars, best loaded once (<see cref="PreloadedMinuteBarSource"/>).</param>
+    /// <param name="backtest">Cash, costs, fills, flatten and risk limits, as for any backtest. Its period is the search period.</param>
+    public RuleSearch(IMinuteBarSource source, IWatchlistSource watchlist, BacktestSettings backtest, SearchSettings settings)
+    {
+        _source = source ?? throw new ArgumentNullException(nameof(source));
+        _watchlist = watchlist ?? throw new ArgumentNullException(nameof(watchlist));
+        _backtest = backtest ?? throw new ArgumentNullException(nameof(backtest));
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _backtest.Validate();
+        _settings.Validate();
+
+        // The size of a buy comes from the risk settings, as for the worker; the search does not tune it.
+        _ruleSettings = RuleSettings.FromRisk(backtest.Risk);
+    }
+
+    public static string KeyOf(string ruleType, IReadOnlyDictionary<string, decimal> numbers) =>
+        ruleType + "|" + string.Join(
+            ",",
+            numbers.OrderBy(n => n.Key, StringComparer.Ordinal).Select(n => n.Key + "=" + n.Value.ToString("0.###", CultureInfo.InvariantCulture)));
+
+    public async Task<SearchOutcome> RunAsync(Action<SearchEvent>? progress = null, CancellationToken cancellationToken = default)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var dates = _source.ListDates()
+            .Where(d => (_backtest.From is null || d >= _backtest.From) && (_backtest.To is null || d <= _backtest.To))
+            .ToList();
+        var folds = FoldPlan.Plan(dates, _settings.Folds, _settings.CheckShare);
+        var periodEnd = dates[^1];
+        var types = _settings.Types();
+        var foldTypes = new List<FoldTypeSummary>();
+        var checkedCandidates = new List<SearchCandidate>();
+        var tried = 0;
+
+        foreach (var fold in folds)
+        {
+            // Everything after the search part is out of reach while searching.
+            var searchSource = new DateLimitedMinuteBarSource(_source, fold.SearchTo);
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldSearchStarted, fold.Number, null, 0,
+                $"접기 {fold.Number}/{folds.Count}: 찾는 기간 {Day(fold.SearchFrom)} ~ {Day(fold.SearchTo)} ({fold.SearchDays}일)"));
+
+            var kept = new List<Scored>();
+            for (var t = 0; t < types.Count; t++)
+            {
+                var type = types[t];
+                var evaluated = await SearchTypeAsync(fold, folds.Count, t, type, searchSource, progress, cancellationToken).ConfigureAwait(false);
+                tried += evaluated.Count;
+                var best = evaluated.Values
+                    .Where(s => s.Result.Trades >= _settings.MinTrades && s.Result.TotalReturnRate > 0m)
+                    .OrderByDescending(s => s.Score)
+                    .ThenBy(s => s.Genome.Key, StringComparer.Ordinal)
+                    .Take(_settings.KeepPerType)
+                    .ToList();
+                kept.AddRange(best);
+                foldTypes.Add(new FoldTypeSummary(
+                    fold.Number, type.Name, evaluated.Count, best.Count,
+                    evaluated.Count == 0 ? null : evaluated.Values.Max(s => s.Result.TotalReturnRate)));
+            }
+
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldSearchFinished, fold.Number, null, 0,
+                $"접기 {fold.Number}/{folds.Count}: 찾기 끝. 거래 {_settings.MinTrades}번 이상으로 돈을 번 후보 {kept.Count}개를 확인합니다"));
+
+            // Only now are the later days used: each kept candidate once on its check part.
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldCheckStarted, fold.Number, null, 0,
+                $"접기 {fold.Number}/{folds.Count}: 확인 기간 {Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)"));
+            var checkSource = new DateLimitedMinuteBarSource(_source, periodEnd);
+            var checks = await EvaluateAllAsync(kept.Select(k => k.Genome).ToList(), checkSource, fold.CheckFrom, fold.CheckTo, cancellationToken)
+                .ConfigureAwait(false);
+            for (var i = 0; i < kept.Count; i++)
+            {
+                var check = checks[i];
+                var excluded = check.Trades < _settings.MinTrades
+                    ? $"{check.Trades} trade(s) on the check part, fewer than {_settings.MinTrades}"
+                    : null;
+                checkedCandidates.Add(new SearchCandidate(kept[i].Genome.Type.Name, kept[i].Genome.Numbers(), fold.Number, kept[i].Result, check, excluded));
+            }
+
+            progress?.Invoke(new SearchEvent(SearchEventKind.FoldCheckFinished, fold.Number, null, 0, $"접기 {fold.Number}/{folds.Count}: 확인 끝"));
+        }
+
+        // The same numbers found by several folds count once, with the earliest fold (the longest check).
+        var unique = checkedCandidates
+            .GroupBy(c => c.Key, StringComparer.Ordinal)
+            .Select(g => g.OrderBy(c => c.Fold).First())
+            .ToList();
+        var ranked = unique
+            .Where(c => c.Excluded is null)
+            .OrderByDescending(c => c.Check!.AverageDailyReturnRate)
+            .ThenByDescending(c => c.Check!.TotalReturnRate)
+            .ThenBy(c => c.Check!.MaxDrawdownRate)
+            .ThenBy(c => c.Fold)
+            .ThenBy(c => c.Key, StringComparer.Ordinal)
+            .ToList();
+        var excludedList = unique.Where(c => c.Excluded is not null).OrderBy(c => c.Fold).ThenBy(c => c.Key, StringComparer.Ordinal).ToList();
+
+        // Doing nothing makes exactly zero; a candidate must do better than that on days it never saw.
+        var chosen = ranked.FirstOrDefault() is { Check: { } top } first && top.TotalReturnRate > 0m && top.AverageDailyReturnRate > 0m
+            ? first
+            : null;
+
+        stopwatch.Stop();
+        return new SearchOutcome(
+            dates[0],
+            periodEnd,
+            dates.Count,
+            _settings,
+            _backtest,
+            folds,
+            foldTypes,
+            ranked,
+            excludedList,
+            tried,
+            _backtestsRun,
+            chosen,
+            _synthetic,
+            _watchlist.Describe(),
+            stopwatch.Elapsed);
+    }
+
+    private async Task<Dictionary<string, Scored>> SearchTypeAsync(
+        SearchFold fold,
+        int foldCount,
+        int typeIndex,
+        RuleType type,
+        IMinuteBarSource searchSource,
+        Action<SearchEvent>? progress,
+        CancellationToken cancellationToken)
+    {
+        // One stream of random numbers per fold and type, so the result does not depend on thread timing.
+        var random = new Random(unchecked(_settings.Seed * 486_187_739 + fold.Number * 7_919 + typeIndex * 104_729));
+        var evaluated = new Dictionary<string, Scored>(StringComparer.Ordinal);
+        var population = new List<Genome>();
+        for (var i = 0; i < _settings.Population; i++)
+        {
+            population.Add(RandomGenome(type, random));
+        }
+
+        List<Scored> scored = [];
+        for (var generation = 1; generation <= _settings.Generations; generation++)
+        {
+            var fresh = population.Where(g => !evaluated.ContainsKey(g.Key)).DistinctBy(g => g.Key).ToList();
+            var results = await EvaluateAllAsync(fresh, searchSource, fold.SearchFrom, fold.SearchTo, cancellationToken).ConfigureAwait(false);
+            for (var i = 0; i < fresh.Count; i++)
+            {
+                evaluated[fresh[i].Key] = new Scored(fresh[i], results[i], Score(results[i]));
+            }
+
+            scored = population
+                .Select(g => evaluated[g.Key])
+                .OrderByDescending(s => s.Score)
+                .ThenBy(s => s.Genome.Key, StringComparer.Ordinal)
+                .ToList();
+            var leader = scored[0];
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.GenerationDone, fold.Number, type.Name, generation,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"접기 {fold.Number}/{foldCount} {type.Name} 세대 {generation}/{_settings.Generations}: " +
+                    $"시도 {evaluated.Count}개, 찾는 기간의 1등 {leader.Result.TotalReturnRate:P2} (거래 {leader.Result.Trades}번)")));
+
+            if (generation == _settings.Generations)
+            {
+                break;
+            }
+
+            population = Breed(type, scored, random);
+        }
+
+        return evaluated;
+    }
+
+    /// <summary>Higher is better. A candidate with too few trades ranks below every candidate with enough.</summary>
+    private decimal Score(PartResult result) =>
+        result.Trades >= _settings.MinTrades
+            ? result.TotalReturnRate
+            : -1m - (decimal)(_settings.MinTrades - result.Trades) / _settings.MinTrades;
+
+    private List<Genome> Breed(RuleType type, List<Scored> ranked, Random random)
+    {
+        var next = new List<Genome>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var elite = Math.Max(1, _settings.Population / 10);
+        foreach (var s in ranked.Take(elite))
+        {
+            if (seen.Add(s.Genome.Key))
+            {
+                next.Add(s.Genome);
+            }
+        }
+
+        while (next.Count < _settings.Population)
+        {
+            Genome? child = null;
+            for (var attempt = 0; attempt < 20 && child is null; attempt++)
+            {
+                var a = Tournament(ranked, random);
+                var b = Tournament(ranked, random);
+                var values = new decimal[type.Numbers.Count];
+                for (var i = 0; i < values.Length; i++)
+                {
+                    values[i] = random.Next(2) == 0 ? a.Values[i] : b.Values[i];
+                    if (random.NextDouble() < MutationChance)
+                    {
+                        values[i] = Mutate(type.Numbers[i], values[i], random);
+                    }
+                }
+
+                var candidate = new Genome(type, values);
+                if (candidate.IsValid && seen.Add(candidate.Key))
+                {
+                    child = candidate;
+                }
+            }
+
+            // A small space can run out of new children; a random one keeps the population full.
+            next.Add(child ?? RandomGenome(type, random));
+        }
+
+        return next;
+    }
+
+    private static Genome Tournament(List<Scored> ranked, Random random)
+    {
+        var best = ranked.Count - 1;
+        for (var i = 0; i < TournamentSize; i++)
+        {
+            best = Math.Min(best, random.Next(ranked.Count));
+        }
+
+        return ranked[best].Genome;
+    }
+
+    private static Genome RandomGenome(RuleType type, Random random)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var values = type.Numbers.Select(n => Draw(n, random)).ToArray();
+            var genome = new Genome(type, values);
+            if (genome.IsValid || attempt >= 1_000)
+            {
+                return genome.IsValid
+                    ? genome
+                    : throw new InvalidOperationException($"No valid numbers found for {type.Name}.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// A random value in the number's range. Whole numbers are drawn evenly; percentages
+    /// evenly on a log scale, so 0.5% and 1% are as likely as 10% and 20%.
+    /// </summary>
+    private static decimal Draw(RuleNumber number, Random random)
+    {
+        if (number.IsInteger)
+        {
+            return random.Next((int)number.Min, (int)number.Max + 1);
+        }
+
+        var low = Math.Log((double)number.Min);
+        var high = Math.Log((double)number.Max);
+        return Snap(number, Math.Exp(low + random.NextDouble() * (high - low)));
+    }
+
+    private static decimal Mutate(RuleNumber number, decimal value, Random random)
+    {
+        // A normal step (Box-Muller) of MutationScale of the range, on the same scale Draw uses.
+        var gaussian = Math.Sqrt(-2.0 * Math.Log(1.0 - random.NextDouble())) * Math.Cos(2.0 * Math.PI * random.NextDouble());
+        if (number.IsInteger)
+        {
+            var step = gaussian * MutationScale * (double)(number.Max - number.Min);
+            return Snap(number, (double)value + step);
+        }
+
+        var low = Math.Log((double)number.Min);
+        var high = Math.Log((double)number.Max);
+        return Snap(number, Math.Exp(Math.Log((double)value) + gaussian * MutationScale * (high - low)));
+    }
+
+    /// <summary>Onto the number's grid (whole numbers, or steps of 0.1) and inside its range.</summary>
+    private static decimal Snap(RuleNumber number, double value)
+    {
+        var step = number.IsInteger ? 1m : DecimalStep;
+        var snapped = Math.Round((decimal)value / step, MidpointRounding.AwayFromZero) * step;
+        return Math.Clamp(snapped, number.Min, number.Max);
+    }
+
+    private async Task<PartResult[]> EvaluateAllAsync(
+        IReadOnlyList<Genome> genomes,
+        IMinuteBarSource source,
+        DateOnly from,
+        DateOnly to,
+        CancellationToken cancellationToken)
+    {
+        var results = new PartResult[genomes.Count];
+        var options = new ParallelOptions { MaxDegreeOfParallelism = _settings.Threads, CancellationToken = cancellationToken };
+        await Parallel.ForEachAsync(Enumerable.Range(0, genomes.Count), options, async (i, ct) =>
+        {
+            results[i] = await EvaluateAsync(genomes[i], source, from, to, ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
+        return results;
+    }
+
+    /// <summary>One candidate on one stretch of days: an ordinary backtest, nothing calculated twice.</summary>
+    private async Task<PartResult> EvaluateAsync(Genome genome, IMinuteBarSource source, DateOnly from, DateOnly to, CancellationToken cancellationToken)
+    {
+        var settings = _backtest with { From = from, To = to };
+        var engine = new BacktestEngine(source, _watchlist, settings);
+        var rule = genome.Type.Create(genome.Numbers(), _ruleSettings);
+        var result = await engine.RunAsync(rule, cancellationToken).ConfigureAwait(false);
+        Interlocked.Increment(ref _backtestsRun);
+        if (result.UsesSyntheticData)
+        {
+            Volatile.Write(ref _synthetic, true);
+        }
+
+        return PartResult.Of(BacktestSummary.From(result), from, to);
+    }
+
+    private static string Day(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private sealed record Scored(Genome Genome, PartResult Result, decimal Score);
+
+    private sealed class Genome
+    {
+        public Genome(RuleType type, decimal[] values)
+        {
+            Type = type;
+            Values = values;
+            Key = KeyOf(type.Name, Numbers());
+            IsValid = type.Check(Numbers()) is null;
+        }
+
+        public RuleType Type { get; }
+
+        public decimal[] Values { get; }
+
+        public string Key { get; }
+
+        public bool IsValid { get; }
+
+        public IReadOnlyDictionary<string, decimal> Numbers()
+        {
+            var numbers = new SortedDictionary<string, decimal>(StringComparer.Ordinal);
+            for (var i = 0; i < Values.Length; i++)
+            {
+                numbers[Type.Numbers[i].Name] = Values[i];
+            }
+
+            return numbers;
+        }
+    }
+}
