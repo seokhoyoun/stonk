@@ -1,19 +1,31 @@
-/* A plain printed report: white paper, near-black text, tables with a thin grey border
-   on every cell (label cells very light grey), aligned numbers. Light only. Installed fonts only: nothing is loaded from elsewhere.
-   Colour only where it means something: real orders, a stale report, and buy/sell and
+/* A plain printed statement: white paper, near-black text, tables with a thin grey border on
+   every cell (label cells very light grey) and a darker rule on top, aligned numbers. Light only.
+   Installed fonts only: nothing is loaded from elsewhere.
+   Colour only where it means something: real orders, a stale server, and buy/sell and
    profit/loss in the Korean convention (up and buy red, down and sell blue). */
 :root {
   color-scheme: light;
   --text: #111;
-  --label: #6b6b6b;
+  --label: #5f5f5f;   /* labels and notes: 6.4:1 on white */
   --hairline: #dcdcdc;
-  --cell: #cfcfcf;   /* every table cell's border */
+  --cell: #cfcfcf;    /* every table cell's border */
+  --rule: #3a3a3a;    /* the line on top of each table */
   --label-bg: #f6f6f6; /* label and header cells */
-  --axis: #8a8a8a;  /* chart axis text and ticks */
-  --live: #c4001a;  /* real orders: a warning */
-  --stale: #a14d00; /* an old report */
-  --up: #d1001f;    /* gains, buys */
-  --down: #0047b3;  /* losses, sells */
+  --hover-bg: #f2f2f2; /* a pointed-at button or table row */
+  --axis: #767676;    /* chart axis text and ticks: 4.5:1 on white */
+  --live: #c4001a;    /* real orders: a warning */
+  --stale: #a14d00;   /* an old snapshot */
+  --up: #d1001f;      /* gains, buys */
+  --down: #0047b3;    /* losses, sells */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  /* Type: 12 (labels, notes), 14 (text, tables), 16 (section headings, today's result), 28 (the mode). */
+  --fs-small: 12px;
+  --fs-body: 14px;
+  --fs-head: 16px;
+  --fs-mode: 28px;
+  /* Space: a 4px step. Tight inside a group, wide between sections. */
+  --gap-section: 44px;
 }
 
 * { box-sizing: border-box; }
@@ -22,121 +34,209 @@
 html { background: #fff; }
 body {
   margin: 0 auto;
-  max-width: 880px;
-  padding: 24px 20px 40px;
+  max-width: 960px;
+  padding: 0 24px 48px;
   background: #fff;
   color: var(--text);
-  font: 14px/1.5 "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
+  font: var(--fs-body)/1.5 "Malgun Gothic", "맑은 고딕", system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
+  -webkit-text-size-adjust: 100%;
 }
+::selection { background: #dfe7f5; color: var(--text); }
 
-/* Sizes: 26 (the mode), 15 (headings), 14 (text and chart titles), 12 (labels and notes). */
-h1 { font-size: 15px; font-weight: 700; margin: 0; }
-h2 { font-size: 15px; font-weight: 700; margin: 0; }
-h3 { font-size: 14px; font-weight: 700; margin: 0; }
+h1 { font-size: var(--fs-body); font-weight: 700; margin: 0; }
+h2 { font-size: var(--fs-head); font-weight: 700; margin: 0; line-height: 1.3; }
+h3 { font-size: var(--fs-body); font-weight: 700; margin: 0; }
 p { margin: 0; }
 .muted { color: var(--label); }
-.small { font-size: 12px; }
+.small { font-size: var(--fs-small); }
 
-header { padding-bottom: 8px; border-bottom: 1px solid var(--hairline); margin-bottom: 20px; }
-header p { margin-top: 2px; }
-footer { margin-top: 40px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+/* The header: the page's name, and once unlocked the two buttons on the same line (always in reach,
+   not at the end of a long page). */
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 52px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 24px;
+}
+footer { margin-top: 56px; padding-top: 8px; border-top: 1px solid var(--hairline); }
 
-/* The passphrase form: a label, a field, a line. */
-form { display: grid; gap: 8px; max-width: 360px; }
-form .check { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--label); }
+/* Focus: one visible ring for every control, keyboard only. */
+:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+:focus:not(:focus-visible) { outline: none; }
+
+/* The passphrase form: a line of explanation, a label, a field, a button. */
+form { display: grid; gap: 8px; max-width: 380px; margin-top: 8px; }
+form .lead { color: var(--label); margin-bottom: 8px; }
+form label[for] { font-weight: 700; }
+form .check { display: flex; gap: 6px; align-items: center; font-size: var(--fs-small); color: var(--label); cursor: pointer; }
+form .check input { margin: 0; width: 16px; height: 16px; accent-color: var(--text); }
 input[type="password"] {
   font: inherit;
-  padding: 5px 6px;
+  height: 36px;
+  padding: 0 8px;
   border: 1px solid #8c8c8c;
   border-radius: 0;
   background: #fff;
   color: var(--text);
+  caret-color: var(--text);
+  transition: border-color 150ms ease;
 }
+input[type="password"]:focus { border-color: var(--text); }
+input[type="password"]:focus-visible { outline-offset: 0; }
+
+/* Buttons: square, a 1px border. Pressing gives at once (a slight shrink), never a slow fade. */
 button {
   font: inherit;
-  padding: 4px 14px;
+  height: 32px;
+  padding: 0 14px;
   border: 1px solid var(--text);
   border-radius: 0;
   background: #fff;
   color: var(--text);
   cursor: pointer;
   justify-self: start;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: background-color 150ms ease, transform 120ms var(--ease-out);
 }
-button:hover { background: #f2f2f2; }
-.controls { display: flex; gap: 8px; margin-top: 32px; }
+form button[type="submit"] { height: 36px; padding: 0 20px; background: var(--text); color: #fff; }
+@media (hover: hover) and (pointer: fine) {
+  button:hover { background: var(--hover-bg); }
+  form button[type="submit"]:hover { background: #333; }
+}
+button:active { transform: scale(0.97); }
+button:disabled { color: var(--label); border-color: #b5b5b5; cursor: default; transform: none; }
 
-.message { margin: 12px 0; }
+.controls { display: flex; align-items: center; gap: 8px; }
+/* "불러오는 중…" beside the buttons: it takes no line of its own, so the page does not move. */
+.busy { font-size: var(--fs-small); color: var(--label); }
+.controls #forget { border-color: #8c8c8c; color: var(--label); }
+
+.message { margin: 12px 0 0; }
 .message.error { color: var(--live); font-weight: 700; }
 .message.info { color: var(--label); }
 
-/* The mode: the first and largest line. */
-.mode { margin: 0 0 4px; }
-.mode-title { font-size: 26px; font-weight: 700; line-height: 1.25; }
+/* 1. The mode: the first and largest line. */
+.mode-title { font-size: var(--fs-mode); font-weight: 700; line-height: 1.2; letter-spacing: -0.01em; }
 .mode-live .mode-title, .mode-live .mode-detail { color: var(--live); }
-.mode-detail { margin-top: 2px; }
-.mode-kill { margin-top: 4px; font-weight: 700; color: var(--live); }
+.mode-detail { margin-top: 4px; }
+.mode-kill { margin-top: 6px; font-weight: 700; color: var(--live); }
 
-.fresh-age { font-weight: 700; }
-.fresh-stale p:not(.small), .fresh-stopped p:not(.small), .fresh-unknown p:not(.small) { color: var(--stale); font-weight: 700; }
+/* 2. The server: the state in words, how old, then the version in small grey. */
+section.fresh { margin-top: 16px; padding-bottom: 4px; }
+.fresh-line { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 12px; row-gap: 2px; }
+.fresh-state { font-weight: 700; }
+.fresh-age { font-weight: 400; }
+.fresh-stale .fresh-state, .fresh-stopped .fresh-state, .fresh-unknown .fresh-state,
+.fresh-stale .fresh-explain, .fresh-stopped .fresh-explain { color: var(--stale); }
+.fresh-explain { margin-top: 2px; }
+.fresh .small { margin-top: 4px; }
 
-section { margin-top: 28px; }
+/* Sections: the heading, then its tables close under it; wide space between sections. */
+section { margin-top: var(--gap-section); }
 section.mode { margin-top: 0; }
-section.fresh { margin-top: 14px; }
+section > h2 + * { margin-top: 10px; }
 .note { margin-top: 6px; }
-
 .warn { color: var(--stale); font-weight: 700; }
-.hash { font: 12px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+.hash { font: var(--fs-small)/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
 
 .up, .buy { color: var(--up); }
 .down, .sell { color: var(--down); }
 .real { color: var(--live); font-weight: 700; }
 
-/* Tables: a 1px grey border on every cell, square corners, label and header cells very
-   light grey, numbers on the right. */
-.scroll { overflow-x: auto; margin-top: 8px; }
-table { border-collapse: collapse; }
-table.grid { width: 100%; }
-th, td { padding: 5px 8px; border: 1px solid var(--cell); text-align: left; white-space: nowrap; vertical-align: top; }
+/* Tables: a 1px grey border on every cell, square corners, a darker rule on top, label and header
+   cells very light grey, numbers on the right. The borders sit on the cells themselves (separate
+   borders, no gaps) so that the first column can stay in place while a wide table is pushed sideways. */
+table { border-collapse: separate; border-spacing: 0; border-top: 2px solid var(--rule); }
+th, td {
+  padding: 6px 10px;
+  border-right: 1px solid var(--cell);
+  border-bottom: 1px solid var(--cell);
+  text-align: left;
+  white-space: nowrap;
+  vertical-align: top;
+}
+th:first-child, td:first-child { border-left: 1px solid var(--cell); }
 th { font-weight: 400; color: var(--label); background: var(--label-bg); }
-thead th { font-size: 12px; }
+thead th { font-size: var(--fs-small); padding-top: 5px; padding-bottom: 5px; }
 th.num, td.num { text-align: right; }
 
-/* Label | value tables (시장 정보, 레시피, 보유 종목). */
-table.kv { width: 100%; margin-top: 8px; }
-.kv th { width: 1%; }
+/* Wide tables: pushed sideways inside their own box; the first column (종목, 시각, 날짜) stays put. */
+.scroll { overflow-x: auto; margin-top: 12px; overscroll-behavior-x: contain; }
+section > h2 + .scroll, .note + .scroll { margin-top: 10px; }
+table.grid { width: 100%; }
+.grid tbody tr { transition: background-color 120ms ease; }
+@media (hover: hover) and (pointer: fine) {
+  .grid tbody tr:hover td { background: #fafafa; }
+}
+.grid td { background: #fff; }
+
+/* Label | value tables (보유 종목's account, 시장 정보, 레시피). Two pairs to a row on a wide screen. */
+table.kv { width: 100%; }
+.kv th { width: 1%; white-space: nowrap; }
 .kv td { white-space: normal; overflow-wrap: anywhere; }
+.kv[data-pairs="2"] { table-layout: fixed; }
+.kv[data-pairs="2"] th { width: 19%; white-space: normal; }
+.kv[data-pairs="2"] td { width: 31%; }
+.kv td.num { white-space: nowrap; }
+/* Today's realized result: the one value in the account table set a step larger. */
+.kv td.key { font-size: var(--fs-head); font-weight: 700; line-height: 1.3; }
 .line { display: block; }
 
-.code { color: var(--label); font-size: 12px; margin-left: 4px; }
+.code { color: var(--label); font-size: var(--fs-small); margin-left: 4px; }
 .code:first-child { margin-left: 0; color: inherit; font-size: inherit; }
-.empty { color: var(--label); margin-top: 8px; }
+.empty { color: var(--label); margin-top: 10px; }
 
-/* Charts: inline SVG, one unit one pixel. Thin lines, no fill under the line, no animation. */
+/* Charts: inline SVG, one unit one pixel. Thin lines, no fill under the line, no animation: the
+   day under the pointer moves at once (it is pointed at many times a minute). */
+.charts { margin-top: 8px; }
 .chart { margin-top: 16px; }
-.chart-area { margin-top: 6px; overflow: hidden; }
-.plot { display: block; max-width: 100%; height: auto; }
+.chart:first-child { margin-top: 12px; }
+.chart-area { margin-top: 6px; }
+.plot { display: block; max-width: 100%; height: auto; touch-action: pan-y; }
+.plot:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .plot .axis { font-size: 11px; fill: var(--axis); }
 .plot .tick { stroke: #ececec; stroke-width: 1; }
 .plot .zero { stroke: var(--axis); stroke-width: 1; }
 .plot .line { fill: none; stroke: var(--text); stroke-width: 1.5; stroke-linejoin: round; }
 .plot .dot { fill: #fff; stroke: var(--text); stroke-width: 1.5; }
-.plot .value { font-size: 12px; fill: var(--text); paint-order: stroke; stroke: #fff; stroke-width: 4px; stroke-linejoin: round; }
-.plot .guide { stroke: #bdbdbd; stroke-width: 1; stroke-dasharray: 2 2; }
+.plot .value { font-size: var(--fs-small); fill: var(--text); paint-order: stroke; stroke: #fff; stroke-width: 4px; stroke-linejoin: round; }
+.plot .guide { stroke: #9a9a9a; stroke-width: 1; stroke-dasharray: 2 2; }
 .plot .bar.up { fill: var(--up); }
 .plot .bar.down { fill: var(--down); }
 .plot .bar.flat { fill: var(--axis); }
+.plot .bar.on { stroke: var(--text); stroke-width: 1; }
 .plot .hit { fill: transparent; cursor: crosshair; }
-.readout { font-size: 12px; margin-top: 2px; min-height: 18px; }
+/* The value of the chosen day: a fixed height, so nothing below moves when it changes. */
+.readout { font-size: var(--fs-small); margin-top: 2px; height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 details { margin-top: 8px; }
-summary { cursor: pointer; color: var(--label); font-size: 12px; }
-pre { overflow-x: auto; margin: 4px 0 0; font: 12px/1.5 ui-monospace, Consolas, monospace; }
-.reasons { margin: 4px 0 0; padding-left: 18px; font-size: 12px; }
+summary { cursor: pointer; color: var(--label); font-size: var(--fs-small); width: fit-content; padding: 2px 0; transition: color 150ms ease; }
+@media (hover: hover) and (pointer: fine) {
+  summary:hover { color: var(--text); }
+}
+pre { overflow-x: auto; margin: 4px 0 0; font: var(--fs-small)/1.5 ui-monospace, Consolas, monospace; }
+.reasons { margin: 4px 0 0; padding-left: 18px; font-size: var(--fs-small); }
 
-@media (max-width: 560px) {
-  body { padding: 16px 12px 32px; }
-  .mode-title { font-size: 22px; }
-  th, td { padding: 4px 6px; }
-  .kv th { white-space: normal; width: 34%; }
+@media (max-width: 600px) {
+  body { padding: 0 14px 36px; }
+  header { min-height: 48px; margin-bottom: 18px; }
+  :root { --fs-mode: 24px; --gap-section: 36px; }
+  th, td { padding: 5px 8px; }
+  .kv th { white-space: normal; width: 36%; }
+  /* The first column stays while the rest of a wide table is pushed sideways. */
+  .grid th:first-child, .grid td:first-child { position: sticky; left: 0; z-index: 1; }
+  .grid td:first-child { background: #fff; }
+  .grid th:first-child { background: var(--label-bg); }
+  button { height: 36px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button, .grid tbody tr, summary, input[type="password"] { transition: none; }
+  button:active { transform: none; }
 }

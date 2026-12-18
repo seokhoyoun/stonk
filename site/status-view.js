@@ -224,17 +224,33 @@ function section(doc, title, ...body) {
   return el(doc, "section", null, el(doc, "h2", null, title), ...body);
 }
 
-/** A label | value table: every cell bordered, the label cells light grey. */
-function kv(doc, rows) {
+/**
+ * A label | value table: every cell bordered, the label cells light grey. rows: [label, value, class].
+ * pairs: label | value pairs side by side in one row (2 on a wide screen, as a statement's summary; 1 on a phone).
+ */
+function kv(doc, rows, pairs = 1) {
+  const list = rows.filter(Boolean);
+  const lines = [];
+  for (let i = 0; i < list.length; i += pairs) lines.push(list.slice(i, i + pairs));
   return el(
     doc,
     "table",
-    { class: "kv" },
+    { class: "kv", "data-pairs": pairs > 1 ? String(pairs) : null },
     el(
       doc,
       "tbody",
       null,
-      rows.filter(Boolean).map(([k, v, cls]) => el(doc, "tr", null, el(doc, "th", { scope: "row" }, k), el(doc, "td", cls ? { class: cls } : null, v))),
+      lines.map((line) =>
+        el(
+          doc,
+          "tr",
+          null,
+          line.map(([k, v, cls], j) => [
+            el(doc, "th", { scope: "row" }, k),
+            el(doc, "td", { class: cls || null, colspan: j === line.length - 1 && line.length < pairs ? String(2 * (pairs - line.length) + 1) : null }, v),
+          ]).flat(),
+        ),
+      ),
     ),
   );
 }
@@ -324,16 +340,17 @@ function chartWidth(root) {
 
 /**
  * One chart: kind "line" (평가금액 추이) or "bars" (일별 실현손익). points: oldest first.
- * Thin lines, no fill, no animation. A hover or tap on a day shows its value in the line under it.
+ * Thin lines, no fill, no animation. A hover, tap or arrow key on a day shows its value in the line under it;
+ * charts given the same `link` array follow each other to the same day.
  */
-export function chart(doc, { kind, title, points, width = 640, describe }) {
+export function chart(doc, { kind, title, points, width = 640, describe, link = null }) {
   const box = el(doc, "div", { class: "chart" }, el(doc, "h3", null, title));
   if (points.length < 2) {
     box.append(el(doc, "p", { class: "empty" }, "데이터가 쌓이면 표시됩니다"));
     return box;
   }
 
-  const H = 190;
+  const H = width < 480 ? 170 : 190;
   const pad = { left: 52, right: 10, top: 22, bottom: 22 };
   const plotW = width - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
@@ -356,7 +373,8 @@ export function chart(doc, { kind, title, points, width = 640, describe }) {
     height: H,
     viewBox: `0 0 ${width} ${H}`,
     role: "img",
-    "aria-label": `${title}, ${points.length}일, 마지막 ${points[last].date} ${describe(points[last].value)}`,
+    tabindex: "0",
+    "aria-label": `${title}, ${points.length}일, 마지막 ${points[last].date} ${describe(points[last].value)}. 화살표 키로 날짜 이동`,
   });
 
   // y axis: unit, a few ticks and light lines across.
@@ -377,6 +395,7 @@ export function chart(doc, { kind, title, points, width = 640, describe }) {
   const guide = svg(doc, "line", { class: "guide", x1: r1(x(last)), x2: r1(x(last)), y1: pad.top, y2: pad.top + plotH });
   graph.append(guide);
   let dot = null;
+  const bars = [];
   if (kind === "line") {
     graph.append(svg(doc, "polyline", { class: "line", points: points.map((p, i) => `${r1(x(i))},${r1(y(p.value))}`).join(" ") }));
     dot = svg(doc, "circle", { class: "dot", cx: r1(x(last)), cy: r1(y(points[last].value)), r: 3 });
@@ -388,15 +407,22 @@ export function chart(doc, { kind, title, points, width = 640, describe }) {
     const w = Math.max(1, band * 0.6);
     points.forEach((p, i) => {
       const yv = y(p.value);
-      graph.append(svg(doc, "rect", { class: `bar ${tone(p.value) || "flat"}`, x: r1(x(i) - w / 2), y: r1(Math.min(y0, yv)), width: r1(w), height: r1(Math.max(p.value === 0 ? 0 : 1, Math.abs(yv - y0))) }));
+      const bar = svg(doc, "rect", { class: `bar ${tone(p.value) || "flat"}`, x: r1(x(i) - w / 2), y: r1(Math.min(y0, yv)), width: r1(w), height: r1(Math.max(p.value === 0 ? 0 : 1, Math.abs(yv - y0))) });
+      bars.push(bar);
+      graph.append(bar);
     });
   }
 
-  // The readout under the chart: the last day, or the day under the pointer or finger.
+  // The readout under the chart: the last day, or the day under the pointer, finger or arrow keys.
+  // It has a fixed height, so nothing below it moves when the value changes.
   const readout = el(doc, "p", { class: "readout", "aria-live": "polite" });
-  const show = (i) => {
+  let current = last;
+  const show = (i, quiet = false) => {
     const p = points[i];
     const cls = kind === "bars" ? tone(p.value) : "";
+    if (bars[current]) bars[current].setAttribute("class", `bar ${tone(points[current].value) || "flat"}`);
+    current = i;
+    if (bars[i]) bars[i].setAttribute("class", `bar ${tone(p.value) || "flat"} on`);
     readout.replaceChildren(el(doc, "span", { class: "muted" }, `${p.date} `), el(doc, "span", cls ? { class: cls } : null, describe(p.value)));
     guide.setAttribute("x1", String(r1(x(i))));
     guide.setAttribute("x2", String(r1(x(i))));
@@ -404,7 +430,14 @@ export function chart(doc, { kind, title, points, width = 640, describe }) {
       dot.setAttribute("cx", String(r1(x(i))));
       dot.setAttribute("cy", String(r1(y(p.value))));
     }
+    // The other chart follows to the same day (the two charts share their days).
+    if (!quiet && link) for (const other of link) if (other !== show) other.byDate(p.date);
   };
+  show.byDate = (date) => {
+    const i = points.findIndex((p) => p.date === date);
+    show(i >= 0 ? i : last, true);
+  };
+  if (link) link.push(show);
   points.forEach((p, i) => {
     const hit = svg(doc, "rect", { class: "hit", x: r1(pad.left + band * i), y: pad.top, width: r1(band), height: plotH }, svg(doc, "title", null, `${p.date} ${describe(p.value)}`));
     hit.addEventListener("pointerenter", () => show(i));
@@ -412,16 +445,28 @@ export function chart(doc, { kind, title, points, width = 640, describe }) {
     graph.append(hit);
   });
   graph.addEventListener("pointerleave", () => show(last));
-  show(last);
+  // Keyboard: Tab to the chart, then the arrow keys, Home and End move the day.
+  graph.addEventListener("keydown", (event) => {
+    const to = { ArrowLeft: current - 1, ArrowRight: current + 1, Home: 0, End: last }[event.key];
+    if (to === undefined) return;
+    event.preventDefault?.();
+    show(Math.max(0, Math.min(last, to)));
+  });
+  show(last, true);
 
   box.append(el(doc, "div", { class: "chart-area" }, graph), readout);
   return box;
 }
 
-/** Fills root with the snapshot. now: the time to measure the snapshot's age against. */
+/**
+ * Fills root with the snapshot. now: the time to measure the snapshot's age against.
+ * The order is what the owner checks first: the mode, whether the server is alive, today's money
+ * (holdings, orders, fills), the days; then the reference tables (market, recipe) at the end.
+ */
 export function render(snapshot, root, now = new Date()) {
   const doc = root.ownerDocument;
   const width = chartWidth(root);
+  const pairs = width >= 600 ? 2 : 1; // label | value pairs per table row: two side by side on a wide screen
   root.replaceChildren();
 
   // 1. Mode: first and largest.
@@ -438,13 +483,17 @@ export function render(snapshot, root, now = new Date()) {
     ),
   );
 
-  // 2. Freshness.
+  // 2. Freshness: the state in words first, then how old the snapshot is.
   const fresh = freshness(snapshot, now);
-  const freshText = {
+  const state = {
     fresh: "서버 정상",
-    stale: `서버 응답 없음: ${fresh.ageMinutes}분째 업데이트 없음 (기준 ${fresh.staleAfterMinutes}분). 서버나 프로그램이 멈췄거나 업로드가 실패했을 수 있습니다.`,
-    stopped: "프로그램 종료: 종료하면서 남긴 마지막 업데이트입니다 (업데이트나 재시작이면 곧 다시 업데이트됩니다).",
+    stale: `서버 응답 없음: ${fresh.ageMinutes}분째 업데이트 없음`,
+    stopped: "프로그램 종료",
     unknown: "업데이트 시각 확인 불가",
+  }[fresh.state];
+  const explain = {
+    stale: `기준 ${fresh.staleAfterMinutes}분. 서버나 프로그램이 멈췄거나 업로드가 실패했을 수 있습니다.`,
+    stopped: "종료하면서 남긴 마지막 업데이트입니다 (업데이트나 재시작이면 곧 다시 업데이트됩니다).",
   }[fresh.state];
   const worker = snapshot.worker || {};
   root.append(
@@ -452,8 +501,15 @@ export function render(snapshot, root, now = new Date()) {
       doc,
       "section",
       { class: `fresh fresh-${fresh.state}`, role: fresh.state === "fresh" ? null : "alert" },
-      el(doc, "p", { class: "fresh-age" }, `최근 업데이트: ${fresh.text}`, el(doc, "span", { class: "muted" }, ` (${marketClock(snapshot.generatedAt)}, 한국 시간)`)),
-      el(doc, "p", null, freshText),
+      el(
+        doc,
+        "p",
+        { class: "fresh-line" },
+        el(doc, "span", { class: "fresh-state" }, state),
+        el(doc, "span", { class: "fresh-age" }, `최근 업데이트: ${fresh.text}`),
+        el(doc, "span", { class: "muted" }, `${marketClock(snapshot.generatedAt)} 한국 시간`),
+      ),
+      explain ? el(doc, "p", { class: "fresh-explain" }, explain) : null,
       el(
         doc,
         "p",
@@ -463,84 +519,60 @@ export function render(snapshot, root, now = new Date()) {
     ),
   );
 
-  // 3. Market.
+  // 3. Holdings: the account first (today's realized result among it), then each stock.
   const s = snapshot.session || {};
-  root.append(
-    section(
-      doc,
-      "시장 정보",
-      kv(doc, [
-        ["날짜", s.date ?? "-"],
-        ["장 상태", label(PHASES, s.phase)],
-        ["개장 여부", label(CALENDAR, s.calendar)],
-        s.regularOpen ? ["정규장 시간", `${s.regularOpen} ~ ${s.regularClose ?? "-"}`] : null,
-        ["신규 매수 마감", s.newEntryCutoff ?? "-"],
-        ["장 마감 전 일괄 청산", s.flattenAt ?? "사용 안 함"],
-      ]),
-    ),
-  );
-
-  // 4. Recipe.
-  const r = snapshot.recipe || {};
-  const recipeRows = [
-    ["적용 여부", r.inUse ? "적용 중" : "미적용", r.inUse ? "ok" : "warn"],
-    r.reason ? ["미적용 사유", r.reason] : null,
-    r.id ? ["레시피 ID", r.id] : null,
-    r.ruleType ? ["전략 유형", named(doc, RULE_TYPES[r.ruleType], r.ruleType)] : null,
-    r.numbers && Object.keys(r.numbers).length ? ["설정값", recipeNumbers(doc, r.numbers, s.regularOpen)] : null,
-    r.validFrom ? ["유효 기간", `${r.validFrom} ~ ${r.validTo ?? "-"}`] : null,
-    r.createdAt ? ["생성 일시", marketClock(r.createdAt)] : null,
-    r.sha256 ? ["파일 해시 (SHA-256)", el(doc, "code", { class: "hash" }, r.sha256)] : null,
-    r.loopRecipeId && r.loopRecipeId !== r.id ? ["현재 매매 중인 레시피", `${r.loopRecipeId} (보유 종목 청산 후 변경)`] : null,
-  ];
-  root.append(
-    section(
-      doc,
-      "레시피",
-      kv(doc, recipeRows),
-      r.evidence !== null && r.evidence !== undefined
-        ? el(doc, "details", null, el(doc, "summary", null, "백테스트 결과 (참고용)"), el(doc, "pre", null, JSON.stringify(r.evidence, null, 2)))
-        : null,
-    ),
-  );
-
-  // 5. Holdings.
   const a = snapshot.account || {};
+  const realized = num(a.realizedToday);
+  // On a phone the result columns come right after the stock (as a brokerage app's 잔고 screen), so
+  // they are in view without pushing the table sideways; on a wide screen the statement order.
+  const col = {
+    stock: "종목", quantity: ["보유수량", "num"], average: ["평균단가", "num"], last: ["현재가", "num"],
+    value: ["평가금액", "num"], profit: ["평가손익", "num"], percent: ["수익률(%)", "num"],
+  };
+  const holdingColumns = (pairs === 1
+    ? ["stock", "profit", "percent", "value", "quantity", "average", "last"]
+    : ["stock", "quantity", "average", "last", "value", "profit", "percent"]
+  ).map((key) => ({ key, head: col[key] }));
   root.append(
     section(
       doc,
       "보유 종목",
       a.problem ? el(doc, "p", { class: "warn note" }, a.problem) : null,
-      kv(doc, [
-        a.virtual
-          ? ["계좌 구분", "가상 계좌 (DryRun, 실제 계좌 아님)"]
-          : ["계좌 구분", "실제 계좌 (이 프로그램의 주문 기록 기준, 직접 매수한 종목 제외)", "real"],
-        a.day ? ["기준일", `${a.day}${a.dayClosed ? " (마감)" : ""}`] : null,
-        num(a.cash) !== null ? ["예수금", money(a.cash)] : null,
-        ["당일 실현손익 (수수료·세금 차감 후)", num(a.realizedToday) === null ? "확인 불가" : signedMoney(a.realizedToday), tone(a.realizedToday)],
-        a.lastBarTime ? ["최근 시세 수신", a.lastBarTime] : null,
-      ]),
+      kv(
+        doc,
+        [
+          a.virtual
+            ? ["계좌 구분", "가상 계좌 (DryRun, 실제 계좌 아님)"]
+            : ["계좌 구분", "실제 계좌 (이 프로그램의 주문 기록 기준, 직접 매수한 종목 제외)", "real"],
+          [el(doc, "span", null, "당일 실현손익", el(doc, "span", { class: "small" }, " (수수료·세금 차감 후)")), realized === null ? "확인 불가" : signedMoney(realized), ["num", "key", tone(realized)].filter(Boolean).join(" ")],
+          a.day ? ["기준일", `${a.day}${a.dayClosed ? " (마감)" : ""}`] : null,
+          num(a.cash) !== null ? ["예수금", money(a.cash), "num"] : null,
+          a.lastBarTime ? ["최근 시세 수신", a.lastBarTime] : null,
+        ],
+        pairs,
+      ),
       table(
         doc,
-        ["종목", ["보유수량", "num"], ["평균단가", "num"], ["현재가", "num"], ["평가금액", "num"], ["평가손익", "num"], ["수익률(%)", "num"]],
+        holdingColumns.map((c) => c.head),
         (a.positions || []).map((p) => {
           const v = valuation(p);
-          return [
-            stock(doc, p.symbol, p.name),
-            num(p.quantity) === null ? "-" : won.format(p.quantity),
-            priceText(p.averagePrice),
-            v.value === null ? "-" : priceText(p.lastPrice),
-            money(v.value),
-            [signedMoney(v.profit), tone(v.profit)],
-            [percentText(v.percent), tone(v.percent)],
-          ];
+          const cells = {
+            stock: stock(doc, p.symbol, p.name),
+            quantity: num(p.quantity) === null ? "-" : won.format(p.quantity),
+            average: priceText(p.averagePrice),
+            last: v.value === null ? "-" : priceText(p.lastPrice),
+            value: money(v.value),
+            profit: [signedMoney(v.profit), tone(v.profit)],
+            percent: [percentText(v.percent), tone(v.percent)],
+          };
+          return holdingColumns.map((c) => cells[c.key]);
         }),
         "보유 종목 없음",
       ),
     ),
   );
 
-  // 6. Today's orders and fills.
+  // 4. Today's orders and fills.
   const orders = snapshot.orders || [];
   const fills = snapshot.fills || [];
   root.append(
@@ -594,17 +626,27 @@ export function render(snapshot, root, now = new Date()) {
     ),
   );
 
-  // 7. Recent days: two charts, then the table.
+  // 5. Recent days: two charts that follow each other to the same day, then the table.
   const days = snapshot.days || { list: [] };
   const list = days.list || [];
+  const link = [];
+  /** Moves both charts to a day (the page keeps a chosen day over a refresh). */
+  root.showDay = (date) => {
+    for (const show of link) show.byDate(date);
+  };
   root.append(
     section(
       doc,
       "일별 손익",
       days.virtual ? el(doc, "p", { class: "note" }, "가상 체결 결과입니다 (DryRun, 실제 매매 아님).") : null,
       days.note ? el(doc, "p", { class: "muted note" }, days.note) : null,
-      chart(doc, { kind: "line", title: "평가금액 추이", points: chartSeries(list, "endEquity"), width, describe: money }),
-      chart(doc, { kind: "bars", title: "일별 실현손익", points: chartSeries(list, "realizedPnL"), width, describe: signedMoney }),
+      el(
+        doc,
+        "div",
+        { class: "charts" },
+        chart(doc, { kind: "line", title: "평가금액 추이", points: chartSeries(list, "endEquity"), width, describe: money, link }),
+        chart(doc, { kind: "bars", title: "일별 실현손익", points: chartSeries(list, "realizedPnL"), width, describe: signedMoney, link }),
+      ),
       table(
         doc,
         ["날짜", ["실현손익 (수수료·세금 차감 후)", "num"], ["평가금액", "num"], ["주문 수", "num"], ["체결 수", "num"], "레시피"],
@@ -618,6 +660,50 @@ export function render(snapshot, root, now = new Date()) {
         ]),
         "내역 없음",
       ),
+    ),
+  );
+
+  // 6. Market.
+  root.append(
+    section(
+      doc,
+      "시장 정보",
+      kv(
+        doc,
+        [
+          ["날짜", s.date ?? "-"],
+          ["장 상태", label(PHASES, s.phase)],
+          ["개장 여부", label(CALENDAR, s.calendar)],
+          s.regularOpen ? ["정규장 시간", `${s.regularOpen} ~ ${s.regularClose ?? "-"}`] : null,
+          ["신규 매수 마감", s.newEntryCutoff ?? "-"],
+          ["장 마감 전 일괄 청산", s.flattenAt ?? "사용 안 함"],
+        ],
+        pairs,
+      ),
+    ),
+  );
+
+  // 7. Recipe (long values: one pair per row).
+  const r = snapshot.recipe || {};
+  const recipeRows = [
+    ["적용 여부", r.inUse ? "적용 중" : "미적용", r.inUse ? "ok" : "warn"],
+    r.reason ? ["미적용 사유", r.reason] : null,
+    r.id ? ["레시피 ID", r.id] : null,
+    r.ruleType ? ["전략 유형", named(doc, RULE_TYPES[r.ruleType], r.ruleType)] : null,
+    r.numbers && Object.keys(r.numbers).length ? ["설정값", recipeNumbers(doc, r.numbers, s.regularOpen)] : null,
+    r.validFrom ? ["유효 기간", `${r.validFrom} ~ ${r.validTo ?? "-"}`] : null,
+    r.createdAt ? ["생성 일시", marketClock(r.createdAt)] : null,
+    r.sha256 ? ["파일 해시 (SHA-256)", el(doc, "code", { class: "hash" }, r.sha256)] : null,
+    r.loopRecipeId && r.loopRecipeId !== r.id ? ["현재 매매 중인 레시피", `${r.loopRecipeId} (보유 종목 청산 후 변경)`] : null,
+  ];
+  root.append(
+    section(
+      doc,
+      "레시피",
+      kv(doc, recipeRows),
+      r.evidence !== null && r.evidence !== undefined
+        ? el(doc, "details", null, el(doc, "summary", null, "백테스트 결과 (참고용)"), el(doc, "pre", null, JSON.stringify(r.evidence, null, 2)))
+        : null,
     ),
   );
 }

@@ -30,7 +30,7 @@ test("money is in won with a sign for results", () => {
   assert.equal(money(null), "-");
 });
 
-test("render: the mode comes first, then freshness, market, recipe, holdings, orders, days", () => {
+test("render: the mode comes first, then freshness, holdings, orders, fills, days, and market and recipe last", () => {
   const root = fakeRoot();
   render(sampleSnapshot({ now: NOW, minutesOld: 2 }), root, NOW);
   const first = root.childNodes[0];
@@ -38,9 +38,12 @@ test("render: the mode comes first, then freshness, market, recipe, holdings, or
   assert.match(first.textContent, /가상 체결 \(DryRun\)/);
   assert.match(root.childNodes[1].className, /fresh-fresh/);
   const text = root.textContent;
-  for (const heading of ["시장 정보", "레시피", "보유 종목", "당일 주문 내역", "당일 체결 내역", "일별 손익"]) {
-    assert.ok(text.includes(heading), heading);
-  }
+  const headings = root.findAll((e) => e.tagName === "H2").map((e) => e.textContent);
+  assert.deepEqual(headings, ["보유 종목", "당일 주문 내역", "당일 체결 내역", "일별 손익", "시장 정보", "레시피"]);
+  // Today's realized result is the first value after the account kind, set a step larger.
+  const key = root.findAll((e) => e.tagName === "TD" && /\bkey\b/.test(e.className));
+  assert.equal(key.length, 1);
+  assert.equal(key[0].textContent, "+4,321원");
   assert.ok(text.includes("example-orb-0001"));
   assert.ok(text.includes("가상 체결 결과입니다"));
   assert.ok(text.includes("최근 업데이트: 2분 전"));
@@ -239,4 +242,69 @@ test("charts: round ticks, and the days in date order with missing values left o
     chartSeries([{ date: "2026-12-17", endEquity: 3 }, { date: "2026-12-16", endEquity: null }, { date: "2026-12-15", endEquity: 1 }], "endEquity"),
     [{ date: "2026-12-15", value: 1 }, { date: "2026-12-17", value: 3 }],
   );
+});
+
+test("render: on a wide screen two label | value pairs share a row; on a phone one, and the holdings' results come next to the stock", () => {
+  const wide = fakeRoot(900);
+  render(sampleSnapshot({ now: NOW }), wide, NOW);
+  const market = wide.findAll((e) => e.tagName === "SECTION").find((e) => e.childNodes[0].textContent === "시장 정보");
+  assert.equal(market.findAll((e) => e.tagName === "TR").length, 3); // 6 pairs, 2 to a row
+  const wideHeads = wide.findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").slice(0, 7).map((e) => e.textContent);
+  assert.deepEqual(wideHeads, ["종목", "보유수량", "평균단가", "현재가", "평가금액", "평가손익", "수익률(%)"]);
+
+  const phone = fakeRoot(360);
+  render(sampleSnapshot({ now: NOW }), phone, NOW);
+  const market2 = phone.findAll((e) => e.tagName === "SECTION").find((e) => e.childNodes[0].textContent === "시장 정보");
+  assert.equal(market2.findAll((e) => e.tagName === "TR").length, 6);
+  const phoneHeads = phone.findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").slice(0, 7).map((e) => e.textContent);
+  assert.deepEqual(phoneHeads, ["종목", "평가손익", "수익률(%)", "평가금액", "보유수량", "평균단가", "현재가"]);
+  const row = phone.findAll((e) => e.tagName === "TR" && e.textContent.startsWith("예시전자"))[0];
+  assert.deepEqual(row.childNodes.map((c) => c.textContent).slice(1), ["+5,000원", "+1.00%", "505,000원", "10", "50,000", "50,500"]);
+});
+
+test("render: an odd last pair spans the rest of its row, so every row has the same cells", () => {
+  const root = fakeRoot(900);
+  render(sampleSnapshot({ now: NOW }), root, NOW);
+  const account = root.findAll((e) => e.tagName === "TABLE" && e.className === "kv")[0];
+  const rows = account.findAll((e) => e.tagName === "TR");
+  const width = (tr) => tr.childNodes.reduce((n, c) => n + Number(c.attributes.colspan || 1), 0);
+  assert.ok(rows.every((tr) => width(tr) === 4));
+  assert.ok(rows.some((tr) => tr.childNodes.length === 2));
+});
+
+test("charts: the two charts follow each other to the same day, and the arrow keys move it", () => {
+  const root = fakeRoot();
+  const snapshot = sampleSnapshot({ now: NOW });
+  render(snapshot, root, NOW);
+  const list = snapshot.days.list; // newest first
+  const readouts = root.findAll((e) => e.className === "readout");
+  const [line, bars] = root.findAll((e) => e.tagName === "svg");
+  assert.equal(line.attributes.tabindex, "0");
+  line.findAll((e) => e.className === "hit")[0].fire("pointerenter");
+  assert.equal(readouts[1].textContent, `${list[29].date} ${signedMoney(list[29].realizedPnL)}`, "the bars follow the line");
+  const on = () => bars.findAll((e) => e.tagName === "rect" && /\bon\b/.test(e.className));
+  assert.equal(on().length, 1, "one bar is marked");
+  // Keys: End goes to the last day, ArrowLeft one day back, Home to the first.
+  const key = (target, k) => { for (const f of target.listeners.keydown) f({ key: k, preventDefault() {} }); };
+  key(bars, "End");
+  assert.equal(readouts[0].textContent, `${list[0].date} ${money(list[0].endEquity)}`);
+  key(bars, "ArrowLeft");
+  assert.equal(readouts[1].textContent, `${list[1].date} ${signedMoney(list[1].realizedPnL)}`);
+  assert.equal(readouts[0].textContent, `${list[1].date} ${money(list[1].endEquity)}`);
+  key(bars, "Home");
+  assert.equal(readouts[1].textContent, `${list[29].date} ${signedMoney(list[29].realizedPnL)}`);
+  key(bars, "ArrowLeft"); // stays on the first day
+  assert.equal(readouts[1].textContent, `${list[29].date} ${signedMoney(list[29].realizedPnL)}`);
+  assert.equal(on().length, 1);
+});
+
+test("render: the server line says its state first; a stale or stopped one says why in a line of its own", () => {
+  const ok = fakeRoot();
+  render(sampleSnapshot({ now: NOW, minutesOld: 2 }), ok, NOW);
+  assert.equal(ok.findAll((e) => e.className === "fresh-state")[0].textContent, "서버 정상");
+  assert.equal(ok.findAll((e) => e.className === "fresh-explain").length, 0);
+  const stopped = fakeRoot();
+  render(sampleSnapshot({ now: NOW, minutesOld: 1, stopping: true }), stopped, NOW);
+  assert.equal(stopped.findAll((e) => e.className === "fresh-state")[0].textContent, "프로그램 종료");
+  assert.match(stopped.findAll((e) => e.className === "fresh-explain")[0].textContent, /마지막 업데이트/);
 });

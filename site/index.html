@@ -15,11 +15,16 @@
 <body>
   <header>
     <h1>stonk 서버 상태</h1>
-    <p class="muted small">암호화된 상태 파일을 받아 이 브라우저에서만 복호화합니다. 암호는 외부로 전송되지 않습니다.</p>
+    <div id="controls" class="controls" hidden>
+      <span id="busy" class="busy" role="status"></span>
+      <button id="refresh" type="button">새로고침</button>
+      <button id="forget" type="button">암호 삭제</button>
+    </div>
   </header>
 
   <main>
     <form id="unlock" autocomplete="off">
+      <p class="lead">암호화된 상태 파일을 받아 이 브라우저에서만 복호화합니다. 암호는 외부로 전송되지 않습니다.</p>
       <label for="passphrase">암호</label>
       <input id="passphrase" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off" required>
       <label class="check"><input id="remember" type="checkbox"> 이 브라우저에 암호 저장 (개인 기기에서만)</label>
@@ -29,11 +34,6 @@
     <p id="message" class="message" role="status" hidden></p>
 
     <div id="status" hidden></div>
-
-    <div id="controls" class="controls" hidden>
-      <button id="refresh" type="button">새로고침</button>
-      <button id="forget" type="button" class="secondary">암호 삭제</button>
-    </div>
   </main>
 
   <footer class="muted small">

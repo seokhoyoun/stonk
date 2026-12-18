@@ -15,6 +15,8 @@ const remember = $("remember");
 const message = $("message");
 const output = $("status");
 const controls = $("controls");
+const busy = $("busy");
+const refresh = $("refresh");
 
 let passphrase = null;
 let timer = null;
@@ -60,14 +62,37 @@ async function fetchEnvelope() {
   return response.text();
 }
 
+/**
+ * Draws the snapshot again without losing the reader's place: a chart that has keyboard focus keeps
+ * it (and its day), and tables pushed sideways stay where they were.
+ */
+function draw(snapshot) {
+  const charts = () => [...output.querySelectorAll("svg.plot")];
+  const focused = charts().indexOf(document.activeElement);
+  const day = focused >= 0 ? output.querySelectorAll(".readout")[focused]?.firstChild?.textContent.trim() : null;
+  const scrolls = [...output.querySelectorAll(".scroll")].map((box) => box.scrollLeft);
+  render(snapshot, output);
+  output.querySelectorAll(".scroll").forEach((box, i) => {
+    if (scrolls[i]) box.scrollLeft = scrolls[i];
+  });
+  if (focused >= 0 && charts()[focused]) {
+    if (day) output.showDay?.(day);
+    charts()[focused].focus({ preventScroll: true });
+  }
+}
+
 async function load() {
   if (!passphrase) return;
-  say("불러오는 중…", "info");
+  // While a status is on screen, "loading" is said in the header beside the buttons, so the page
+  // does not move down a line at every refresh.
+  if (shown) busy.textContent = "불러오는 중…";
+  else say("불러오는 중…", "info");
+  refresh.disabled = true;
   try {
     const text = await fetchEnvelope();
     const snapshot = await decryptStatus(text, passphrase);
     output.hidden = false;
-    render(snapshot, output);
+    draw(snapshot);
     shown = snapshot;
     lastWidth = output.clientWidth;
     form.hidden = true;
@@ -86,6 +111,9 @@ async function load() {
       input.focus();
     }
     say(known ? error.message : "알 수 없는 오류로 상태를 표시하지 못했습니다.");
+  } finally {
+    busy.textContent = "";
+    refresh.disabled = false;
   }
 }
 
@@ -103,7 +131,7 @@ form.addEventListener("submit", (event) => {
   load();
 });
 
-$("refresh").addEventListener("click", () => load());
+refresh.addEventListener("click", () => load());
 $("forget").addEventListener("click", () => {
   storage()?.removeItem(REMEMBER_KEY);
   passphrase = null;
@@ -122,7 +150,7 @@ window.addEventListener("resize", () => {
   resizeTimer = setTimeout(() => {
     if (!shown || output.hidden || output.clientWidth === lastWidth) return;
     lastWidth = output.clientWidth;
-    render(shown, output);
+    draw(shown);
   }, 200);
 });
 
