@@ -483,18 +483,21 @@ public sealed partial class RuleSearchTests : IDisposable
     /// gave before the structure search came in (docs/rule-blocks.md step 6). The hashes were
     /// taken from the search as it was before that step, on these settings and made-up bars, with
     /// line ends made <c>\n</c> (the indented JSON writer uses the platform's own).
+    /// Step 7 added fields (the deflated Sharpe ratio, the export conditions, the time limit) and
+    /// reworded the no-trade reasons; the hashes were taken again after checking that, with those
+    /// left out, every field of both files was as before and every chosen recipe the same.
     /// </summary>
     [Fact]
     public async Task TheOldRuleTypes_GiveTheSameRankingAndRecipe_AsTheSearchBeforeTheStructureSearch()
     {
         var cases = new (string Name, Func<InMemoryMinuteBarSource> Data, SearchSettings Settings, string Expected)[]
         {
-            ("planted", () => Planted(28), Small(), "0b5853acce21b20a81447f9942dc8ea912033b20328549bc2cbbd8c75cbe984e"),
-            ("noise", () => Noise(25, seed: 5), Small(), "036e0e9c50bfc172c461054656acecc89191a5a0a89635c6226cc88cacbead12"),
-            ("two-folds", () => Planted(31), Small(folds: 2, checkShare: 0.4m) with { Population = 6, Generations = 4 }, "6e45796f0a9f976865996526476ab75950007b025a4e417f4bdafffee9b0c944"),
-            ("stall", () => Planted(25), Small() with { Population = 6, Generations = 12, StallGenerations = 2 }, "725d192134a78744f57d74ca28ebb75f13d8d809ce6703f06b3c009450ca3889"),
-            ("rebound-only", () => Noise(30, seed: 8), Small(seed: 9) with { RuleTypes = [RuleCatalog.OversoldRebound], MinTrades = 2 }, "13b3bd860a2475244c1fcc06a1586fc115e21584e7dd731f02fed9777e5de975"),
-            ("traps", () => Planted(30, trapDays: 6), Small(seed: 21) with { Population = 10, Generations = 4 }, "2229f069c41783c67f9093fafb15a9d8a402b8a292e33814ead6c7720bafab75")
+            ("planted", () => Planted(28), Small(), "c753fc5006213632301dbf4caaf2b53ef4f495b39b08d68a6fe65c716fe70294"),
+            ("noise", () => Noise(25, seed: 5), Small(), "b875e1e6900b6c54809f567672712ddeece4e02d57185f1a950f3a6d2724014c"),
+            ("two-folds", () => Planted(31), Small(folds: 2, checkShare: 0.4m) with { Population = 6, Generations = 4 }, "5ef5287f01bd125bfc98e0e68569015bf655753c2472fb18b4e85a2f2fda3b4e"),
+            ("stall", () => Planted(25), Small() with { Population = 6, Generations = 12, StallGenerations = 2 }, "ce05a2485ce4077eeaa9d011142b49ae4af87abee4861ac6f3c03f41cd99a40b"),
+            ("rebound-only", () => Noise(30, seed: 8), Small(seed: 9) with { RuleTypes = [RuleCatalog.OversoldRebound], MinTrades = 2 }, "bf53a88f4789040a8b7be93d3fa59b6274758695439406b9ac54e97d2ba30bdc"),
+            ("traps", () => Planted(30, trapDays: 6), Small(seed: 21) with { Population = 10, Generations = 4 }, "f6fd8cbaf6652a599e6c9c3698710d382effe9de187f5bda7411a8670c93b5b7")
         };
 
         var actual = new List<string>();
