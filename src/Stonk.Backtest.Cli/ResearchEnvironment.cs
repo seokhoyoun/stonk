@@ -17,6 +17,9 @@ public sealed class ResearchEnvironment
     /// <summary>The running version, e.g. <c>1.2.3</c>. Null: read it from the assembly.</summary>
     public string? CurrentVersion { get; init; }
 
+    /// <summary>Reads an environment variable (the API keys). Tests replace it so a real key on the machine is never read.</summary>
+    public Func<string, string?> GetEnvironmentVariable { get; init; } = Environment.GetEnvironmentVariable;
+
     /// <summary>True if the update check was turned off by the environment (STONK_RESEARCH_NO_UPDATE_CHECK).</summary>
     public bool UpdateCheckDisabledByEnvironment { get; init; } =
         !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(ResearchCommandLine.NoUpdateCheckVariable));

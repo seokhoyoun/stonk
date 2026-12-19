@@ -8,7 +8,7 @@ public sealed class ResearchUsageException(string message) : Exception(message);
 /// <summary>
 /// The research tool's command line: every backtest command exactly as <see cref="BacktestCommandLine"/>
 /// has it (run, search, import-days, verify-bundle, generate-synthetic, strategies), plus
-/// <c>sync</c>, <c>recipe verify</c> and <c>--version</c>, and the optional newer-release notice.
+/// <c>sync</c>, <c>recipe verify</c>, <c>mf-history</c> and <c>--version</c>, and the optional newer-release notice.
 /// </summary>
 public static class ResearchCommandLine
 {
@@ -111,6 +111,7 @@ public static class ResearchCommandLine
         {
             "sync" => await SyncCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
             "recipe" => RecipeVerifyCommand.Run(args[1..], output, error, environment.Time),
+            "mf-history" => MfHistory.MfHistoryCommand.Run(args[1..], output, error, environment),
             _ => await BacktestCommandLine.RunAsync(args, output, error, cancellationToken: cancellationToken).ConfigureAwait(false)
         };
     }
@@ -153,6 +154,12 @@ public static class ResearchCommandLine
           recipe verify <파일>
                               서버가 레시피를 받을 때 하는 검사를 먼저 해 봅니다 (워커의 recipe verify 와 같음).
                               "ok id=... sha256=..." 한 줄이면 서버가 받습니다.
+          mf-history status [--dir <폴더>] [--config <설정 파일>]
+                              지난날의 마법공식 순위를 다시 만드는 일의 폴더, 키, 오늘의 호출 몫을 보여 줍니다
+                              (docs/magic-formula-history.md). 폴더는 설정 파일의 "mfHistory" 에서 읽습니다.
+                              키는 환경 변수 STONK_DART_API_KEY, STONK_KRX_API_KEY 나 설정 파일 옆의 키 파일
+                              dart-api-key, krx-api-key (한 줄, 리눅스는 chmod 600). 명령줄로는 받지 않습니다.
+                              하루 몫: "mfHistoryDartDailyCalls" (기본 18000), "mfHistoryKrxDailyCalls" (기본 8000).
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.
