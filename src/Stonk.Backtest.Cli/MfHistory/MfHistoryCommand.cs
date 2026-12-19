@@ -5,8 +5,9 @@ namespace Stonk.Backtest.Cli.MfHistory;
 
 /// <summary>
 /// <c>mf-history</c>: rebuilds past magic-formula rankings from DART and data.go.kr (docs/magic-formula-history.md).
-/// Steps 1 and 2 of section 9: the folder from the config file, the two API keys, today's call budget,
-/// <c>status</c>, and <c>fetch --datago</c> (prices and listed items of every day). DART is not called yet.
+/// Steps 1 to 3 of section 9: the folder from the config file, the two API keys, today's call budget,
+/// <c>status</c>, <c>fetch --datago</c> (prices and listed items of every day) and <c>fetch --dart-companies</c>
+/// (DART's company list, the share code ↔ 고유번호 links, company overviews and periodic-report lists).
 /// Everything the command prints passes through a <see cref="SecretRedactor"/> holding the keys.
 /// </summary>
 public static class MfHistoryCommand
@@ -29,17 +30,17 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies");
             }
 
             return args[0] switch
             {
                 "status" => Status(Options.Parse(args[1..], StatusOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor),
-                "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dataGo, redactor, cancellationToken)
+                "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor, cancellationToken)
                     .ConfigureAwait(false),
                 "build" or "compare" or "bars-request" or "bars-coverage" =>
                     throw new ResearchUsageException($"mf-history {args[0]} 은(는) 아직 없습니다 (docs/magic-formula-history.md 9의 다음 단계)."),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies")
             };
         }
         catch (ResearchUsageException ex)
@@ -87,13 +88,33 @@ public static class MfHistoryCommand
         TextWriter output,
         ResearchEnvironment environment,
         string keyDirectory,
+        ApiKey dart,
         ApiKey dataGo,
         SecretRedactor redactor,
         CancellationToken cancellationToken)
     {
-        if (!options.Flags.Contains("datago"))
+        var datago = options.Flags.Contains("datago");
+        var dartCompanies = options.Flags.Contains("dart-companies");
+        if (datago == dartCompanies)
         {
-            throw new ResearchUsageException("mf-history fetch 에는 받을 것이 필요합니다: --datago (DART는 다음 단계).");
+            throw new ResearchUsageException(
+                "mf-history fetch 에는 받을 것 하나가 필요합니다: --datago (시세) 또는 --dart-companies (DART 회사 쪽, 시세를 받은 뒤).");
+        }
+
+        if (options.Flags.Contains("no-naver") && !dartCompanies)
+        {
+            throw new ResearchUsageException("--no-naver 는 --dart-companies 와 함께만 씁니다.");
+        }
+
+        if (dartCompanies)
+        {
+            if (options.Date("from") is not null || options.Date("to") is not null)
+            {
+                throw new ResearchUsageException("--dart-companies 는 --from/--to 를 받지 않습니다 (받아 둔 시세의 U 전부).");
+            }
+
+            return await FetchDartCompaniesAsync(options, output, environment, keyDirectory, dart, redactor, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         var latest = MarketFetch.LatestAvailable(environment.Time);
@@ -127,6 +148,53 @@ public static class MfHistoryCommand
         using var client = new DataGoClient(baseUri, dataGo.Value!, budget, environment.Time, environment.Delay, environment.MfHistoryHttpHandler);
         var fetch = new MarketFetch(store, client, budget, output);
         return await fetch.RunAsync(from, to, MarketFetch.KoreanToday(environment.Time), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<int> FetchDartCompaniesAsync(
+        Options options,
+        TextWriter output,
+        ResearchEnvironment environment,
+        string keyDirectory,
+        ApiKey dart,
+        SecretRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        var (config, store) = Open(options, environment, redactor);
+        if (!dart.IsUsable)
+        {
+            output.WriteLine("DART 키: " + Describe(dart, keyDirectory));
+            return BacktestCommandLine.ExitFailed;
+        }
+
+        var baseUrl = config.MfHistoryDartUrl ?? DartClient.DefaultBaseUrl;
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
+        {
+            throw new InvalidOperationException($"설정의 \"mfHistoryDartUrl\" 이 주소가 아닙니다: {baseUrl}");
+        }
+
+        var budget = LoadBudget(store, config, environment.Time);
+        using var client = new DartClient(baseUri, dart.Value!, budget, environment.Time, environment.Delay, environment.MfHistoryHttpHandler);
+
+        // Naver's industries (today's), only to compare the industry codes with. The screener's own polite client.
+        // A handler given by the tests is theirs to dispose.
+        var naverHttp = options.Flags.Contains("no-naver")
+            ? null
+            : new Stonk.Screener.Sources.PoliteHttp(environment.MfHistoryHttpHandler, environment.Delay, environment.Time);
+        try
+        {
+            Func<CancellationToken, Task<IReadOnlyDictionary<string, string>>>? naver = naverHttp is null
+                ? null
+                : ct => new Stonk.Screener.Sources.HttpScreenerSources(naverHttp, environment.Time).GetIndustriesAsync(ct);
+            var fetch = new DartCompanies(store, client, budget, output, naver);
+            return await fetch.RunAsync(MarketFetch.KoreanToday(environment.Time), cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (environment.MfHistoryHttpHandler is null)
+            {
+                naverHttp?.Dispose();
+            }
+        }
     }
 
     private static int Status(
@@ -186,8 +254,8 @@ public static class MfHistoryCommand
     };
 
     private static readonly string[] StatusOptions = ["dir", "config"];
-    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago"];
-    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago" };
+    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "no-naver"];
+    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "no-naver" };
 
     private sealed class Options
     {

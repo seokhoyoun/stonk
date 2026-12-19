@@ -165,6 +165,12 @@ public static class ResearchCommandLine
                               raw/datago/ 로 받습니다. 기본 2022-11-23부터 받을 수 있는 마지막 날까지. 오늘 몫을
                               다 쓰면 멈추고, 다음 실행이 남은 날부터 이어 받습니다. 끝에 U(기간 안 5,000억 원 이상
                               회사 수)와 원본 크기를 reports/datago-fetch.md 에 씁니다.
+          mf-history fetch --dart-companies [--no-naver] [--dir <폴더>] [--config <설정 파일>]
+                              --datago 로 받은 U의 회사마다 OpenDART의 고유번호, 기업개황, 정기보고서 목록(2021년부터,
+                              정정 포함)을 raw/dart/ 로 받고, 종목코드와 고유번호를 잇습니다(상장폐지된 회사는 상장종목
+                              정보의 법인등록번호로). 잇기는 state/symbol-map.json, 정정 수, 결산월이 12월이 아닌 회사,
+                              잇지 못한 회사, 업종코드와 네이버 업종이 어긋나는 회사는 reports/dart-companies.md 에
+                              씁니다. --no-naver: 네이버 업종을 받지 않고 견주지 않음.
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

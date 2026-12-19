@@ -45,6 +45,12 @@ public sealed class ResearchConfig
     /// </summary>
     public string? MfHistoryDataGoUrl { get; init; }
 
+    /// <summary>
+    /// The OpenDART address the API operations hang under (default
+    /// <see cref="Stonk.Backtest.Cli.MfHistory.DartClient.DefaultBaseUrl"/>). Only for when it moves; https only.
+    /// </summary>
+    public string? MfHistoryDartUrl { get; init; }
+
     public const string DefaultFolder = "stonk-data";
 
     public static string DefaultPath()
