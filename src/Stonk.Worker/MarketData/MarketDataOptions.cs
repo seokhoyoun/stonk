@@ -171,6 +171,14 @@ public sealed class MarketDataOptions
     /// <summary>Morning base-price estimate files older than this many calendar days are deleted. 0 keeps everything.</summary>
     public int BasePriceKeepDays { get; set; } = 90;
 
+    /// <summary>
+    /// Off by default. When on, the previous close a rule receives is the day's base price (기준가) when the server knows
+    /// it (the fetched factor table, or this morning's estimate under <see cref="BasePriceEstimateEnabled"/>), and the
+    /// recorded last close otherwise, withheld for the day when the day opens more than 30% away from it: the same as
+    /// the backtest (docs/holding-period.md 5.5, H4). Off: the recorded last close, unchecked, as before.
+    /// </summary>
+    public bool PreviousCloseBasePriceEnabled { get; set; }
+
     /// <summary>Seconds between two checks for work while there is none.</summary>
     public int IdleSeconds { get; set; } = 5;
 }

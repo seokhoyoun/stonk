@@ -79,6 +79,15 @@ public sealed record BacktestSummary
 
     public required decimal MinimumCash { get; init; }
 
+    /// <summary>Symbol-days whose previous close was the day's base price (docs/holding-period.md 5.5).</summary>
+    public int PreviousCloseBasePriceDays { get; init; }
+
+    /// <summary>Symbol-days whose base price was not known: the last close was used, or withheld (next).</summary>
+    public int PreviousCloseUnknownBaseDays { get; init; }
+
+    /// <summary>Of those, the days that opened more than 30% away from the last close, so no previous close was given.</summary>
+    public int PreviousCloseWithheldDays { get; init; }
+
     /// <summary>Total gross cash dividends recognized during the run (H6).</summary>
     public decimal DividendGross { get; init; }
 
@@ -220,6 +229,9 @@ public sealed record BacktestSummary
             MaxFillShareOfBarVolume = measurable.Count == 0 ? 0m : measurable.Max(),
             FillsAboveTenthOfBarVolume = volumeShares.Count(s => s > 0.10m),
             MinimumCash = result.MinimumCash,
+            PreviousCloseBasePriceDays = result.PreviousCloses.BasePrice,
+            PreviousCloseUnknownBaseDays = result.PreviousCloses.BasePriceUnknown,
+            PreviousCloseWithheldDays = result.PreviousCloses.Withheld,
             DividendGross = recognizedDividends.Sum(d => d.GrossAmount),
             DividendTax = recognizedDividends.Sum(d => d.Tax),
             DividendNet = recognizedDividends.Sum(d => d.NetAmount),

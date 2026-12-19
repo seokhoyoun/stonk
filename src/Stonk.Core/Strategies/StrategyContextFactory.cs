@@ -74,8 +74,16 @@ public static class StrategyContextFactory
     }
 
     /// <summary>The day so far, worked out from the day's completed bars.</summary>
-    public static SessionSummary SummarizeBars(IReadOnlyList<MinuteBar> bars, decimal? previousClose)
+    public static SessionSummary SummarizeBars(IReadOnlyList<MinuteBar> bars, decimal? previousClose) =>
+        Summarize(bars, PreviousCloseAnswer.Unchecked(previousClose));
+
+    /// <summary>
+    /// The day so far, with the previous close the ±30% guard leaves once the day's open is known
+    /// (<see cref="PreviousCloseAnswer.ForOpen"/>, docs/holding-period.md 5.4).
+    /// </summary>
+    public static SessionSummary Summarize(IReadOnlyList<MinuteBar> bars, PreviousCloseAnswer previousCloseAnswer)
     {
+        ArgumentNullException.ThrowIfNull(previousCloseAnswer);
         ArgumentNullException.ThrowIfNull(bars);
         if (bars.Count == 0)
         {
@@ -92,7 +100,8 @@ public static class StrategyContextFactory
             volume += bar.Volume;
         }
 
-        return new SessionSummary(bars[0].Open, high, low, volume, previousClose);
+        var (value, basis) = previousCloseAnswer.ForOpen(bars[0].Open);
+        return new SessionSummary(bars[0].Open, high, low, volume, value) { PreviousCloseBasis = basis };
     }
 }
 

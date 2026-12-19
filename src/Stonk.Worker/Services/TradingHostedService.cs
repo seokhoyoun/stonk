@@ -440,11 +440,11 @@ public sealed class TradingHostedService : BackgroundService
                 continue;
             }
 
-            var update = _barTracker.Update(
+            var update = _barTracker.Accept(
                 symbol,
                 bars,
                 _timeProvider.GetUtcNow(),
-                _previousClose.GetPreviousClose(symbol, marketDate));
+                _previousClose.GetPreviousCloseAnswer(symbol, marketDate));
 
             // Every new finished bar goes to the recorder. This only queues it: no disk
             // work happens here, and the sink never throws (docs/market-data.md).

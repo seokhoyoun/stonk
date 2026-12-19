@@ -144,6 +144,9 @@ public sealed record BacktestResult(
     IReadOnlyList<string> Notes,
     decimal MinimumCash)
 {
+    /// <summary>What the previous close of each symbol-day the run read was (docs/holding-period.md 5.5).</summary>
+    public PreviousCloseCounts PreviousCloses { get; init; } = PreviousCloseCounts.Zero;
+
     /// <summary>True when any bar that was read came from the synthetic generator.</summary>
     public bool UsesSyntheticData => DataSources.Contains(Stonk.Core.MarketData.MinuteBarFile.SourceSynthetic);
 
@@ -152,4 +155,48 @@ public sealed record BacktestResult(
 
     /// <summary>Recognized net cash dividends still awaiting their payment date at the end of the run (included in final equity).</summary>
     public decimal EndingReceivableDividends { get; init; }
+}
+
+/// <summary>
+/// Symbol-days by what their previous close was (docs/holding-period.md 5.5): the base price, a last close because the
+/// base price was not known, withheld because the base price was not known and the day opened more than 30% away, or
+/// none at all (no bars on the day before).
+/// </summary>
+public sealed record PreviousCloseCounts(int BasePrice, int LastClose, int Withheld, int None)
+{
+    public static PreviousCloseCounts Zero { get; } = new(0, 0, 0, 0);
+
+    /// <summary>Symbol-days whose base price was not known (a last close, or withheld).</summary>
+    public int BasePriceUnknown => LastClose + Withheld;
+}
+
+/// <summary>Counts <see cref="PreviousCloseCounts"/> as a run goes.</summary>
+internal sealed class PreviousCloseTally
+{
+    private int _basePrice;
+    private int _lastClose;
+    private int _withheld;
+    private int _none;
+
+    public void Add(PreviousCloseBasis basis)
+    {
+        switch (basis)
+        {
+            case PreviousCloseBasis.BasePrice:
+                _basePrice++;
+                break;
+            case PreviousCloseBasis.LastClose:
+            case PreviousCloseBasis.Unchecked:
+                _lastClose++;
+                break;
+            case PreviousCloseBasis.Withheld:
+                _withheld++;
+                break;
+            default:
+                _none++;
+                break;
+        }
+    }
+
+    public PreviousCloseCounts ToCounts() => new(_basePrice, _lastClose, _withheld, _none);
 }

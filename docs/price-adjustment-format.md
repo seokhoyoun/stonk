@@ -211,6 +211,7 @@ journalctl -u stonk-adjustments-fetch -n 20 --no-pager
 | `MarketData__BasePriceQueryStartMinutesBeforeOpen` | `30` | 장 시작 몇 분 전부터 조회할지 (기본 08:30) |
 | `MarketData__BasePriceQueryCutoffMinutesBeforeOpen` | `1` | 장 시작 몇 분 전에 멈출지 (기본 08:59, 장중에는 절대 실행하지 않음) |
 | `MarketData__BasePriceKeepDays` | `90` | 이보다 오래된 추정 파일은 지움 |
+| `MarketData__PreviousCloseBasePriceEnabled` | `false` | 켜면 규칙이 받는 전일 종가가 그날 기준가(받아 둔 표 + 아침 추정, 모르면 앞 종가 표시와 ±30% 방어선)입니다. 검증의 `--adjustments`와 같은 코드 ([holding-period.md 5.5](holding-period.md#55-고친-전일-종가-갭-블록에도), H4). 끄면 앞 종가 그대로 |
 
 - **대상과 한도**: 감시 종목(`MalphiteFeed:TopN` 또는 `Worker:WatchSymbols`) ∪ 들고 있는 종목. 기존 토스 클라이언트·단일 토큰·`MARKET_DATA` 속도 제한을 그대로 쓰고, 실패는 로그만 남기고 건너뜁니다.
 - **조회 실패 시**: `BasePriceEstimateEnabled=true`일 때 아침 조회가 실패했거나 가격제한폭이 없는 종목은 그날 기준가를 모르는 것으로 보고, 매매 루프가 그 종목의 **새 매수 신호만 막습니다**. 이미 들고 있는 보유의 청산(손절·목표 수익 등 매도 신호), 분봉 기록, 장 마감 전 정리는 그대로 돕니다.

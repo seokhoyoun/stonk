@@ -157,10 +157,12 @@ public sealed class CashDividendTests
 
         var view = table.AsOf(Day(2024, 2, 28));
 
-        // 1. Exchange base price / previous close (5.5 gap blocks) NEVER uses dividend_factor!
+        // 1. Exchange base price / previous close (5.5 gap blocks, H4 BasePriceBook) NEVER uses dividend_factor!
         Assert.Equal(1m, view.Factor(DivStock, Day(2024, 2, 28)));
         Assert.Equal(1m, view.Cumulative(DivStock, Day(2024, 2, 27)));
         Assert.Equal(20_000m, view.BasePrice(DivStock, Day(2024, 2, 27), 20_000m));
+        var bpAnswer = BasePriceBook.FromTable(table).Answer(DivStock, Day(2024, 2, 28), Day(2024, 2, 27), 20_000m);
+        Assert.Equal(new PreviousCloseAnswer(20_000m, PreviousCloseBasis.BasePrice), bpAnswer);
 
         // 2. Holding adjustment (shares/cost basis) does NOT change for a cash-dividend-only row!
         var holdingAdj = view.AdjustHolding(DivStock, 10, 20_000m, Day(2024, 2, 27));

@@ -100,7 +100,7 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 | `--slippage-ticks <N>` | `0` | 미끄러짐으로 더 잃는 틱 수 |
 | `--flatten-at <HH:mm\|off>` | `15:15` | 이 시각부터 규칙을 부르지 않고 전량 매도. `off`면 다음 날로 넘깁니다 |
 | `--proceeds <방식>` | `same-day` | 판 돈을 다시 쓰는 때: `same-day` 또는 `next-day` |
-| `--adjustments <파일>` | (없음) | `run`만. 가격 조정 계수 표([price-adjustment-format.md](price-adjustment-format.md)). 날을 넘긴 보유를 계수 날에 고칩니다: 수량 ÷ r, 평균 매수가 × r, 단주는 기준가로 현금 정산 ([holding-period.md](holding-period.md)의 12.1). 없으면 고치지 않습니다 |
+| `--adjustments <파일>` | (없음) | `run`과 `search`. 가격 조정 계수 표([price-adjustment-format.md](price-adjustment-format.md)). 표가 덮는 날(마지막 줄의 날까지)은 전일 종가가 그날 **기준가**입니다 ([holding-period.md](holding-period.md)의 5.5, H4). 날을 넘긴 보유를 계수 날에 고칩니다: 수량 ÷ r, 평균 매수가 × r, 단주는 기준가로 현금 정산 (12.1). 없거나 표 밖의 날은 앞 기록일의 종가를 쓰고, 그날 시가가 거기서 ±30% 밖이면 그날은 전일 종가를 주지 않습니다 |
 | `--target-daily-return <비율>` | `0.01` | 견줄 하루 수익률 잣대 (1%) |
 | `--risk-settings <파일>` | 워커의 코드 기본값 | `"Risk"` 항목이 든 JSON. 워커의 `appsettings.json`을 그대로 줄 수 있습니다 |
 | `--param <이름=값>` | 없음 | 규칙에 넘길 값 (여러 번 쓸 수 있음) |
@@ -132,7 +132,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 | `Symbol` | 지금 따져 보는 종목 |
 | `AsOf` | 마지막 분봉이 끝난 시각 (봉 시작 + 1분). 이 안의 어떤 정보도 이 시각보다 새롭지 않습니다. 실전과 검증에서 같은 값이며, 벽시계가 아닙니다 |
 | `Bars` | 그 종목의 당일 완성된 분봉들, 오래된 것부터. 비어 있지 않고, 마지막 원소가 방금 끝난 봉입니다. 받은 뒤에 늘어나지 않습니다 |
-| `Session` | `AsOf`까지의 당일 시가, 고가, 저가, 누적 거래량, 전일 종가(모르면 `null`) |
+| `Session` | `AsOf`까지의 당일 시가, 고가, 저가, 누적 거래량, 전일 종가(그날 기준가, 모르면 앞 기록일 종가, 둘 다 없거나 ±30% 방어선에 걸리면 `null`)와 그것이 무엇인지(`PreviousCloseBasis`: `BasePrice`, `LastClose`, `Withheld`, `None`, H4 이전 값이면 `Unchecked`) |
 | `Balance` | `AsOf`의 현금과 보유 (`OrderableCash`는 아직 체결되지 않은 매수 주문 몫을 뺀 주문 가능 현금) |
 | `Position` | 그 종목의 보유 수량과 평단. 없으면 `null` |
 | `LastBar`, `LastPrice` | 방금 끝난 봉과 그 종가. 규칙이 쓸 수 있는 가장 새 가격입니다 |
@@ -159,7 +159,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 | 규칙을 부르는 때 | 그 종목의 봉 하나가 끝났을 때 한 번 | 같음 |
 | `StrategyContext` | `StrategyContextFactory.Create(...)` | 같은 코드 |
 | 당일 시가·고가·저가·거래량 (`Session`) | 그날의 봉에서 계산 | 같은 코드 |
-| 전일 종가 | 서버에 적힌 바로 앞 기록일의 그 종목 파일에서 마지막 봉의 종가. 파일이 없으면 `null` | 시세 폴더의 바로 앞 날짜 파일에서 같은 방법으로 |
+| 전일 종가 | 서버에 적힌 바로 앞 기록일의 그 종목 파일에서 마지막 봉의 종가. 파일이 없으면 `null`. `MarketData__PreviousCloseBasePriceEnabled=true`이면 받아 둔 계수 표와 그날 아침 기준가 추정으로 그날 기준가로 바꾸고, 모르면 종가 그대로(표시) 쓰되 첫 봉 시가가 ±30% 밖이면 주지 않음 (`BasePriceBook`, 기본 꺼짐) | 시세 폴더의 바로 앞 날짜 파일에서 같은 방법으로. `--adjustments`가 덮는 날은 같은 `BasePriceBook`으로 기준가, 그 밖은 같은 표시와 방어선 |
 | 신호 → 주문 요청 | `TradeSignal.ToOrderRequest()` | 같은 코드 |
 | 한도 | `RiskGuard` (거래소의 장 운영 정보를 붙여서) | 같은 `RiskGuard` (모의 시각으로. 거래일은 시세 파일이 있는 날) |
 
@@ -167,7 +167,8 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - 같은 봉을 두 번 넘기지 않습니다.
 - 프로그램이 장중에 다시 시작하면 그날 장 시작부터의 봉을 다시 받아 채웁니다. 규칙은 다시 시작하기 전과 같은 `Bars`를 받습니다.
 - 워커에 연결된 전략은 레시피를 읽는 `RecipeStrategy`입니다 ([docs/recipes.md](recipes.md)). 자리 표시 전략 `NoOpIntradayStrategy`는 항상 `null`을 돌려줍니다. 시험 `ThePlaceholderStrategy_StillNeverSignals_SoNoOrderIsPlaced`가 한 시간치 주기를 돌려 주문도 신호 기록도 없음을 확인합니다.
-- 같은 봉을 넣으면 실전과 검증이 규칙에 같은 입력을 줍니다 (시험 `TheLiveLoopAndTheBacktest_GiveARuleTheSameInput_ForTheSameBars`: 종목, 시각, 봉들, 당일 요약, 전일 종가).
+- 같은 봉을 넣으면 실전과 검증이 규칙에 같은 입력을 줍니다 (시험 `TheLiveLoopAndTheBacktest_GiveARuleTheSameInput_ForTheSameBars`: 종목, 시각, 봉들, 당일 요약, 지어낸 분할 날의 전일 종가 = 기준가).
+- 검증 보고서(`summary.txt`의 "가정", `summary.json`)에 전일 종가가 기준가였던 종목·일, **기준가를 모른 종목·일**, 그중 ±30% 밖이라 전일 종가를 주지 않은 종목·일의 수가 나옵니다.
 
 ### 실전과 검증이 그래도 다른 곳
 
@@ -179,7 +180,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - **장중에 본 봉과 파일의 봉이 다를 수 있는 곳.** 파일은 장 마감 뒤 다시 받은 최종 값입니다. 장중에 받은 값과 다르면 서버가 그 수를 로그에 남깁니다 (`changedAfterwards`). 마감 무렵 말고는 0이어야 합니다. **서버에서 처음 돌려 봐야 압니다.**
 - **장중에 빠진 분.** 실전에서 조회가 실패해 건너뛴 분은, 그 뒤의 봉이 올 때 함께 채워집니다. 검증의 파일에는 처음부터 다 있습니다.
 - **체결과 잔고.** 검증은 가정한 체결(다음 봉 시가, 한 틱 불리하게)과 그에 따른 가상 잔고를 씁니다. DryRun인 실전은 같은 코드로 같은 가정의 가상 체결과 가상 잔고를 씁니다 ([docs/architecture.md](architecture.md)의 "가상 체결"). DryRun을 끈 실전의 잔고는 증권사가 준 실제 잔고이고, 체결은 증권사의 주문 조회로 확인합니다.
-- **수정주가.** 시세는 수정주가를 적용하지 않은 가격입니다. 액면분할 같은 일이 있던 날에는 전일 종가와 그날 가격 사이에 큰 틈이 있습니다. 전일 종가를 쓰는 규칙은 그런 날을 따로 다뤄야 합니다.
+- **수정주가.** 시세는 수정주가를 적용하지 않은 가격입니다. 전일 종가는 계수 표(`--adjustments`, 서버는 받아 둔 표와 아침 추정)가 아는 날 그날 기준가로 고쳐지고, 모르는 날 분할처럼 ±30%를 넘는 틈이면 그날 전일 종가를 주지 않습니다. 남는 차이: 서버는 그날 아침 추정으로, 검증은 계수 표로 기준가를 알므로 아침 추정이 틀린 날과, 서버에서 스위치(`MarketData__PreviousCloseBasePriceEnabled`)를 켜지 않았을 때(기준가도 방어선도 없이 종가 그대로)입니다. 현금배당락 날은 거래소가 기준가를 바꾸지 않으므로 둘 다 고치지 않습니다.
 - **장 시간이 바뀌는 날.** 검증은 시세 파일의 09:00~15:30 봉을 모두 씁니다. 실전은 거래소가 알려 준 그날의 정규장 시간 안에서만 규칙을 부릅니다 (늦게 여는 날에는 열 때까지 기다립니다).
 
 ## 미래를 보지 않게 하는 방법

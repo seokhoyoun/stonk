@@ -30,6 +30,7 @@ public sealed class PriceAdjustments
         }
 
         Count = all.Count;
+        LastDate = all.Count == 0 ? null : all.Max(r => r.Date);
     }
 
     /// <summary>No adjustments at all: every factor is 1.</summary>
@@ -39,11 +40,18 @@ public sealed class PriceAdjustments
 
     public int Count { get; }
 
+    /// <summary>The latest row's date, or <c>null</c> for an empty table: the table is taken to be complete up to it.</summary>
+    public DateOnly? LastDate { get; }
+
     /// <summary>
     /// The table as known on the morning of <paramref name="day"/>: factors dated on or before
     /// <paramref name="day"/>. Rows dated after it are not reachable through the view.
     /// </summary>
     public PriceAdjustmentView AsOf(DateOnly day) => new(this, day);
+
+    /// <summary>Every row, by symbol then date.</summary>
+    public IEnumerable<PriceAdjustment> AllRows() =>
+        _bySymbol.OrderBy(p => p.Key, StringComparer.Ordinal).SelectMany(p => p.Value);
 
     internal ReadOnlySpan<PriceAdjustment> Rows(string symbol) =>
         _bySymbol.TryGetValue(symbol, out var list) ? list : [];

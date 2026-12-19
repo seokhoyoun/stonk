@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using Stonk.Backtest.Data;
 using Stonk.Core.Interfaces;
+using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
 using Stonk.Core.Rules.Blocks;
@@ -446,6 +447,7 @@ public sealed class RuleSearch
     private readonly SearchCheckpoint? _checkpoint;
     private readonly TrialLedger? _ledger;
     private readonly TimeProvider _clock;
+    private readonly PriceAdjustments? _adjustments;
 
     // Search time after each generation run so far, in order over every fold and rule type
     // (docs/rule-blocks.md 5.4); taken from the checkpoint for the generations it already holds.
@@ -479,8 +481,10 @@ public sealed class RuleSearch
         SearchSettings settings,
         SearchCheckpoint? checkpoint = null,
         TrialLedger? ledger = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        PriceAdjustments? adjustments = null)
     {
+        _adjustments = adjustments;
         _checkpoint = checkpoint;
         _ledger = ledger;
         _clock = clock ?? TimeProvider.System;
@@ -542,6 +546,10 @@ public sealed class RuleSearch
         Text(JsonSerializer.Serialize(_backtest));
         Text(_watchlist.Describe());
 
+        // How the previous close is worked out (H4), and the factor table it reads, if any.
+        Text(BasePriceBook.Revision);
+        Text(_adjustments is null ? "adjustments none" : PriceAdjustmentDigest(_adjustments));
+
         Span<byte> buffer = stackalloc byte[8 + 5 * 16 + 8];
         Span<int> bits = stackalloc int[4];
         foreach (var date in _source.ListDates())
@@ -580,6 +588,17 @@ public sealed class RuleSearch
         }
 
         return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
+    private static string PriceAdjustmentDigest(PriceAdjustments table)
+    {
+        var text = new StringBuilder("adjustments ");
+        foreach (var row in table.AllRows())
+        {
+            text.Append(CultureInfo.InvariantCulture, $"{row.Symbol} {row.Date:yyyyMMdd} {row.PreviousDate:yyyyMMdd} {row.PreviousClose} {row.BasePrice} {row.Factor};");
+        }
+
+        return text.ToString();
     }
 
     public static string KeyOf(string ruleType, IReadOnlyDictionary<string, decimal> numbers) =>
@@ -1139,7 +1158,7 @@ public sealed class RuleSearch
         CancellationToken cancellationToken)
     {
         var settings = _backtest with { From = from, To = to };
-        var engine = new BacktestEngine(source, _watchlist, settings);
+        var engine = new BacktestEngine(source, _watchlist, settings, adjustments: _adjustments);
         var rule = genome.CreateRule(_ruleSettings);
         var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
         BacktestResult result;
@@ -1174,7 +1193,7 @@ public sealed class RuleSearch
             {
                 // A screen of its own: the counting moves its figures over every day.
                 var fresh = (IFlatScreen)EntryScreen.Wrap(genome.CreateRule(_ruleSettings));
-                return EntrySignals.EarliestEntryClose(fresh, source, _watchlist, settings, CancellationToken.None);
+                return EntrySignals.EarliestEntryClose(fresh, source, _watchlist, settings, CancellationToken.None, _adjustments);
             })).Value;
         return EntrySignals.MaySignal(earliest, screen.LatestEntryClose);
     }

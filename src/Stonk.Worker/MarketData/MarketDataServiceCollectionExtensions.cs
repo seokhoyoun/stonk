@@ -30,7 +30,11 @@ public static class MarketDataServiceCollectionExtensions
         services.AddSingleton<MinuteBarRecorder>();
         services.AddSingleton<IMinuteBarSink>(sp => sp.GetRequiredService<MinuteBarRecorder>());
         services.AddSingleton<MarketDataWatchlist>();
-        services.AddSingleton<IPreviousCloseProvider, RecordedPreviousCloseProvider>();
+        // The recorded last close; the day's base price instead only with MarketData:PreviousCloseBasePriceEnabled (H4).
+        services.AddSingleton<IPreviousCloseProvider>(sp => new RecordedPreviousCloseProvider(
+            sp.GetRequiredService<MarketDataStorage>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<MarketDataOptions>>(),
+            sp.GetRequiredService<MorningBasePrices>()));
         services.AddSingleton<ExtraBars>();
 
         // Off unless MarketData:DailyBarsEnabled. The symbols held are read (never changed) from the

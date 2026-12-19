@@ -100,8 +100,18 @@ public sealed class LiveBarTracker
     /// Takes the broker's recent completed bars for a symbol.
     /// </summary>
     /// <param name="previousClose">The previous trading day's close, when known; it goes into the day summary.</param>
-    public LiveBarUpdate Update(string symbol, IReadOnlyList<MinuteBar> bars, DateTimeOffset now, decimal? previousClose)
+    public LiveBarUpdate Update(string symbol, IReadOnlyList<MinuteBar> bars, DateTimeOffset now, decimal? previousClose) =>
+        Accept(symbol, bars, now, PreviousCloseAnswer.Unchecked(previousClose));
+
+    /// <summary>
+    /// Takes the broker's recent completed bars for a symbol (<see cref="Update"/> with a previous close that says what it is).
+    /// </summary>
+    /// <param name="previousCloseAnswer">
+    /// The previous close and what it is (docs/holding-period.md 5.5); the day summary gets what the ±30% guard leaves of it.
+    /// </param>
+    public LiveBarUpdate Accept(string symbol, IReadOnlyList<MinuteBar> bars, DateTimeOffset now, PreviousCloseAnswer previousCloseAnswer)
     {
+        ArgumentNullException.ThrowIfNull(previousCloseAnswer);
         ArgumentException.ThrowIfNullOrWhiteSpace(symbol);
         ArgumentNullException.ThrowIfNull(bars);
 
@@ -159,7 +169,7 @@ public sealed class LiveBarTracker
             var history = state.Bars.Values.ToArray();
             toEvaluate = new CompletedMinuteBar(
                 Array.AsReadOnly(history),
-                StrategyContextFactory.SummarizeBars(history, previousClose));
+                StrategyContextFactory.Summarize(history, previousCloseAnswer));
             lateness = age;
         }
 

@@ -636,6 +636,14 @@ public sealed partial class RuleSearchTests : IDisposable
             Assert.Equal(0, fresh.Count);
         }
 
+        // A factor table changes the previous close a rule gets (docs/holding-period.md 5.5, H4): another search.
+        var day0 = data.ListDates()[1];
+        PriceAdjustments Table(decimal basePrice) => new([new PriceAdjustment(Symbols[0], day0, data.ListDates()[0], 10_000m, basePrice, basePrice / 10_000m, null, null, PriceAdjustmentKind.Rights, [])]);
+        string WithTable(PriceAdjustments table) => new RuleSearch(data, new AllDataSymbolsWatchlist(), Backtest(), settings, adjustments: table).Fingerprint();
+        Assert.NotEqual(fingerprint, WithTable(Table(8_000m)));
+        Assert.NotEqual(WithTable(Table(8_000m)), WithTable(Table(5_000m)));
+        Assert.Equal(WithTable(Table(8_000m)), WithTable(Table(8_000m)));
+
         File.WriteAllText(path, "{ not json");
         SearchCheckpoint.Open(path, fingerprint, out var broken);
         Assert.Equal(CheckpointStart.Unreadable, broken);
