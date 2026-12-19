@@ -1,6 +1,6 @@
 # 지난날의 마법공식 순위를 다시 만들기 (설계)
 
-> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`)만 코드가 있고, 검증 쪽(8단계)과 빠진 분봉 받기는 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
+> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`)와 8단계(검증 쪽의 감시 종목 시세 비율과 `producer`)만 코드가 있고, 빠진 분봉 받기는 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
 
 연구용 PC의 `search`와 `run`이 지난날을 돌릴 때, 그날 아침에 알 수 있었던 마법공식 목록을 쓰게 하려는 것입니다. 지금은 그날의 목록이 없으면 오늘의 목록(또는 시세가 있는 모든 종목)으로 지난날을 돌리게 됩니다. 나중에 좋아진 종목만 골라 과거를 돌리는 셈이고(미리 보기 편향), 그사이 상장폐지된 회사는 목록에 아예 없습니다(생존 편향). [backtest.md의 "감시 종목"](backtest.md#감시-종목)이 이미 경고하는 문제입니다.
 
@@ -421,7 +421,7 @@ stonk-research mf-history compare [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--filin
 - 서버의 진짜 피드(`history/`)와 **섞지 않습니다.** 다른 폴더입니다. 보고서의 "감시 종목" 줄에 폴더 이름(`'feeds' 폴더`)이 이미 적히므로 어느 것을 썼는지 남습니다.
 - 메모리: `--feed-history`는 시작할 때 모든 피드를 읽습니다. 1,000개 × 340종목 = 34만 개 항목입니다. 감당할 크기로 보지만 만들기 단계에서 재어 봅니다. 너무 크면 피드를 자르지 않고 `--feed-history`가 앞 `--top-n`만 남기며 읽게 고칩니다 (피드의 길이는 정한 대로 둡니다).
 
-**같이 바꾸는 것** (검증 쪽, 작은 PR 하나):
+**같이 바꾸는 것** (검증 쪽, 작은 PR 하나. 8단계에서 했음: [backtest.md의 "감시 종목"](backtest.md#감시-종목), [rule-search.md](rule-search.md)의 `daily.csv`):
 
 1. **감시 종목 가운데 분봉이 없는 종목을 세기.** 지금 `DatedFeedWatchlist`는 그날 시세가 있는지 보지 않고 앞 `--top-n`을 돌려주고, 시세가 없는 종목은 엔진이 봉이 없어 부르지 않을 뿐 아무 말도 하지 않습니다. `daily.csv`에 그날 감시 종목 수와 그중 시세가 있는 수를 적고, 보고서 머리에 기간 전체의 비율을 적습니다. 빠진 분봉 받기([7](#7-빠진-분봉-받기-서버))가 끝난 뒤에도 토스가 주지 않는 몫이 남으므로 이 비율은 늘 함께 봅니다.
 2. `watchlist_origin`에 피드의 `producer`를 넣기 (`feed 2025-09-30 (stonk-pit)`).

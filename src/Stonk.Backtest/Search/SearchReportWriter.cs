@@ -36,6 +36,7 @@ public static class SearchReportWriter
     public const string ReportFile = "search-report.txt";
     public const string RankingFile = "search-ranking.json";
     public const string RecipeFileName = "recipe.json";
+    public const string DailyFile = "daily.csv";
 
     /// <summary>Said in the report, the JSON and the recipe's evidence.</summary>
     public const string NoPromise =
@@ -74,6 +75,7 @@ public static class SearchReportWriter
         File.WriteAllText(Path.Combine(directory, ReportFile), report, Utf8NoBom);
         File.WriteAllText(Path.Combine(directory, RankingFile), FormatRanking(outcome), Utf8NoBom);
         File.WriteAllBytes(Path.Combine(directory, RecipeFileName), recipe);
+        File.WriteAllText(Path.Combine(directory, DailyFile), FormatDaily(outcome), Utf8NoBom);
         return report;
     }
 
@@ -236,6 +238,22 @@ public static class SearchReportWriter
         return Utf8NoBom.GetString(stream.ToArray()) + "\n";
     }
 
+    /// <summary>
+    /// One row per day of the period: the watched symbols, how many had bars, and where
+    /// the list came from (the same three columns as the backtest's <c>daily.csv</c>).
+    /// </summary>
+    public static string FormatDaily(SearchOutcome outcome)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+        var csv = new Reporting.ReportWriter.CsvBuilder("date", "watched_symbols", "watched_symbols_with_data", "watchlist_origin");
+        foreach (var day in outcome.WatchlistDays)
+        {
+            csv.Row(Day(day.Date), day.Watched.ToString(Invariant), day.WithData.ToString(Invariant), day.Origin);
+        }
+
+        return csv.ToString();
+    }
+
     public static string FormatReport(SearchOutcome outcome, RecipeStamp stamp)
     {
         var b = new StringBuilder();
@@ -251,6 +269,7 @@ public static class SearchReportWriter
         b.AppendLine();
         b.AppendLine($"기간: {Day(outcome.From)} ~ {Day(outcome.To)} (거래일 {outcome.TradingDays}일)");
         b.AppendLine($"감시 종목: {outcome.WatchlistDescription}");
+        b.AppendLine(WatchlistCoverage.Of(outcome.WatchlistDays).Describe());
         b.AppendLine(Inv($"시작 금액 {outcome.Backtest.InitialCash:N0}원, 매수 한 번의 한도 {outcome.Backtest.Risk.MaxSingleOrderAmount:N0}원 (탐색이 바꾸지 않습니다)."));
         b.AppendLine(Inv(
             $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대, 규칙 종류 {string.Join(", ", outcome.Settings.Types().Select(t => t.Name))}."));
