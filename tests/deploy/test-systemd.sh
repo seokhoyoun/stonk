@@ -416,19 +416,23 @@ fi
 cat > /usr/local/bin/rclone <<'FAKE_RCLONE'
 #!/usr/bin/env bash
 echo "fake rclone: $1 $2 $3"
-# "check": every file in the outbox that matches --include is reported as
-# matching the remote (FAKE_RCLONE_CHECK_NONE=1: none is).
+# "check": every file named in --files-from-raw that is in the outbox is
+# reported as matching the remote (FAKE_RCLONE_CHECK_NONE=1: none is). It says
+# which names it was given; --include would check files the run never copied.
 if [ "$1" = check ]; then
   source_dir="$2"
-  include='stonk-day-*.tar.gz'
   while [ $# -gt 0 ]; do
     if [ "$1" = --match ]; then shift; match_file="$1"; fi
-    if [ "$1" = --include ]; then shift; include="$1"; fi
+    if [ "$1" = --files-from-raw ]; then shift; list_file="$1"; fi
+    if [ "$1" = --include ]; then echo "fake rclone: check got --include"; fi
     shift
   done
+  echo "fake rclone: check list: $(sort "${list_file:-/dev/null}" | tr '\n' ' ')"
   if [ -n "${match_file:-}" ]; then
-    if [ "${FAKE_RCLONE_CHECK_NONE:-0}" = 1 ]; then : > "$match_file"
-    else find "$source_dir" -maxdepth 1 -type f -name "$include" -printf '%f\n' > "$match_file"; fi
+    : > "$match_file"
+    if [ "${FAKE_RCLONE_CHECK_NONE:-0}" != 1 ] && [ -n "${list_file:-}" ]; then
+      while IFS= read -r name; do [ -f "$source_dir/$name" ] && printf '%s\n' "$name" >> "$match_file"; done < "$list_file"
+    fi
   fi
   exit "${FAKE_RCLONE_CHECK_EXIT:-0}"
 fi
@@ -460,6 +464,8 @@ archive=/var/lib/stonk-worker/outbox/stonk-day-2026-12-16.tar.gz
 expected="$(printf 'stonk-day-2026-12-16.tar.gz\t%s\t%s\t' "$(stat -c %s "$archive")" "$(sha256sum "$archive" | cut -d' ' -f1)")"
 grep -q "^$expected" "$receipts" 2> /dev/null && pass "the upload writes a receipt with the archive's size and SHA-256" || bad "no receipt: $(cat "$receipts" 2>&1)"
 grep -q 'confirmed on the remote' <<< "$out" && pass "the upload says how many archives it confirmed" || bad "no confirmation line: $out"
+grep -q 'fake rclone: check list: stonk-day-2026-12-16.tar.gz *$' <<< "$out" && ! grep -q 'check got --include' <<< "$out" \
+  && pass "the check is given only the archives this run copied (no 'file not in' line for ones written meanwhile)" || bad "check arguments: $out"
 [ "$(stat -c '%a %U' /var/lib/stonk/sync-receipts)" = "755 stonk-sync" ] && pass "/var/lib/stonk/sync-receipts is 0755 stonk-sync" || bad "/var/lib/stonk/sync-receipts $(stat -c '%a %U' /var/lib/stonk/sync-receipts)"
 [ "$(stat -c '%a %U' "$receipts")" = "644 stonk-sync" ] && pass "the receipts are 0644 stonk-sync" || bad "receipts $(stat -c '%a %U' "$receipts")"
 runuser -u stonk -- cat "$receipts" > /dev/null && pass "the worker account can read the receipts" || bad "the worker account cannot read the receipts"
@@ -482,6 +488,7 @@ sed -i '/^FAKE_RCLONE_CHECK_NONE=/d' /etc/stonk-sync/sync.env
 grep -q 'fake rclone: copy /var/lib/stonk-worker/outbox testremote:stonk-data/extra' <<< "$out" && pass "extra bars are copied to <remote>:<folder>/extra" || bad "extra copy arguments: $out"
 grep -q 'extra readable stonk-extra-2023-03-02-01.tar.gz' <<< "$out" && grep -q 'extra readable stonk-extra-status.json' <<< "$out" \
   && pass "the upload can read the extra archive and the extra status" || bad "extra files not readable: $out"
+grep -q 'fake rclone: check list: stonk-extra-2023-03-02-01.tar.gz *$' <<< "$out" && pass "the extra check is given only the extra archives" || bad "extra check arguments: $out"
 grep -q '^stonk-extra-' "$receipts" && bad "an extra archive got a receipt the check did not confirm" || pass "no receipt for an extra archive the remote does not hold intact"
 grep -q 'extra done; 0 of 1 extra archive(s) confirmed' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "unconfirmed extra archives: said, success" || bad "unconfirmed extra run: $out"
 [ -f "$extra_archive" ] && pass "the upload deletes nothing (the worker deletes only after a receipt)" || bad "the extra archive was deleted by the upload"

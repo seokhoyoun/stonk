@@ -26,7 +26,21 @@ public static class MfHistoryCommand
         var keyDirectory = Path.GetDirectoryName(Path.GetFullPath(environment.DefaultConfigPath ?? ResearchConfig.DefaultPath()))!;
         var dart = ApiKeys.Read(MfApi.Dart, keyDirectory, environment.GetEnvironmentVariable);
         var dataGo = ApiKeys.Read(MfApi.DataGo, keyDirectory, environment.GetEnvironmentVariable);
-        var redactor = new SecretRedactor([dart.Value, dataGo.Value]);
+        // The proxy itself is installed for the whole process by Program.cs; here it is only read again for the log
+        // line, and so that a proxy password is masked like the keys.
+        OutboundProxy? proxy = null;
+        string proxyLine;
+        try
+        {
+            proxy = OutboundProxy.FromEnvironment(environment.GetEnvironmentVariable);
+            proxyLine = proxy.Describe();
+        }
+        catch (OutboundProxyException ex)
+        {
+            proxyLine = "프록시 설정 오류: " + ex.Message;
+        }
+
+        var redactor = new SecretRedactor([dart.Value, dataGo.Value, .. proxy?.Secrets ?? []]);
 
         using var safeOutput = new RedactingTextWriter(output, redactor);
         using var safeError = new RedactingTextWriter(error, redactor);
@@ -39,11 +53,11 @@ public static class MfHistoryCommand
 
             return args[0] switch
             {
-                "status" => Status(Options.Parse(args[1..], StatusOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor),
+                "status" => Status(Options.Parse(args[1..], StatusOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor, proxyLine),
                 "filings" => Filings(Options.Parse(args[1..], FilingsOptions), safeOutput, environment, redactor),
                 "build" => await BuildAsync(Options.Parse(args[1..], BuildOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor, cancellationToken)
+                "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor, proxyLine, cancellationToken)
                     .ConfigureAwait(false),
                 "compare" => await CompareAsync(Options.Parse(args[1..], CompareOptions), safeOutput, safeError, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
@@ -103,8 +117,10 @@ public static class MfHistoryCommand
         ApiKey dart,
         ApiKey dataGo,
         SecretRedactor redactor,
+        string proxyLine,
         CancellationToken cancellationToken)
     {
+        output.WriteLine(proxyLine);
         var datago = options.Flags.Contains("datago");
         var dartCompanies = options.Flags.Contains("dart-companies");
         var dartFs = options.Flags.Contains("dart-fs");
@@ -498,7 +514,8 @@ public static class MfHistoryCommand
         string keyDirectory,
         ApiKey dart,
         ApiKey dataGo,
-        SecretRedactor redactor)
+        SecretRedactor redactor,
+        string proxyLine)
     {
         var (config, store) = Open(options, environment, redactor);
         output.WriteLine($"mf-history 폴더: {store.Root}");
@@ -519,6 +536,7 @@ public static class MfHistoryCommand
             keyProblem |= key.Problem is not null;
         }
 
+        output.WriteLine(proxyLine);
         var budget = LoadBudget(store, config, environment.Time);
         output.WriteLine($"오늘({budget.Day:yyyy-MM-dd}, 한국 날짜)의 호출 몫:");
         foreach (var api in new[] { MfApi.Dart, MfApi.DataGo })

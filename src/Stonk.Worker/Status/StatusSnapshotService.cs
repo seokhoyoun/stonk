@@ -180,6 +180,9 @@ public sealed class StatusSnapshotService : BackgroundService
 /// <summary>Writing the status file so that a reader (the publisher) never sees half of it.</summary>
 internal static class StatusFile
 {
+    public const UnixFileMode FolderMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                                           | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+
     public static void WriteAtomically(string path, string content)
     {
         var full = Path.GetFullPath(path);
@@ -192,16 +195,15 @@ internal static class StatusFile
                 throw new DirectoryNotFoundException($"the folder above '{folder}' does not exist");
             }
 
-            if (OperatingSystem.IsWindows())
-            {
-                Directory.CreateDirectory(folder);
-            }
-            else
-            {
-                // 0750: the publisher reads it through the worker's group (docs/dashboard.md).
-                Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                                                  | UnixFileMode.GroupRead | UnixFileMode.GroupExecute);
-            }
+            Directory.CreateDirectory(folder);
+        }
+
+        if (!OperatingSystem.IsWindows() && File.GetUnixFileMode(folder) != FolderMode)
+        {
+            // 0750: the publisher reads it through the worker's group (docs/dashboard.md). Set after creating, not
+            // given to mkdir: the worker's umask (0077) would mask that to 0700. A folder left 0700 by an older
+            // version is put right here too.
+            File.SetUnixFileMode(folder, FolderMode);
         }
 
         // A dot name: the publisher only reads the final name.
