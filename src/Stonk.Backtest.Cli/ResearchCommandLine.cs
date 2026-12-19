@@ -111,7 +111,7 @@ public static class ResearchCommandLine
         {
             "sync" => await SyncCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
             "recipe" => RecipeVerifyCommand.Run(args[1..], output, error, environment.Time),
-            "mf-history" => MfHistory.MfHistoryCommand.Run(args[1..], output, error, environment),
+            "mf-history" => await MfHistory.MfHistoryCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
             _ => await BacktestCommandLine.RunAsync(args, output, error, cancellationToken: cancellationToken).ConfigureAwait(false)
         };
     }
@@ -157,9 +157,14 @@ public static class ResearchCommandLine
           mf-history status [--dir <폴더>] [--config <설정 파일>]
                               지난날의 마법공식 순위를 다시 만드는 일의 폴더, 키, 오늘의 호출 몫을 보여 줍니다
                               (docs/magic-formula-history.md). 폴더는 설정 파일의 "mfHistory" 에서 읽습니다.
-                              키는 환경 변수 STONK_DART_API_KEY, STONK_KRX_API_KEY 나 설정 파일 옆의 키 파일
-                              dart-api-key, krx-api-key (한 줄, 리눅스는 chmod 600). 명령줄로는 받지 않습니다.
-                              하루 몫: "mfHistoryDartDailyCalls" (기본 18000), "mfHistoryKrxDailyCalls" (기본 8000).
+                              키는 환경 변수 STONK_DART_API_KEY, STONK_DATAGO_API_KEY 나 설정 파일 옆의 키 파일
+                              dart-api-key, datago-api-key (한 줄, 리눅스는 chmod 600). 명령줄로는 받지 않습니다.
+                              하루 몫: "mfHistoryDartDailyCalls" (기본 18000), "mfHistoryDataGoDailyCalls" (기본 8000).
+          mf-history fetch --datago [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+                              data.go.kr(금융위원회 주식시세정보, KRX상장종목정보)에서 날마다의 시세와 상장 종목을
+                              raw/datago/ 로 받습니다. 기본 2022-11-23부터 받을 수 있는 마지막 날까지. 오늘 몫을
+                              다 쓰면 멈추고, 다음 실행이 남은 날부터 이어 받습니다. 끝에 U(기간 안 5,000억 원 이상
+                              회사 수)와 원본 크기를 reports/datago-fetch.md 에 씁니다.
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

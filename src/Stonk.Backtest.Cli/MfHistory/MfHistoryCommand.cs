@@ -4,19 +4,24 @@ using System.Text.Json;
 namespace Stonk.Backtest.Cli.MfHistory;
 
 /// <summary>
-/// <c>mf-history</c>: rebuilds past magic-formula rankings from DART and KRX (docs/magic-formula-history.md).
-/// This is the frame only (step 1 of section 9): the folder from the config file, the two API keys,
-/// today's call budget, and <c>status</c>. Nothing here calls DART or KRX yet.
+/// <c>mf-history</c>: rebuilds past magic-formula rankings from DART and data.go.kr (docs/magic-formula-history.md).
+/// Steps 1 and 2 of section 9: the folder from the config file, the two API keys, today's call budget,
+/// <c>status</c>, and <c>fetch --datago</c> (prices and listed items of every day). DART is not called yet.
 /// Everything the command prints passes through a <see cref="SecretRedactor"/> holding the keys.
 /// </summary>
 public static class MfHistoryCommand
 {
-    public static int Run(string[] args, TextWriter output, TextWriter error, ResearchEnvironment environment)
+    public static async Task<int> RunAsync(
+        string[] args,
+        TextWriter output,
+        TextWriter error,
+        ResearchEnvironment environment,
+        CancellationToken cancellationToken)
     {
         var keyDirectory = Path.GetDirectoryName(Path.GetFullPath(environment.DefaultConfigPath ?? ResearchConfig.DefaultPath()))!;
         var dart = ApiKeys.Read(MfApi.Dart, keyDirectory, environment.GetEnvironmentVariable);
-        var krx = ApiKeys.Read(MfApi.Krx, keyDirectory, environment.GetEnvironmentVariable);
-        var redactor = new SecretRedactor([dart.Value, krx.Value]);
+        var dataGo = ApiKeys.Read(MfApi.DataGo, keyDirectory, environment.GetEnvironmentVariable);
+        var redactor = new SecretRedactor([dart.Value, dataGo.Value]);
 
         using var safeOutput = new RedactingTextWriter(output, redactor);
         using var safeError = new RedactingTextWriter(error, redactor);
@@ -24,15 +29,17 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago");
             }
 
             return args[0] switch
             {
-                "status" => Status(Options.Parse(args[1..]), safeOutput, environment, keyDirectory, dart, krx, redactor),
-                "fetch" or "build" or "compare" or "bars-request" or "bars-coverage" =>
+                "status" => Status(Options.Parse(args[1..], StatusOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor),
+                "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dataGo, redactor, cancellationToken)
+                    .ConfigureAwait(false),
+                "build" or "compare" or "bars-request" or "bars-coverage" =>
                     throw new ResearchUsageException($"mf-history {args[0]} 은(는) 아직 없습니다 (docs/magic-formula-history.md 9의 다음 단계)."),
-                _ => throw new ResearchUsageException($"모르는 mf-history 명령입니다. 쓸 수 있는 것: status")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago")
             };
         }
         catch (ResearchUsageException ex)
@@ -41,6 +48,11 @@ public static class MfHistoryCommand
             safeError.WriteLine("도움말: stonk-research --help");
             return BacktestCommandLine.ExitUsage;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            safeError.WriteLine("멈췄습니다. 받은 것은 그대로 두었고, 다음 실행이 남은 것부터 합니다.");
+            return BacktestCommandLine.ExitFailed;
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
         {
             safeError.WriteLine("실패: " + ex.Message);
@@ -48,14 +60,7 @@ public static class MfHistoryCommand
         }
     }
 
-    private static int Status(
-        Options options,
-        TextWriter output,
-        ResearchEnvironment environment,
-        string keyDirectory,
-        ApiKey dart,
-        ApiKey krx,
-        SecretRedactor redactor)
+    private static (ResearchConfig Config, MfHistoryStore Store) Open(Options options, ResearchEnvironment environment, SecretRedactor redactor)
     {
         var configPath = options.Config ?? environment.DefaultConfigPath ?? ResearchConfig.DefaultPath();
         var config = ResearchConfig.Load(configPath, mustExist: options.Config is not null);
@@ -67,7 +72,73 @@ public static class MfHistoryCommand
                 "설정 파일 예: {\"mfHistory\": \"<저장소 밖의 폴더>\"}");
         }
 
-        var store = new MfHistoryStore(ResearchConfig.ExpandHome(folder), redactor);
+        return (config, new MfHistoryStore(ResearchConfig.ExpandHome(folder), redactor));
+    }
+
+    private static DailyBudget LoadBudget(MfHistoryStore store, ResearchConfig config, TimeProvider time) =>
+        DailyBudget.Load(
+            store,
+            time,
+            config.MfHistoryDartDailyCalls ?? DailyBudget.DefaultDartCalls,
+            config.MfHistoryDataGoDailyCalls ?? DailyBudget.DefaultDataGoCalls);
+
+    private static async Task<int> FetchAsync(
+        Options options,
+        TextWriter output,
+        ResearchEnvironment environment,
+        string keyDirectory,
+        ApiKey dataGo,
+        SecretRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        if (!options.Flags.Contains("datago"))
+        {
+            throw new ResearchUsageException("mf-history fetch 에는 받을 것이 필요합니다: --datago (DART는 다음 단계).");
+        }
+
+        var latest = MarketFetch.LatestAvailable(environment.Time);
+        var from = options.Date("from") ?? MarketFetch.DefaultFrom;
+        var to = options.Date("to") ?? latest;
+        if (to > latest)
+        {
+            throw new ResearchUsageException(
+                $"--to 는 {latest:yyyy-MM-dd} 까지입니다 (data.go.kr는 영업일 하루 뒤 13시 이후에 그날 것을 줍니다).");
+        }
+
+        if (from > to)
+        {
+            throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        var (config, store) = Open(options, environment, redactor);
+        if (!dataGo.IsUsable)
+        {
+            output.WriteLine("data.go.kr 키: " + Describe(dataGo, keyDirectory));
+            return BacktestCommandLine.ExitFailed;
+        }
+
+        var baseUrl = config.MfHistoryDataGoUrl ?? DataGoApi.DefaultBaseUrl;
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
+        {
+            throw new InvalidOperationException($"설정의 \"mfHistoryDataGoUrl\" 이 주소가 아닙니다: {baseUrl}");
+        }
+
+        var budget = LoadBudget(store, config, environment.Time);
+        using var client = new DataGoClient(baseUri, dataGo.Value!, budget, environment.Time, environment.Delay, environment.MfHistoryHttpHandler);
+        var fetch = new MarketFetch(store, client, budget, output);
+        return await fetch.RunAsync(from, to, MarketFetch.KoreanToday(environment.Time), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static int Status(
+        Options options,
+        TextWriter output,
+        ResearchEnvironment environment,
+        string keyDirectory,
+        ApiKey dart,
+        ApiKey dataGo,
+        SecretRedactor redactor)
+    {
+        var (config, store) = Open(options, environment, redactor);
         output.WriteLine($"mf-history 폴더: {store.Root}");
         if (!Directory.Exists(store.Root))
         {
@@ -80,19 +151,15 @@ public static class MfHistoryCommand
 
         output.WriteLine("키 (값은 보여 주지 않습니다):");
         var keyProblem = false;
-        foreach (var key in new[] { dart, krx })
+        foreach (var key in new[] { dart, dataGo })
         {
             output.WriteLine($"  {Label(key.Api)}: {Describe(key, keyDirectory)}");
             keyProblem |= key.Problem is not null;
         }
 
-        var budget = DailyBudget.Load(
-            store,
-            environment.Time,
-            config.MfHistoryDartDailyCalls ?? DailyBudget.DefaultDartCalls,
-            config.MfHistoryKrxDailyCalls ?? DailyBudget.DefaultKrxCalls);
+        var budget = LoadBudget(store, config, environment.Time);
         output.WriteLine($"오늘({budget.Day:yyyy-MM-dd}, 한국 날짜)의 호출 몫:");
-        foreach (var api in new[] { MfApi.Dart, MfApi.Krx })
+        foreach (var api in new[] { MfApi.Dart, MfApi.DataGo })
         {
             var line = string.Create(
                 CultureInfo.InvariantCulture,
@@ -108,7 +175,7 @@ public static class MfHistoryCommand
         return keyProblem ? BacktestCommandLine.ExitFailed : BacktestCommandLine.ExitOk;
     }
 
-    private static string Label(MfApi api) => api == MfApi.Dart ? "DART" : "KRX";
+    private static string Label(MfApi api) => api == MfApi.Dart ? "DART" : "data.go.kr";
 
     private static string Describe(ApiKey key, string keyDirectory) => key switch
     {
@@ -118,14 +185,36 @@ public static class MfHistoryCommand
         _ => $"없음. 환경 변수 {ApiKeys.VariableName(key.Api)}나 키 파일 '{Path.Combine(keyDirectory, ApiKeys.FileName(key.Api))}'에 두십시오."
     };
 
+    private static readonly string[] StatusOptions = ["dir", "config"];
+    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago"];
+    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago" };
+
     private sealed class Options
     {
-        public string? Dir { get; private init; }
-        public string? Config { get; private init; }
+        private Dictionary<string, string> Values { get; init; } = [];
 
-        public static Options Parse(string[] args)
+        public HashSet<string> Flags { get; private init; } = [];
+
+        public string? Dir => Values.GetValueOrDefault("dir");
+
+        public string? Config => Values.GetValueOrDefault("config");
+
+        public DateOnly? Date(string name)
+        {
+            if (Values.GetValueOrDefault(name) is not { } text)
+            {
+                return null;
+            }
+
+            return DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day)
+                ? day
+                : throw new ResearchUsageException($"--{name} 는 YYYY-MM-DD 꼴입니다.");
+        }
+
+        public static Options Parse(string[] args, string[] allowed)
         {
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
+            var flags = new HashSet<string>(StringComparer.Ordinal);
             for (var i = 0; i < args.Length; i++)
             {
                 var name = args[i];
@@ -135,15 +224,21 @@ public static class MfHistoryCommand
                     throw new ResearchUsageException("옵션은 --이름 값 꼴입니다. 키는 명령줄로 받지 않습니다 (환경 변수나 키 파일).");
                 }
 
+                var key = name[2..];
+                if (!allowed.Contains(key))
+                {
+                    throw new ResearchUsageException($"모르는 옵션: {name}. 키는 명령줄로 받지 않습니다 (환경 변수나 키 파일).");
+                }
+
+                if (FlagNames.Contains(key))
+                {
+                    flags.Add(key);
+                    continue;
+                }
+
                 if (i + 1 >= args.Length)
                 {
                     throw new ResearchUsageException($"{name} 에 값이 없습니다.");
-                }
-
-                var key = name[2..];
-                if (key is not ("dir" or "config"))
-                {
-                    throw new ResearchUsageException($"모르는 옵션: {name}. 키는 명령줄로 받지 않습니다 (환경 변수나 키 파일).");
                 }
 
                 if (!values.TryAdd(key, args[++i]))
@@ -152,7 +247,7 @@ public static class MfHistoryCommand
                 }
             }
 
-            return new Options { Dir = values.GetValueOrDefault("dir"), Config = values.GetValueOrDefault("config") };
+            return new Options { Values = values, Flags = flags };
         }
     }
 }

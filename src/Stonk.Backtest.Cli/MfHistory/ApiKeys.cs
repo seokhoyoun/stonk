@@ -4,7 +4,7 @@ namespace Stonk.Backtest.Cli.MfHistory;
 public enum MfApi
 {
     Dart,
-    Krx
+    DataGo
 }
 
 /// <summary>Where a key was found. The key itself is never shown; only this is.</summary>
@@ -51,7 +51,7 @@ public sealed class ApiKey
 }
 
 /// <summary>
-/// Reads the DART and KRX keys: first the environment variable, then the key file next to the
+/// Reads the DART and data.go.kr (공공데이터포털) keys: first the environment variable, then the key file next to the
 /// research tool's config file (<c>%APPDATA%\stonk-research\dart-api-key</c>, Linux
 /// <c>~/.config/stonk-research/dart-api-key</c>). Never from the command line and never from
 /// <c>config.json</c>. On Linux a key file that the group or others may read is refused.
@@ -59,16 +59,16 @@ public sealed class ApiKey
 public static class ApiKeys
 {
     public const string DartVariable = "STONK_DART_API_KEY";
-    public const string KrxVariable = "STONK_KRX_API_KEY";
+    public const string DataGoVariable = "STONK_DATAGO_API_KEY";
     public const string DartFileName = "dart-api-key";
-    public const string KrxFileName = "krx-api-key";
+    public const string DataGoFileName = "datago-api-key";
 
     /// <summary>Longer than any real key; a bigger file is not a key file.</summary>
     private const int MaxKeyFileBytes = 4096;
 
-    public static string VariableName(MfApi api) => api == MfApi.Dart ? DartVariable : KrxVariable;
+    public static string VariableName(MfApi api) => api == MfApi.Dart ? DartVariable : DataGoVariable;
 
-    public static string FileName(MfApi api) => api == MfApi.Dart ? DartFileName : KrxFileName;
+    public static string FileName(MfApi api) => api == MfApi.Dart ? DartFileName : DataGoFileName;
 
     public static ApiKey Read(MfApi api, string keyDirectory, Func<string, string?> getEnvironmentVariable)
     {

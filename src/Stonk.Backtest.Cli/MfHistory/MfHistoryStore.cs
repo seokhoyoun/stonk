@@ -44,6 +44,39 @@ public sealed class MfHistoryStore(string root, SecretRedactor redactor)
         AtomicFile.Write(PathOf(relative), bytes);
     }
 
+    /// <summary>
+    /// Writes <paramref name="bytes"/> gzip-compressed (the raw answers, <c>raw/…json.gz</c>). The key check is
+    /// made on the plain bytes, where a key would be readable, not on the compressed ones.
+    /// </summary>
+    public void WriteGzipAtomic(string relative, ReadOnlySpan<byte> bytes)
+    {
+        if (redactor.Contains(bytes))
+        {
+            throw new InvalidOperationException(
+                $"'{relative}'에 쓸 내용에 API 키가 들어 있어 쓰지 않았습니다. 받은 응답이나 만든 파일에 키가 섞였습니다.");
+        }
+
+        using var compressed = new MemoryStream();
+        using (var gzip = new System.IO.Compression.GZipStream(compressed, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        {
+            gzip.Write(bytes);
+        }
+
+        AtomicFile.Write(PathOf(relative), compressed.ToArray());
+    }
+
+    /// <summary>Reads a file written by <see cref="WriteGzipAtomic"/>, uncompressed.</summary>
+    public byte[] ReadGzip(string relative)
+    {
+        using var file = File.OpenRead(PathOf(relative));
+        using var gzip = new System.IO.Compression.GZipStream(file, System.IO.Compression.CompressionMode.Decompress);
+        using var plain = new MemoryStream();
+        gzip.CopyTo(plain);
+        return plain.ToArray();
+    }
+
+    public bool Exists(string relative) => File.Exists(PathOf(relative));
+
     /// <summary>The number of files under one top folder (0 when it is not there yet). Temporary files are not counted.</summary>
     public int CountFiles(string folder)
     {

@@ -5,8 +5,9 @@ namespace Stonk.Backtest.Cli.MfHistory;
 
 /// <summary>
 /// Keeps the API keys out of everything the mf-history commands write: it replaces the keys read for
-/// this run, and anything after <c>crtfc_key=</c> (DART puts its key in the query string), with
-/// <see cref="Mask"/>. Requests are never logged whole in the first place; this is the net under that.
+/// this run (also as they look URL-encoded in a query string), and anything after <c>crtfc_key=</c> (DART)
+/// or <c>serviceKey=</c> (data.go.kr), which put the key in the query string, with <see cref="Mask"/>.
+/// Requests are never logged whole in the first place; this is the net under that.
 /// </summary>
 public sealed partial class SecretRedactor
 {
@@ -19,7 +20,7 @@ public sealed partial class SecretRedactor
         // Longest first, so a key that contains another is masked whole.
         _secrets = secrets
             .Where(s => !string.IsNullOrEmpty(s))
-            .Select(s => s!)
+            .SelectMany(s => new[] { s!, Uri.EscapeDataString(s!) })
             .Distinct(StringComparer.Ordinal)
             .OrderByDescending(s => s.Length)
             .ToArray();
@@ -37,7 +38,7 @@ public sealed partial class SecretRedactor
             text = text.Replace(secret, Mask, StringComparison.Ordinal);
         }
 
-        return DartKeyInQuery().Replace(text, "$1" + Mask);
+        return KeyInQuery().Replace(text, "$1" + Mask);
     }
 
     /// <summary>True if the bytes about to be written hold one of the keys (as UTF-8 text).</summary>
@@ -54,8 +55,8 @@ public sealed partial class SecretRedactor
         return false;
     }
 
-    [GeneratedRegex(@"(crtfc_key=)[^&\s""'<>]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex DartKeyInQuery();
+    [GeneratedRegex(@"((?:crtfc_key|serviceKey)=)[^&\s""'<>]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex KeyInQuery();
 }
 
 /// <summary>
