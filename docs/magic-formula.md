@@ -109,6 +109,8 @@ stonk-magic-formula-upload.service (계정 stonk-sync, #23의 rclone 로그인)
 
 **주말·휴장일에 한 번 손으로 돌리기 (`--force`)**: `Stonk.Worker magic-formula run --force`(필요하면 `--feed-dir`, `--report-dir`와 함께)는 토요일·일요일 가드와 15:40 가드를 건너뜁니다. 타이머와 옵션 없는 실행은 그대로이고, 가드 메시지(`... is a weekend`)에 이 옵션 안내가 붙어 있습니다.
 
+- **손으로 돌릴 때는 서비스 사용자(`stonk-screener`)로 돌립니다.** 예: `sudo -u stonk-screener /opt/stonk/current/Stonk.Worker magic-formula run --force --feed-dir /var/lib/stonk/feeds/magic-formula --report-dir /var/lib/stonk-screener/reports`. 그냥 `sudo`(root)로 돌리면 리포트 폴더와 성적표가 root 소유 0750으로 만들어져, 성적표를 올리는 `stonk-sync` 계정이 읽지 못해 업로드가 실패합니다. 이미 그렇게 돌렸다면 소유자를 되돌립니다: `sudo chown -R stonk-screener:stonk-screener /var/lib/stonk-screener/reports` 그리고 업로드를 다시 시작합니다(`sudo systemctl start stonk-magic-formula-upload.service`). 피드 폴더를 root로 만들었다면 그쪽도 같은 식으로 되돌립니다.
+
 - **기준일은 가장 최근 거래일입니다.** 네이버 상위 10개의 마지막 거래일을 기준일로 삼고, 다음 금융의 1위 종목 거래일이 그날과 같을 때만 계산합니다(평일과 같은 확인). 그래서 토요일에 돌려도 피드의 `asOfDate`, `history/YYYY-MM-DD.json`, 성적표 이름과 제목은 그 금요일 날짜이고, 휴일 날짜로는 아무것도 만들어지지 않습니다. `generatedAt`(만든 시각)만 실제로 돌린 때입니다. 성적표에는 `기준일`과 `수동 강제 실행` 줄이 들어갑니다.
 - **그 뒤는 평일과 같습니다.** 같은 나쁜 날 검사, 같은 피드 쓰기(그 기준일의 `history`와 `latest.json`을 같은 날 자료로 다시 씀), 같은 성적표 쓰기, 그리고 드라이브 업로드 유닛이 성적표 폴더를 올립니다. 기준일이 같은 성적표가 이미 있으면 덮어씁니다.
 - 기준일이 오늘인데 15:40 전이면(평일 아침에 쓴 경우) 종가가 아직 정해지지 않았으므로 여전히 아무것도 하지 않습니다.
