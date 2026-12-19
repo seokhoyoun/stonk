@@ -223,6 +223,12 @@ public static class ResearchCommandLine
                               bars-request 와 같은 (종목, 날)을 하루 묶음에 있음, 받아서 더함, 거래정지, 토스에 없음(봉 없음,
                               없는 종목), 남음(받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 받지 못함, 아직)으로 나눠
                               수와 비율을 reports/bars-coverage.md 에 씁니다. 서버의 상태 파일은 sync 가 받아 둔 것을 읽습니다.
+          mf-history adjustments [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+                              --datago 로 받아 둔 시세에서 가격 조정 계수 r = (clpr − vs) / 앞 거래일 clpr 가 1이 아닌 날만
+                              derived/adjustments/factors.csv 에 씁니다 (docs/price-adjustment-format.md). 검산(등락률,
+                              상장주식수 비, ±30% 갭, 에코프로 2024-04-25 r = 0.2)과 표시(분할·병합, 권리락, 재상장, 인적분할
+                              의심, ISIN 바뀜)는 reports/adjustments.md 에. 시세 폴더가 있으면 분봉의 갭도 봅니다. 원본은
+                              고치지 않고 부르는 것도 없습니다.
           mf-history diag dart [--dir <폴더>] [--config <설정 파일>]
                               DART company.json 을 연결 방식마다(HTTP/1.1, 연결 재사용 끔, TLS 1.2/1.3, IPv4, curl, 프록시 안 씀
                               등) 한 번씩 불러 한 줄씩 결과(HTTP·DART 상태 또는 예외, 걸린 시간)를 찍습니다. HTTP 프록시면 그

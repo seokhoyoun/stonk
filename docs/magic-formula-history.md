@@ -397,6 +397,14 @@ stonk-research mf-history bars-coverage [--top-n N] [--data <시세 폴더>] [--
 - `sync`가 `daily/`에 더해 `<폴더>/extra/`의 더하는 묶음과 상태 파일을 `<묶음 폴더>/extra/`로 받고, `import-days`가 더하는 묶음을 종목 파일 단위로 더합니다 (설정 파일의 `"mfHistory"`에 받아 둔 data.go.kr 종가와 대조, [7의 "더하는 묶음"](#서버--연구용-pc-더하는-묶음)).
 - `bars-coverage`는 `bars-request`와 같은 (종목, 날)을 하루 묶음에 있음 / 받아서 더함 / 거래정지 / 토스에 없음(봉 없음, 없는 종목) / 남음(받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 받지 못함, 아직)으로 나눠 `reports/bars-coverage.md`에 씁니다. 키를 쓰지 않고 아무것도 부르지 않습니다 ([bar-request-format.md의 "무엇이 남았는지"](bar-request-format.md#무엇이-남았는지-mf-history-bars-coverage)).
 
+### 가격 조정 계수 표 명령 (보유 기간 설계 H1)
+
+```text
+stonk-research mf-history adjustments [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+```
+
+- 받아 둔 `raw/datago/stock-price/`에서 기준가가 바뀐 날(`r = (clpr − vs) / 앞 거래일 clpr ≠ 1`)만 `derived/adjustments/factors.csv`에, 검산과 표시를 `reports/adjustments.md`에 씁니다. 키를 쓰지 않고 아무것도 부르지 않습니다. 형식과 검사는 [price-adjustment-format.md](price-adjustment-format.md)에 있습니다.
+
 ### 날마다 이어 받기 (처음 받은 뒤)
 
 - **data.go.kr**: 새 거래일마다 2건. 앞 영업일 것은 그날 13시 뒤에 나옵니다. `fetch --datago`가 받을 수 있는 마지막 날(13시 전이면 그저께, 뒤면 어제)까지 남은 날만 받습니다.

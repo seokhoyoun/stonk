@@ -48,7 +48,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, diag dart");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, diag dart");
             }
 
             return args[0] switch
@@ -65,9 +65,10 @@ public static class MfHistoryCommand
                     .ConfigureAwait(false),
                 "diag" => await DiagAsync(args[1..], safeOutput, environment, keyDirectory, dart, redactor, proxyLine, proxy?.InUse ?? false, cancellationToken)
                     .ConfigureAwait(false),
+                "adjustments" => Adjustments(Options.Parse(args[1..], AdjustmentsOptions), safeOutput, environment, redactor),
                 "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, diag dart")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, diag dart")
             };
         }
         catch (ResearchUsageException ex)
@@ -513,6 +514,39 @@ public static class MfHistoryCommand
             .RunAsync(topN, from, to, environment.Time, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// <c>adjustments</c>: the price adjustment table from the data.go.kr prices already fetched (docs/holding-period.md H1),
+    /// see <see cref="AdjustmentBuild"/>. With a price folder (<c>--data</c> or the config's <c>"data"</c>) the minute bars are
+    /// checked against it too.
+    /// </summary>
+    private static int Adjustments(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var from = options.Date("from");
+        var to = options.Date("to");
+        if (from is not null && to is not null && from > to)
+        {
+            throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        var (config, store) = Open(options, environment, redactor);
+        Stonk.Core.MarketData.MinuteBarStore? bars = null;
+        var data = !string.IsNullOrWhiteSpace(options.Value("data")) ? options.Value("data") : config.Data;
+        if (!string.IsNullOrWhiteSpace(data))
+        {
+            data = ResearchConfig.ExpandHome(data);
+            if (Directory.Exists(data))
+            {
+                bars = new Stonk.Core.MarketData.MinuteBarStore(data);
+            }
+            else if (options.Value("data") is not null)
+            {
+                throw new ResearchUsageException($"시세 폴더 '{data}'가 없습니다.");
+            }
+        }
+
+        return new AdjustmentBuild(store, bars, output).Run(from, to);
+    }
+
     private static (int TopN, DateOnly? From, DateOnly? To, MfHistoryStore Store, Stonk.Core.MarketData.MinuteBarStore Data, ExtraStatus? Status, string? StatusPath)
         BarsInputs(Options options, ResearchEnvironment environment, SecretRedactor redactor, TextWriter output)
     {
@@ -671,6 +705,7 @@ public static class MfHistoryCommand
     private static readonly string[] CompareOptions = ["dir", "config", "from", "to", "filing-lag-days", "no-download", "remote", "folder", "rclone"];
     private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "archives", "top-n", "from", "to"];
     private static readonly string[] BarsCoverageOptions = BarsRequestOptions;
+    private static readonly string[] AdjustmentsOptions = ["dir", "config", "data", "from", "to"];
     private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver", "no-download" };
 
     private sealed class Options
