@@ -5,10 +5,11 @@ namespace Stonk.Backtest.Cli.MfHistory;
 
 /// <summary>
 /// <c>mf-history</c>: rebuilds past magic-formula rankings from DART and data.go.kr (docs/magic-formula-history.md).
-/// Steps 1 to 4 of section 9: the folder from the config file, the two API keys, today's call budget,
+/// Steps 1 to 5 of section 9: the folder from the config file, the two API keys, today's call budget,
 /// <c>status</c>, <c>fetch --datago</c> (prices and listed items of every day) and <c>fetch --dart-companies</c>
 /// (DART's company list, the share code ↔ 고유번호 links, company overviews and periodic-report lists) and
-/// <c>fetch --dart-fs</c> (the full financial statements of each period those reports cover).
+/// <c>fetch --dart-fs</c> (the full financial statements of each period those reports cover); step 5, <c>filings</c>
+/// (the account table read over those statements into <c>derived/filings/</c>).
 /// Everything the command prints passes through a <see cref="SecretRedactor"/> holding the keys.
 /// </summary>
 public static class MfHistoryCommand
@@ -31,17 +32,18 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings");
             }
 
             return args[0] switch
             {
                 "status" => Status(Options.Parse(args[1..], StatusOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor),
+                "filings" => Filings(Options.Parse(args[1..], FilingsOptions), safeOutput, environment, redactor),
                 "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor, cancellationToken)
                     .ConfigureAwait(false),
                 "build" or "compare" or "bars-request" or "bars-coverage" =>
                     throw new ResearchUsageException($"mf-history {args[0]} 은(는) 아직 없습니다 (docs/magic-formula-history.md 9의 다음 단계)."),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings")
             };
         }
         catch (ResearchUsageException ex)
@@ -241,6 +243,20 @@ public static class MfHistoryCommand
         }
     }
 
+    private static int Filings(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var lag = PointInTime.DefaultFilingLagDays;
+        if (options.Value("filing-lag-days") is { } text
+            && (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out lag) || lag > 30))
+        {
+            throw new ResearchUsageException("--filing-lag-days 는 0부터 30까지의 정수입니다 (기본 1: 접수일 ≤ 그날 − 1일).");
+        }
+
+        var (_, store) = Open(options, environment, redactor);
+        var table = options.Value("accounts") is { } path ? AccountTable.Load(path) : AccountTable.BuiltIn();
+        return new DartFilings(store, table, lag, output).Run(MarketFetch.KoreanToday(environment.Time));
+    }
+
     private static int Status(
         Options options,
         TextWriter output,
@@ -298,6 +314,7 @@ public static class MfHistoryCommand
     };
 
     private static readonly string[] StatusOptions = ["dir", "config"];
+    private static readonly string[] FilingsOptions = ["dir", "config", "accounts", "filing-lag-days"];
     private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "no-naver"];
     private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver" };
 
@@ -310,6 +327,8 @@ public static class MfHistoryCommand
         public string? Dir => Values.GetValueOrDefault("dir");
 
         public string? Config => Values.GetValueOrDefault("config");
+
+        public string? Value(string name) => Values.GetValueOrDefault(name);
 
         public DateOnly? Date(string name)
         {

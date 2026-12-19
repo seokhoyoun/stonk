@@ -1,0 +1,332 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace Stonk.Backtest.Cli.MfHistory;
+
+/// <summary>
+/// <c>mf-history filings</c> (docs/magic-formula-history.md, 9 step 5): reads the statements kept by
+/// <c>fetch --dart-fs</c> with the account table and writes, per company, <c>derived/filings/&lt;corp_code&gt;.json</c>:
+/// for every periodic report period, its end, the reports (original and corrections) with their filing dates, the
+/// date its values count from (P3), the formula's balance-sheet accounts and the quarter's three-month operating
+/// income (a fourth quarter is the annual amount less the third quarter's nine months). Nothing is called; it can be
+/// run again whenever the table changes. <c>reports/filings.md</c> gets, per company, the lines not found and the
+/// share of the table left blank, and the lines no account took, to fix the table with.
+/// </summary>
+public sealed class DartFilings(MfHistoryStore store, AccountTable table, int filingLagDays, TextWriter output)
+{
+    public const string ReportPath = "reports/filings.md";
+    public const int FileVersion = 1;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    public static string FilingsPath(string corpCode) => Path.Combine(MfHistoryStore.Derived, "filings", corpCode + ".json");
+
+    public static class Status
+    {
+        public const string Ok = "ok";
+
+        /// <summary>No statements kept for the period (not fetched yet, no data, another period's answer).</summary>
+        public const string NoStatements = "no-statements";
+
+        public const string NotKrw = "not-krw";
+    }
+
+    public sealed record Report(string RceptNo, string Name, DateOnly Filed, bool Correction);
+
+    /// <summary>One period of one company, as written to <c>derived/filings/</c>. Amounts in KRW.</summary>
+    public sealed record FilingPeriod(
+        DateOnly End,
+        string ReprtCode,
+        string Kind,
+        string FiscalYearEnd,
+        IReadOnlyList<Report> Reports,
+        string Status,
+        string? FsDiv = null,
+        int? BsnsYear = null,
+        string? ValuesRceptNo = null,
+        DateOnly? ValuesFiled = null,
+        bool? ValuesFromCorrection = null,
+        string? IncomeStatement = null,
+        bool? BalanceSheetSplit = null,
+        SortedDictionary<string, decimal>? Balance = null,
+        SortedDictionary<string, decimal>? Income = null,
+        SortedDictionary<string, decimal>? Cumulative = null,
+        SortedDictionary<string, decimal>? Quarter = null,
+        DateOnly? QuarterKnownFrom = null,
+        string? QuarterProblem = null,
+        IReadOnlyList<string>? Blank = null,
+        SortedDictionary<string, List<string>>? Lines = null)
+    {
+        [JsonIgnore]
+        public IReadOnlyList<(string Part, string AccountId, string Name)> Unmatched { get; init; } = [];
+    }
+
+    public sealed record CompanyFilings(
+        int Version,
+        string AccountTable,
+        string CorpCode,
+        string Code,
+        string Name,
+        int AccMt,
+        IReadOnlyList<FilingPeriod> Periods);
+
+    public int Run(DateOnly today)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var companies = DartFinancialStatements.ReadCompanies(store);
+        var all = new List<CompanyFilings>();
+        var unknownPeriod = 0;
+        foreach (var company in companies)
+        {
+            var periods = company.Filings is null
+                ? []
+                : DartFinancialStatements.PeriodsOf(company.CorpCode, company.AccMt, company.Filings, today, _ => unknownPeriod++);
+            var derived = Derive(company, periods);
+            var file = new CompanyFilings(FileVersion, table.Version, company.CorpCode, company.Code, company.Name, company.AccMt, derived);
+            store.WriteAtomic(FilingsPath(company.CorpCode), JsonSerializer.SerializeToUtf8Bytes(file, JsonOptions));
+            all.Add(file);
+        }
+
+        var withValues = all.Sum(c => c.Periods.Count(p => p.Status == Status.Ok));
+        var text = Write(all, unknownPeriod, today);
+        store.WriteAtomic(ReportPath, Encoding.UTF8.GetBytes(text.Markdown));
+        foreach (var line in text.Console)
+        {
+            output.WriteLine(line);
+        }
+
+        output.WriteLine($"회사마다: {store.PathOf(Path.Combine(MfHistoryStore.Derived, "filings"))}");
+        output.WriteLine($"보고서: {store.PathOf(ReportPath)}");
+        if (withValues == 0)
+        {
+            output.WriteLine(string.Create(inv,
+                $"받아 둔 재무제표가 없습니다. 먼저 'stonk-research mf-history fetch --dart-fs'를 돌리십시오 (회사 {companies.Count:N0}개)."));
+            return BacktestCommandLine.ExitFailed;
+        }
+
+        return BacktestCommandLine.ExitOk;
+    }
+
+    /// <summary>The derived periods of one company, oldest first.</summary>
+    internal List<FilingPeriod> Derive(DartFinancialStatements.Company company, IReadOnlyList<DartFinancialStatements.Period> periods)
+    {
+        var result = new List<FilingPeriod>();
+        foreach (var period in periods)
+        {
+            var reports = company.Filings!
+                .Where(f => period.ReceiptNumbers.Contains(f.RceptNo))
+                .OrderBy(f => f.Filed)
+                .ThenBy(f => f.RceptNo, StringComparer.Ordinal)
+                .Select(f => new Report(f.RceptNo, f.ReportName, f.Filed, f.Correction))
+                .ToList();
+            var end = new DateOnly(period.EndYear, period.EndMonth, DateTime.DaysInMonth(period.EndYear, period.EndMonth));
+            var fiscalYearEnd = string.Create(CultureInfo.InvariantCulture, $"{period.FiscalYearEnd:0000}-{(period.FiscalYearEndsInDecember ? 12 : company.AccMt):00}");
+            var basic = new FilingPeriod(end, period.ReprtCode, DartFinancialStatements.ReprtName(period.ReprtCode), fiscalYearEnd, reports, Status.NoStatements);
+
+            if (DartFinancialStatements.FindAnswer(store, period) is not { } answer)
+            {
+                result.Add(basic);
+                continue;
+            }
+
+            var lines = DartLine.Parse(answer.Body);
+            var filed = PointInTime.ValuesFiled(company.Filings!.Where(f => period.ReceiptNumbers.Contains(f.RceptNo)), answer.RceptNo);
+            basic = basic with
+            {
+                FsDiv = answer.FsDiv,
+                BsnsYear = answer.Year,
+                ValuesRceptNo = answer.RceptNo,
+                ValuesFiled = filed?.Filed,
+                ValuesFromCorrection = filed?.FromCorrection
+            };
+            if (lines.Any(l => l.Currency.Length > 0 && l.Currency != "KRW"))
+            {
+                result.Add(basic with { Status = Status.NotKrw });
+                continue;
+            }
+
+            var reading = table.Read(lines);
+            var income = table.Accounts.Where(a => a.IsIncome).Select(a => a.Key).ToHashSet(StringComparer.Ordinal);
+            var derived = basic with
+            {
+                Status = Status.Ok,
+                IncomeStatement = reading.IncomeStatement,
+                BalanceSheetSplit = reading.BalanceSheetSplit,
+                Balance = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => !income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
+                Income = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
+                Cumulative = new SortedDictionary<string, decimal>(reading.Cumulative, StringComparer.Ordinal),
+                Blank = table.Accounts.Where(a => !reading.Amounts.ContainsKey(a.Key)).Select(a => a.Key).ToList(),
+                Lines = new SortedDictionary<string, List<string>>(reading.Lines, StringComparer.Ordinal),
+                Unmatched = reading.Unmatched
+            };
+            result.Add(derived);
+        }
+
+        // The quarter's three months: the report's own amount for 1분기, 반기, 3분기 (DART gives three months);
+        // annual less the same fiscal year's third-quarter nine months for the fourth (docs, 2 "TTM").
+        for (var i = 0; i < result.Count; i++)
+        {
+            var p = result[i];
+            if (p.Status != Status.Ok)
+            {
+                continue;
+            }
+
+            if (p.ReprtCode != "11011")
+            {
+                result[i] = p with { Quarter = p.Income, QuarterKnownFrom = p.ValuesFiled };
+                continue;
+            }
+
+            var thirdEnd = new DateOnly(p.End.Year, p.End.Month, 1).AddMonths(-3);
+            var third = result.FirstOrDefault(q => q.ReprtCode == "11014" && q.End.Year == thirdEnd.Year && q.End.Month == thirdEnd.Month);
+            result[i] = FourthQuarter(p, third);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// The fourth quarter of a fiscal year: the annual report's amounts less the third quarter's nine months, known
+    /// from the later of the two reports' value dates. Null amounts and a reason when it cannot be made.
+    /// </summary>
+    public static FilingPeriod FourthQuarter(FilingPeriod annual, FilingPeriod? third)
+    {
+        string? problem = third switch
+        {
+            null => "같은 회계연도의 3분기보고서가 없음",
+            { Status: not Status.Ok } => "3분기 재무제표가 없음",
+            _ when third.FsDiv != annual.FsDiv => "사업보고서와 3분기의 연결·별도가 다름",
+            _ when third.Cumulative is null || !third.Cumulative.ContainsKey("OperatingIncome") => "3분기 영업이익의 누적(thstrm_add_amount)이 없음",
+            _ when annual.Income is null || !annual.Income.ContainsKey("OperatingIncome") => "사업보고서에 영업이익이 없음",
+            _ => null
+        };
+        if (problem is not null)
+        {
+            return annual with { QuarterProblem = problem };
+        }
+
+        var quarter = new SortedDictionary<string, decimal>(StringComparer.Ordinal);
+        foreach (var key in annual.Income!.Keys.Union(third!.Cumulative!.Keys))
+        {
+            quarter[key] = annual.Income.GetValueOrDefault(key) - third.Cumulative.GetValueOrDefault(key);
+        }
+
+        DateOnly? from = annual.ValuesFiled is { } a && third.ValuesFiled is { } t ? (a > t ? a : t) : null;
+        return annual with { Quarter = quarter, QuarterKnownFrom = from };
+    }
+
+    // ---- the report ----
+
+    private sealed record ReportText(string Markdown, IReadOnlyList<string> Console);
+
+    private ReportText Write(List<CompanyFilings> all, int unknownPeriod, DateOnly today)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var periods = all.SelectMany(c => c.Periods).ToList();
+        var ok = periods.Where(p => p.Status == Status.Ok).ToList();
+        var required = table.Accounts.Where(a => a.Required).Select(a => a.Key).ToList();
+        var cells = ok.Count * table.Accounts.Count;
+        var blankCells = ok.Sum(p => p.Blank!.Count);
+        var blankRequired = ok.Sum(p => p.Blank!.Count(required.Contains));
+        var fromCorrection = ok.Count(p => p.ValuesFromCorrection == true);
+        var annual = ok.Where(p => p.ReprtCode == "11011").ToList();
+        var noQuarter = annual.Where(p => p.QuarterProblem is not null).ToList();
+        var notSplit = ok.Count(p => p.BalanceSheetSplit == false);
+        var cis = ok.Count(p => p.IncomeStatement == "CIS");
+
+        static string Pct(int part, int whole) => whole == 0 ? "-" : (100.0 * part / whole).ToString("0.0", CultureInfo.InvariantCulture) + "%";
+
+        var console = new List<string>
+        {
+            string.Create(inv, $"계정 맞추기: 회사 {all.Count:N0}개, (회사, 기간) {periods.Count:N0}개 가운데 재무제표를 읽은 것 {ok.Count:N0}개 (계정 표 {table.Version}, {table.Source})"),
+            string.Create(inv, $"  계정 표 빈칸 비율 {Pct(blankCells, cells)} ({blankCells:N0} / {cells:N0}칸), 필수 줄(영업이익·유동자산·유동부채)을 못 찾은 칸 {blankRequired:N0}"),
+            string.Create(inv, $"  값이 정정본의 것인 기간 {fromCorrection:N0}개 (P3: 정정 접수일부터 씀), 4분기 3개월 영업이익을 못 만든 사업보고서 {noQuarter.Count:N0} / {annual.Count:N0}"),
+            string.Create(inv, $"  필수 줄을 못 찾은 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.Blank!.Any(required.Contains))):N0}개 (회사마다의 수는 보고서에)")
+        };
+
+        var md = new StringBuilder();
+        md.AppendLine("# 계정 맞추기 보고서 (`derived/filings`)");
+        md.AppendLine();
+        md.AppendLine("> 출처: 금융감독원 전자공시시스템 OpenDART (단일회사 전체 재무제표). 이 파일과 `derived/`는 연구용 PC에만 둡니다 (docs/magic-formula-history.md, 1).");
+        md.AppendLine();
+        md.AppendLine(inv, $"- 계정 표: `{table.Version}` ({table.Source}), 계정 {table.Accounts.Count}개 가운데 필수 {required.Count}개 ({string.Join(", ", required)})");
+        md.AppendLine(inv, $"- 회사 {all.Count:N0}개, (회사, 기간) {periods.Count:N0}개: 재무제표를 읽음 {ok.Count:N0}, 재무제표 없음 {periods.Count(p => p.Status == Status.NoStatements):N0}, 원화가 아님 {periods.Count(p => p.Status == Status.NotKrw):N0}");
+        md.AppendLine(inv, $"- 이름에 `(YYYY.MM)`이 없어 기간을 정하지 못한 보고서 {unknownPeriod:N0}건 (읽지 않음)");
+        md.AppendLine(inv, $"- **계정 표 빈칸 비율: {Pct(blankCells, cells)}** ({blankCells:N0} / {cells:N0}칸 = 읽은 기간 × 계정). 매각예정·배출부채·지주사 조정처럼 대개 없는 계정도 셈에 들어 있으므로 아래 계정마다의 비율과 함께 봅니다");
+        md.AppendLine(inv, $"- 필수 줄을 못 찾은 칸: {blankRequired:N0}. 유동자산이나 유동부채가 없는 기간 {notSplit:N0}개 (지금 스크리너처럼 \"미구분 재무제표\"로 빠짐)");
+        md.AppendLine(inv, $"- 손익을 포괄손익계산서(CIS)에서 읽은 기간: {cis:N0}");
+        md.AppendLine(inv, $"- 값이 정정본의 것인 기간: {fromCorrection:N0} (P3: 그 기간은 정정 접수일부터 씀, 그전에는 앞 분기까지)");
+        md.AppendLine(inv, $"- 4분기 3개월 영업이익 (사업보고서 − 3분기 누적): 사업보고서 {annual.Count:N0}개 가운데 못 만듦 {noQuarter.Count:N0}");
+        foreach (var g in noQuarter.GroupBy(p => p.QuarterProblem!).OrderByDescending(g => g.Count()))
+        {
+            md.AppendLine(inv, $"  - {g.Key}: {g.Count():N0}");
+        }
+
+        md.AppendLine(inv, $"- 오늘({today:yyyy-MM-dd})의 피드에 쓸 수 있는 최근 기간은 접수일 규칙 `--filing-lag-days {filingLagDays}`(접수일 ≤ 그날 − {filingLagDays}일)로 셉니다");
+        md.AppendLine();
+
+        md.AppendLine("## 계정마다");
+        md.AppendLine();
+        md.AppendLine("| 계정 | WiseReport | 어디서 | 빈칸 | 빈칸 비율 |");
+        md.AppendLine("| --- | --- | --- | --- | --- |");
+        foreach (var a in table.Accounts)
+        {
+            var blank = ok.Count(p => p.Blank!.Contains(a.Key));
+            md.AppendLine(inv, $"| {(a.Required ? "**" + Cell(a.Label) + "**" : Cell(a.Label))} (`{a.Key}`) | {a.Wise} | {a.Where} | {blank:N0} / {ok.Count:N0} | {Pct(blank, ok.Count)} |");
+        }
+
+        md.AppendLine();
+        md.AppendLine("## 회사마다");
+        md.AppendLine();
+        md.AppendLine("- 필수 줄 못 찾음: 읽은 기간마다 영업이익·유동자산·유동부채 가운데 못 찾은 줄의 수의 합");
+        md.AppendLine("- 맞추지 못한 줄: 유동·비유동 자산·부채 아래의, 어느 계정도 가져가지 않은 줄 (기간에 걸쳐 다른 것만). 표가 놓친 줄일 수 있음");
+        md.AppendLine("- 빈칸 비율: 읽은 기간 × 계정 가운데 줄이 없는 칸");
+        md.AppendLine();
+        md.AppendLine("| 종목코드 | 이름 | 기간 | 읽음 | 필수 줄 못 찾음 | 맞추지 못한 줄 | 빈칸 비율 | 4분기 못 만듦 | 정정본 값 | 오늘 피드의 최근 기간 |");
+        md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+        foreach (var c in all.OrderBy(c => c.Code, StringComparer.Ordinal))
+        {
+            var cOk = c.Periods.Where(p => p.Status == Status.Ok).ToList();
+            var missingRequired = cOk.Sum(p => p.Blank!.Count(required.Contains));
+            var unmatched = cOk.SelectMany(p => p.Unmatched).Distinct().Count();
+            var blank = cOk.Sum(p => p.Blank!.Count);
+            var latest = PointInTime.LatestOn(cOk, p => p.ValuesFiled, p => p.End, today, filingLagDays);
+            md.AppendLine(inv,
+                $"| {c.Code} | {Cell(c.Name)} | {c.Periods.Count:N0} | {cOk.Count:N0} | {missingRequired:N0} | {unmatched:N0} | {Pct(blank, cOk.Count * table.Accounts.Count)} | {cOk.Count(p => p.QuarterProblem is not null):N0} | {cOk.Count(p => p.ValuesFromCorrection == true):N0} | {(latest is null ? "-" : $"{latest.End:yyyy.MM} {latest.Kind}")} |");
+        }
+
+        md.AppendLine();
+        var unmatchedAll = all
+            .SelectMany(c => c.Periods.Where(p => p.Status == Status.Ok).SelectMany(p => p.Unmatched).Distinct().Select(u => (c.CorpCode, u)))
+            .GroupBy(x => (x.u.Part, x.u.AccountId, Name: AccountTable.Normalize(x.u.Name)))
+            .Select(g => (g.Key, Companies: g.Select(x => x.CorpCode).Distinct().Count(), Example: g.First().u.Name))
+            .OrderByDescending(x => x.Companies)
+            .ThenBy(x => x.Key.Part, StringComparer.Ordinal)
+            .ThenBy(x => x.Key.Name, StringComparer.Ordinal)
+            .ToList();
+        md.AppendLine("## 맞추지 못한 줄 (계정 표를 고칠 곳)");
+        md.AppendLine();
+        md.AppendLine(inv, $"어느 계정도 가져가지 않은 줄 {unmatchedAll.Count:N0}가지, 회사 수가 많은 앞 80개. 식에 드는 줄(현금성 자산, 이자 붙는 부채, 유형자산, 이자 없는 비유동부채 등)이면 `dart-accounts.json`의 그 계정에 `ids`나 `names`로 더하고 `version`을 올립니다. 구역: CA 유동자산, NCA 비유동자산, CL 유동부채, NCL 비유동부채.");
+        md.AppendLine();
+        md.AppendLine("| 구역 | account_id | 이름 | 회사 수 |");
+        md.AppendLine("| --- | --- | --- | --- |");
+        foreach (var u in unmatchedAll.Take(80))
+        {
+            md.AppendLine(inv, $"| {u.Key.Part} | {Cell(u.Key.AccountId)} | {Cell(u.Example)} | {u.Companies:N0} |");
+        }
+
+        md.AppendLine();
+        return new ReportText(md.ToString(), console);
+    }
+
+    private static string Cell(string text) => text.Replace("|", "/", StringComparison.Ordinal).ReplaceLineEndings(" ");
+}
