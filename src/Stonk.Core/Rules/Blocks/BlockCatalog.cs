@@ -80,8 +80,9 @@ public sealed class ExitBlockType(string name, string description, Func<RuleSett
 /// (docs/rule-blocks.md). A combination can only name these blocks and set their
 /// numbers.
 ///
-/// Step 1 of the plan: the frame and the reference interpreter, with the two old
-/// rule types as blocks. Nothing reads a combination from a recipe yet (step 4).
+/// Steps 1 and 2 of the plan: the frame and the reference interpreter, the two old
+/// rule types as blocks, the gap and VWAP blocks and the two optional exits.
+/// Nothing reads a combination from a recipe yet (step 4).
 /// </summary>
 public static class BlockCatalog
 {
@@ -90,6 +91,17 @@ public static class BlockCatalog
 
     public const string OpeningRangeBreakout = RuleCatalog.OpeningRangeBreakout;
     public const string OversoldRebound = RuleCatalog.OversoldRebound;
+    public const string GapDown = "gap-down";
+    public const string GapUp = "gap-up";
+    public const string VwapBelow = "vwap-below";
+    public const string VwapAbove = "vwap-above";
+
+    /// <summary>The optional exits' names.</summary>
+    public const string PreviousCloseTarget = "previous-close-target";
+    public const string VwapTarget = "vwap-target";
+
+    private const string GapFamily = "gap";
+    private const string VwapFamily = "vwap";
 
     /// <summary>
     /// Most entry blocks a combination may have. The research search makes fewer
@@ -108,6 +120,14 @@ public static class BlockCatalog
     public static readonly RuleNumber ExitBy = new(
         "exitByMinute", 10m, 375m, true,
         "minutes after the market open from which a holding is sold and nothing new is bought (375 = 15:15, the flatten time)");
+
+    private static readonly RuleNumber GapPercent = new(
+        "gapPercent", 0.5m, 10m, false,
+        "gap between the previous close and the day's open, in percent of the previous close");
+
+    private static readonly RuleNumber DistancePercent = new(
+        "distancePercent", 0.3m, 5m, false,
+        "distance of the last close from the day's VWAP so far, in percent of the VWAP");
 
     /// <summary>The three exit numbers every combination has, in the order they are asked.</summary>
     public static IReadOnlyList<RuleNumber> ExitNumbers { get; } = [ExitBy, TakeProfit, StopLoss];
@@ -131,11 +151,44 @@ public static class BlockCatalog
                 new RuleNumber("dropPercent", 0.5m, 15m, false, "fall from the day's high so far to the low after it, in percent"),
                 new RuleNumber("reboundPercent", 0.1m, 5m, false, "rise of the last close above that low, in percent")
             ],
-            (n, _) => new OversoldReboundBlock(n["dropPercent"], n["reboundPercent"]))
+            (n, _) => new OversoldReboundBlock(n["dropPercent"], n["reboundPercent"])),
+        new EntryBlockType(
+            GapDown,
+            GapFamily,
+            "갭 하락: 그날 시가가 전일 종가보다 gapPercent% 이상 낮게 시작했고, 방금 끝난 봉의 종가가 아직 전일 종가보다 낮을 때 참 (갭을 메우지 않음). 전일 종가를 모르면 거짓.",
+            [GapPercent],
+            (n, _) => new GapBlock(down: true, n["gapPercent"])),
+        new EntryBlockType(
+            GapUp,
+            GapFamily,
+            "갭 상승: 그날 시가가 전일 종가보다 gapPercent% 이상 높게 시작했고, 방금 끝난 봉의 종가가 아직 전일 종가보다 높을 때 참. 전일 종가를 모르면 거짓.",
+            [GapPercent],
+            (n, _) => new GapBlock(down: false, n["gapPercent"])),
+        new EntryBlockType(
+            VwapBelow,
+            VwapFamily,
+            "VWAP 아래: 방금 끝난 봉의 종가가 장 시작부터 그 봉까지의 VWAP보다 distancePercent% 이상 낮을 때 참. 거래량이 0이면 거짓.",
+            [DistancePercent],
+            (n, _) => new VwapDistanceBlock(below: true, n["distancePercent"])),
+        new EntryBlockType(
+            VwapAbove,
+            VwapFamily,
+            "VWAP 위: 방금 끝난 봉의 종가가 장 시작부터 그 봉까지의 VWAP보다 distancePercent% 이상 높을 때 참. 거래량이 0이면 거짓.",
+            [DistancePercent],
+            (n, _) => new VwapDistanceBlock(below: false, n["distancePercent"]))
     ];
 
-    // The optional exits (previous-close-target, vwap-target) come with step 2.
-    private static readonly IReadOnlyList<ExitBlockType> ExitTypes = [];
+    private static readonly IReadOnlyList<ExitBlockType> ExitTypes =
+    [
+        new ExitBlockType(
+            PreviousCloseTarget,
+            "전일 종가 목표: 종가가 전일 종가에 닿으면 판다 (전일 종가 이하에서 샀으면 그 이상, 위에서 샀으면 그 이하). 전일 종가를 모르면 쓰이지 않는다.",
+            _ => new PreviousCloseTargetExit()),
+        new ExitBlockType(
+            VwapTarget,
+            "VWAP 목표: 종가가 그날 VWAP에 닿으면 판다 (평균 매수가가 VWAP 이하면 그 이상, 위면 그 이하).",
+            _ => new VwapTargetExit())
+    ];
 
     public static IReadOnlyList<EntryBlockType> Entries => EntryTypes;
 
