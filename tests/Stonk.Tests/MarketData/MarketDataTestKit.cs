@@ -85,6 +85,10 @@ internal sealed class MarketDataHarness : IDisposable
 
     public CapturingLogger<MarketDataService> Log { get; private set; } = new();
 
+    public CapturingLogger<ExtraBars> ExtraLog { get; private set; } = new();
+
+    public ExtraBars Extra { get; private set; } = null!;
+
     public MinuteBarRecorder Recorder { get; private set; } = null!;
 
     public MarketDataStorage Storage { get; private set; } = null!;
@@ -152,6 +156,8 @@ internal sealed class MarketDataHarness : IDisposable
             Time,
             OutboxLog);
         Outbox = outbox;
+        ExtraLog = new CapturingLogger<ExtraBars>();
+        Extra = new ExtraBars(options, Microsoft.Extensions.Options.Options.Create(OutboxOptions), Storage, Client, Time, ExtraLog);
         return new MarketDataService(
             options,
             Broker,
@@ -166,6 +172,7 @@ internal sealed class MarketDataHarness : IDisposable
             Log,
             DayLog,
             outbox,
-            new MarketDataDiskGuard(options, Storage, DiskLog, () => FreeBytes));
+            new MarketDataDiskGuard(options, Storage, DiskLog, () => FreeBytes),
+            Extra);
     }
 }

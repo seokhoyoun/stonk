@@ -1,6 +1,6 @@
 # 지난날의 마법공식 순위를 다시 만들기 (설계)
 
-> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`), 8단계(검증 쪽의 감시 종목 시세 비율과 `producer`), 9단계(빠진 분봉 목록 `mf-history bars-request`와 `bar-request verify`, [bar-request-format.md](bar-request-format.md)), 10단계(서버가 목록을 받아 놓는 `stonk-bar-request-fetch`, 기본은 꺼짐)만 코드가 있고, 서버가 빠진 분봉을 받는 쪽(11~12단계)은 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
+> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`), 8단계(검증 쪽의 감시 종목 시세 비율과 `producer`), 9단계(빠진 분봉 목록 `mf-history bars-request`와 `bar-request verify`, [bar-request-format.md](bar-request-format.md)), 10단계(서버가 목록을 받아 놓는 `stonk-bar-request-fetch`, 기본은 꺼짐), 11단계(워커가 빠진 분봉을 받아 `stonk-extra-*` 묶음으로 내놓고 `stonk-data-sync`가 올리는 것, `MarketData__ExtraBarsEnabled`, 기본은 꺼짐, [bar-request-format.md의 "서버가 받기"](bar-request-format.md#서버가-받기-워커-marketdataextrabarsenabled))만 코드가 있고, 연구용 PC가 그 묶음을 받아 더하는 쪽(12단계)은 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
 
 연구용 PC의 `search`와 `run`이 지난날을 돌릴 때, 그날 아침에 알 수 있었던 마법공식 목록을 쓰게 하려는 것입니다. 지금은 그날의 목록이 없으면 오늘의 목록(또는 시세가 있는 모든 종목)으로 지난날을 돌리게 됩니다. 나중에 좋아진 종목만 골라 과거를 돌리는 셈이고(미리 보기 편향), 그사이 상장폐지된 회사는 목록에 아예 없습니다(생존 편향). [backtest.md의 "감시 종목"](backtest.md#감시-종목)이 이미 경고하는 문제입니다.
 
@@ -540,7 +540,7 @@ rclone copyto <연구 폴더>/mf-history/request.json "<remote>:stonk-data/bar-r
 
 ### 서버: 받기 (워커, 장 밖 시간)
 
-받는 일은 워커의 기록 쪽(`MarketDataHostedService`)이 합니다. 토큰과 호출 간격을 매매 루프·과거 분봉 받기와 하나로 나눠 써야 하기 때문입니다 (따로 프로세스를 돌리면 토큰을 서로 끊거나 한도를 두 배로 씁니다, [market-data.md](market-data.md#접근-토큰을-나눠-쓰는-것)).
+(11단계, 있음. 설정, 상태, 로그, 켜는 법은 [bar-request-format.md의 "서버가 받기"](bar-request-format.md#서버가-받기-워커-marketdataextrabarsenabled).) 받는 일은 워커의 기록 쪽(`MarketDataHostedService`)이 합니다. 토큰과 호출 간격을 매매 루프·과거 분봉 받기와 하나로 나눠 써야 하기 때문입니다 (따로 프로세스를 돌리면 토큰을 서로 끊거나 한도를 두 배로 씁니다, [market-data.md](market-data.md#접근-토큰을-나눠-쓰는-것)).
 
 | 설정 (`/etc/stonk/stonk.env`) | 기본값 | 뜻 |
 | --- | --- | --- |
@@ -551,7 +551,7 @@ rclone copyto <연구 폴더>/mf-history/request.json "<remote>:stonk-data/bar-r
 - **언제**: 과거 분봉 받기와 같은 장 밖 시간에만, 그리고 **과거 분봉 받기가 할 일이 없거나 용량 한도로 기다리는 동안만** 합니다. 장이 열렸을 수 있는 동안, 디스크 여유 하한(`LowDiskFreeMegabytes`) 아래에서는 하지 않습니다. 매매 종목의 기록과 매매는 이 일과 상관없이 돕니다.
 - **어떻게**: (종목, 날)마다 지금의 `TossMinuteBarClient.GetMinuteBarsAsync`를 그대로 부릅니다. 그날 15:31 봉부터 `before`로 앞으로 넘어가며 정규장 봉만 남기고, 시각에서 1분을 빼고, `adjusted=false`입니다. 정규장 391분은 200개씩 **2번**이면 닿습니다 (넥스트레이드 종목도 15:31에서 시작하므로 2번). 호출 간격은 지금과 같은 초당 10회 상한이고, 쌍마다 `FetchPauseMilliseconds`(기본 0.3초)를 쉽니다.
 - **어디에**: 서버의 분봉 폴더(`minute/`)가 아니라 따로 `market-data/extra/YYYY-MM-DD/<종목>.csv`에 [분봉 파일 형식](minute-bar-format.md) 그대로(출처 `toss-candles`) 씁니다. 그래서 서버에 두는 창, 업로드 뒤 비운 날(`released.json`), 하루 묶음, 매매 루프가 읽는 최근 7일은 아무것도 바뀌지 않습니다. 지금 "비운 날은 새 종목을 위해 다시 받지 않는다"는 규칙이 막던 것(그날의 묶음이 일부 종목만으로 다시 올라가 연구용 PC의 그날을 통째로 바꾸는 것)이 생기지 않습니다.
-- **이미 있는 것**: 서버의 `minute/D/<종목>.csv`가 있으면 받지 않습니다 (하루 묶음으로 이미 갔거나 갈 것).
+- **이미 있는 것**: 서버의 `minute/D/<종목>.csv`가 있으면 받지 않습니다 (하루 묶음으로 이미 갔거나 갈 것). 상태에는 `on-server`로 적습니다.
 - **상태**: `market-data/state/extra.json`에 (종목, 날)마다 `fetched`, `no-bars`, `unknown-symbol`, `failed`(시도 수)를 적습니다. 다시 시작해도 남은 것부터 이어 가고, 받은 것은 새 목록에 다시 나와도 받지 않습니다.
 - 실패는 지금의 과거 분봉 받기와 같습니다: 1, 2, 4, …분으로 물러나 최대 60분, 429면 `Retry-After`만큼, 실패한 쌍은 줄의 뒤로. 다섯 번 실패한 쌍은 `failed`로 두고 넘어갑니다.
 
@@ -563,7 +563,7 @@ rclone copyto <연구 폴더>/mf-history/request.json "<remote>:stonk-data/bar-r
 | --- | --- | --- |
 | 봉이 옴 | `extra/`에 씀, `fetched` | 시세 폴더에 더함 |
 | 성공했지만 그날의 정규장 봉이 하나도 없음 | `no-bars`로 적고 넘어감 (휴장일을 다루는 지금의 `backfill.json`과 같음) | 시세가 그날 거래량이 있다고 하면 "토스에 없음"으로 셈 |
-| 종목이 없다는 오류 (4xx, 종목 코드 문제) | 그 종목의 가장 늦은 날로 한 번 물어 같은 답이면 **그 종목의 모든 날을 `unknown-symbol`로 적고 더 묻지 않음** (호출을 아낌) | "토스에 없는 종목"으로 셈 |
+| 종목이 없다는 오류 (4xx, 종목 코드 문제) | 그 종목의 가장 늦은 날로 한 번 물어 같은 답이면 **그 종목의 모든 날을 `unknown-symbol`로 적고 더 묻지 않음** (호출을 아낌). 구현: 400·404·422를 이렇게 보고, "같은 답"은 같은 HTTP 상태와 오류 코드. 그 종목에 봉을 준 날이 이미 있으면 되묻지 않고 한 번의 실패로 셈 | "토스에 없는 종목"으로 셈 |
 | 그 밖의 오류 | 물러났다가 다시, 다섯 번이면 `failed` | "받지 못함"으로 셈, 다음 목록에 다시 넣을 수 있음 |
 
 - 받지 못한 몫의 생존 편향은 남습니다. 숨기지 않고 셉니다: 서버는 목록마다의 결과를 `stonk-extra-status.json`(요청 아이디, 쌍마다의 상태, 합계)으로 쓰고, 연구용 PC의 `mf-history bars-coverage`가 상위 30의 종목·날을 "하루 묶음에 있음 / 받아서 있음 / 토스에 없음 / 거래정지 / 아직"으로 나눠 `reports/bars-coverage.md`에 적습니다. 검증 보고서의 시세 유무 비율([5의 "같이 바꾸는 것"](#5-내놓는-것---feed-history가-읽는-피드-폴더))과 함께 봅니다.

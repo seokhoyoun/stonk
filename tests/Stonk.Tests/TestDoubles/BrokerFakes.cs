@@ -297,6 +297,9 @@ internal sealed class FakeBarClient(TimeProvider time) : IMinuteBarClient
 
     public Func<string, DateOnly, bool>? FailWhen { get; set; }
 
+    /// <summary>An exception to throw for a whole-day query, or <c>null</c> to answer it.</summary>
+    public Func<string, DateOnly, Exception?>? ThrowFor { get; set; }
+
     public DateOnly? EarliestAvailableDate { get; set; }
 
     public List<(string Symbol, int Count, DateTimeOffset At)> RecentRequests { get; } = [];
@@ -349,6 +352,11 @@ internal sealed class FakeBarClient(TimeProvider time) : IMinuteBarClient
         {
             FailuresToThrow = Math.Max(0, FailuresToThrow - 1);
             throw new InvalidOperationException("Toss candle query failed: HTTP 500 unknown (stub failure).");
+        }
+
+        if (ThrowFor?.Invoke(symbol, date) is { } exception)
+        {
+            throw exception;
         }
 
         return Task.FromResult(Bars.TryGetValue((symbol, date), out var bars) ? bars : []);

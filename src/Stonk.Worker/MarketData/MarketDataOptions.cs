@@ -97,6 +97,25 @@ public sealed class MarketDataOptions
     /// </summary>
     public int RecordParallelQueries { get; set; } = 3;
 
+    /// <summary>
+    /// Off by default. When on, the worker also fetches the minute bars of the research PC's list of
+    /// missing bars (<see cref="ExtraRequestFile"/>, docs/bar-request-format.md) into <c>extra/</c>, never
+    /// into <c>minute/</c>: only while the market is closed, only while the backfill has nothing to do
+    /// (or waits for room), through the same candle client, token and rate limit as everything else.
+    /// Needs the daily archives (<c>DataOutbox:Enabled</c>), the only way the bars leave the server.
+    /// When off, the list is not even read.
+    /// </summary>
+    public bool ExtraBarsEnabled { get; set; }
+
+    /// <summary>The list stonk-bar-request-fetch puts in place (read only).</summary>
+    public string ExtraRequestFile { get; set; } = "/var/lib/stonk/bar-requests/current.json";
+
+    /// <summary>
+    /// Room for extra bars not yet confirmed uploaded (the files in <c>extra/</c> and their archives in the
+    /// outbox). At this size fetching waits until stonk-data-sync confirms uploads. 0 means no cap.
+    /// </summary>
+    public int ExtraMaxMegabytes { get; set; } = 512;
+
     /// <summary>Seconds between two checks for work while there is none.</summary>
     public int IdleSeconds { get; set; } = 5;
 }

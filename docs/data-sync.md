@@ -43,6 +43,9 @@
 │   ├── current.json                  # 서버가 받아 가는 레시피 (stonk-recipe-fetch)
 │   └── history/                      # 지난 레시피. 서버는 읽지 않습니다
 │       └── recipe-20261218-180000.json
+├── extra/                            # 서버 → 연구용 PC. 빠진 분봉 (MarketData__ExtraBarsEnabled를 켰을 때만, bar-request-format.md)
+│   ├── stonk-extra-2023-03-02-01.tar.gz
+│   └── stonk-extra-status.json       # 목록의 종목·날마다 서버가 받은 결과
 ├── bar-requests/                     # 연구용 PC → 서버. 빠진 분봉 목록 (bar-request-format.md)
 │   ├── current.json                  # 서버가 받아 가는 목록 (stonk-bar-request-fetch, 켰을 때만)
 │   └── history/                      # 지난 목록. 서버는 읽지 않습니다
@@ -50,7 +53,7 @@
     └── magic-formula-2026-12-18.md
 ```
 
-- 서버는 `daily/`에만 씁니다. `rclone copy`는 원격의 파일을 지우지 않으므로 서버의 묶음 폴더가 용량 한도로 오래된 날을 지워도 원격에는 남습니다.
+- 서버는 `daily/`에만 씁니다 (빠진 분봉 받기를 켠 서버는 `extra/`에도). `rclone copy`는 원격의 파일을 지우지 않으므로 서버의 묶음 폴더가 용량 한도로 오래된 날을 지워도 원격에는 남습니다.
 - `recipes/`는 연구용 PC가 사람의 명령으로 씁니다. 서버는 `recipes/current.json`만 읽고(64KB까지), 워커의 검사를 통과한 것만 놓습니다. 올리는 명령과 서버에서 받는 유닛은 [recipes.md](recipes.md#레시피가-서버로-오는-길)에 있습니다.
 
 ## 하루 묶음에 든 것
@@ -171,6 +174,7 @@ rclone copy /var/lib/stonk-worker/outbox <remote>:<folder>/daily \
 
 - `copy`이고 `sync`가 아닙니다. 원격의 파일은 서버에서 지워지지 않습니다.
 - **업로드 영수증.** 복사가 성공하면 `rclone check <outbox> <remote>:<folder>/daily --one-way --include 'stonk-day-*.tar.gz' --match <임시 파일>`로 원격에 같은 크기와 해시로 있는 묶음을 고릅니다. 복사 전에 잰 SHA-256과 그때 다시 잰 SHA-256이 같은 묶음만 `이름<탭>크기<탭>SHA-256<탭>UTC 시각` 한 줄로 영수증에 적습니다 (그사이 워커가 그 묶음을 다시 썼으면 적지 않습니다). 이름마다 가장 새 줄 하나만 두고, 파일은 임시 이름으로 다 쓴 뒤 이름을 바꿉니다. 끝에 `done; N of M archive(s) confirmed on the remote`가 남습니다. 영수증 폴더가 없으면(재설치 전) 그렇다고 한 줄 남기고 영수증 없이 끝납니다. 그러면 워커는 어떤 날도 비우지 않습니다.
+- **빠진 분봉 (`extra/`).** 워커가 빠진 분봉을 받아 묶음 폴더에 `stonk-extra-*.tar.gz`나 `stonk-extra-status.json`을 남겼을 때만, 같은 실행이 하루 묶음 다음에 `rclone copy <outbox> <remote>:<folder>/extra --include 'stonk-extra-*.tar.gz' --include 'stonk-extra-status.json'`을 한 번 더 돌리고, 묶음은 같은 `rclone check`(`--include 'stonk-extra-*.tar.gz'`)로 확인해 **같은 영수증 파일**에 적습니다 (`extra done; N of M extra archive(s) confirmed on the remote`). 상태 파일은 올리기만 하고 영수증에 적지 않습니다. 이 유닛은 아무것도 지우지 않습니다: 워커가 영수증에 이름, 크기, SHA-256이 맞게 적힌 묶음만 묶음 폴더와 `extra/`에서 지웁니다. 그런 파일이 없는 서버(기본)에서는 이 단계가 없고, 로그도 예전과 한 줄도 다르지 않습니다. `extra/`로 올리기가 실패하면 `extra upload failed (rclone exit N)`을 남기고 유닛이 실패로 끝납니다.
 - 원격에 같은 크기와 시각의 파일이 있으면 다시 올리지 않으므로, 새 것이 없는 실행은 원격 폴더 목록을 한 번 보는 것으로 끝납니다.
 - 원격 이름이 비어 있으면 `not configured`, rclone이 없으면 `rclone is not installed`, 로그인 파일이 없으면 `rclone config … is missing`, 묶음 폴더가 아직 없으면 `outbox … does not exist yet`을 한 줄 남기고 성공으로 끝납니다. rclone이 실패하면 `upload failed (rclone exit N)`을 남기고 유닛이 실패로 끝납니다. 다음 타이머에 다시 합니다.
 - 유닛은 워커의 `/etc/stonk/stonk.env`(증권사 키)를 읽지 않고 볼 수도 없습니다(`InaccessiblePaths`). 증권사 키가 rclone에 넘어가지 않습니다. 워커의 다른 파일(분봉, 토큰, 주문 기록)도 예전처럼 읽지 못합니다. 쓸 수 있는 바깥 자리는 영수증 폴더 하나뿐입니다.

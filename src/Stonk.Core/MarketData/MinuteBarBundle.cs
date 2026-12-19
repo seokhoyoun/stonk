@@ -33,6 +33,10 @@ public sealed record MinuteBarBundleDayFile(
 /// Version 2 only: the trading-day records (watchlist and session, <see cref="TradingDayRecord"/>)
 /// the bundle holds. Absent in version 1.
 /// </param>
+/// <param name="Kind">
+/// Optional. <c>"extra"</c> marks an archive of extra bars the server fetched for the research PC's list
+/// (<see cref="ExtraArchive"/>); absent in every other bundle.
+/// </param>
 public sealed record MinuteBarBundleManifest(
     string Format,
     int Version,
@@ -49,7 +53,9 @@ public sealed record MinuteBarBundleManifest(
     IReadOnlyList<string> Sources,
     IReadOnlyList<MinuteBarBundleFile> Files,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<MinuteBarBundleDayFile>? Days = null);
+    IReadOnlyList<MinuteBarBundleDayFile>? Days = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Kind = null);
 
 /// <summary>Thrown when a bundle is damaged, incomplete, or holds something it must not.</summary>
 public sealed class MinuteBarBundleException : Exception
@@ -107,7 +113,8 @@ public static partial class MinuteBarBundle
     /// The bundle appears under its final name only when it is complete.
     /// With <paramref name="dayRecords"/> the bundle is version 2 and also holds the record
     /// of every exported day that has one. <paramref name="unixFileMode"/> is set on the file
-    /// before it gets its final name (ignored on Windows).
+    /// before it gets its final name (ignored on Windows). With <paramref name="includeSymbol"/> only
+    /// the files of the symbols it accepts go in; <paramref name="kind"/> is written into the manifest.
     /// </summary>
     public static MinuteBarBundleManifest Export(
         MinuteBarStore store,
@@ -116,7 +123,9 @@ public static partial class MinuteBarBundle
         string outputPath,
         TimeProvider? timeProvider = null,
         IReadOnlyDictionary<DateOnly, TradingDayRecord>? dayRecords = null,
-        UnixFileMode? unixFileMode = null)
+        UnixFileMode? unixFileMode = null,
+        Func<DateOnly, string, bool>? includeSymbol = null,
+        string? kind = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -146,7 +155,9 @@ public static partial class MinuteBarBundle
                         continue;
                     }
 
-                    var symbols = store.ListSymbols(date);
+                    var symbols = includeSymbol is null
+                        ? store.ListSymbols(date)
+                        : store.ListSymbols(date).Where(s => includeSymbol(date, s)).ToList();
                     if (days is not null && symbols.Count > 0 && dayRecords!.TryGetValue(date, out var record))
                     {
                         var recordBytes = TradingDayRecordFile.Serialize(record);
@@ -171,7 +182,7 @@ public static partial class MinuteBarBundle
                     }
                 }
 
-                manifest = BuildManifest(files, from, to, (timeProvider ?? TimeProvider.System).GetUtcNow(), days);
+                manifest = BuildManifest(files, from, to, (timeProvider ?? TimeProvider.System).GetUtcNow(), days, kind);
                 WriteEntry(tar, ManifestName, Utf8NoBom.GetBytes(JsonSerializer.Serialize(manifest, JsonOptions) + "\n"));
             }
 
@@ -409,7 +420,8 @@ public static partial class MinuteBarBundle
         DateOnly from,
         DateOnly to,
         DateTimeOffset createdAt,
-        IReadOnlyList<MinuteBarBundleDayFile>? days)
+        IReadOnlyList<MinuteBarBundleDayFile>? days,
+        string? kind = null)
     {
         var dates = files.Select(f => f.Date).Distinct().Order().ToList();
         return new MinuteBarBundleManifest(
@@ -427,7 +439,8 @@ public static partial class MinuteBarBundle
             TotalBytes: files.Sum(f => f.Bytes),
             Sources: files.Select(f => f.Source).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList(),
             Files: files.ToList(),
-            Days: days?.ToList());
+            Days: days?.ToList(),
+            Kind: kind);
     }
 
     private static MinuteBarFileContent ParseEntry(byte[] bytes, string symbol, DateOnly date, string path)
