@@ -1,0 +1,16 @@
+[Unit]
+Description=Fetch the list of missing minute bars three times a day, outside market hours
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/bar-request-format.md
+
+[Timer]
+# Off until a person turns it on (systemctl enable --now
+# stonk-bar-request-fetch.timer); install.sh never does. The research machine
+# uploads a new list by hand now and then; three looks a day, all outside
+# market hours, are enough. A run with nothing new reads one small file.
+OnCalendar=*-*-* 02,16,20:45:00 Asia/Seoul
+RandomizedDelaySec=5min
+# A run missed while the server was off happens soon after boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -29,7 +29,7 @@ chmod 0755 "$WORK"
 SERVER_PID=""
 GH_PID=""
 cleanup() {
-  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer stonk-status-publish.timer \
+  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer stonk-bar-request-fetch.timer stonk-status-publish.timer \
     stonk-magic-formula.timer stonk-magic-formula-upload.timer 2>/dev/null || true
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   if [ -n "$GH_PID" ]; then kill "$GH_PID" 2>/dev/null || true; fi
@@ -558,6 +558,90 @@ fi
 
 [ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
   && pass "the worker kept running, not restarted, through every recipe fetch" || bad "the worker was stopped or restarted by the recipe fetch"
+
+echo "== bar request fetch (stonk-bar-request-fetch)"
+# Off by default: install.sh never turns it on, not even once the remote and the login are there.
+[ "$(systemctl is-enabled stonk-bar-request-fetch.timer 2>/dev/null || true)" = disabled ] \
+  && pass "install.sh leaves the bar request fetch timer off, also with a remote configured" || bad "bar request fetch timer enabled by install.sh"
+[ "$(stat -c '%a %U' /var/lib/stonk/bar-requests)" = "755 stonk-sync" ] && pass "/var/lib/stonk/bar-requests is 0755 stonk-sync" || bad "/var/lib/stonk/bar-requests $(stat -c '%a %U' /var/lib/stonk/bar-requests)"
+runuser -u stonk -- touch /var/lib/stonk/bar-requests/probe 2> /dev/null && bad "the worker account can write the bar request folder" || pass "the worker account cannot write the bar request folder"
+rm -f /var/lib/stonk/bar-requests/probe
+
+# Runs stonk-bar-request-fetch.service once; prints its log, then "exit=<0|1>".
+run_bar_fetch() {
+  local cursor rc=0
+  cursor="$(journal_cursor)"
+  systemctl start stonk-bar-request-fetch.service || rc=1
+  journalctl --no-pager -o cat -u stonk-bar-request-fetch.service --after-cursor="$cursor" | sed 's/^/    | /' >&2
+  journalctl --no-pager -o cat -u stonk-bar-request-fetch.service --after-cursor="$cursor"
+  echo "exit=$rc"
+}
+
+# A made-up list; $1 = requestId, $2 = the first date.
+make_bar_request() {
+  printf '{ "format": "stonk-bar-request", "version": 1, "requestId": "%s", "createdAt": "2026-12-20T09:00:00+09:00",\n' "$1"
+  printf '  "items": [ { "symbol": "000000", "dates": ["%s", "2023-03-03"] } ] }\n' "$2"
+}
+
+# The same fake rclone as the recipe fetch above, serving /opt/fake-remote.
+install -d -m 0755 /opt/fake-remote/stonk-data/bar-requests
+remote_list=/opt/fake-remote/stonk-data/bar-requests/current.json
+placed=/var/lib/stonk/bar-requests/current.json
+if [ -n "${REAL_BUNDLE:-}" ]; then
+  validator_dir=/opt/stonk-bar-request-check
+  rm -rf "$validator_dir"
+  mkdir -p "$validator_dir"
+  tar -xzf "$REAL_BUNDLE" -C "$validator_dir" --strip-components=1 --no-same-owner
+  echo "STONK_BAR_REQUEST_VALIDATOR=$validator_dir/Stonk.Worker" >> /etc/stonk-sync/sync.env
+
+  # Not configured: no remote in sync.env.
+  make_bar_request ci-bar-request-1 2023-03-02 > "$remote_list"
+  sed -i 's/^STONK_SYNC_REMOTE=.*/STONK_SYNC_REMOTE=/' /etc/stonk-sync/sync.env
+  out="$(run_bar_fetch)"
+  grep -q 'not configured' <<< "$out" && grep -q 'exit=0' <<< "$out" && [ ! -e "$placed" ] \
+    && pass "bar request fetch not configured: one line, success, nothing placed" || bad "unconfigured bar request fetch: $out"
+  sed -i 's/^STONK_SYNC_REMOTE=.*/STONK_SYNC_REMOTE=testremote/' /etc/stonk-sync/sync.env
+
+  # Placed: checked by the real worker binary in the unit's sandbox.
+  out="$(run_bar_fetch)"
+  grep -q 'installed the bar request from the remote: id=ci-bar-request-1 symbols=1 pairs=2' <<< "$out" && grep -q 'exit=0' <<< "$out" \
+    && pass "a good list is checked by the real worker binary in the unit's sandbox and placed" || bad "good list: $out"
+  cmp -s "$remote_list" "$placed" && pass "the placed list is the remote's file" || bad "placed list differs"
+  [ "$(stat -c '%a %U' "$placed")" = "644 stonk-sync" ] && pass "the list is 0644 stonk-sync" || bad "list $(stat -c '%a %U' "$placed")"
+  runuser -u stonk -- cat "$placed" > /dev/null && pass "the worker account can read the list" || bad "the worker account cannot read the list"
+  grep -q 'READABLE\|BROKER KEY' <<< "$out" && bad "the bar request fetch can see the worker's settings or data" || pass "the bar request fetch cannot see stonk.env, the worker's data or the broker key"
+  placed_sha="$(sha256sum "$placed")"
+
+  # The same: nothing changes.
+  out="$(run_bar_fetch)"
+  grep -q 'unchanged' <<< "$out" && grep -q 'exit=0' <<< "$out" && [ "$(sha256sum "$placed")" = "$placed_sha" ] \
+    && pass "the same list again: unchanged, success" || bad "same list: $out"
+
+  # Refused by the check.
+  make_bar_request ci-bar-request-bad 2022-11-22 > "$remote_list"
+  out="$(run_bar_fetch)"
+  grep -q 'refused the bar request on the remote (refused: ' <<< "$out" && grep -q 'exit=1' <<< "$out" && [ "$(sha256sum "$placed")" = "$placed_sha" ] \
+    && pass "a list the worker's check refuses is logged, the unit fails, and the current list stays" || bad "refused list: $out"
+
+  # Too big.
+  { head -c 2100000 /dev/zero | tr '\0' ' '; make_bar_request ci-bar-request-big 2023-03-02; } > "$remote_list"
+  out="$(run_bar_fetch)"
+  grep -q 'larger than 2097152 bytes' <<< "$out" && grep -q 'exit=1' <<< "$out" && [ "$(sha256sum "$placed")" = "$placed_sha" ] \
+    && pass "an oversized download leaves the current list in place" || bad "oversized list: $out"
+
+  rm -f "$remote_list"
+  out="$(run_bar_fetch)"
+  grep -q 'no bar request on the remote' <<< "$out" && grep -q 'exit=0' <<< "$out" && [ "$(sha256sum "$placed")" = "$placed_sha" ] \
+    && pass "a list gone from the remote leaves the current list in place" || bad "missing list: $out"
+  sed -i '/^STONK_BAR_REQUEST_VALIDATOR=/d' /etc/stonk-sync/sync.env
+  rm -rf "$validator_dir"
+else
+  bad "REAL_BUNDLE is not set"
+fi
+
+[ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
+  && pass "the worker kept running, not restarted, through every bar request fetch" || bad "the worker was stopped or restarted by the bar request fetch"
+rm -f "$placed"
 rm -f /usr/local/bin/rclone /var/lib/stonk/recipes/current.json
 rm -rf /opt/fake-remote
 
