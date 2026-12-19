@@ -161,17 +161,103 @@ public sealed class PriceAdjustmentView
     }
 
     /// <summary>
+    /// Cash-dividend rows of <paramref name="symbol"/> dated after <paramref name="since"/> up to <see cref="Day"/>
+    /// that are already known on the morning of <see cref="Day"/> (<see cref="PriceAdjustment.IsDividendKnownAsOf"/>),
+    /// oldest first. Dividends disclosed after their ex-date are excluded until the morning after disclosure.
+    /// </summary>
+    public IReadOnlyList<PriceAdjustment> DividendsKnownSince(string symbol, DateOnly since)
+    {
+        ArgumentNullException.ThrowIfNull(symbol);
+        NotAfter(since, nameof(since));
+        var found = new List<PriceAdjustment>();
+        foreach (var row in _table.Rows(symbol))
+        {
+            if (row.Date > Day)
+            {
+                break;
+            }
+
+            if (row.Date > since && row.IsDividendKnownAsOf(Day))
+            {
+                found.Add(row);
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// All cash-dividend rows of <paramref name="symbol"/> with ex-dividend date after <paramref name="since"/> up to
+    /// <see cref="Day"/>, oldest first, including late-disclosed dividends so an account can record ex-date share
+    /// eligibility without recognizing the amount before <see cref="PriceAdjustment.RecognizedOn"/>.
+    /// </summary>
+    internal IReadOnlyList<PriceAdjustment> DividendsExSince(string symbol, DateOnly since)
+    {
+        ArgumentNullException.ThrowIfNull(symbol);
+        NotAfter(since, nameof(since));
+        var found = new List<PriceAdjustment>();
+        foreach (var row in _table.Rows(symbol))
+        {
+            if (row.Date > Day)
+            {
+                break;
+            }
+
+            if (row.Date > since && row.HasCashDividend)
+            {
+                found.Add(row);
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// <c>D(since→Day) = ∏ d_t</c> for <c>since &lt; t ≤ Day</c> over cash dividends known on the morning of
+    /// <see cref="Day"/> (docs/holding-period.md 5.6). Never applied to <see cref="BasePrice"/>.
+    /// </summary>
+    public decimal CumulativeDividend(string symbol, DateOnly since)
+    {
+        var product = 1m;
+        foreach (var row in DividendsKnownSince(symbol, since))
+        {
+            product *= row.EffectiveDividendFactor;
+        }
+
+        return product;
+    }
+
+    /// <summary>
+    /// Combined price-factor and known cash-dividend adjustment <c>C(since→Day) × D(since→Day)</c> for daily bars
+    /// and multi-day exits (docs/holding-period.md 5.6). Never applied to <see cref="BasePrice"/> (previous close / gap blocks).
+    /// </summary>
+    public decimal CumulativeWithDividends(string symbol, DateOnly since) =>
+        Cumulative(symbol, since) * CumulativeDividend(symbol, since);
+
+    /// <summary>A price of <paramref name="priceDay"/> in today's total-return terms (price factors and known cash dividends).</summary>
+    public decimal AdjustWithDividends(string symbol, DateOnly priceDay, decimal price) =>
+        price * CumulativeWithDividends(symbol, priceDay);
+
+    /// <summary>
+    /// Adjusts an already price-factor-adjusted average purchase price by known cash-dividend factors since
+    /// <paramref name="boughtOn"/>, so multi-day stop-loss and take-profit checks do not treat ex-dividend drops as losses.
+    /// </summary>
+    public decimal AdjustAveragePriceWithDividends(string symbol, DateOnly boughtOn, decimal currentAveragePrice) =>
+        currentAveragePrice * CumulativeDividend(symbol, boughtOn);
+
+    /// <summary>
     /// A holding bought (or last adjusted) on <paramref name="since"/>, carried to the morning of <see cref="Day"/>
-    /// (docs/holding-period.md 5.3, 2): for each factor day in between, quantity ← quantity ÷ r (using
-    /// <c>previous_close / base_price</c>), average price ← average price × r, so the cost stays the same. Fractions of
-    /// a share are paid out in cash at that day's base price (단주 현금 정산). The share count comes from prices, which the
-    /// exchange rounds to the won; the broker's balance is the final word (H5).
+    /// (docs/holding-period.md 5.3, 2): for each price-factor day (<c>Factor != 1</c>) in between, quantity ← quantity ÷ r
+    /// (using <c>previous_close / base_price</c>), average price ← average price × r, so the cost stays the same. Fractions of
+    /// a share are paid out in cash at that day's base price (단주 현금 정산). Cash-dividend-only rows (<c>Factor == 1</c>)
+    /// do not change share count or cost basis. The share count comes from prices, which the exchange rounds to the won;
+    /// the broker's balance is the final word (H5).
     /// </summary>
     public HoldingAdjustment AdjustHolding(string symbol, int quantity, decimal averagePrice, DateOnly since)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(quantity);
         ArgumentOutOfRangeException.ThrowIfNegative(averagePrice);
-        var rows = Since(symbol, since);
+        var rows = Since(symbol, since).Where(r => r.HasPriceFactor).ToList();
         var shares = quantity;
         var average = averagePrice;
         var cash = 0m;

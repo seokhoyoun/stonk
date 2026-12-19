@@ -18,6 +18,9 @@ public enum DartOutcome
     /// <summary>status 013: no data for what was asked. The answer is kept, so it is not asked again.</summary>
     NoData,
 
+    /// <summary>status 014: document file does not exist (<c>document.xml</c>).</summary>
+    NoFile,
+
     /// <summary>Today's share is used up; nothing was sent.</summary>
     NoShareLeft,
 
@@ -530,6 +533,7 @@ public sealed partial class DartClient : IDisposable
             {
                 "000" => (new DartAnswer(DartOutcome.Ok, body), false, false),
                 "013" => (new DartAnswer(DartOutcome.NoData, body), false, false),
+                "014" => (new DartAnswer(DartOutcome.NoFile, body, Describe(body)), false, false),
                 "010" or "011" or "012" or "901" => (new DartAnswer(DartOutcome.KeyRefused, Message: Describe(body)), false, false),
                 "020" => (new DartAnswer(DartOutcome.LimitReached, Message: Describe(body)), false, false),
                 "800" or "900" => (new DartAnswer(DartOutcome.Failed, Message: Describe(body)), true, false),

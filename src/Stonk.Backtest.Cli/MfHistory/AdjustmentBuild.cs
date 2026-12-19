@@ -76,6 +76,18 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
         public DateOnly? First { get; set; }
 
         public DateOnly? Last { get; set; }
+
+        public bool DividendsLoaded { get; set; }
+
+        public int CashDividendRows { get; set; }
+
+        public int CashDividendMergedWithPriceFactor { get; set; }
+
+        public int UnmatchedDividends { get; set; }
+
+        public List<Note> DividendWarnings { get; } = [];
+
+        public TopNDividendCoverage? TopNDividendCoverage { get; set; }
     }
 
     public Result? LastResult { get; private set; }
@@ -93,7 +105,7 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
         public required string Isin { get; set; }
     }
 
-    public int Run(DateOnly? from, DateOnly? to)
+    public int Run(DateOnly? from, DateOnly? to, int topN = DividendBuild.DefaultTopN)
     {
         var days = ListDays(from, to);
         if (days.Count == 0)
@@ -103,6 +115,9 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
         }
 
         var result = new Result();
+        var dividendsByKey = LoadCommonDividends(from, to, result);
+        var matchedDividendKeys = new HashSet<(string Symbol, DateOnly ExDate)>();
+
         var last = new Dictionary<string, Last>(StringComparer.Ordinal);
         var dayIndex = 0;
         foreach (var day in days)
@@ -120,8 +135,35 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
             var seenToday = new HashSet<string>(StringComparer.Ordinal);
             foreach (var row in rows)
             {
-                ReadRow(day, dayIndex, row, last, seenToday, result);
+                ReadRow(day, dayIndex, row, last, seenToday, dividendsByKey, matchedDividendKeys, result);
             }
+
+            // Attach cash dividends for symbols that had a prior close but did not trade (e.g. halted) on ex-date.
+            if (dividendsByKey.Count > 0)
+            {
+                foreach (var ((symbol, exDate), div) in dividendsByKey)
+                {
+                    if (exDate != day || matchedDividendKeys.Contains((symbol, exDate)))
+                    {
+                        continue;
+                    }
+
+                    if (last.TryGetValue(symbol, out var before))
+                    {
+                        AttachCashDividendOnly(symbol, day, before, div, result);
+                        matchedDividendKeys.Add((symbol, exDate));
+                    }
+                }
+            }
+        }
+
+        result.UnmatchedDividends = dividendsByKey.Count - matchedDividendKeys.Count;
+        if (result.DividendsLoaded)
+        {
+            result.TopNDividendCoverage = DividendBuild.ComputeTopNCoverage(
+                store,
+                result.Rows.Where(r => r.HasCashDividend).Select(r => (r.Symbol, r.Date, r.IsDisclosedAfterExDate)),
+                topN);
         }
 
         if (bars is not null)
@@ -133,11 +175,27 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
         store.WriteAtomic(ReportPath, new UTF8Encoding(false).GetBytes(Report(result)));
         LastResult = result;
 
+        var priceFactorCount = result.Rows.Count(r => r.HasPriceFactor);
+        var divPart = result.DividendsLoaded
+            ? string.Create(CultureInfo.InvariantCulture,
+                $", 현금 배당 {result.CashDividendRows:N0}행(동시 발생 {result.CashDividendMergedWithPriceFactor:N0}건), 총 {result.Rows.Count:N0}행")
+            : string.Empty;
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
-            $"가격 조정 계수: {result.First:yyyy-MM-dd} ~ {result.Last:yyyy-MM-dd}, 거래일 {result.Days:N0}일, 1이 아닌 날 {result.Rows.Count:N0}행 → {TablePath}"));
+            $"가격 조정 계수: {result.First:yyyy-MM-dd} ~ {result.Last:yyyy-MM-dd}, 거래일 {result.Days:N0}일, 1이 아닌 날 {priceFactorCount:N0}행{divPart} → {TablePath}"));
         foreach (var kind in Enum.GetValues<PriceAdjustmentKind>())
         {
+            if (kind == PriceAdjustmentKind.CashDividend && !result.DividendsLoaded)
+            {
+                continue;
+            }
+
             output.WriteLine($"  {PriceAdjustmentFile.KindName(kind)}: {result.Rows.Count(r => r.Kind == kind):N0}");
+        }
+
+        if (result.TopNDividendCoverage is { } cov)
+        {
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"  마법공식 상위 {cov.TopN} 배당락 종목·일: 총 {cov.TotalSymbolDays:N0}건 (연평균 {cov.AnnualAverage:0.1}건/년, 설계 어림 30~50건/년)"));
         }
 
         output.WriteLine($"  사람이 볼 표시(review): {result.Rows.Count(r => r.HasFlag(PriceAdjustmentFlags.Review)):N0}");
@@ -152,6 +210,86 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
 
         output.WriteLine($"보고서: {ReportPath}");
         return BacktestCommandLine.ExitOk;
+    }
+
+    private sealed record CombinedDividend(
+        decimal CashDividend,
+        DateOnly RecordDate,
+        DateOnly? PayDate,
+        DateOnly DisclosedDate,
+        IReadOnlyList<string> Flags);
+
+    private Dictionary<(string Symbol, DateOnly ExDate), CombinedDividend> LoadCommonDividends(DateOnly? from, DateOnly? to, Result result)
+    {
+        var map = new Dictionary<(string Symbol, DateOnly ExDate), CombinedDividend>();
+        if (!store.Exists(DividendBuild.LedgerPath))
+        {
+            return map;
+        }
+
+        result.DividendsLoaded = true;
+        var ledgerRows = DividendLedgerFile.Read(store.PathOf(DividendBuild.LedgerPath));
+        foreach (var row in ledgerRows)
+        {
+            if (row.ShareClass != DividendLedgerRow.ShareClassCommon || row.CashDividend <= 0m)
+            {
+                continue;
+            }
+
+            if ((from is not null && row.ExDate < from.Value) || (to is not null && row.ExDate > to.Value))
+            {
+                continue;
+            }
+
+            var key = (row.Symbol, row.ExDate);
+            if (!map.TryGetValue(key, out var existing))
+            {
+                map[key] = new CombinedDividend(row.CashDividend, row.RecordDate, row.PayDate, row.DisclosedDate, row.Flags);
+            }
+            else
+            {
+                var mergedFlags = existing.Flags.Concat(row.Flags).Distinct(StringComparer.Ordinal).ToList();
+                var payDate = existing.PayDate is not null && row.PayDate is not null
+                    ? (existing.PayDate.Value >= row.PayDate.Value ? existing.PayDate : row.PayDate)
+                    : null;
+                var disclosed = existing.DisclosedDate <= row.DisclosedDate ? existing.DisclosedDate : row.DisclosedDate;
+                map[key] = new CombinedDividend(
+                    existing.CashDividend + row.CashDividend,
+                    existing.RecordDate,
+                    payDate,
+                    disclosed,
+                    mergedFlags);
+            }
+        }
+
+        return map;
+    }
+
+    private static void AttachCashDividendOnly(
+        string symbol,
+        DateOnly day,
+        Last before,
+        CombinedDividend div,
+        Result result)
+    {
+        if (div.CashDividend >= before.Close)
+        {
+            result.DividendWarnings.Add(new Note(symbol, day,
+                $"주당 현금배당({Plain(div.CashDividend)}원)이 앞 종가({Plain(before.Close)}원) 이상이라 배당 계수를 만들지 않았습니다."));
+            return;
+        }
+
+        var dividendFactor = PriceAdjustmentFile.ComputeDividendFactor(before.Close, div.CashDividend);
+        result.Rows.Add(new PriceAdjustment(
+            symbol, day, before.Date, before.Close, before.Close, 1m, null, div.CashDividend,
+            PriceAdjustmentKind.CashDividend, div.Flags)
+        {
+            DividendFactor = dividendFactor,
+            RecordDate = div.RecordDate,
+            PayDate = div.PayDate,
+            DisclosedDate = div.DisclosedDate
+        });
+        result.CashDividendRows++;
     }
 
     private List<DateOnly> ListDays(DateOnly? from, DateOnly? to)
@@ -190,6 +328,8 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
         Dictionary<string, string> row,
         Dictionary<string, Last> last,
         HashSet<string> seenToday,
+        Dictionary<(string Symbol, DateOnly ExDate), CombinedDividend> dividendsByKey,
+        HashSet<(string Symbol, DateOnly ExDate)> matchedDividendKeys,
         Result result)
     {
         var symbol = MarketDay.Normalize(row.GetValueOrDefault("srtnCd"));
@@ -288,11 +428,43 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
                 flags.Add(PriceAdjustmentFlags.Review);
             }
 
-            result.Rows.Add(new PriceAdjustment(
-                symbol, day, before.Date, before.Close, basePrice, PriceAdjustmentFile.RoundFactor(factor), shareRatio, null, kind, flags));
+            var created = new PriceAdjustment(
+                symbol, day, before.Date, before.Close, basePrice, PriceAdjustmentFile.RoundFactor(factor), shareRatio, null, kind, flags);
+            if (dividendsByKey.TryGetValue((symbol, day), out var sameDayDiv))
+            {
+                matchedDividendKeys.Add((symbol, day));
+                if (sameDayDiv.CashDividend >= before.Close)
+                {
+                    result.DividendWarnings.Add(new Note(symbol, day,
+                        $"주당 현금배당({Plain(sameDayDiv.CashDividend)}원)이 앞 종가({Plain(before.Close)}원) 이상이라 배당 계수를 붙이지 않았습니다."));
+                }
+                else
+                {
+                    var mergedFlags = flags.Concat(sameDayDiv.Flags).Distinct(StringComparer.Ordinal).ToList();
+                    created = created with
+                    {
+                        CashDividend = sameDayDiv.CashDividend,
+                        DividendFactor = PriceAdjustmentFile.ComputeDividendFactor(before.Close, sameDayDiv.CashDividend),
+                        RecordDate = sameDayDiv.RecordDate,
+                        PayDate = sameDayDiv.PayDate,
+                        DisclosedDate = sameDayDiv.DisclosedDate,
+                        Flags = mergedFlags
+                    };
+                    result.CashDividendRows++;
+                    result.CashDividendMergedWithPriceFactor++;
+                }
+            }
+
+            result.Rows.Add(created);
         }
         else
         {
+            if (dividendsByKey.TryGetValue((symbol, day), out var div))
+            {
+                matchedDividendKeys.Add((symbol, day));
+                AttachCashDividendOnly(symbol, day, before, div, result);
+            }
+
             if (isinChanged)
             {
                 result.IsinChanges.Add(new Note(symbol, day, $"{before.Isin} → {isin} (계수 1)"));
@@ -402,9 +574,20 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
         Line("## 요약");
         Line();
         Line($"- 기간: {result.First:yyyy-MM-dd} ~ {result.Last:yyyy-MM-dd}, 거래일 {result.Days:N0}일, 시세 줄 {result.PriceRows:N0} (거래 정지 줄 {result.HaltedRows:N0}, 읽지 못한 줄 {result.UnreadableRows:N0})");
-        Line($"- **표의 행 수 (계수가 1이 아닌 종목·날): {result.Rows.Count:N0}**");
+        var priceFactorCount = result.Rows.Count(r => r.HasPriceFactor);
+        Line($"- **표의 행 수 (계수가 1이 아닌 종목·날): {priceFactorCount:N0}**");
+        if (result.DividendsLoaded)
+        {
+            Line($"- **현금 배당이 든 행: {result.CashDividendRows:N0}** (현금 배당만 {result.Rows.Count(r => r.Kind == PriceAdjustmentKind.CashDividend):N0}, 기준가 변경과 동시 {result.CashDividendMergedWithPriceFactor:N0}, 표 전체 행 수 {result.Rows.Count:N0})");
+        }
+
         foreach (var kind in Enum.GetValues<PriceAdjustmentKind>())
         {
+            if (kind == PriceAdjustmentKind.CashDividend && !result.DividendsLoaded)
+            {
+                continue;
+            }
+
             Line($"  - {PriceAdjustmentFile.KindName(kind)}: {result.Rows.Count(r => r.Kind == kind):N0}");
         }
 
@@ -450,6 +633,30 @@ public sealed class AdjustmentBuild(MfHistoryStore store, MinuteBarStore? bars, 
         Line("## 등락률 검산 어긋남");
         Line();
         Notes(result.ChangeRateMismatches, Line);
+        if (result.DividendsLoaded)
+        {
+            Line("## 현금 배당 (H6, OpenDART 현금ㆍ현물배당결정)");
+            Line();
+            var divRows = result.Rows.Where(r => r.HasCashDividend).ToList();
+            Line($"- 원장(`{DividendBuild.LedgerPath.Replace('\\', '/')}`)에서 합친 현금 배당 행: {divRows.Count:N0}건 (기준가 변경과 동시 {result.CashDividendMergedWithPriceFactor:N0}건, 시세 앞 종가 없음으로 못 합친 건 {result.UnmatchedDividends:N0}건)");
+            Line($"- 배당락일 뒤 공시(`disclosed-after-ex-date`): {divRows.Count(r => r.IsDisclosedAfterExDate):N0}건, 지급일 미기재(`pay-date-missing`): {divRows.Count(r => r.PayDate is null):N0}건");
+            if (result.TopNDividendCoverage is { } cov)
+            {
+                Line(string.Create(CultureInfo.InvariantCulture,
+                    $"- 마법공식 상위 {cov.TopN} 배당락 종목·일: 총 {cov.TotalSymbolDays:N0}건 (연평균 **{cov.AnnualAverage:0.1}건/년**, 설계 어림 30~50건/년, 그중 배당락일 뒤 공시 {cov.DisclosedAfterExDateSymbolDays:N0}건)"));
+            }
+
+            if (result.DividendWarnings.Count > 0)
+            {
+                Line();
+                Notes(result.DividendWarnings, Line);
+            }
+            else
+            {
+                Line();
+            }
+        }
+
         return text.ToString();
     }
 

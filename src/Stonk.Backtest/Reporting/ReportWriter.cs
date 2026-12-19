@@ -127,6 +127,14 @@ public static class ReportWriter
         b.AppendLine($"호가 차이와 미끄러짐 {Won(summary.SpreadSlippageCost)} ({Percent(summary.SpreadSlippageShareOfCost)})");
         b.AppendLine($"비용 합계 {Won(summary.TotalCost)} (거래 대금의 {Percent(summary.CostRateOfTradedAmount)})");
         b.AppendLine($"비용을 모두 더해 돌려놓은 손익(참고): {SignedWon(summary.PnLBeforeCosts)}");
+        if (summary.DividendGross > 0m || summary.DividendPaidCash > 0m)
+        {
+            b.AppendLine(
+                $"현금 배당: 세전 {Won(summary.DividendGross)}, 원천징수({Percent(settings.Costs.DividendTaxRate, 1)}) {Won(summary.DividendTax)}, " +
+                $"세후 {Won(summary.DividendNet)} (지급 현금 {Won(summary.DividendPaidCash)}, 미지급 채권 {Won(summary.DividendReceivableEnd)}, " +
+                $"배당락일 뒤 공시 {summary.DividendsDisclosedAfterExDate}건)");
+        }
+
         b.AppendLine();
 
         b.AppendLine("-- 가정 --");

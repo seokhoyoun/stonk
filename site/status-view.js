@@ -1046,7 +1046,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
       "section",
       { class: "figures", "aria-labelledby": "figures-title" },
       el(doc, "h2", { id: "figures-title", lang: "en" }, "Summary"),
-      figure("당일 실현손익", realized === null ? "확인 불가" : signedMoney(realized), ["key", tone(realized), realized === null ? "unknown" : null].filter(Boolean).join(" "), "(수수료·세금 차감 후)", change && change.realized !== null),
+      figure("당일 실현손익", realized === null ? "확인 불가" : signedMoney(realized), ["key", tone(realized), realized === null ? "unknown" : null].filter(Boolean).join(" "), a.virtual === false ? "(수수료·세금 차감 후 · 배당은 실현손익에 없음)" : "(수수료·세금 차감 후)", change && change.realized !== null),
       figure("평가손익", total.profit === null ? "-" : `${signedMoney(total.profit)}`, tone(total.profit), total.percent === null ? null : percentText(total.percent), change && change.prices.size > 0),
       figure("평가금액", money(total.value), null, a.positions?.length ? `${a.positions.length}종목` : "보유 없음"),
       num(a.cash) !== null ? figure("예수금", money(a.cash)) : null,

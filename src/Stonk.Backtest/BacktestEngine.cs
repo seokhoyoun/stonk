@@ -143,7 +143,7 @@ public sealed class BacktestEngine
         return new AccountBalance(
             TotalCash: cash,
             OrderableCash: account.OrderableCash,
-            TotalEvaluationAmount: cash + 0m, // Equity: the cash plus the sum over no holdings, which is 0m
+            TotalEvaluationAmount: cash + account.ReceivableDividends,
             RealizedPnL: account.RealizedToday,
             UnrealizedPnL: 0m,
             Positions: NoPositions,
@@ -187,6 +187,7 @@ public sealed class BacktestEngine
         private readonly List<FillRecord> _fills = [];
         private readonly List<ClosedTrade> _trades = [];
         private readonly List<RejectedOrder> _rejections = [];
+        private readonly List<CashDividendEvent> _dividends = [];
         private readonly List<string> _notes = [];
         private readonly SortedSet<string> _dataSources = new(StringComparer.Ordinal);
 
@@ -251,16 +252,21 @@ public sealed class BacktestEngine
                 _trades.AsReadOnly(),
                 _rejections.AsReadOnly(),
                 _notes.AsReadOnly(),
-                _account.MinimumCash);
+                _account.MinimumCash)
+            {
+                Dividends = _dividends.AsReadOnly(),
+                EndingReceivableDividends = _account.ReceivableDividends
+            };
         }
 
         private async Task RunDayAsync(DateOnly date, DateOnly? previousDate, IReadOnlyList<DateOnly> allDates, CancellationToken cancellationToken)
         {
             // Money from yesterday's sales is usable today under either proceeds rule.
             _account.StartDay();
+            var startEquity = _account.Equity;
+            ApplyCashDividends(date);
             AdjustCarriedPositions(date);
 
-            var startEquity = _account.Equity;
             var fillsBefore = _fills.Count;
             var tradesBefore = _trades.Count;
 
@@ -290,7 +296,8 @@ public sealed class BacktestEngine
                 date,
                 allDates,
                 dailyBars is null ? null : symbol => dailyBars.Before(symbol, date),
-                selection.Ranks);
+                selection.Ranks,
+                adjustments: _adjustments);
             var cursors = dayBars.Keys.ToDictionary(s => s, _ => 0, StringComparer.Ordinal);
             var timeline = Timeline(dayBars.Values.ToArray());
             var current = new Dictionary<string, MinuteBar>(StringComparer.Ordinal);
@@ -430,6 +437,43 @@ public sealed class BacktestEngine
                 WatchedSymbols: selection.Symbols.Count,
                 WatchedSymbolsWithData: watched.Count,
                 WatchlistOrigin: selection.Origin));
+        }
+
+        /// <summary>
+        /// Accrues cash dividends on ex-dividend days and settles due payment dates into spendable cash
+        /// (docs/holding-period.md 5.6). Runs before <see cref="AdjustCarriedPositions"/> so simultaneous split +
+        /// cash-dividend days use the pre-split eligible share count, and runs even when no positions are held so
+        /// previously accrued dividends still settle on their payment date.
+        /// </summary>
+        private void ApplyCashDividends(DateOnly date)
+        {
+            if (_adjustments is null)
+            {
+                return;
+            }
+
+            var result = _account.ApplyCashDividends(_adjustments.AsOf(date), _lastRunDate);
+            foreach (var div in result.Recognized)
+            {
+                _dividends.Add(new CashDividendEvent(
+                    date, "recognized", div.Symbol, div.ExDate, div.PayDate, div.RecognizedOn,
+                    div.Quantity, div.DividendPerShare, div.GrossAmount, div.Tax, div.NetAmount, div.DisclosedAfterExDate));
+                var lateNote = div.DisclosedAfterExDate ? " (배당락일 뒤 공시)" : string.Empty;
+                _notes.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{date:yyyy-MM-dd} {div.Symbol}: 현금 배당 인식 (배당락일 {div.ExDate:yyyy-MM-dd}{lateNote}, 지급일 {div.PayDate:yyyy-MM-dd}). " +
+                    $"{div.Quantity}주 × {div.DividendPerShare:0.##}원 = 세전 {div.GrossAmount:0.##}원, 원천징수 {div.Tax:0.##}원, 세후 {div.NetAmount:0.##}원."));
+            }
+
+            foreach (var div in result.Paid)
+            {
+                _dividends.Add(new CashDividendEvent(
+                    date, "paid", div.Symbol, div.ExDate, div.PayDate, div.RecognizedOn,
+                    div.Quantity, div.DividendPerShare, div.GrossAmount, div.Tax, div.NetAmount, div.DisclosedAfterExDate));
+                _notes.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{date:yyyy-MM-dd} {div.Symbol}: 현금 배당 지급 (배당락일 {div.ExDate:yyyy-MM-dd}). 세후 {div.NetAmount:0.##}원 현금 입금."));
+            }
         }
 
         /// <summary>A position carried over a factor day is adjusted before the day starts (docs/holding-period.md 5.3, 2).</summary>

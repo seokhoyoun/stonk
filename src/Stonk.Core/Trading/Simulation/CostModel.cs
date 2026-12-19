@@ -29,6 +29,9 @@ public sealed record CostSettings
     /// <summary>Tax on the amount of a sale (securities transaction tax and its surtax together).</summary>
     public decimal SellTaxRate { get; init; } = 0.0020m;
 
+    /// <summary>Withholding tax rate on cash dividends (15.4%: 14% dividend income tax + 1.4% local income tax, docs/holding-period.md 5.6).</summary>
+    public decimal DividendTaxRate { get; init; } = 0.154m;
+
     public CostRounding Rounding { get; init; } = CostRounding.Ceiling;
 }
 
@@ -59,6 +62,9 @@ public sealed class CostModel
 
     /// <summary>Tax on a sale of <paramref name="amount"/> won. Buys are not taxed.</summary>
     public decimal SellTax(decimal amount) => Round(amount * _settings.SellTaxRate);
+
+    /// <summary>Withholding tax on a gross cash dividend of <paramref name="grossAmount"/> won (default 15.4%).</summary>
+    public decimal DividendTax(decimal grossAmount) => grossAmount <= 0m ? 0m : Round(grossAmount * _settings.DividendTaxRate);
 
     /// <summary>The most whole shares that <paramref name="cash"/> pays for at <paramref name="price"/>, commission included.</summary>
     public int MaxAffordableQuantity(decimal cash, decimal price)

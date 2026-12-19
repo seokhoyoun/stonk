@@ -227,12 +227,23 @@ public static class ResearchCommandLine
                               bars-request 와 같은 (종목, 날)을 하루 묶음에 있음, 받아서 더함, 거래정지, 토스에 없음(봉 없음,
                               없는 종목), 남음(받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 받지 못함, 아직)으로 나눠
                               수와 비율을 reports/bars-coverage.md 에 씁니다. 서버의 상태 파일은 sync 가 받아 둔 것을 읽습니다.
-          mf-history adjustments [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+          mf-history fetch --dart-dividends [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+                              OpenDART 거래소 수시공시(pblntf_ty=I, I001, corp_cls=Y/K, last_reprt_at=N)에서
+                              '현금ㆍ현물배당결정' 목록(자회사·주주명부폐쇄 제외)과 원문 ZIP(document.xml)을
+                              raw/dart/dividends/ 로 받습니다 (기본 2020-01-01부터 오늘까지, 분기별). 원문 없음(014)은
+                              state/dividend-doc-missing.json 에 기록해 다시 묻지 않습니다. 보고서는 reports/dart-dividends-fetch.md.
+          mf-history dividends [--top-n N] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+                              raw/dart/dividends/ 의 공시 원문을 파싱하고, 받아 둔 KRX 거래일 달력으로 배당락일(기준일 전 거래일)을
+                              계산하며 [기재정정]을 병합해(최초 공시일 유지) derived/adjustments/dividends.csv 에 씁니다.
+                              feeds/ 가 있으면 마법공식 상위 N(기본 30)의 연도별 배당락 종목·일 수와 깜깜이 배당 수를
+                              reports/dividends.md 에 적습니다. 부르는 것은 없습니다.
+          mf-history adjustments [--data <시세 폴더>] [--top-n N] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
                               --datago 로 받아 둔 시세에서 가격 조정 계수 r = (clpr − vs) / 앞 거래일 clpr 가 1이 아닌 날만
-                              derived/adjustments/factors.csv 에 씁니다 (docs/price-adjustment-format.md). 검산(등락률,
-                              상장주식수 비, ±30% 갭, 에코프로 2024-04-25 r = 0.2)과 표시(분할·병합, 권리락, 재상장, 인적분할
-                              의심, ISIN 바뀜)는 reports/adjustments.md 에. 시세 폴더가 있으면 분봉의 갭도 봅니다. 원본은
-                              고치지 않고 부르는 것도 없습니다.
+                              derived/adjustments/factors.csv 에 씁니다 (docs/price-adjustment-format.md). derived/adjustments/dividends.csv
+                              가 있으면 보통주 현금 배당(dividend_factor, 기준일·지급일·공시일)을 함께 합쳐 v2 형식으로 씁니다.
+                              검산(등락률, 상장주식수 비, ±30% 갭, 에코프로 2024-04-25 r = 0.2)과 표시(분할·병합, 권리락, 재상장,
+                              인적분할 의심, ISIN 바뀜)는 reports/adjustments.md 에. 시세 폴더가 있으면 분봉의 갭도 봅니다.
+                              원본은 고치지 않고 부르는 것도 없습니다.
           mf-history adjustments-compare [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
                               하루 묶음(형식 3)이 가져온 서버의 아침 기준가 추정(<시세 폴더>/YYYY-MM-DD/base-prices.csv)을
                               계수 표(derived/adjustments/factors.csv) 및 공공데이터포털 기준가(clpr − vs)와 견주고

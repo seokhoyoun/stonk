@@ -1,6 +1,6 @@
-# 가격 조정 계수 표 형식 (`v1`)
+# 가격 조정 계수 표 형식 (`v1` / `v2`)
 
-분할·병합, 무상증자 권리락, 재상장처럼 **거래소가 기준가를 바꾼 날**을 모은 표의 형식입니다. 연구용 PC의 `stonk-research mf-history adjustments`가 이미 받아 둔 공공데이터포털 시세(`raw/datago/stock-price/`)에서 만들고, 검증 도구와 (나중에) 서버가 읽습니다. 왜 이렇게 하는지는 [holding-period.md 5.3](holding-period.md#53-가격-조정-계수-공공데이터포털에서-만들고-읽을-때-적용한다)에 있습니다.
+분할·병합, 무상증자 권리락, 재상장처럼 **거래소가 기준가를 바꾼 날**(H1)과 **현금 배당락일**(H6)을 모은 표의 형식입니다. 연구용 PC의 `stonk-research mf-history adjustments`가 이미 받아 둔 공공데이터포털 시세(`raw/datago/stock-price/`)에서 만들고, `derived/adjustments/dividends.csv`(`mf-history dividends`)가 있으면 현금 배당을 함께 합쳐 `v2`로 씁니다. 검증 도구와 서버(`stonk-adjustments-fetch`)가 `v1`과 `v2`를 모두 읽습니다. 왜 이렇게 하는지는 [holding-period.md 5.3·5.6](holding-period.md#53-가격-조정-계수-공공데이터포털에서-만들고-읽을-때-적용한다)에 있습니다.
 
 읽고 쓰는 코드는 `Stonk.Core.MarketData`의 `PriceAdjustmentFile`(파일), `PriceAdjustments`와 `PriceAdjustmentView`(읽을 때 적용) 하나뿐이고, 쓰는 쪽과 읽는 쪽이 같은 코드를 씁니다.
 
@@ -16,18 +16,24 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}        "앞 거래일 가격 × r_t = 오
 
 - `t−1`은 그 종목이 **마지막으로 거래된 날**입니다. 거래 정지일(거래량 `trqu` 0)은 건너뜁니다.
 - **원본은 고치지 않습니다.** 분봉, 일봉, 받은 응답은 모두 그날 실제 값 그대로이고, 이 표를 읽을 때 곱합니다.
-- 현금배당락은 거래소가 기준가를 바꾸지 않으므로 이 표에 잡히지 않습니다 (두 번째 단계 H6에서 `cash_dividend` 칸으로).
+- 현금배당락은 거래소가 기준가를 바꾸지 않으므로 기준가 계수 `factor`는 `1`입니다. H6에서 `v2` 형식의 `cash_dividend`, `dividend_factor = 1 − 주당 배당금 ÷ 앞 종가`, `record_date`, `pay_date`, `disclosed_date` 칸으로 함께 실리며, **전일 종가(갭 블록)에는 쓰지 않고 일봉 블록·여러 날 청산과 가상·검증 배당 회계에만** 씁니다.
 
 ## 자리
 
 ```text
-<mf-history 폴더>/derived/adjustments/factors.csv     표
+<mf-history 폴더>/raw/dart/dividends/                 OpenDART 현금ㆍ현물배당결정 목록·원문 ZIP (H6)
+<mf-history 폴더>/derived/adjustments/dividends.csv   배당 원장 (보통주·우선주, 연구용 PC 보관, H6)
+<mf-history 폴더>/derived/adjustments/factors.csv     통합 계수 표 (v1 또는 v2, 구글 드라이브 → 서버)
+<mf-history 폴더>/reports/dart-dividends-fetch.md     DART 배당 공시 받기 보고서
+<mf-history 폴더>/reports/dividends.md                배당 원장·마법공식 상위 30 배당락 빈도 보고서
 <mf-history 폴더>/reports/adjustments.md              검산과 표시 보고서
 ```
 
-## 파일
+## 파일 (`v1` 10칸 / `v2` 14칸)
 
-UTF-8(BOM 없음), 줄 끝은 LF입니다 (읽을 때는 CRLF와 끝의 빈 줄도 받습니다). 첫 줄은 머리줄이고, 그 뒤로 **계수가 1이 아닌 종목·날만** 한 줄씩, 날짜 순 그다음 종목 코드 순입니다. 같은 줄들은 언제나 같은 바이트로 써집니다.
+UTF-8(BOM 없음), 줄 끝은 LF입니다 (읽을 때는 CRLF와 끝의 빈 줄도 받습니다). 첫 줄은 머리줄이고, 그 뒤로 **기준가 계수가 1이 아니거나 현금 배당이 있는 종목·날만** 한 줄씩, 날짜 순 그다음 종목 코드 순입니다. 같은 줄들은 언제나 같은 바이트로 써집니다.
+
+`v1` (현금 배당이 없을 때, 10칸):
 
 ```text
 symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_dividend,kind,flags
@@ -36,18 +42,30 @@ symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_divi
 100010,2024-04-25,2024-04-08,517000,103400,0.2,5,,split-merge,relist-open
 ```
 
-| 칸 | 뜻 |
-| --- | --- |
-| `symbol` | KRX 6자리 종목 코드 |
-| `date` | 기준가가 바뀐 거래일 (`YYYY-MM-DD`) |
-| `previous_date` | 그 앞에 마지막으로 거래된 날. 거래 정지가 있었으면 여러 날 앞 |
-| `previous_close` | `previous_date`의 종가 (원, 고치지 않은 값) |
-| `base_price` | `date`의 기준가 = `clpr − vs` (원) |
-| `factor` | `base_price ÷ previous_close`, 소수 12자리까지. 1은 쓰지 않음 |
-| `share_ratio` | `date`의 상장주식수 ÷ `previous_date`의 상장주식수, 소수 6자리까지. 모르면 빈칸 |
-| `cash_dividend` | 주당 현금 배당 (원). 첫 단계에서는 언제나 빈칸 |
-| `kind` | 아래 "종류" |
-| `flags` | 아래 "표시"를 `;`로 이은 것. 없으면 빈칸 |
+`v2` (현금 배당이 있을 때, 14칸 — H6):
+
+```text
+symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_dividend,dividend_factor,record_date,pay_date,disclosed_date,kind,flags
+100110,2024-02-28,2024-02-27,20000,20000,1,,1000,0.95,2024-02-29,2024-04-19,2024-02-07,cash-dividend,
+100010,2024-04-25,2024-04-08,517000,103400,0.2,5,,1,,,,split-merge,relist-open
+```
+
+| 칸 | 형식 | 뜻 |
+| --- | --- | --- |
+| `symbol` | v1·v2 | KRX 6자리 종목 코드 |
+| `date` | v1·v2 | 기준가가 바뀐 거래일 또는 현금 배당락일 (`YYYY-MM-DD`) |
+| `previous_date` | v1·v2 | 그 앞에 마지막으로 거래된 날. 거래 정지가 있었으면 여러 날 앞 |
+| `previous_close` | v1·v2 | `previous_date`의 종가 (원, 고치지 않은 값) |
+| `base_price` | v1·v2 | `date`의 기준가 = `clpr − vs` (원). 현금 배당만 있는 날은 `previous_close`와 같음 |
+| `factor` | v1·v2 | `base_price ÷ previous_close`, 소수 12자리까지. `cash-dividend` 행에서만 `1` |
+| `share_ratio` | v1·v2 | `date`의 상장주식수 ÷ `previous_date`의 상장주식수, 소수 6자리까지. 모르면 빈칸 |
+| `cash_dividend` | v1·v2 | 주당 현금 배당 (원). 없으면 빈칸 |
+| `dividend_factor` | v2 | `1 − cash_dividend ÷ previous_close`, 소수 12자리까지. 현금 배당이 없으면 `1` |
+| `record_date` | v2 | 공시된 배당기준일 (`YYYY-MM-DD`). 없으면 빈칸 |
+| `pay_date` | v2 | 배당금 지급 예정일 (`YYYY-MM-DD`). 미기재면 빈칸(엔진이 `date + 30일` 대체) |
+| `disclosed_date` | v2 | 최초 공시일 (OpenDART `rcept_dt`, `YYYY-MM-DD`). 없으면 빈칸 |
+| `kind` | v1·v2 | 아래 "종류" |
+| `flags` | v1·v2 | 아래 "표시"를 `;`로 이은 것. 없으면 빈칸 |
 
 숫자는 소수점 `.`, 천 단위 구분 없음, 지수 표기 없음, 끝의 0 없음입니다.
 
@@ -59,6 +77,7 @@ symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_divi
 | `rights` | `factor < 1`이고 상장주식수가 그날 바뀌지 않음 | 무상·유상증자 권리락, 주식배당락. 새 주식은 몇 주 뒤에 상장되므로 그날은 주식수가 그대로 |
 | `relisting` | 거래 정지 뒤 첫 거래일에 기준가 = 그날 시가 (시가 기준가)이고 위 둘이 아님 | 감자·인적분할 뒤 재상장 |
 | `other` | 위 어느 것도 아님 (예: `factor > 1`인데 주식수가 맞지 않음) | 언제나 `review` |
+| `cash-dividend` | (v2) 현금 배당락만 있는 날 (`factor = 1`, `base_price = previous_close`, `cash_dividend > 0`) | 현금 배당 (권리락·분할과 겹치면 해당 `kind` 행에 배당 칸을 함께 채움) |
 
 ### 표시 (`flags`)
 
@@ -70,7 +89,12 @@ symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_divi
 | `long-gap` | 30거래일 넘게 거래가 없다가 처음 거래됨 |
 | `fltrt-mismatch` | 공표된 등락률 `fltRt`가 `vs ÷ 기준가 × 100`과 0.05%p 넘게 다름 |
 | `gap-over-30` | 그날 시가가 기준가에서 ±30% 밖 |
-| `review` | 사람이 보고 나서 믿을 줄. `relisting`, `other`, 그리고 위의 `isin-changed`·`long-gap`·`fltrt-mismatch`·`gap-over-30`이 있는 줄 |
+| `disclosed-after-ex-date` | 현금 배당의 최초 공시일이 배당락일보다 늦음(깜깜이 배당). 엔진이 `공시일 + 1일`부터만 반영 |
+| `pay-date-missing` | 배당금 지급 예정일 미기재. 엔진이 `배당락일 + 30일` 대체 |
+| `revised-amount` | `[기재정정]`으로 주당 배당금 또는 배당기준일이 바뀜 |
+| `differential-dividend` | 차등배당(`해당`). `review`와 함께 붙음 |
+| `ex-date-estimated` | 배당기준일이 받아 둔 거래일 달력 뒤라 평일 규칙으로 배당락일을 어림함 |
+| `review` | 사람이 보고 나서 믿을 줄. `relisting`, `other`, 차등배당, 그리고 위의 이상 표시가 있는 줄 |
 
 읽는 쪽은 모르는 표시를 받아야 합니다 (뒤의 판이 표시를 더할 수 있습니다). 종류는 모르는 값이면 표 전체를 거절합니다.
 
@@ -78,31 +102,39 @@ symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_divi
 
 `PriceAdjustmentFile.Read`는 줄 하나라도 맞지 않으면 **표 전체를 거절**합니다 (`PriceAdjustmentFormatException`, 파일 이름과 줄 번호). 일부만 틀린 표는 몇 종목의 가격을 조용히 바꾸기 때문입니다.
 
-- 머리줄이 위와 바이트까지 같음, 줄마다 칸 10개
+- 머리줄이 `v1`(10칸) 또는 `v2`(14칸)와 바이트까지 같고, 줄마다 칸 수가 맞음
 - 종목 코드 6자리, 날짜 `YYYY-MM-DD`, `previous_date < date`
 - `previous_close`, `base_price`, `factor`, `share_ratio`(있으면)는 0보다 큼, `cash_dividend`(있으면)는 0 이상
-- `factor`가 1이 아님, `|previous_close × factor − base_price| ≤ 0.01원`
+- `kind`가 `cash-dividend`면 `factor = 1`, `base_price = previous_close`, `cash_dividend > 0`; 그 밖의 `kind`는 `factor ≠ 1`
+- `|previous_close × factor − base_price| ≤ 0.01원`
+- (v2) `dividend_factor`는 `(0, 1]`: `cash_dividend`가 비었거나 0이면 `1`, 양수면 `cash_dividend < previous_close`, `dividend_factor < 1`, `|previous_close × (1 − dividend_factor) − cash_dividend| ≤ 0.01원`; `record_date`(있으면) `≥ date`
 - 같은 (종목, 날짜)가 두 번 나오지 않음
-- 종류는 위의 넷 가운데 하나, 표시는 영문 소문자·숫자·`-`만
+- 종류는 허용 값 가운데 하나(`v1`은 `cash-dividend` 제외 넷, `v2`는 다섯), 표시는 영문 소문자·숫자·`-`만
 
 ## 읽을 때 적용하는 법
 
-`PriceAdjustments.AsOf(t)`는 **거래일 t 아침의 보기**입니다. 거래소는 장 시작 전에 기준가를 알리므로 그날 t의 계수까지 알고, **t 뒤의 계수는 보기에서 닿을 수 없습니다.** t 뒤의 날을 물으면 예외가 납니다 (미래를 보는 실수가 조용히 지나가지 않게).
+`PriceAdjustments.AsOf(t)`는 **거래일 t 아침의 보기**입니다. 거래소는 장 시작 전에 기준가를 알리므로 그날 t의 기준가 계수까지 알고, **t 뒤의 계수는 보기에서 닿을 수 없습니다.** 현금 배당은 `disclosed_date > ex_date`(깜깜이 배당)이면 `disclosed_date + 1일` 아침부터만 보기에 들어옵니다. t 뒤의 날을 물으면 예외가 납니다 (미래를 보는 실수가 조용히 지나가지 않게).
 
 | 무엇 | 식 | 메서드 |
 | --- | --- | --- |
-| 지난날 u의 가격을 t의 값으로 | `가격 × C(u→t)`, `C(u→t) = ∏ r_d` (`u < d ≤ t`) | `Adjust(symbol, u, price)`, `Cumulative(symbol, u)` |
-| t의 기준가 (고친 전일 종가) | `앞 거래일 종가 × C(앞 거래일→t)` | `BasePrice(symbol, previousDay, previousClose)` |
-| 지난날의 봉 | 가격 × C, 거래량 ÷ C (정수로 반올림) | `Adjust(MinuteBar)` |
-| 날을 넘긴 보유 | 계수 날마다 수량 ← 수량 × `previous_close ÷ base_price`, 평균 매수가 ← 평균 매수가 × `base_price ÷ previous_close` (원가는 그대로). 소수 주는 그날 기준가로 현금 정산 | `AdjustHolding(symbol, quantity, averagePrice, since)` |
-
-- 보유의 수량은 가격의 비로 셉니다. 거래소가 기준가를 원 단위로 반올림하므로 실제 배정 주식수와 1주 차이가 날 수 있고, 실제 계좌에서는 증권사 잔고가 최종입니다 (H5에서 맞춤).
-- 미리 고친 시계열(오늘 받은 수정 캔들 전체)은 쓰지 않습니다. t 뒤에 일어난 분할까지 t의 과거에 들어가기 때문입니다.
+| 지난날 u의 가격을 t의 값으로 (기준가 계수만) | `가격 × C(u→t)`, `C(u→t) = ∏ r_d` (`u < d ≤ t`) | `Adjust(symbol, u, price)`, `Cumulative(symbol, u)` |
+| t의 기준가 (고친 전일 종가 — 배당 미적용) | `앞 거래일 종가 × C(앞 거래일→t)` | `BasePrice(symbol, previousDay, previousClose)` |
+| 지난날의 일봉·청산용 배당 보정 가격 | `가격 × C(u→t) × ∏ d_k` (알려진 현금 배당만) | `AdjustWithDividends`, `CumulativeWithDividends`, `DailyBarHistory.Adjust` |
+| 보유의 배당 보정 평균 매수가 (청산용) | `현재 평균 매수가 × ∏ d_k` (`boughtOn < k ≤ t`, 알려진 것만) | `AdjustAveragePriceWithDividends`, `StrategyContext.DividendAdjustedAveragePrice` |
+| 지난날의 분봉 | 가격 × C, 거래량 ÷ C (정수로 반올림) | `Adjust(MinuteBar)` |
+| 날을 넘긴 보유 (분할·병합·권리락) | `factor ≠ 1`인 날마다 수량 ← 수량 × `previous_close ÷ base_price`, 평균 매수가 ← 평균 매수가 × `base_price ÷ previous_close` (원가는 그대로). 소수 주는 그날 기준가로 현금 정산 | `AdjustHolding(symbol, quantity, averagePrice, since)` |
 
 ## 만드는 명령
 
 ```text
-stonk-research mf-history adjustments [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+# 1. OpenDART 현금ㆍ현물배당결정 공시 받기 (H6, DART 키 필요)
+stonk-research mf-history fetch --dart-dividends [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+
+# 2. 배당 원장(derived/adjustments/dividends.csv)과 마법공식 상위 30 배당락 보고서 만들기 (오프라인)
+stonk-research mf-history dividends [--top-n N] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+
+# 3. 가격 조정 계수 표 만들기 (dividends.csv가 있으면 v2로 합침, 오프라인)
+stonk-research mf-history adjustments [--data <시세 폴더>] [--top-n N] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
 ```
 
 - `mf-history fetch --datago`로 받아 둔 시세를 날짜 순으로 한 번 훑습니다. 키를 쓰지 않고 아무것도 부르지 않으며, 원본 파일은 고치지 않습니다.
