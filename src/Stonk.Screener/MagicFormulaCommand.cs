@@ -4,7 +4,7 @@ using Stonk.Screener.Sources;
 namespace Stonk.Screener;
 
 /// <summary>
-/// <c>Stonk.Worker magic-formula run [--feed-dir DIR] [--report-dir DIR]</c>: one run of the
+/// <c>Stonk.Worker magic-formula run [--feed-dir DIR] [--report-dir DIR] [--force]</c>: one run of the
 /// magic-formula screen (docs/magic-formula.md). Run by stonk-magic-formula.service on its
 /// own account, beside the worker and never inside it. It reads no settings file and no
 /// environment of the worker, never builds the worker's services and never calls the broker.
@@ -39,6 +39,9 @@ public static class MagicFormulaCommand
                     break;
                 case "--report-dir" when i + 1 < args.Length:
                     settings = settings with { ReportDirectory = args[++i] };
+                    break;
+                case "--force":
+                    settings = settings with { Force = true };
                     break;
                 default:
                     return Usage(error);
@@ -101,7 +104,7 @@ public static class MagicFormulaCommand
 
     private static int Usage(TextWriter error)
     {
-        error.WriteLine("usage: magic-formula run [--feed-dir DIR] [--report-dir DIR]");
+        error.WriteLine("usage: magic-formula run [--feed-dir DIR] [--report-dir DIR] [--force]");
         return ExitUsage;
     }
 }

@@ -62,6 +62,12 @@ public static class ReportWriter
         var sb = new StringBuilder();
         sb.AppendLine(inv, $"# 마법공식 성적표 {r.Date:yyyy-MM-dd}");
         sb.AppendLine();
+        sb.AppendLine(inv, $"- 기준일: {r.Date:yyyy-MM-dd}");
+        if (r.Forced)
+        {
+            sb.AppendLine("- 수동 강제 실행 (--force): 기준일은 가장 최근 거래일입니다");
+        }
+
         sb.AppendLine(inv, $"- 만든 시각: {r.GeneratedAt:yyyy-MM-dd HH:mm} (한국 시간)");
         sb.AppendLine(inv, $"- 결과: {Outcome(r.Outcome)}");
         sb.AppendLine(inv, $"- 까닭: {r.Reason}");

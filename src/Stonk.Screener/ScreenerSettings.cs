@@ -9,6 +9,13 @@ public sealed record ScreenerSettings
     /// <summary>The folder the daily report goes to (uploaded by a separate unit).</summary>
     public string ReportDirectory { get; init; } = "/var/lib/stonk-screener/reports";
 
+    /// <summary>
+    /// <c>--force</c>: one manual run on a weekend, holiday or before the close. Skips the
+    /// weekend and clock guards and takes the last trading day the sources report as the
+    /// as-of date; everything after that is the same as a weekday run.
+    /// </summary>
+    public bool Force { get; init; }
+
     /// <summary>Common shares below this market cap are not screened (500 billion KRW).</summary>
     public long MinMarketCapKrw { get; init; } = 500_000_000_000;
 
