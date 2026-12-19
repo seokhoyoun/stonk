@@ -444,6 +444,13 @@ public sealed class MorningBasePricesTests
         Assert.Equal(0.25m, thuView.Cumulative(A, new DateOnly(2026, 12, 14)));
         Assert.Equal(0.2m, thuView.Factor(B, Wednesday));
 
+        // The book for H4: the table runs to Tuesday; A is estimated on Thursday, B on Wednesday only.
+        var book = h.MorningBasePrices.LoadBasePriceBook(Thursday);
+        Assert.Equal(Tuesday, book.TableThrough);
+        Assert.Equal(new PreviousCloseAnswer(50_000m, PreviousCloseBasis.BasePrice), book.Answer(A, Thursday, Wednesday, 100_000m));
+        Assert.Equal(PreviousCloseBasis.LastClose, book.Answer(B, Thursday, Wednesday, 100_000m).Basis); // no estimate for B this morning
+        Assert.Equal(new PreviousCloseAnswer(100_000m, PreviousCloseBasis.BasePrice), h.MorningBasePrices.LoadBasePriceBook(Wednesday).Answer(B, Wednesday, Tuesday, 500_000m));
+
         await Task.CompletedTask;
     }
 

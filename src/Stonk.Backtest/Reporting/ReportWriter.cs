@@ -137,6 +137,8 @@ public static class ReportWriter
             ? "장 마감 전 정리: 끔 (보유를 다음 날로 넘깁니다)"
             : $"장 마감 전 정리: {settings.FlattenAt:HH\\:mm}부터 규칙을 부르지 않고 전량 매도");
         b.AppendLine($"RiskGuard: 1회 주문 한도 {Won(settings.Risk.MaxSingleOrderAmount)}, 일일 손실 한도 {Won(settings.Risk.MaxDailyLoss)}, 매수 마감 {settings.Risk.MarketSession.NewEntryCutoffTime:HH\\:mm}, 킬 스위치 {(settings.Risk.TradingEnabled ? "꺼짐(매매 허용)" : "켜짐(모든 주문 차단)")}");
+        b.AppendLine($"전일 종가: 기준가 {summary.PreviousCloseBasePriceDays}종목·일, 기준가를 모른 날 {summary.PreviousCloseUnknownBaseDays}종목·일 " +
+                     $"(그중 시가가 앞 종가에서 ±30% 밖이라 전일 종가를 주지 않은 날 {summary.PreviousCloseWithheldDays}). 계수 표(--adjustments)가 덮는 날만 기준가를 압니다.");
         b.AppendLine("상한가와 하한가, 변동성 완화 장치, 거래 정지, 부분 체결은 흉내 내지 않습니다. docs/backtest.md 참고.");
 
         if (result.Notes.Count > 0)

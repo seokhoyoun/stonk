@@ -231,11 +231,22 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
     /// morning base-price estimates for dates newer than the table (such as yesterday and today), up to
     /// <paramref name="asOfDate"/> (never reading dates after <paramref name="asOfDate"/>). Once a date enters
     /// the fetched factor table, the table's values replace any morning estimate for that date.
-    /// Ready for H4 (<c>RecordedPreviousCloseProvider</c>); H3 does not wire it into previous-close yet.
+    /// <see cref="LoadBasePriceBook"/> also says which symbols and days the estimates cover.
     /// </summary>
-    public PriceAdjustments LoadEffectiveAdjustments(DateOnly asOfDate)
+    public PriceAdjustments LoadEffectiveAdjustments(DateOnly asOfDate) => LoadBasePriceBook(asOfDate).Table;
+
+    /// <summary>
+    /// What base prices the server knows on the morning of <paramref name="asOfDate"/> (docs/holding-period.md 5.5, H4):
+    /// <see cref="LoadEffectiveAdjustments"/>, the factor table's latest date, and every symbol and day after it with
+    /// a good morning estimate (factor 1 included). <c>RecordedPreviousCloseProvider</c> turns a recorded last close into
+    /// the base price with it. Reads files only; never calls the broker. Works whether or not the morning query is on
+    /// (without estimate files it knows the table alone).
+    /// </summary>
+    public BasePriceBook LoadBasePriceBook(DateOnly asOfDate)
     {
         var combined = new List<PriceAdjustment>();
+        var estimated = new List<(string Symbol, DateOnly Date)>();
+        var hasTable = false;
         var tableMaxDate = DateOnly.MinValue;
 
         var tablePath = _options.AdjustmentsFile;
@@ -245,6 +256,7 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
             if (check.Rows is not null)
             {
                 _loggedTableProblem = null;
+                hasTable = true;
                 foreach (var row in check.Rows)
                 {
                     if (row.Date > tableMaxDate)
@@ -297,8 +309,13 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
                     if (est.Status != BasePriceEstimateStatus.Ok
                         || est.BasePrice is not { } basePrice
                         || est.PreviousClose is not { } previousClose
-                        || est.EstimatedFactor is not { } factor
-                        || factor == 1m)
+                        || est.EstimatedFactor is not { } factor)
+                    {
+                        continue;
+                    }
+
+                    estimated.Add((est.Symbol, date));
+                    if (factor == 1m)
                     {
                         continue;
                     }
@@ -324,7 +341,7 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
             }
         }
 
-        return new PriceAdjustments(combined);
+        return new BasePriceBook(new PriceAdjustments(combined), hasTable && tableMaxDate != DateOnly.MinValue ? tableMaxDate : null, estimated);
     }
 
     private List<string> Symbols(IReadOnlyList<string> tradingSymbols)

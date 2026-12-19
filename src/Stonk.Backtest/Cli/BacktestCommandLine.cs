@@ -172,26 +172,7 @@ public static partial class BacktestCommandLine
         watchlist = common.WithRecordedDays(watchlist, data.BarsDirectory);
 
         // The factor table (docs/price-adjustment-format.md): a position carried over a split or rights day is adjusted.
-        PriceAdjustments? adjustments = null;
-        if (adjustmentsPath is not null)
-        {
-            if (!File.Exists(adjustmentsPath))
-            {
-                throw new UsageException($"--adjustments 파일 '{adjustmentsPath}'가 없습니다.");
-            }
-
-            try
-            {
-                adjustments = PriceAdjustments.Load(adjustmentsPath);
-            }
-            catch (PriceAdjustmentFormatException ex)
-            {
-                throw new InvalidOperationException($"--adjustments 파일을 쓸 수 없습니다: {ex.Message}", ex);
-            }
-
-            output.WriteLine($"가격 조정 계수 표: {adjustmentsPath} ({adjustments.Count:N0}행). 날을 넘긴 보유는 계수 날에 수량·평균 매수가를 고칩니다 (단주는 기준가로 현금 정산).");
-        }
-
+        var adjustments = LoadAdjustments(adjustmentsPath, output);
         var engine = new BacktestEngine(
             new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings, adjustments: adjustments);
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
@@ -327,6 +308,39 @@ public static partial class BacktestCommandLine
     }
 
     /// <summary>
+    /// The factor table of <c>--adjustments</c>, or <c>null</c> without one. With it the previous close is the day's
+    /// base price on the days the table covers (docs/holding-period.md 5.5), and a position carried over a split or
+    /// rights day is adjusted (5.3).
+    /// </summary>
+    private static PriceAdjustments? LoadAdjustments(string? path, TextWriter output)
+    {
+        if (path is null)
+        {
+            return null;
+        }
+
+        if (!File.Exists(path))
+        {
+            throw new UsageException($"--adjustments 파일 '{path}'가 없습니다.");
+        }
+
+        PriceAdjustments adjustments;
+        try
+        {
+            adjustments = PriceAdjustments.Load(path);
+        }
+        catch (PriceAdjustmentFormatException ex)
+        {
+            throw new InvalidOperationException($"--adjustments 파일을 쓸 수 없습니다: {ex.Message}", ex);
+        }
+
+        output.WriteLine(
+            $"가격 조정 계수 표: {path} ({adjustments.Count:N0}행, {adjustments.LastDate:yyyy-MM-dd}까지). 전일 종가는 그 날까지 기준가이고, " +
+            "날을 넘긴 보유는 계수 날에 수량·평균 매수가를 고칩니다 (단주는 기준가로 현금 정산).");
+        return adjustments;
+    }
+
+    /// <summary>
     /// Searches the numbers of the known rule types, ranks them by days the search did
     /// not see, and writes the ranking and a recipe (docs/rule-search.md). Every
     /// candidate is an ordinary backtest with the same settings <c>run</c> would use.
@@ -344,6 +358,7 @@ public static partial class BacktestCommandLine
         var threadsGiven = options.Value("threads") is not null;
         var noResume = OnOff(options, "resume") == false;
         var typesText = options.Value("types");
+        var adjustmentsPath = options.Value("adjustments");
         var search = new SearchSettings
         {
             Seed = options.Int("seed") ?? defaults.Seed,
@@ -401,6 +416,7 @@ public static partial class BacktestCommandLine
         var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
         using var data = OpenedData.Open(dataPath, output);
         watchlist = common.WithRecordedDays(watchlist, data.BarsDirectory);
+        var adjustments = LoadAdjustments(adjustmentsPath, output);
 
         // The bars are read once; every backtest of the search reads them from memory.
         var loading = System.Diagnostics.Stopwatch.StartNew();
@@ -424,7 +440,7 @@ public static partial class BacktestCommandLine
 
         // Resume: the finished backtests of an earlier run of the same search are not run again.
         var checkpointPath = Path.Combine(outDirectory, SearchCheckpoint.FileName);
-        var fingerprint = new RuleSearch(bars, frozen, settings, search).Fingerprint();
+        var fingerprint = new RuleSearch(bars, frozen, settings, search, adjustments: adjustments).Fingerprint();
         var start = CheckpointStart.Fresh;
         var checkpoint = noResume
             ? SearchCheckpoint.Create(checkpointPath, fingerprint)
@@ -464,7 +480,7 @@ public static partial class BacktestCommandLine
             : "탐색 시간 한도: 없음 (--time-limit off).");
         output.WriteLine();
 
-        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger);
+        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger, adjustments: adjustments);
         var outcome = await runner
             .RunAsync(e => output.WriteLine(e.Message), cancellationToken)
             .ConfigureAwait(false);
@@ -990,15 +1006,17 @@ public static partial class BacktestCommandLine
           --flatten-at <HH:mm|off>   이 시각부터 규칙을 부르지 않고 전량 매도. off 면 넘깁니다.
                                      없으면 --risk-settings 의 Risk:MarketSession:FlattenTime (기본 15:15) 을 씁니다.
           --proceeds <방식>          판 돈을 다시 쓰는 때: same-day(기본) | next-day.
-          --adjustments <파일>       가격 조정 계수 표(factors.csv, mf-history adjustments). 날을 넘긴
+          --adjustments <파일>       가격 조정 계수 표(factors.csv, mf-history adjustments). 표가 덮는 날
+                                     (마지막 줄의 날까지)은 전일 종가가 그날 기준가입니다. 날을 넘긴
                                      보유를 계수 날(분할·권리락)에 고칩니다: 수량 ÷ r, 평균 매수가 × r,
-                                     단주는 기준가로 현금 정산. 없으면 고치지 않습니다 (run 만).
+                                     단주는 기준가로 현금 정산. 없거나 표 밖의 날은 앞 기록일의 종가를
+                                     쓰고, 그날 시가가 거기서 ±30% 밖이면 전일 종가를 주지 않습니다.
           --target-daily-return <비율>  견줄 하루 수익률 잣대 (기본 0.01 = 1%).
           --risk-settings <파일>     "Risk" 항목이 든 JSON (워커의 appsettings.json 과 같은 꼴).
                                      없으면 워커의 코드 기본값을 씁니다.
           --param <이름=값>          규칙에 넘길 값 (여러 번 쓸 수 있음). --recipe 와 함께 쓰지 않습니다.
 
-        search 의 옵션 (run 의 --data --cash --from --to --symbols --feed-history --top-n,
+        search 의 옵션 (run 의 --data --cash --from --to --symbols --feed-history --top-n, --adjustments,
         비용·체결·정리·--risk-settings 옵션을 그대로 받습니다. --strategy, --recipe, --param 은 없습니다):
           --out <폴더>               search-report.txt, search-ranking.json, recipe.json 을 쓸 폴더. 필수.
                                      시도 장부 search-ledger.json 도 여기에 쌓입니다: 같은 남겨 둔 기간을 다시 탐색할수록

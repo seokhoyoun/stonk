@@ -1,6 +1,6 @@
 # 며칠, 몇 주, 몇 달 들고 가는 매매 (보유 기간) 설계
 
-> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md)), H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md)), H3(계수 표 받기 유닛 `stonk-adjustments-fetch`, `IPriceAdjustmentSource` 연결, 서버의 장전 가격제한 조회 기반 아침 기준가 추정(기본 꺼짐)과 하루 묶음 적재·실패 시 새 매수 차단·보유 청산 유지, 연구용 PC의 추정 대조 `mf-history adjustments-compare`, [price-adjustment-format.md](price-adjustment-format.md)), H5(보유의 산 날·보유 방식, 계수 날 보유 조정, `StrategyContext` 확장, 12.1)가 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
+> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md)), H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md)), H3(계수 표 받기 유닛 `stonk-adjustments-fetch`, `IPriceAdjustmentSource` 연결, 서버의 장전 가격제한 조회 기반 아침 기준가 추정(기본 꺼짐)과 하루 묶음 적재·실패 시 새 매수 차단·보유 청산 유지, 연구용 PC의 추정 대조 `mf-history adjustments-compare`, [price-adjustment-format.md](price-adjustment-format.md)), H5(보유의 산 날·보유 방식, 계수 날 보유 조정, `StrategyContext` 확장, 12.1), H4(전일 종가 = 기준가: 검증은 `--adjustments`(`run`·`search`), 서버는 `MarketData__PreviousCloseBasePriceEnabled`(기본 꺼짐)로 받아 둔 표와 아침 추정, 같은 `BasePriceBook`, 모를 때 표시와 ±30% 방어선, 보고서의 기준가를 모른 종목·일 수, 탐색 이어 하기 확인값의 `BasePriceBook.Revision`, 5.5)가 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
 >
 > **과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.** 들고 가는 매매는 시장이 오른 기간에는 아무 힘이 없어도 돈을 번 것처럼 보인다 (8.2의 "알고 쓸 한계").
 
@@ -325,6 +325,17 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}       "앞 거래일 가격 × r_t = 오�
 ### 5.5 고친 전일 종가 (갭 블록에도)
 
 `SessionSummary.PreviousClose`를 **그날의 기준가**(앞 종가 × `r_t`)로 바꾼다. 모르면(계수 표도 아침 추정도 없는 날) 지금처럼 앞 기록일의 마지막 봉 종가를 쓰되, "기준가인지" 표시를 더해 보고서가 몇 번이었는지 센다.
+
+**H4에서 코드로 정한 것:**
+
+- 표시는 `SessionSummary.PreviousCloseBasis`: `BasePrice`(기준가), `LastClose`(기준가를 모름, 앞 종가), `Withheld`(기준가를 모르고 첫 봉 시가가 앞 종가에서 ±30% 밖: 그날 `PreviousClose`는 `null`), `None`(앞 기록일에 그 종목이 없음), `Unchecked`(기준가를 보지 않은 H4 이전의 값: 서버에서 스위치를 끈 때).
+- 검증과 서버가 같은 코드(`Stonk.Core.MarketData.BasePriceBook.Answer`, 방어선은 `PreviousCloseAnswer.ForOpen`)를 쓴다. "안다"는 앞 기록일 다음 날부터 오늘까지의 평일이 모두 계수 표 안(표의 마지막 줄 날짜까지를 표가 덮는 것으로 본다)이거나 그 종목의 그날 아침 추정(`ok`, 계수 1 포함)이 있다는 뜻이다. 토·일은 건너뛰고, 평일 휴장일이 사이에 있으면 서버에서는 모르는 것으로 본다 (보수적으로 앞 종가 + 방어선).
+- 계수 날 하나가 바로 앞 기록일 다음이면 표 줄의 `base_price`를 그대로 쓴다 (반올림한 계수를 곱하지 않는다). 여럿이면 앞 종가 × 계수들의 곱.
+- 검증: `run`과 `search`의 `--adjustments`. 표가 없으면 모든 날이 "모름"이다 (방어선만). `EntrySignals`(탐색의 빠른 길)도 같은 값을 쓴다.
+- 서버: `MarketData__PreviousCloseBasePriceEnabled`(기본 `false`). 켜면 `RecordedPreviousCloseProvider`가 `MorningBasePrices.LoadBasePriceBook`(받아 둔 `factors.csv` + `base-prices/` 아침 추정)으로 답한다. 아침 추정이 새로 쓰이면 다시 읽는다. 기준가 추정(`BasePriceEstimateEnabled`)을 끄고 이것만 켜면 받아 둔 표는 오늘을 덮지 않으므로 언제나 "모름"이고 방어선만 일한다. 끄면 지금처럼 앞 종가 그대로(`Unchecked`, 방어선 없음).
+- 보고서: 검증의 `summary.txt` "가정"과 `summary.json`(`previousCloseBasePriceDays`, `previousCloseUnknownBaseDays`, `previousCloseWithheldDays`, 종목·일 단위).
+- 탐색의 이어 하기 확인값에 `BasePriceBook.Revision`과 계수 표의 줄이 들어간다. H4 전의 상태 파일은 이어 하지 않는다 (결정 4).
+- 여러 날 판단을 방어선 날에 건너뛰는 것은 여러 날 규칙이 들어오는 H7·H8에서 이 표시(`Withheld`, `LastClose`)를 읽어 한다.
 
 - 이것은 당일 레시피에도 걸리는 고침이다. 갭 블록, 전일 종가 목표의 뜻이 기준가가 바뀐 날에만 바뀐다 (rule-blocks 1.3의 한계를 고침). 지난 탐색의 결과는 같은 순위가 나오지 않으므로 이 고침이 든 도구의 판을 이어 하기의 확인값에 넣어 새로 돌게 한다 (결정 4).
 - **현금배당락 날은 여기서 고쳐지지 않는다.** 거래소가 기준가를 바꾸지 않으므로 `gap-down`은 배당만큼 낮게 시작한 것을 지금처럼 갭으로 본다. 그것이 실제 시장의 기준이기도 하다 (등락률도 그렇게 센다). 당일 레시피에서는 그대로 둔다.
