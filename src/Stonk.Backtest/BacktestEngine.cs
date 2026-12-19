@@ -161,6 +161,8 @@ public sealed class BacktestEngine
         public long Volume { get; set; }
 
         public decimal? PreviousClose { get; init; }
+
+        public PreviousCloseBasis PreviousCloseBasis { get; init; }
     }
 
     private sealed class Run
@@ -175,6 +177,8 @@ public sealed class BacktestEngine
         private readonly MarketSessionConfig _session;
         private readonly DailyBarHistory? _dailyBars;
         private readonly PriceAdjustments? _adjustments;
+        private readonly BasePriceBook _basePrices;
+        private readonly PreviousCloseTally _previousCloses = new();
         private DateOnly? _lastRunDate;
 
         // Cash, positions, waiting orders, fills and costs: the same class the live
@@ -206,6 +210,7 @@ public sealed class BacktestEngine
         {
             _dailyBars = dailyBars;
             _adjustments = adjustments;
+            _basePrices = BasePriceBook.FromTable(adjustments);
             _source = source;
             _watchlist = watchlist;
             _settings = settings;
@@ -251,7 +256,10 @@ public sealed class BacktestEngine
                 _trades.AsReadOnly(),
                 _rejections.AsReadOnly(),
                 _notes.AsReadOnly(),
-                _account.MinimumCash);
+                _account.MinimumCash)
+            {
+                PreviousCloses = _previousCloses.ToCounts()
+            };
         }
 
         private async Task RunDayAsync(DateOnly date, DateOnly? previousDate, IReadOnlyList<DateOnly> allDates, CancellationToken cancellationToken)
@@ -280,8 +288,14 @@ public sealed class BacktestEngine
                     continue;
                 }
 
+                // The base price when the table knows the day, else the last close; withheld when the day opened more
+                // than 30% away from an unchecked last close (docs/holding-period.md 5.4, 5.5). The live worker works
+                // it out the same way (RecordedPreviousCloseProvider, StrategyContextFactory.SummarizeBars). No rule is
+                // asked before the first bar closes, so knowing its open here sees nothing early.
+                var (value, basis) = _basePrices.Answer(symbol, date, previousDate, previousClose).ForOpen(bars[0].Open);
+                _previousCloses.Add(basis);
                 dayBars[symbol] = bars;
-                sessions[symbol] = new SessionAccumulator(bars.Count) { PreviousClose = previousClose };
+                sessions[symbol] = new SessionAccumulator(bars.Count) { PreviousClose = value, PreviousCloseBasis = basis };
             }
 
             var watched = selection.Symbols.Where(dayBars.ContainsKey).ToList();
@@ -375,7 +389,10 @@ public sealed class BacktestEngine
                         session.High,
                         session.Low,
                         session.Volume,
-                        session.PreviousClose);
+                        session.PreviousClose)
+                    {
+                        PreviousCloseBasis = session.PreviousCloseBasis
+                    };
                     // A frozen view: the bars closed so far and, even if the rule keeps it, never more.
                     var visibleBars = new BarPrefixView(session.Bars, session.Bars.Count);
                     var context = StrategyContextFactory.Create(visibleBars, summary, currentBalance, _zone, dayData);

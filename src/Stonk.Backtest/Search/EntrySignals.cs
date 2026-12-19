@@ -1,6 +1,7 @@
 using System.Collections;
 using Stonk.Backtest.Data;
 using Stonk.Core.Interfaces;
+using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 
 namespace Stonk.Backtest.Search;
@@ -33,12 +34,14 @@ public static class EntrySignals
     /// </summary>
     /// <param name="screen">A fresh screen: its figures are moved over every day here.</param>
     /// <param name="settings">The backtest's settings: its period, the regular session and the flatten time.</param>
+    /// <param name="adjustments">The engine's factor table, so the previous close is the engine's (<see cref="BasePriceBook"/>).</param>
     public static TimeOnly? EarliestEntryClose(
         IFlatScreen screen,
         IMinuteBarSource source,
         IWatchlistSource watchlist,
         BacktestSettings settings,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        PriceAdjustments? adjustments = null)
     {
         ArgumentNullException.ThrowIfNull(screen);
         ArgumentNullException.ThrowIfNull(source);
@@ -49,6 +52,7 @@ public static class EntrySignals
         var allDates = source.ListDates();
         TimeOnly? earliest = null;
         var prefix = new Prefix();
+        var basePrices = BasePriceBook.FromTable(adjustments);
         for (var d = 0; d < allDates.Count; d++)
         {
             // The engine's days and the day before each (BacktestEngine.ExecuteAsync).
@@ -83,7 +87,8 @@ public static class EntrySignals
                     }
                 }
 
-                var previousClose = previousDate is null ? null : LastClose(source, previousDate.Value, symbol);
+                var lastClose = previousDate is null ? null : LastClose(source, previousDate.Value, symbol);
+                var previousClose = basePrices.Answer(symbol, date, previousDate, lastClose).ForOpen(bars[0].Open).Value;
                 prefix.Reset(bars);
                 for (var i = 0; i < bars.Count; i++)
                 {

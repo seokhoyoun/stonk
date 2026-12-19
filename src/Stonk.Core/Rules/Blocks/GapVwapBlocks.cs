@@ -59,11 +59,11 @@ public readonly record struct DayVwap(decimal WeightedSum, long Volume)
 /// the first bar closed; the block reads only those and the close of the bar being
 /// judged.
 ///
-/// The previous close is the close of the symbol's last recorded bar on the
-/// recorded day before, not adjusted for splits, rights or dividends (the bars are
-/// fetched with <c>adjusted=false</c>). On an ex-rights or ex-dividend day the gap
-/// it sees includes the exchange's adjustment of the base price; see
-/// docs/rule-blocks.md 1.3.
+/// The previous close is the day's base price when it is known (the factor table, or
+/// the server's morning estimate: docs/holding-period.md 5.5), so a split or rights day
+/// is no gap; otherwise the close of the symbol's last recorded bar on the recorded day
+/// before, and none on a day that opens more than 30% away from it. A cash ex-dividend
+/// day is not adjusted (the exchange keeps the base price); see docs/rule-blocks.md 1.3.
 /// </summary>
 public sealed class GapBlock : EntryBlock
 {

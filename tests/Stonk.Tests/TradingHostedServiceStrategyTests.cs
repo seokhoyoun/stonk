@@ -384,13 +384,17 @@ public sealed class TradingHostedServiceStrategyTests
 
     /// <summary>
     /// The point of sharing the rule code: for the same bars, the live loop and the
-    /// backtest hand a rule the same symbol, time, bars and day summary.
+    /// backtest hand a rule the same symbol, time, bars and day summary. The day is a made-up
+    /// 2:1 split day, so the previous close both give is the day's base price (docs/holding-period.md
+    /// 5.5, H4): the backtest from the factor table, the live loop from the recorded files through
+    /// <see cref="Stonk.Worker.MarketData.RecordedPreviousCloseProvider"/> with the same table.
     /// </summary>
     [Fact]
     public async Task TheLiveLoopAndTheBacktest_GiveARuleTheSameInput_ForTheSameBars()
     {
         var ct = TestContext.Current.CancellationToken;
         var date = new DateOnly(2026, 12, 16);
+        var dayBefore = date.AddDays(-1);
         MinuteBar[] bars =
         [
             new(Symbol, date, new TimeOnly(9, 0), 70_000m, 70_300m, 69_900m, 70_100m, 1_500),
@@ -399,9 +403,82 @@ public sealed class TradingHostedServiceStrategyTests
             new(Symbol, date, new TimeOnly(9, 3), 69_900m, 69_900m, 69_900m, 69_900m, 0), // a minute without a trade
             new(Symbol, date, new TimeOnly(9, 4), 69_900m, 70_000m, 69_700m, 70_000m, 400)
         ];
+        const decimal lastClose = 139_000m;
+        const decimal basePrice = 69_500m;
+        var table = new Stonk.Core.MarketData.PriceAdjustments(
+        [
+            new Stonk.Core.MarketData.PriceAdjustment(
+                Symbol, date, dayBefore, lastClose, basePrice, 0.5m, 2m, null, Stonk.Core.MarketData.PriceAdjustmentKind.SplitMerge, [])
+        ]);
+        var dayBeforeBar = new MinuteBar(Symbol, dayBefore, new TimeOnly(15, 30), lastClose, lastClose, lastClose, lastClose, 1);
+
+        // Backtest: the bars as data, with the day before to supply the last close, and the factor table.
+        var backtestRule = new ScriptedStrategy(_ => null);
+        var data = new InMemoryMinuteBarSource()
+            .Add(Symbol, dayBefore, [dayBeforeBar])
+            .Add(Symbol, date, bars);
+        var backtest = await new BacktestEngine(data, new FixedWatchlist([Symbol]), new BacktestSettings { InitialCash = 5_000_000m, From = date }, adjustments: table)
+            .RunAsync(backtestRule, ct);
+
+        // Live: the same bars, as the broker shows them minute by minute; the day before as the recorder wrote it.
+        var root = Path.Combine(Path.GetTempPath(), $"stonk-live-backtest-previous-close-{Guid.NewGuid():N}");
+        try
+        {
+            var storage = new Stonk.Worker.MarketData.MarketDataStorage(
+                Options.Create(new Stonk.Worker.MarketData.MarketDataOptions { DataDirectory = root }));
+            Assert.Null(storage.TryPrepare());
+            storage.Store.Write(dayBefore, Symbol, Stonk.Core.MarketData.MinuteBarFile.SourceTossCandles, [dayBeforeBar]);
+            var provider = new Stonk.Worker.MarketData.RecordedPreviousCloseProvider(
+                storage, basePrices: true, _ => Stonk.Core.MarketData.BasePriceBook.FromTable(table));
+
+            var liveRule = new ScriptedStrategy(_ => null);
+            using var loop = Create(liveRule, previousClose: provider);
+            loop.Bars.Today[Symbol] = [.. bars];
+            await loop.RunUntilAsync(9, 5, 55);
+
+            Assert.Equal(5, backtestRule.Snapshots.Count);
+            Assert.Equal(backtestRule.Snapshots.Count, liveRule.Snapshots.Count);
+            for (var i = 0; i < backtestRule.Snapshots.Count; i++)
+            {
+                var expected = backtestRule.Snapshots[i];
+                var actual = liveRule.Snapshots[i];
+                Assert.Equal(expected.AsOf, actual.AsOf);
+                Assert.Equal(expected.Symbol, actual.Symbol);
+                Assert.Equal(expected.Bars, actual.Bars);
+                Assert.Equal(expected.Session, actual.Session);
+            }
+
+            Assert.Equal(
+                new SessionSummary(70_000m, 70_500m, 69_700m, 4_900, basePrice) { PreviousCloseBasis = PreviousCloseBasis.BasePrice },
+                liveRule.Snapshots[^1].Session);
+            Assert.Equal(new Stonk.Backtest.PreviousCloseCounts(BasePrice: 1, LastClose: 0, Withheld: 0, None: 0), backtest.PreviousCloses);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Without the H4 switch (a provider that does not look at base prices) the live loop hands
+    /// the rule the recorded last close as before, unchecked; the backtest without a table gives
+    /// the same value, marked as a last close.
+    /// </summary>
+    [Fact]
+    public async Task TheLiveLoopAndTheBacktest_WithoutBasePrices_GiveTheSameLastClose()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var date = new DateOnly(2026, 12, 16);
+        MinuteBar[] bars =
+        [
+            new(Symbol, date, new TimeOnly(9, 0), 70_000m, 70_300m, 69_900m, 70_100m, 1_500),
+            new(Symbol, date, new TimeOnly(9, 1), 70_100m, 70_500m, 70_100m, 70_400m, 800)
+        ];
         const decimal previousClose = 69_500m;
 
-        // Backtest: the bars as data, with the day before to supply the previous close.
         var backtestRule = new ScriptedStrategy(_ => null);
         var data = new InMemoryMinuteBarSource()
             .Add(Symbol, date.AddDays(-1), [new MinuteBar(Symbol, date.AddDays(-1), new TimeOnly(15, 30), previousClose, previousClose, previousClose, previousClose, 1)])
@@ -409,25 +486,14 @@ public sealed class TradingHostedServiceStrategyTests
         await new BacktestEngine(data, new FixedWatchlist([Symbol]), new BacktestSettings { InitialCash = 5_000_000m, From = date })
             .RunAsync(backtestRule, ct);
 
-        // Live: the same bars, as the broker shows them minute by minute.
         var liveRule = new ScriptedStrategy(_ => null);
         using var loop = Create(liveRule, previousClose: new FixedPreviousClose(previousClose));
         loop.Bars.Today[Symbol] = [.. bars];
-        await loop.RunUntilAsync(9, 5, 55);
+        await loop.RunUntilAsync(9, 2, 55);
 
-        Assert.Equal(5, backtestRule.Snapshots.Count);
-        Assert.Equal(backtestRule.Snapshots.Count, liveRule.Snapshots.Count);
-        for (var i = 0; i < backtestRule.Snapshots.Count; i++)
-        {
-            var expected = backtestRule.Snapshots[i];
-            var actual = liveRule.Snapshots[i];
-            Assert.Equal(expected.AsOf, actual.AsOf);
-            Assert.Equal(expected.Symbol, actual.Symbol);
-            Assert.Equal(expected.Bars, actual.Bars);
-            Assert.Equal(expected.Session, actual.Session);
-        }
-
-        Assert.Equal(new SessionSummary(70_000m, 70_500m, 69_700m, 4_900, previousClose), liveRule.Snapshots[^1].Session);
+        Assert.Equal(2, liveRule.Snapshots.Count);
+        Assert.All(backtestRule.Snapshots, c => Assert.Equal((previousClose, PreviousCloseBasis.LastClose), (c.Session.PreviousClose, c.Session.PreviousCloseBasis)));
+        Assert.All(liveRule.Snapshots, c => Assert.Equal((previousClose, PreviousCloseBasis.Unchecked), (c.Session.PreviousClose, c.Session.PreviousCloseBasis)));
     }
 
     [Fact]
