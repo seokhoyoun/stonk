@@ -517,6 +517,26 @@ stonk-research mf-history fetch --dart-companies
 
 리눅스는 `HTTPS_PROXY=socks5://127.0.0.1:1080 stonk-research mf-history fetch --dart-companies`처럼 씁니다.
 
+### DART 연결 진단과 연결 설정 (리눅스에서 DART만 끊길 때)
+
+#56의 리눅스 PC에서는 User-Agent를 넣은 뒤에도 `company.json`이 잇달아 `Connection reset by peer`/`ResponseEnded`로 끊겼습니다 (curl은 같은 길로 됨). 개발 쪽에서 본 것 (2026-12-19, `openssl s_client`): **OpenDART는 TLS 1.2만, 키 교환은 RSA나 DHE만 받고 ECDHE는 받지 않습니다** (DHE-RSA-AES256-GCM-SHA384, AES128-GCM-SHA256, 그 밖의 옛 CBC 것). 리눅스의 .NET은 시스템 OpenSSL 설정이 따로 정하지 않으면 ECDHE 묶음만 내놓으므로 맞는 묶음이 없고, 윈도우(SChannel)와 curl은 RSA도 내놓아 됩니다. 그래서 리눅스에서는 `DartClient`가 TLS 1.3, ECDHE 다음에 DHE, RSA의 AES-GCM 묶음도 내놓습니다. 리눅스에서 이것으로 풀리는지는 운영 PC의 진단으로 확인합니다 (개발 PC는 윈도우라 CI의 리눅스 시험만 거쳤습니다).
+
+또 연결이 끊기면 그 호출은 새 연결로 다시 하고, 그 뒤 그 실행의 호출은 모두 연결을 다시 쓰지 않습니다 (`Connection: close`). 놀던 연결은 5초 뒤 닫습니다.
+
+```
+stonk-research mf-history diag dart
+```
+
+`company.json`(삼성전자, 답은 두지 않음)을 방식마다 한 번씩 불러 한 줄씩 찍습니다: 지금 설정 그대로, HTTP/1.1 고정, HTTP/2 시도, 연결 재사용 끔, 같은 연결로 두 번, TLS 1.2만, TLS 1.3만(DART는 1.3을 받지 않으므로 실패가 맞음), IPv4만, 압축 요청 안 함, User-Agent curl 꼴, (리눅스) .NET 기본 암호 묶음, (프록시 변수가 있으면) 프록시 안 씀. 줄마다 `HTTP 200, status=…`(DART에 닿음) 또는 예외 종류(`HttpRequestException(SecureConnectionError) ← SocketException(ConnectionReset)` 등)와 .NET이 한 말, 걸린 시간입니다. 약 12건을 오늘 몫에서 빼고, 키는 가립니다. 맨 위에 운영체제, .NET, OpenSSL 판이 찍힙니다. 지금 설정이 닿으면 끝 코드 0, 아니면 1이고, 다른 방식만 닿으면 설정 파일에 적을 값을 알려 줍니다:
+
+| `"mfHistoryDartConnection"` 안 | 뜻 |
+| --- | --- |
+| `"keepAlive": false` | 호출마다 새 연결 |
+| `"tls": "1.2"` 또는 `"1.3"` | 그 판만 |
+| `"userAgent": "…"` | 보낼 User-Agent (기본 `stonk-research/1`) |
+| `"ipv4Only": true` | IPv4로만 연결 |
+| `"compression": false` | `Accept-Encoding`을 보내지 않음 (curl 기본과 같음) |
+
 ## 7. 빠진 분봉 받기 (서버)
 
 다시 만든 지난날의 상위 30에는 서버가 분봉을 기록하지 않은 종목이 들어갑니다. 서버는 **오늘의** 피드의 앞 200(`MarketData:RecordTopN`)을 기록하고 그 종목들의 과거 분봉을 2022-11-23까지 받으므로([market-data.md](market-data.md#감시-종목과-피드)), 그사이 순위가 떨어진 회사와 상장폐지된 회사는 연구용 PC에 분봉이 없습니다. 검증은 그런 종목을 말없이 건너뛰고, 결과가 다시 "오늘 살아남은 종목" 쪽으로 기웁니다. 그래서 **연구용 PC가 빠진 (종목, 날) 목록을 만들어 서버에 넘기고, 서버가 받아 지금의 가격 기록 형식으로 내놓습니다.**

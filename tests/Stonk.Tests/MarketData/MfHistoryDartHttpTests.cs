@@ -156,6 +156,101 @@ public sealed class MfHistoryDartHttpTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ConnectionThatBreaksIsTriedAgainOnANewOneAndLaterCallsDoNotReuseConnections()
+    {
+        // Drops every connection whose request would keep it alive. .NET tries a dropped request once more by itself
+        // on a new connection; when that is dropped too, the client's own retry asks for a connection of its own.
+        await using var server = new RawDartServer(request =>
+            !request.Contains("Connection: close", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : RealAnswer(request, () => Chunked("200 OK", "Content-Type: application/json;charset=UTF-8",
+                    Encoding.UTF8.GetBytes("""{"status":"000","message":"정상","corp_code":"00000010"}"""))));
+        var (client, _) = Client(server);
+        using (client)
+        {
+            Assert.False(client.FreshConnections);
+            var answer = await client.GetAsync("company.json", [new("corp_code", "00000010")], Ct);
+            Assert.Equal(DartOutcome.Ok, answer.Outcome);
+            Assert.True(client.FreshConnections);
+            Assert.Equal(2, client.Calls);
+
+            var again = await client.GetAsync("company.json", [new("corp_code", "00000010")], Ct);
+            Assert.Equal(DartOutcome.Ok, again.Outcome);
+            Assert.Equal(3, client.Calls);
+        }
+
+        var requests = server.Requests;
+        Assert.Contains("Connection: close", requests[^1], StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Connection: close", requests[^2], StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Connection: close", requests[0], StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task KeepAliveOffSendsConnectionCloseFromTheFirstCall()
+    {
+        await using var server = new RawDartServer(request => RealAnswer(request, () => Chunked("200 OK", "Content-Type: application/json;charset=UTF-8",
+            Encoding.UTF8.GetBytes("""{"status":"013","message":"조회된 데이타가 없습니다."}"""))));
+        var (client, _) = Client(server, DartConnection.From(new DartConnectionSettings { KeepAlive = false, UserAgent = "curl/8.5.0" }));
+        using (client)
+        {
+            Assert.Equal(DartOutcome.NoData, (await client.GetAsync("company.json", [], Ct)).Outcome);
+            Assert.Equal(DartOutcome.NoData, (await client.GetAsync("company.json", [], Ct)).Outcome);
+        }
+
+        Assert.All(server.Requests, r =>
+        {
+            Assert.Contains("Connection: close", r, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("User-Agent: curl/8.5.0", r, StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("tls1.2")]
+    public void ConnectionSettingsRefuseATlsVersionTheyDoNotKnow(string tls) =>
+        Assert.Throws<InvalidOperationException>(() => DartConnection.From(new DartConnectionSettings { Tls = tls }));
+
+    /// <summary>
+    /// OpenDART's TLS (issue #56): 1.2 only, RSA key exchange, no ECDHE. .NET on Linux offers only ECDHE suites by
+    /// itself, so the handshake fails; the client's own handler offers RSA too and gets through. Linux only: on
+    /// Windows the cipher suites cannot be set and SChannel offers RSA anyway.
+    /// </summary>
+    [Fact]
+    public async Task OnLinuxTheClientGetsThroughToAServerWithoutEcdhe()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "cipher suites can be set only on Linux");
+        await using var server = new RawDartServer(
+            request => RealAnswer(request, () => Chunked("200 OK", "Content-Type: application/json;charset=UTF-8",
+                Encoding.UTF8.GetBytes("""{"status":"010","message":"등록되지 않은 인증키입니다."}"""))),
+            tls =>
+            {
+                tls.EnabledSslProtocols = SslProtocols.Tls12;
+                if (OperatingSystem.IsLinux())
+                {
+                    tls.CipherSuitesPolicy = new CipherSuitesPolicy(
+                        [TlsCipherSuite.TLS_RSA_WITH_AES_256_GCM_SHA384, TlsCipherSuite.TLS_RSA_WITH_AES_128_GCM_SHA256]);
+                }
+            });
+
+        var (client, _) = Client(server);
+        using (client)
+        {
+            var answer = await client.GetAsync("company.json", [], Ct);
+            Assert.Equal(DartOutcome.KeyRefused, answer.Outcome);
+        }
+
+        // What .NET does by itself (unless the system's OpenSSL config names a list): the handshake fails.
+        var (plain, _) = Client(server, DartConnection.Default with { WideCiphers = false });
+        using (plain)
+        {
+            var answer = await plain.GetAsync("company.json", [], Ct);
+            TestContext.Current.SendDiagnosticMessage(".NET default cipher suites against a server without ECDHE: " + answer.Outcome + " " + answer.Message);
+            Assert.Equal(DartOutcome.Failed, answer.Outcome);
+            Assert.Contains("SecureConnectionError", answer.Message, StringComparison.Ordinal);
+        }
+    }
+
     // ---- the real server's answers ----
 
     /// <summary>The real rule first: no User-Agent, a 302 to the error page.</summary>
@@ -220,11 +315,11 @@ public sealed class MfHistoryDartHttpTests : IDisposable
 
     // ---- the client, pointed at the fake ----
 
-    private (DartClient Client, DailyBudget Budget) Client(RawDartServer server)
+    private (DartClient Client, DailyBudget Budget) Client(RawDartServer server, DartConnection? connection = null)
     {
         var store = new MfHistoryStore(_root, new SecretRedactor([FakeDartKey]));
         var budget = DailyBudget.Load(store, _time, 100, 0);
-        var handler = DartClient.CreateHandler();
+        var handler = DartClient.CreateHandler(connection);
         handler.UseProxy = false; // the process-wide proxy (if a test set one) must not take the loopback call
         handler.ConnectCallback = async (_, ct) =>
         {
@@ -248,7 +343,8 @@ public sealed class MfHistoryDartHttpTests : IDisposable
                 _time.Advance(wait);
                 return Task.CompletedTask;
             },
-            handler);
+            handler,
+            connection);
         return (client, budget);
     }
 
@@ -259,14 +355,18 @@ public sealed class MfHistoryDartHttpTests : IDisposable
     private sealed class RawDartServer : IAsyncDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
-        private readonly Func<string, byte[]> _answer;
+        private readonly Func<string, byte[]?> _answer;
+        private readonly Action<SslServerAuthenticationOptions>? _tls;
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
         private readonly List<string> _requests = [];
 
-        public RawDartServer(Func<string, byte[]> answer)
+        /// <param name="answer">The bytes to answer a request with; null drops the connection without a word (a reset).</param>
+        /// <param name="tls">Changes the server's TLS settings (protocols, cipher suites).</param>
+        public RawDartServer(Func<string, byte[]?> answer, Action<SslServerAuthenticationOptions>? tls = null)
         {
             _answer = answer;
+            _tls = tls;
             Certificate = SelfSigned();
             _listener.Start();
             _loop = Task.Run(AcceptAsync);
@@ -315,7 +415,9 @@ public sealed class MfHistoryDartHttpTests : IDisposable
                 try
                 {
                     await using var tls = new SslStream(tcp.GetStream());
-                    await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = Certificate }, _stop.Token);
+                    var options = new SslServerAuthenticationOptions { ServerCertificate = Certificate };
+                    _tls?.Invoke(options);
+                    await tls.AuthenticateAsServerAsync(options, _stop.Token);
                     while (await ReadRequestAsync(tls) is { } request)
                     {
                         lock (_requests)
@@ -323,7 +425,12 @@ public sealed class MfHistoryDartHttpTests : IDisposable
                             _requests.Add(request);
                         }
 
-                        var answer = _answer(request);
+                        if (_answer(request) is not { } answer)
+                        {
+                            tcp.Client.LingerState = new LingerOption(true, 0); // close with a reset
+                            break;
+                        }
+
                         await tls.WriteAsync(answer, _stop.Token);
                         await tls.FlushAsync(_stop.Token);
                         var head = Encoding.Latin1.GetString(answer, 0, Math.Min(answer.Length, 2048));

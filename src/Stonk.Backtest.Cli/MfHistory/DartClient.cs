@@ -1,5 +1,8 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -37,6 +40,115 @@ public enum DartOutcome
 public sealed record DartAnswer(DartOutcome Outcome, byte[]? Body = null, string? Message = null);
 
 /// <summary>
+/// How DartClient connects to OpenDART (issue #56: a Linux PC whose every DART call was reset while curl's went
+/// through). The defaults are what worked everywhere so far; the config's <c>"mfHistoryDartConnection"</c> changes
+/// them, and <c>mf-history diag dart</c> tries each one to show which to change.
+/// </summary>
+/// <param name="KeepAlive">False: every call on a new connection (<c>Connection: close</c>, no pooled connection is reused).</param>
+/// <param name="Tls">Null: whatever the system offers; <c>"1.2"</c> or <c>"1.3"</c>: only that version.</param>
+/// <param name="UserAgent">Sent with every call; OpenDART refuses a call without one.</param>
+/// <param name="Ipv4Only">True: connect over IPv4 only.</param>
+/// <param name="Compression">False: no <c>Accept-Encoding</c> (curl sends none by default).</param>
+/// <param name="UseProxy">False: straight to OpenDART even when a proxy variable is set (only the diagnosis uses it).</param>
+/// <param name="WideCiphers">
+/// Linux only: also offer the TLS 1.2 cipher suites without ECDHE that OpenDART needs (see
+/// <see cref="DartClient.LinuxCipherSuites"/>). False (only the diagnosis uses it) leaves .NET's own list.
+/// </param>
+public sealed record DartConnection(
+    bool KeepAlive = true,
+    string? Tls = null,
+    string UserAgent = DartClient.UserAgent,
+    bool Ipv4Only = false,
+    bool Compression = true,
+    bool UseProxy = true,
+    bool WideCiphers = true)
+{
+    public static readonly DartConnection Default = new();
+
+    /// <summary>From the config file's <c>"mfHistoryDartConnection"</c> (null: the defaults). Throws for a value it cannot use.</summary>
+    public static DartConnection From(DartConnectionSettings? settings)
+    {
+        if (settings is null)
+        {
+            return Default;
+        }
+
+        if (settings.Tls is not (null or "1.2" or "1.3"))
+        {
+            throw new InvalidOperationException("설정의 \"mfHistoryDartConnection\".\"tls\" 는 \"1.2\" 나 \"1.3\" 입니다.");
+        }
+
+        if (settings.UserAgent is { } agent && (string.IsNullOrWhiteSpace(agent) || agent.Any(char.IsControl)))
+        {
+            throw new InvalidOperationException("설정의 \"mfHistoryDartConnection\".\"userAgent\" 가 비었거나 한 줄이 아닙니다.");
+        }
+
+        return new DartConnection(
+            settings.KeepAlive ?? true,
+            settings.Tls,
+            settings.UserAgent?.Trim() ?? DartClient.UserAgent,
+            settings.Ipv4Only ?? false,
+            settings.Compression ?? true);
+    }
+
+    /// <summary>What differs from the defaults, for the log (empty: nothing).</summary>
+    public string Describe()
+    {
+        var parts = new List<string>();
+        if (!KeepAlive)
+        {
+            parts.Add("연결 재사용 안 함");
+        }
+
+        if (Tls is not null)
+        {
+            parts.Add("TLS " + Tls + "만");
+        }
+
+        if (UserAgent != DartClient.UserAgent)
+        {
+            parts.Add("User-Agent " + UserAgent);
+        }
+
+        if (Ipv4Only)
+        {
+            parts.Add("IPv4만");
+        }
+
+        if (!Compression)
+        {
+            parts.Add("압축 요청 안 함");
+        }
+
+        if (!UseProxy)
+        {
+            parts.Add("프록시 안 씀");
+        }
+
+        if (!WideCiphers)
+        {
+            parts.Add(".NET 기본 암호 묶음");
+        }
+
+        return string.Join(", ", parts);
+    }
+}
+
+/// <summary>The config file's <c>"mfHistoryDartConnection"</c>: <c>{"keepAlive": false, "tls": "1.2", "userAgent": "…", "ipv4Only": true, "compression": false}</c>, each optional.</summary>
+public sealed class DartConnectionSettings
+{
+    public bool? KeepAlive { get; init; }
+
+    public string? Tls { get; init; }
+
+    public string? UserAgent { get; init; }
+
+    public bool? Ipv4Only { get; init; }
+
+    public bool? Compression { get; init; }
+}
+
+/// <summary>
 /// Calls OpenDART (docs/magic-formula-history.md, 1). The key goes in the <c>crtfc_key</c> query parameter, so the
 /// request address is never written anywhere; what is printed passes through the <see cref="SecretRedactor"/>, which
 /// also masks <c>crtfc_key=</c>. One call at a time, at least <see cref="Spacing"/> between the starts of two calls
@@ -48,6 +160,19 @@ public sealed record DartAnswer(DartOutcome Outcome, byte[]? Body = null, string
 /// <c>302 Found</c> to <c>/error1.html</c> and an empty body, for every operation (issue #56: curl sends one, .NET
 /// does not). An answer this tool cannot read (a 3xx, a response .NET cannot parse, a body it cannot decode) is not
 /// tried again and says what was wrong; the key is taken out of every message.
+/// </para>
+/// <para>
+/// A connection that breaks (reset, closed before the answer, TLS failure) is not used again: the call is tried again
+/// on a new connection, and from then on every call of this client goes on its own connection (<c>Connection:
+/// close</c>), in case the trouble is a kept-alive connection the other side or something between has dropped. A
+/// <see cref="DartConnection"/> with <c>KeepAlive</c> false does that from the first call.
+/// </para>
+/// <para>
+/// OpenDART speaks TLS 1.2 only, with RSA or DHE key exchange and no ECDHE (checked 2026-12-19 with
+/// <c>openssl s_client</c>: DHE-RSA-AES256-GCM-SHA384, AES128-GCM-SHA256 and older CBC ones). .NET on Linux offers
+/// only ECDHE suites unless the system's OpenSSL config names its own list, so every call from Linux fails in the
+/// handshake, while Windows (SChannel) and curl offer RSA and go through (issue #56). On Linux the handler offers
+/// <see cref="LinuxCipherSuites"/>: the usual ones first, then DHE, then plain RSA, all AEAD.
 /// </para>
 /// </summary>
 public sealed partial class DartClient : IDisposable
@@ -70,6 +195,7 @@ public sealed partial class DartClient : IDisposable
     private readonly DailyBudget _budget;
     private readonly TimeProvider _time;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+    private readonly DartConnection _connection;
     private DateTimeOffset? _lastStart;
     private int _failuresInARow;
 
@@ -79,7 +205,8 @@ public sealed partial class DartClient : IDisposable
         DailyBudget budget,
         TimeProvider time,
         Func<TimeSpan, CancellationToken, Task>? delay,
-        HttpMessageHandler? handler)
+        HttpMessageHandler? handler,
+        DartConnection? connection = null)
     {
         if (baseUrl.Scheme != Uri.UriSchemeHttps)
         {
@@ -92,19 +219,117 @@ public sealed partial class DartClient : IDisposable
         _budget = budget;
         _time = time;
         _delay = delay ?? ((t, ct) => Task.Delay(t, ct));
+        _connection = connection ?? DartConnection.Default;
+        FreshConnections = !_connection.KeepAlive;
         var ownHandler = handler is null;
-        handler ??= CreateHandler();
+        handler ??= CreateHandler(_connection);
         _client = new HttpClient(handler, disposeHandler: ownHandler) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     /// <summary>The handler used when none is given (tests take it and point it at a fake server).</summary>
-    public static SocketsHttpHandler CreateHandler() => new()
+    public static SocketsHttpHandler CreateHandler(DartConnection? connection = null)
     {
-        UseCookies = false,
-        AllowAutoRedirect = false, // a redirect would carry the key in its address to wherever it points
-        AutomaticDecompression = DecompressionMethods.All,
-        ConnectTimeout = TimeSpan.FromSeconds(10)
-    };
+        connection ??= DartConnection.Default;
+        var handler = new SocketsHttpHandler
+        {
+            UseCookies = false,
+            AllowAutoRedirect = false, // a redirect would carry the key in its address to wherever it points
+            AutomaticDecompression = connection.Compression ? DecompressionMethods.All : DecompressionMethods.None,
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            // Servers and the boxes between often drop a connection idle for a few seconds; do not wait to find out.
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(5),
+            UseProxy = connection.UseProxy
+        };
+        if (!connection.KeepAlive)
+        {
+            handler.PooledConnectionLifetime = TimeSpan.Zero;
+        }
+
+        if (connection.Tls is { } tls)
+        {
+            handler.SslOptions.EnabledSslProtocols = tls == "1.3" ? SslProtocols.Tls13 : SslProtocols.Tls12;
+        }
+
+        if (connection.Ipv4Only)
+        {
+            handler.ConnectCallback = ConnectIpv4Async;
+        }
+
+        if (connection.WideCiphers && OperatingSystem.IsLinux())
+        {
+            handler.SslOptions.CipherSuitesPolicy = new CipherSuitesPolicy(LinuxCipherSuites);
+        }
+
+        return handler;
+    }
+
+    /// <summary>
+    /// The cipher suites offered on Linux (see the class comment): TLS 1.3, then TLS 1.2 with ECDHE (what .NET offers
+    /// by itself), then DHE and plain RSA with AES-GCM, which is what OpenDART takes.
+    /// </summary>
+    public static readonly IReadOnlyList<TlsCipherSuite> LinuxCipherSuites =
+    [
+        TlsCipherSuite.TLS_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        TlsCipherSuite.TLS_DHE_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,
+        TlsCipherSuite.TLS_RSA_WITH_AES_256_GCM_SHA384,
+        TlsCipherSuite.TLS_RSA_WITH_AES_128_GCM_SHA256
+    ];
+
+    private static async ValueTask<Stream> ConnectIpv4Async(SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, AddressFamily.InterNetwork, ct).ConfigureAwait(false);
+            await socket.ConnectAsync(addresses, context.DnsEndPoint.Port, ct).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// True once every call goes on a new connection: from the start when the connection settings say so, else after
+    /// the first connection that broke.
+    /// </summary>
+    public bool FreshConnections { get; private set; }
+
+    /// <summary>The address of one call, key included: never to be written anywhere.</summary>
+    public static Uri Address(Uri baseUrl, string key, string operation, IReadOnlyList<KeyValuePair<string, string>> query)
+    {
+        var address = new StringBuilder(operation).Append("?crtfc_key=").Append(Uri.EscapeDataString(key));
+        foreach (var (name, value) in query)
+        {
+            address.Append('&').Append(name).Append('=').Append(Uri.EscapeDataString(value));
+        }
+
+        return new Uri(baseUrl, address.ToString());
+    }
+
+    /// <summary>One request as this client sends it.</summary>
+    public static HttpRequestMessage Request(Uri address, DartConnection connection, bool freshConnection)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, address);
+        request.Headers.TryAddWithoutValidation("User-Agent", connection.UserAgent);
+        if (freshConnection || !connection.KeepAlive)
+        {
+            request.Headers.ConnectionClose = true;
+        }
+
+        return request;
+    }
 
     /// <summary>Calls actually sent by this client (each attempt counts).</summary>
     public int Calls { get; private set; }
@@ -158,14 +383,7 @@ public sealed partial class DartClient : IDisposable
 
         _lastStart = _time.GetUtcNow();
         Calls++;
-        var address = new StringBuilder(operation).Append("?crtfc_key=").Append(Uri.EscapeDataString(_key));
-        foreach (var (name, value) in query)
-        {
-            address.Append('&').Append(name).Append('=').Append(Uri.EscapeDataString(value));
-        }
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(_baseUrl, address.ToString()));
-        request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        using var request = Request(Address(_baseUrl, _key, operation, query), _connection, FreshConnections);
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(RequestTimeout);
@@ -182,6 +400,7 @@ public sealed partial class DartClient : IDisposable
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
+            FreshConnections = true;
             return (new DartAnswer(DartOutcome.Failed, Message: "시간 초과"), true);
         }
         catch (HttpRequestException ex) when (ex.HttpRequestError is HttpRequestError.InvalidResponse
@@ -193,6 +412,7 @@ public sealed partial class DartClient : IDisposable
         }
         catch (HttpRequestException ex)
         {
+            FreshConnections = true;
             return (new DartAnswer(DartOutcome.Failed, Message: $"연결 오류 ({ex.HttpRequestError}): {ErrorText(ex)}"), true);
         }
         catch (InvalidDataException ex)
@@ -202,6 +422,7 @@ public sealed partial class DartClient : IDisposable
         }
         catch (IOException ex)
         {
+            FreshConnections = true;
             return (new DartAnswer(DartOutcome.Failed, Message: $"연결 오류: {ErrorText(ex)}"), true);
         }
 
@@ -288,7 +509,10 @@ public sealed partial class DartClient : IDisposable
         response.Content.Headers.ContentType?.ToString() ?? "없음";
 
     /// <summary>What an exception and the ones inside it say, one line, with the key taken out.</summary>
-    private string ErrorText(Exception ex)
+    private string ErrorText(Exception ex) => ErrorText(ex, _redactor);
+
+    /// <summary>What an exception and the ones inside it say, one line, with the secrets taken out.</summary>
+    public static string ErrorText(Exception ex, SecretRedactor redactor)
     {
         var parts = new List<string>();
         for (var e = ex; e is not null; e = e.InnerException)
@@ -299,7 +523,7 @@ public sealed partial class DartClient : IDisposable
             }
         }
 
-        var text = _redactor.Redact(string.Join(" ← ", parts)).ReplaceLineEndings(" ").Trim();
+        var text = redactor.Redact(string.Join(" ← ", parts)).ReplaceLineEndings(" ").Trim();
         return text.Length <= 300 ? text : text[..300] + "…";
     }
 

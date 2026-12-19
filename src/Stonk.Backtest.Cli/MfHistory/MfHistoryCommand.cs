@@ -48,7 +48,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, diag dart");
             }
 
             return args[0] switch
@@ -63,9 +63,11 @@ public static class MfHistoryCommand
                     .ConfigureAwait(false),
                 "bars-request" => await BarsRequestAsync(Options.Parse(args[1..], BarsRequestOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
+                "diag" => await DiagAsync(args[1..], safeOutput, environment, keyDirectory, dart, redactor, proxyLine, proxy?.InUse ?? false, cancellationToken)
+                    .ConfigureAwait(false),
                 "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, diag dart")
             };
         }
         catch (ResearchUsageException ex)
@@ -200,7 +202,50 @@ public static class MfHistoryCommand
         }
 
         var budget = LoadBudget(store, config, environment.Time);
-        return (new DartClient(baseUri, dart.Value!, budget, environment.Time, environment.Delay, environment.MfHistoryHttpHandler), budget);
+        return (new DartClient(baseUri, dart.Value!, budget, environment.Time, environment.Delay, environment.MfHistoryHttpHandler,
+            DartConnection.From(config.MfHistoryDartConnection)), budget);
+    }
+
+    /// <summary><c>diag dart</c>: one company.json call per way of connecting (issue #56), see <see cref="DartDiagnosis"/>.</summary>
+    private static async Task<int> DiagAsync(
+        string[] args,
+        TextWriter output,
+        ResearchEnvironment environment,
+        string keyDirectory,
+        ApiKey dart,
+        SecretRedactor redactor,
+        string proxyLine,
+        bool proxyInUse,
+        CancellationToken cancellationToken)
+    {
+        if (args.Length == 0 || args[0] != "dart")
+        {
+            throw new ResearchUsageException("mf-history diag 다음에는 dart 가 옵니다: mf-history diag dart");
+        }
+
+        var options = Options.Parse(args[1..], DiagOptions);
+        var (config, store) = Open(options, environment, redactor);
+        output.WriteLine(proxyLine);
+        if (!dart.IsUsable)
+        {
+            output.WriteLine("DART 키: " + Describe(dart, keyDirectory));
+            return BacktestCommandLine.ExitFailed;
+        }
+
+        var baseUrl = config.MfHistoryDartUrl ?? DartClient.DefaultBaseUrl;
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) || baseUri.Scheme != Uri.UriSchemeHttps)
+        {
+            throw new InvalidOperationException($"설정의 \"mfHistoryDartUrl\" 이 https 주소가 아닙니다: {baseUrl}");
+        }
+
+        if (!baseUri.AbsoluteUri.EndsWith('/'))
+        {
+            baseUri = new Uri(baseUri.AbsoluteUri + "/");
+        }
+
+        var budget = LoadBudget(store, config, environment.Time);
+        var diagnosis = new DartDiagnosis(baseUri, dart.Value!, budget, redactor, output, environment.MfHistoryHttpHandler);
+        return await diagnosis.RunAsync(DartConnection.From(config.MfHistoryDartConnection), proxyInUse, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<int> FetchDartFsAsync(
@@ -566,6 +611,7 @@ public static class MfHistoryCommand
     };
 
     private static readonly string[] StatusOptions = ["dir", "config"];
+    private static readonly string[] DiagOptions = ["dir", "config"];
     private static readonly string[] FilingsOptions = ["dir", "config", "accounts", "filing-lag-days"];
     private static readonly string[] BuildOptions = ["dir", "config", "from", "to", "filing-lag-days", "probe"];
     private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "no-naver"];
