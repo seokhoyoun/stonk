@@ -20,6 +20,8 @@
 | `stonk-data-sync.timer` / `.service` | 하루 묶음을 rclone으로 구글 드라이브에 올림. `stonk-sync` 계정. 설정하기 전에는 꺼져 있다 ([data-sync.md](data-sync.md)) | systemd |
 | `stonk-recipe-fetch.timer` / `.service` | 연구용 PC가 올린 레시피를 rclone으로 받아 워커의 검사를 거쳐 놓음. 매시. `stonk-sync` 계정. 설정하기 전에는 꺼져 있다 ([recipes.md](recipes.md#레시피가-서버로-오는-길)) | systemd |
 | `/var/lib/stonk/recipes/` | 레시피 (`current.json`). `stonk-sync` 0755, 레시피는 0644 | 쓰기: `stonk-recipe-fetch`. 워커는 읽기만 |
+| `stonk-bar-request-fetch.timer` / `.service` | 연구용 PC가 올린 빠진 분봉 목록을 rclone으로 받아 워커의 검사를 거쳐 놓음. 하루 세 번, 장 밖. `stonk-sync` 계정. **사람이 켜기 전에는 꺼져 있다** (`install.sh`는 켜지 않음, [bar-request-format.md](bar-request-format.md#서버가-받아-놓기-stonk-bar-request-fetch)) | systemd |
+| `/var/lib/stonk/bar-requests/` | 빠진 분봉 목록 (`current.json`). `stonk-sync` 0755, 목록은 0644 | 쓰기: `stonk-bar-request-fetch`. 워커는 읽을 수만 있다 (아직 읽지 않음) |
 | `/var/lib/stonk/sync-receipts/` | 업로드 영수증 (`uploaded.tsv`, 구글 드라이브에 올라간 것이 확인된 하루 묶음). `stonk-sync` 0755, 영수증은 0644 | 쓰기: `stonk-data-sync`. 워커는 읽기만 하고, 여기 적힌 날만 서버에서 비운다 ([market-data.md](market-data.md#서버에-두는-기간)) |
 | `/etc/stonk-sync/sync.env`, `/var/lib/stonk-sync/` | 올리는 곳의 이름(비밀값 없음, root 0600)과 rclone 설정·구글 로그인(`stonk-sync` 0700) | 사람, rclone |
 

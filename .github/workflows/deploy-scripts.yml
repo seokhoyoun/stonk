@@ -43,11 +43,13 @@ jobs:
           deploy/linux/install.sh
           deploy/linux/stonk-data-sync
           deploy/linux/stonk-recipe-fetch
+          deploy/linux/stonk-bar-request-fetch
           deploy/linux/stonk-status-publish
           deploy/linux/stonk-magic-formula-upload
           tests/deploy/test-updater.sh
           tests/deploy/test-status-publish.sh
           tests/deploy/test-recipe-fetch.sh
+          tests/deploy/test-bar-request-fetch.sh
           tests/deploy/test-systemd.sh
           tests/deploy/fakes/systemctl
           tests/deploy/fakes/journalctl
@@ -69,6 +71,7 @@ jobs:
           sudo install -m 0755 deploy/linux/stonk-update /usr/local/bin/stonk-update
           sudo install -m 0755 deploy/linux/stonk-data-sync /usr/local/bin/stonk-data-sync
           sudo install -m 0755 deploy/linux/stonk-recipe-fetch /usr/local/bin/stonk-recipe-fetch
+          sudo install -m 0755 deploy/linux/stonk-bar-request-fetch /usr/local/bin/stonk-bar-request-fetch
           sudo install -m 0755 deploy/linux/stonk-status-publish /usr/local/bin/stonk-status-publish
           sudo install -m 0755 deploy/linux/stonk-magic-formula-upload /usr/local/bin/stonk-magic-formula-upload
           dir="$(mktemp -d)"
@@ -76,21 +79,23 @@ jobs:
           systemd-analyze verify "$dir"/stonk-worker.service "$dir"/stonk-update.service "$dir"/stonk-update.timer \
             "$dir"/stonk-data-sync.service "$dir"/stonk-data-sync.timer \
             "$dir"/stonk-recipe-fetch.service "$dir"/stonk-recipe-fetch.timer \
+            "$dir"/stonk-bar-request-fetch.service "$dir"/stonk-bar-request-fetch.timer \
             "$dir"/stonk-status-publish.service "$dir"/stonk-status-publish.timer \
             "$dir"/stonk-magic-formula.service "$dir"/stonk-magic-formula.timer \
             "$dir"/stonk-magic-formula-upload.service "$dir"/stonk-magic-formula-upload.timer
           systemd-analyze calendar '*-*-* 17,19,21,23:20:00 Asia/Seoul' > /dev/null
           systemd-analyze calendar '*-*-* *:50:00 Asia/Seoul' > /dev/null
+          systemd-analyze calendar '*-*-* 02,16,20:45:00 Asia/Seoul' > /dev/null
           systemd-analyze calendar '*:0/5:30' > /dev/null
           systemd-analyze calendar 'Mon..Fri *-*-* 16:00:00 Asia/Seoul' > /dev/null
           systemd-analyze calendar 'Mon..Fri *-*-* 16,19:50:00 Asia/Seoul' > /dev/null
           echo "### systemd-analyze security (informational)" >> "$GITHUB_STEP_SUMMARY"
-          for unit in stonk-worker.service stonk-update.service stonk-data-sync.service stonk-recipe-fetch.service stonk-status-publish.service \
+          for unit in stonk-worker.service stonk-update.service stonk-data-sync.service stonk-recipe-fetch.service stonk-bar-request-fetch.service stonk-status-publish.service \
             stonk-magic-formula.service stonk-magic-formula-upload.service; do
             score="$(systemd-analyze security --offline=yes "$dir/$unit" 2>/dev/null | tail -n 1 || true)"
             echo "- $unit: $score" >> "$GITHUB_STEP_SUMMARY"
           done
-          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update /usr/local/bin/stonk-data-sync /usr/local/bin/stonk-recipe-fetch /usr/local/bin/stonk-status-publish \
+          sudo rm -rf /opt/stonk /usr/local/bin/stonk-update /usr/local/bin/stonk-data-sync /usr/local/bin/stonk-recipe-fetch /usr/local/bin/stonk-bar-request-fetch /usr/local/bin/stonk-status-publish \
             /usr/local/bin/stonk-magic-formula-upload
           sudo userdel stonk-screener
           sudo groupdel stonk-feed
@@ -123,6 +128,9 @@ jobs:
           mkdir -p "$check"
           tar -xzf "$(ls "$RUNNER_TEMP"/real-bundle/stonk-worker-*.tar.gz)" -C "$check" --strip-components=1
           bash tests/deploy/test-recipe-fetch.sh "$check/Stonk.Worker"
+
+      - name: Bar request fetch against a fake rclone, checked by the real worker binary
+        run: bash tests/deploy/test-bar-request-fetch.sh "$RUNNER_TEMP/recipe-check/Stonk.Worker"
 
       - name: Install and update under real systemd (fake worker)
         run: >-

@@ -43,6 +43,9 @@
 │   ├── current.json                  # 서버가 받아 가는 레시피 (stonk-recipe-fetch)
 │   └── history/                      # 지난 레시피. 서버는 읽지 않습니다
 │       └── recipe-20261218-180000.json
+├── bar-requests/                     # 연구용 PC → 서버. 빠진 분봉 목록 (bar-request-format.md)
+│   ├── current.json                  # 서버가 받아 가는 목록 (stonk-bar-request-fetch, 켰을 때만)
+│   └── history/                      # 지난 목록. 서버는 읽지 않습니다
 └── magic-formula/                    # 서버 → 사람. 마법공식 성적표 (stonk-magic-formula-upload, magic-formula.md)
     └── magic-formula-2026-12-18.md
 ```

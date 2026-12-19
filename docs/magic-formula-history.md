@@ -1,6 +1,6 @@
 # 지난날의 마법공식 순위를 다시 만들기 (설계)
 
-> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`), 8단계(검증 쪽의 감시 종목 시세 비율과 `producer`), 9단계(빠진 분봉 목록 `mf-history bars-request`와 `bar-request verify`, [bar-request-format.md](bar-request-format.md))만 코드가 있고, 서버가 빠진 분봉을 받는 쪽(10~12단계)은 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
+> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`), 8단계(검증 쪽의 감시 종목 시세 비율과 `producer`), 9단계(빠진 분봉 목록 `mf-history bars-request`와 `bar-request verify`, [bar-request-format.md](bar-request-format.md)), 10단계(서버가 목록을 받아 놓는 `stonk-bar-request-fetch`, 기본은 꺼짐)만 코드가 있고, 서버가 빠진 분봉을 받는 쪽(11~12단계)은 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
 
 연구용 PC의 `search`와 `run`이 지난날을 돌릴 때, 그날 아침에 알 수 있었던 마법공식 목록을 쓰게 하려는 것입니다. 지금은 그날의 목록이 없으면 오늘의 목록(또는 시세가 있는 모든 종목)으로 지난날을 돌리게 됩니다. 나중에 좋아진 종목만 골라 과거를 돌리는 셈이고(미리 보기 편향), 그사이 상장폐지된 회사는 목록에 아예 없습니다(생존 편향). [backtest.md의 "감시 종목"](backtest.md#감시-종목)이 이미 경고하는 문제입니다.
 
@@ -502,7 +502,7 @@ stonk-research sync  <─────────────────── 
 1. `feeds/`의 피드마다 그 피드가 감시 종목이 되는 거래일 T(`--feed-history`와 같은 고르는 규칙)와 앞 `--top-n` 종목을 구합니다. 그것이 검증이 그날 찾을 (종목, T)입니다.
 2. 시세 폴더에 `T/<종목>.csv`가 이미 있는 것, 시세(data.go.kr)가 그날 그 종목의 거래량을 0으로 준 것(거래정지 등, 봉이 없는 것이 맞음)을 뺍니다. 앞서 받은 `extra/`의 상태 파일이 "토스에 없음"이라고 한 것을 빼는 것은 그 파일이 생기는 12단계에서 더합니다.
 3. 남은 것을 종목마다 날짜 목록으로 묶어 `request.json`에 씁니다. 같은 내용을 `state/bar-requests/`에도 남깁니다.
-4. 서버와 같은 검사(`stonk-research bar-request verify`, `Stonk.Core`의 `BarRequestFile`. 워커의 검사도 10단계에서 같은 코드를 씀)를 통과해야 씁니다.
+4. 서버와 같은 검사(`stonk-research bar-request verify`, `Stonk.Core`의 `BarRequestFile`. 서버 워커의 `bar-request verify`도 같은 코드)를 통과해야 씁니다.
 
 ```json
 {
@@ -529,14 +529,14 @@ rclone copyto <연구 폴더>/mf-history/request.json "<remote>:stonk-data/bar-r
 
 ### 서버: 목록 받기 (`stonk-bar-request-fetch`)
 
-`stonk-recipe-fetch`와 같은 모양의 새 스크립트와 유닛입니다. `install.sh`가 설치하고, `stonk-sync` 계정, rclone 로그인, `/etc/stonk-sync/sync.env`를 함께 씁니다.
+`stonk-recipe-fetch`와 같은 모양의 스크립트와 유닛입니다 (10단계, 있음. 쓰는 법과 켜는 법은 [bar-request-format.md의 "서버가 받아 놓기"](bar-request-format.md#서버가-받아-놓기-stonk-bar-request-fetch)). `install.sh`가 설치하고, `stonk-sync` 계정, rclone 로그인, `/etc/stonk-sync/sync.env`를 함께 씁니다.
 
-- 타이머: 장 밖 시간에 하루 몇 번 (제안: 16:45, 20:45, 02:45, 한국 시간). 놓친 실행은 켜진 뒤 곧 합니다.
+- 타이머: 장 밖 시간에 하루 세 번 (16:45, 20:45, 02:45, 한국 시간, 5분 안의 무작위 지연). 놓친 실행은 켜진 뒤 곧 합니다. **기본은 꺼져 있고** `install.sh`는 켜지 않습니다. 사람이 한 번 켭니다.
 - `rclone cat <remote>:<폴더>/bar-requests/current.json --count 2097153`으로 **2MB까지만** 읽습니다. 넘으면 받지 않습니다. (3만 쌍이면 400KB쯤입니다.)
 - 지금 놓인 것과 같은 바이트면 아무것도 하지 않습니다 (`unchanged`).
 - 설치된 워커로 검사합니다: `Stonk.Worker bar-request verify <받은 파일>`. 형식과 버전, 모르는 칸이 없는지, 종목코드가 6자리 영숫자인지, 날짜가 2022-11-23 이상이고 서버의 오늘보다 앞인지, 쌍이 50,000개 이하인지, 중복이 없는지. 설정도 환경 변수도 읽지 않고 매매 루프를 시작하지 않습니다.
 - 통과하면 임시 이름으로 쓰고 `/var/lib/stonk/bar-requests/current.json`(0644, 폴더는 `stonk-sync`의 것 0755, 워커는 읽기만)으로 이름을 바꿉니다.
-- 지켜지는 것은 레시피와 같습니다: 원격의 것은 믿지 않는 입력이고, 검사를 통과하지 못한 것은 놓인 것을 바꾸지 않으며, 워커를 시작하거나 멈추거나 재시작하지 않습니다. 로그 줄도 같은 꼴입니다 (`installed the bar request from the remote: id=… pairs=…`, `refused …; kept …`).
+- 지켜지는 것은 레시피와 같습니다: 원격의 것은 믿지 않는 입력이고, 검사를 통과하지 못한 것은 놓인 것을 바꾸지 않으며, 워커를 시작하거나 멈추거나 재시작하지 않습니다. 로그 줄도 같은 꼴입니다 (`installed the bar request from the remote: id=… symbols=… pairs=… sha256=…`, `refused …; kept …`).
 
 ### 서버: 받기 (워커, 장 밖 시간)
 

@@ -4,6 +4,7 @@ using Stonk.Backtest.Cli;
 using Stonk.Backtest.Cli.MfHistory;
 using Stonk.Core.MarketData;
 using Stonk.Tests.TestDoubles;
+using WorkerBarRequestCommand = Stonk.Worker.MarketData.BarRequestCommand;
 
 namespace Stonk.Tests.MarketData;
 
@@ -334,5 +335,49 @@ public sealed class MfHistoryBarsRequestTests : IDisposable
         Assert.Equal(1, BarRequestVerifyCommand.Run(["verify", Path.Combine(_root, "none.json")], output, new StringWriter(), _time));
         Assert.StartsWith("refused: no bar request file", output.ToString(), StringComparison.Ordinal);
         Assert.Equal(2, BarRequestVerifyCommand.Run(["verify"], new StringWriter(), new StringWriter(), _time));
+    }
+
+    /// <summary>
+    /// Step 10: the server's worker (<c>Stonk.Worker bar-request verify</c>, run by deploy/linux/stonk-bar-request-fetch)
+    /// prints the same line and exits with the same code as the research tool, for good and bad lists alike.
+    /// </summary>
+    [Fact]
+    public void WorkerVerify_SaysWhatTheResearchToolSays()
+    {
+        Directory.CreateDirectory(_root);
+        var files = new[]
+        {
+            Json(),
+            Json(items: "[]"),
+            Json(items: """[{ "symbol": "005930", "dates": ["2022-11-22"] }]"""),
+            Json(items: """[{ "symbol": "005930", "dates": ["2025-11-24"] }]"""), // _time's Korean today
+            Json(extra: "\n  \"key\": \"x\","),
+            "{ not json",
+            new string(' ', BarRequestFile.MaxBytes + 1),
+        }.Select((text, i) =>
+        {
+            var path = Path.Combine(_root, $"request-{i}.json");
+            File.WriteAllText(path, text);
+            return path;
+        }).Append(Path.Combine(_root, "missing.json")).ToArray();
+
+        foreach (var path in files)
+        {
+            var workerOut = new StringWriter();
+            var workerCode = WorkerBarRequestCommand.Run(["verify", path], workerOut, new StringWriter(), _time);
+            var ourOut = new StringWriter();
+            var ourCode = BarRequestVerifyCommand.Run(["verify", path], ourOut, new StringWriter(), _time);
+            Assert.Equal(ourCode, workerCode);
+            Assert.Equal(ourOut.ToString(), workerOut.ToString());
+        }
+
+        var first = new StringWriter();
+        Assert.Equal(WorkerBarRequestCommand.ExitOk, WorkerBarRequestCommand.Run(["verify", files[0]], first, new StringWriter(), _time));
+        Assert.StartsWith("ok id=20261220-090000 symbols=1 pairs=2", first.ToString(), StringComparison.Ordinal);
+        var refused = new StringWriter();
+        Assert.Equal(WorkerBarRequestCommand.ExitNotUsable, WorkerBarRequestCommand.Run(["verify", files[2]], refused, new StringWriter(), _time));
+        Assert.StartsWith("refused: ", refused.ToString(), StringComparison.Ordinal);
+        Assert.Equal(WorkerBarRequestCommand.ExitUsage, WorkerBarRequestCommand.Run(["verify"], new StringWriter(), new StringWriter(), _time));
+        Assert.Equal(WorkerBarRequestCommand.ExitUsage, WorkerBarRequestCommand.Run(["check", files[0]], new StringWriter(), new StringWriter(), _time));
     }
 }

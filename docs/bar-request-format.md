@@ -44,7 +44,7 @@
 stonk-research bar-request verify <목록 파일>
 ```
 
-한 줄을 찍습니다. 통과면 `ok id=<requestId> symbols=<종목 수> pairs=<쌍 수>`와 끝 코드 0, 아니면 `refused: <까닭>`과 끝 코드 1, 인자가 틀리면 끝 코드 2. 설정도 환경 변수도 키도 읽지 않고 아무것도 부르지 않습니다. 서버의 워커에도 같은 코드로 같은 명령을 둡니다 ([magic-formula-history.md 9의 10단계](magic-formula-history.md#9-구현-단계-작은-pr), 아직 없음).
+한 줄을 찍습니다. 통과면 `ok id=<requestId> symbols=<종목 수> pairs=<쌍 수>`와 끝 코드 0, 아니면 `refused: <까닭>`과 끝 코드 1, 인자가 틀리면 끝 코드 2. 설정도 환경 변수도 키도 읽지 않고 아무것도 부르지 않습니다. 서버의 워커에도 같은 코드로 같은 명령이 있습니다: `Stonk.Worker bar-request verify <목록 파일>` (아래 "서버가 받아 놓기").
 
 ## 만들기 (`mf-history bars-request`)
 
@@ -68,4 +68,66 @@ rclone copyto <mf-history>/request.json "<remote>:stonk-data/bar-requests/histor
 rclone copyto <mf-history>/request.json "<remote>:stonk-data/bar-requests/current.json"
 ```
 
-새 목록은 앞 목록을 바꿉니다. 서버가 목록을 받아 놓는 것(`stonk-bar-request-fetch`)과 받는 것(워커)은 10·11단계이고 아직 없습니다.
+새 목록은 앞 목록을 바꿉니다. 서버는 켜 두었으면 하루 세 번 `current.json`을 받아 놓습니다 (아래). 그 목록의 분봉을 받는 것(워커)은 11단계이고 아직 없습니다.
+
+## 서버가 받아 놓기 (`stonk-bar-request-fetch`)
+
+[레시피 받기](recipes.md#서버-받아서-놓기-stonk-recipe-fetch)를 그대로 본뜬 스크립트와 유닛입니다. `deploy/linux`에 있고 `install.sh`가 설치합니다. 가격 묶음을 올리는 계정(`stonk-sync`), rclone 로그인, `/etc/stonk-sync/sync.env`를 함께 씁니다. **목록을 받아 검사하고 제자리에 둘 뿐, 분봉은 아직 받지 않습니다** (워커가 받는 것은 [magic-formula-history.md 9의 11단계](magic-formula-history.md#9-구현-단계-작은-pr)이고, 그때도 따로 켜는 설정 뒤에 둡니다).
+
+| 파일 | 하는 일 |
+| --- | --- |
+| `/usr/local/bin/stonk-bar-request-fetch` | 아래를 한 번 합니다 |
+| `stonk-bar-request-fetch.service` | 위 스크립트를 `stonk-sync` 계정으로, 가장 낮은 CPU·디스크 우선순위와 10분 제한으로 돌립니다. 워커의 유닛과 어떤 의존도 없습니다. 워커의 설정(`/etc/stonk`)과 데이터(`/var/lib/stonk-worker`)는 보지 못하고, 쓸 수 있는 곳은 자기 폴더와 `/var/lib/stonk/bar-requests`뿐입니다 |
+| `stonk-bar-request-fetch.timer` | 하루 세 번, 장 밖 (16:45, 20:45, 02:45 한국 시간, 5분 안의 무작위 지연). 놓친 실행은 서버가 켜진 뒤 곧 합니다. **기본은 꺼져 있고 `install.sh`는 켜지 않습니다** (원격 이름과 rclone 로그인이 있어도) |
+| `/var/lib/stonk/bar-requests/` | 목록 폴더. `stonk-sync`가 주인(0755), 목록은 0644. 워커(`stonk`)는 읽을 수만 있습니다 (아직 읽지 않음) |
+
+한 번 돌 때 하는 일:
+
+1. `rclone cat <remote>:<폴더>/bar-requests/current.json --count 2097153`으로 **2,097,153바이트까지만** 읽어 자기 캐시 폴더(`/var/cache/stonk-sync/bar-request/`, 0700)에 둡니다. 2MB를 넘거나 비었으면 받지 않습니다.
+2. 지금 놓인 목록과 같은 바이트면 아무것도 하지 않습니다 (`unchanged`).
+3. 설치된 워커로 검사합니다: `/opt/stonk/current/Stonk.Worker bar-request verify <받은 파일>`. 위 "검사"와 같은 코드(`BarRequestFile`)이고 같은 줄을 찍습니다. 설정도 환경 변수도 읽지 않고, 매매 루프를 시작하지 않습니다.
+4. 통과하면 같은 폴더에 임시 이름으로 복사해 0644로 하고, 검사한 파일과 해시가 같은지 본 뒤 `current.json`으로 이름을 바꿉니다.
+
+**지켜지는 것**: 검사를 통과하지 못한 것, 2MB를 넘는 것, 빈 것, 원격에 없는 것, 받다가 실패한 것은 지금 놓인 목록을 바꾸지 않습니다. 로그 한 줄로 끝납니다. 이 유닛은 워커를 시작하거나 멈추거나 재시작하지 않습니다. 켜지 않은 서버에서는 폴더 하나(비어 있음)와 유닛 파일이 생길 뿐 아무것도 돌지 않습니다.
+
+로그 (`journalctl -u stonk-bar-request-fetch`):
+
+| 줄 | 뜻 | 유닛 |
+| --- | --- | --- |
+| `not configured …`, `rclone is not installed …`, `rclone config … is missing …` | 설정 전. 아무것도 받지 않음 | 성공 |
+| `bar request folder … does not exist or is not writable …` | `install.sh`를 다시 돌립니다 | 성공 |
+| `the worker (…) is not installed, so a download cannot be checked …` | 워커가 아직 설치되지 않음. 받지 않음 | 성공 |
+| `no bar request on the remote (…); kept …` | 원격에 `current.json`이 없음. 지금 것을 둠 | 성공 |
+| `unchanged: …` | 같은 목록 | 성공 |
+| `installed the bar request from the remote: id=… symbols=… pairs=… sha256=… (replaced …)` | 새 목록을 놓음 | 성공 |
+| `refused the bar request on the remote (refused: <이유>); kept …` | 검사가 받지 않음 (또는 2MB 넘음, 빈 파일). 지금 것을 둠 | 실패 |
+| `fetch failed (rclone exit N); kept …` | 네트워크, 로그인 등. 지금 것을 둠. 다음 실행이 다시 함 | 실패 |
+
+### 서버에서 켜는 법 (사람이 한 번)
+
+[data-sync.md의 "서버에서 한 번 해야 하는 일"](data-sync.md#서버에서-한-번-해야-하는-일) 1~3(설치, rclone 로그인, `sync.env`의 원격 이름)이 끝난 서버라고 봅니다.
+
+1. 새 스크립트와 유닛을 설치합니다. `install.sh`를 다시 돌립니다 (안전합니다. 있는 설정 파일은 그대로 두고, 이 타이머는 켜지 않습니다).
+
+   ```bash
+   git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk
+   sudo /tmp/stonk/deploy/linux/install.sh --no-fetch
+   ```
+
+2. 설치된 워커가 `bar-request verify`를 아는 버전(v0.9.0보다 새 릴리스)인지 봅니다. 자동 업데이트가 켜져 있으면 곧 그렇게 됩니다. 모르는 버전이면 검사가 60초 제한에 걸려 `could not check the bar request …`로 끝나고 아무것도 놓지 않습니다 (그 사이 키도 설정도 볼 수 없는 계정이라 매매와 상관없습니다). 그러니 버전이 오른 뒤에 켭니다.
+
+   ```bash
+   /opt/stonk/current/Stonk.Worker --version
+   ```
+
+3. 타이머를 켜고 한 번 돌려 봅니다.
+
+   ```bash
+   sudo systemctl enable --now stonk-bar-request-fetch.timer
+   sudo systemctl start stonk-bar-request-fetch.service
+   journalctl -u stonk-bar-request-fetch -n 20 --no-pager
+   ```
+
+   연구용 PC가 목록을 올렸으면 `installed the bar request from the remote: id=…`가, 아직이면 `no bar request on the remote`가 보입니다. `symbols`와 `pairs`가 연구용 PC의 `bars-request`가 찍은 수와 같아야 합니다.
+
+끄려면 `sudo systemctl disable --now stonk-bar-request-fetch.timer`. 놓인 목록은 그대로 남고, 매매에는 영향이 없습니다.
