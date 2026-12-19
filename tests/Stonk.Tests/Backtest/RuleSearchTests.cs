@@ -478,6 +478,37 @@ public sealed class RuleSearchTests : IDisposable
         Assert.True(ranking.RootElement.GetProperty("searchByFoldAndType")[0].TryGetProperty("generations", out _));
     }
 
+    /// <summary>
+    /// The search of the two old rule types gives, to the byte, the ranking and the recipe it
+    /// gave before the structure search came in (docs/rule-blocks.md step 6). The hashes were
+    /// taken from the search as it was before that step, on these settings and made-up bars.
+    /// </summary>
+    [Fact]
+    public async Task TheOldRuleTypes_GiveTheSameRankingAndRecipe_AsTheSearchBeforeTheStructureSearch()
+    {
+        var cases = new (string Name, Func<InMemoryMinuteBarSource> Data, SearchSettings Settings, string Expected)[]
+        {
+            ("planted", () => Planted(28), Small(), "93ee1e25f097b5d33f73501aa35f914c31d6d731992ef9be1c5fe9f5b3822571"),
+            ("noise", () => Noise(25, seed: 5), Small(), "1bdb7494f4c0874e83ada862d6f70e53c15fcaad2ac67fe65ec0543555cc8732"),
+            ("two-folds", () => Planted(31), Small(folds: 2, checkShare: 0.4m) with { Population = 6, Generations = 4 }, "86c159edc84c7bc150901386ad5fceb053a46a2ca879b34b1c2e810182d02424"),
+            ("stall", () => Planted(25), Small() with { Population = 6, Generations = 12, StallGenerations = 2 }, "355747a1fa257bba16dee4981b6b23d691c63309c7ec3e48bb537c7bfa220749"),
+            ("rebound-only", () => Noise(30, seed: 8), Small(seed: 9) with { RuleTypes = [RuleCatalog.OversoldRebound], MinTrades = 2 }, "838c346f5dafb5738b5750f10b19a686276fb1239167ace0dee48e0dd5b4125d"),
+            ("traps", () => Planted(30, trapDays: 6), Small(seed: 21) with { Population = 10, Generations = 4 }, "a0a7848c8267a1fa38e9ebe37f160bca9f8d1752d72b5f4cc41e50c5a312bbf5")
+        };
+
+        var actual = new List<string>();
+        foreach (var (name, data, settings, _) in cases)
+        {
+            var outcome = await Search(data(), settings);
+            var bytes = System.Text.Encoding.UTF8.GetBytes(SearchReportWriter.FormatRanking(outcome))
+                .Concat(SearchReportWriter.FormatRecipe(outcome, Stamp()))
+                .ToArray();
+            actual.Add(name + "=" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
+        }
+
+        Assert.Equal(cases.Select(c => c.Name + "=" + c.Expected), actual);
+    }
+
     [Fact]
     public async Task TheEntryScreen_ChangesNoBacktest_AndNoRanking()
     {
