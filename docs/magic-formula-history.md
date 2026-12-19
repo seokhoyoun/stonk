@@ -486,6 +486,37 @@ printf '%s' '<data.go.kr 디코딩 키>' > ~/.config/stonk-research/datago-api-k
 
 `stonk-research mf-history status`가 키마다 "있음 (키 파일 …)"이라고 하면 됩니다 (키 값은 보여 주지 않습니다). 폴더는 설정 파일의 `"mfHistory"`로 정하고(없으면 `--dir <폴더>`), 하루 몫은 `"mfHistoryDartDailyCalls"`(기본 18000), `"mfHistoryDataGoDailyCalls"`(기본 8000, 두 API 합)로 바꿉니다. `status`는 폴더의 파일 수, 키가 어디서 왔는지, 오늘(한국 날짜) 쓴 호출 수와 남은 수를 보여 주고, 아무것도 쓰지 않습니다. 키 파일을 쓸 수 없으면(리눅스에서 0600보다 넓음, 여러 줄) 끝 코드 1입니다.
 
+### 프록시 (연구용 PC에서 DART가 바로 열리지 않을 때)
+
+DART는 해외 주소에서 오는 연결을 끊는 일이 있습니다 (#56: `corpCode.xml (연결 오류 (InvalidResponse))`). 그럴 때는 한국 주소를 거쳐 나가게 합니다. `stonk-research`의 바깥 호출(DART, data.go.kr, 네이버, 새 릴리스 확인)은 모두 표준 환경 변수를 따릅니다.
+
+| 변수 | 뜻 |
+| --- | --- |
+| `HTTPS_PROXY` | https 주소(이 도구가 부르는 API 전부)가 거쳐 갈 프록시 |
+| `HTTP_PROXY` | http 주소가 거쳐 갈 프록시 |
+| `ALL_PROXY` | 위의 것이 없을 때 둘 다 |
+| `NO_PROXY` | 바로 갈 호스트, 쉼표로 (`localhost,.example.com`, `*`는 전부) |
+
+- 꼴: `socks5://<호스트>:<포트>`, `socks5h://…`(여기서는 socks5와 같음: 호스트 이름을 프록시가 찾습니다), `socks4://`, `socks4a://`, `http://`, `https://`. 종류를 빼면 http입니다. 포트를 빼면 socks는 1080입니다.
+- 소문자 이름(`https_proxy`)이 대문자보다 먼저입니다 (윈도우에서는 같은 변수).
+- 사용자와 암호(`socks5://<사용자>:<암호>@…`)는 프록시에 인증으로만 쓰고, 출력에서는 키처럼 가립니다.
+- 읽을 수 없는 값(모르는 종류, 호스트 없음)이면 아무 명령도 돌리지 않고 `프록시 설정 오류: HTTPS_PROXY 를 …`를 남기고 끝 코드 2로 멈춥니다. 값은 보여 주지 않습니다. 몰래 바로 연결하지 않습니다.
+- `mf-history status`와 `mf-history fetch`는 한 줄로 알려 줍니다: `프록시: 씀 (https → socks5 127.0.0.1 (ALL_PROXY); http → 같은 프록시)` 또는 `프록시: 안 씀 (…)`. 주소는 호스트까지만 적습니다.
+- 변수가 하나도 없으면 .NET 기본 그대로입니다 (윈도우는 시스템 프록시가 설정돼 있으면 그것, 아니면 바로).
+- `stonk-research sync`가 부르는 rclone도 같은 변수를 스스로 따릅니다.
+
+예: 서버에 이미 쓰는 SSH로 PC 쪽에만 SOCKS 포트를 열고(서버에는 새 포트를 열지 않습니다), 그 창을 둔 채 다른 창에서 돌립니다.
+
+```powershell
+# 창 1: 터널 (127.0.0.1:1080, 이 PC 안에서만)
+ssh -N -D 127.0.0.1:1080 <계정>@<서버>
+# 창 2
+$env:HTTPS_PROXY = 'socks5://127.0.0.1:1080'
+stonk-research mf-history fetch --dart-companies
+```
+
+리눅스는 `HTTPS_PROXY=socks5://127.0.0.1:1080 stonk-research mf-history fetch --dart-companies`처럼 씁니다.
+
 ## 7. 빠진 분봉 받기 (서버)
 
 다시 만든 지난날의 상위 30에는 서버가 분봉을 기록하지 않은 종목이 들어갑니다. 서버는 **오늘의** 피드의 앞 200(`MarketData:RecordTopN`)을 기록하고 그 종목들의 과거 분봉을 2022-11-23까지 받으므로([market-data.md](market-data.md#감시-종목과-피드)), 그사이 순위가 떨어진 회사와 상장폐지된 회사는 연구용 PC에 분봉이 없습니다. 검증은 그런 종목을 말없이 건너뛰고, 결과가 다시 "오늘 살아남은 종목" 쪽으로 기웁니다. 그래서 **연구용 PC가 빠진 (종목, 날) 목록을 만들어 서버에 넘기고, 서버가 받아 지금의 가격 기록 형식으로 내놓습니다.**

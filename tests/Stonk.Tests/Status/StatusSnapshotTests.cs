@@ -446,6 +446,25 @@ public sealed class StatusSnapshotTests : IDisposable
     }
 
     [Fact]
+    public void TheStatusFolder_IsGroupReadable_EvenWhenItWasLeft0700()
+    {
+        // The publisher reads through the worker's group. mkdir under the worker's umask (0077) gives 0700, so the
+        // mode is set after creating; a folder an older version left 0700 is put right on the next write.
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var folder = Path.GetDirectoryName(StatusFile)!;
+        Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        Stonk.Worker.Status.StatusFile.WriteAtomically(StatusFile, "{}");
+
+        Assert.Equal(Stonk.Worker.Status.StatusFile.FolderMode, File.GetUnixFileMode(folder));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead, File.GetUnixFileMode(StatusFile));
+    }
+
+    [Fact]
     public async Task OffByDefault_AndATooShortPassphrase_WriteNothing()
     {
         var time = FakeTimeProvider.FromKst(2026, 12, 22, 10, 5);
