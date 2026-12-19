@@ -43,7 +43,11 @@ public sealed record SimulatedOrder(
     DateOnly Date,
     TimeOnly SignalTime,
     decimal ReservedCash,
-    bool IsFlatten);
+    bool IsFlatten)
+{
+    /// <summary>A buy's holding style: the holding it opens gets it (<see cref="HoldingStyle.SameDay"/> for every rule today).</summary>
+    public HoldingStyle Holding { get; init; }
+}
 
 /// <summary>Something that happened to a <see cref="SimulatedOrder"/>.</summary>
 /// <param name="Time">Start of the bar it happened on (or the time it was cancelled).</param>
@@ -94,6 +98,9 @@ public sealed record SimulatedAccountState
     public long Sequence { get; init; }
 
     public List<BookPosition> Positions { get; init; } = [];
+
+    /// <summary>When and how each position was bought. Missing in files written before H5: unknown buy dates, same-day.</summary>
+    public List<HoldingInfo> Holdings { get; init; } = [];
 
     public List<SimulatedOrder> Pending { get; init; } = [];
 
@@ -153,7 +160,7 @@ public sealed class SimulatedAccount
         _realizedToday = state.RealizedToday;
         _minimumCash = state.MinimumCash;
         _sequence = state.Sequence;
-        _book = new PositionBook(state.Positions ?? []);
+        _book = new PositionBook(state.Positions ?? [], state.Holdings);
         _pending = [.. state.Pending ?? []];
         _lastPrice = new Dictionary<string, decimal>(state.LastPrices ?? [], StringComparer.Ordinal);
         _lastBarTimeToday = new Dictionary<string, TimeOnly>(state.LastBarTimesToday ?? [], StringComparer.Ordinal);
@@ -177,6 +184,9 @@ public sealed class SimulatedAccount
 
     public IReadOnlyList<BookPosition> Positions => _book.Positions;
 
+    /// <summary>When and how each position was bought, ordered by symbol.</summary>
+    public IReadOnlyList<HoldingInfo> Holdings => _book.Holdings;
+
     public IReadOnlyList<SimulatedOrder> Pending => _pending.ToList();
 
     public int QuantityOf(string symbol) => _book.QuantityOf(symbol);
@@ -199,6 +209,7 @@ public sealed class SimulatedAccount
         MinimumCash = _minimumCash,
         Sequence = _sequence,
         Positions = [.. _book.Positions],
+        Holdings = [.. _book.Holdings],
         Pending = [.. _pending],
         LastPrices = new Dictionary<string, decimal>(_lastPrice, StringComparer.Ordinal),
         LastBarTimesToday = new Dictionary<string, TimeOnly>(_lastBarTimeToday, StringComparer.Ordinal)
@@ -211,6 +222,36 @@ public sealed class SimulatedAccount
         _unsettledProceeds = 0m;
         _realizedToday = 0m;
         _lastBarTimeToday.Clear();
+    }
+
+    /// <summary>
+    /// Carries the positions over the factor days after <paramref name="since"/> up to the morning of
+    /// <see cref="PriceAdjustmentView.Day"/> (docs/holding-period.md 5.3, 6.5): quantity ÷ r, average price × r, the
+    /// fractions of a share paid out in cash at the base price (usable at once, realized today). The last known price
+    /// is adjusted the same way, so the holdings are worth the same before and after. Call it after
+    /// <see cref="StartDay"/>, once per new day, with the day the account was last on.
+    /// </summary>
+    public IReadOnlyList<PositionAdjustment> ApplyPriceAdjustments(PriceAdjustmentView view, DateOnly since)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        var changed = _book.ApplyAdjustments(view, since);
+        foreach (var adjustment in changed)
+        {
+            _cash += adjustment.CashInLieu;
+            _realizedToday += adjustment.Net;
+            if (_lastPrice.TryGetValue(adjustment.Symbol, out var last))
+            {
+                // With the exact price ratios, as the average price: a holding is worth the same before and after.
+                foreach (var day in adjustment.Applied)
+                {
+                    last = last * day.BasePrice / day.PreviousClose;
+                }
+
+                _lastPrice[adjustment.Symbol] = last;
+            }
+        }
+
+        return changed;
     }
 
     /// <summary>A bar has closed: its close is now the symbol's last price.</summary>
@@ -228,7 +269,14 @@ public sealed class SimulatedAccount
     /// order). Otherwise the order waits for its fill bar.
     /// </summary>
     /// <returns>The reason it was refused, or <c>null</c> when it was accepted.</returns>
-    public string? Submit(OrderRequest request, DateOnly date, TimeOnly signalTime, out SimulatedOrder? order, bool isFlatten = false)
+    /// <param name="holding">A buy's holding style (<see cref="HoldingStyle.SameDay"/> for every rule today).</param>
+    public string? Submit(
+        OrderRequest request,
+        DateOnly date,
+        TimeOnly signalTime,
+        out SimulatedOrder? order,
+        bool isFlatten = false,
+        HoldingStyle holding = HoldingStyle.SameDay)
     {
         ArgumentNullException.ThrowIfNull(request);
         order = null;
@@ -270,7 +318,7 @@ public sealed class SimulatedAccount
             }
         }
 
-        order = new SimulatedOrder(++_sequence, request, date, signalTime, reserved, isFlatten);
+        order = new SimulatedOrder(++_sequence, request, date, signalTime, reserved, isFlatten) { Holding = holding };
         _pending.Add(order);
         return null;
     }
@@ -397,6 +445,7 @@ public sealed class SimulatedAccount
             var price = _lastPrice.TryGetValue(symbol, out var last) ? last : average;
             var pnl = (price - average) * holding.Quantity;
             unrealized += pnl;
+            var bought = _book.HoldingOf(symbol);
             positions.Add(new Position(
                 Symbol: symbol,
                 Name: string.Empty,
@@ -405,7 +454,11 @@ public sealed class SimulatedAccount
                 CurrentPrice: price,
                 EvaluationAmount: price * holding.Quantity,
                 UnrealizedPnL: pnl,
-                ProfitRate: average == 0m ? 0m : (price / average - 1m) * 100m));
+                ProfitRate: average == 0m ? 0m : (price / average - 1m) * 100m)
+            {
+                BoughtOn = bought?.BoughtOn,
+                Holding = bought?.Style
+            });
         }
 
         return new AccountBalance(
@@ -481,7 +534,7 @@ public sealed class SimulatedAccount
             var commission = _costs.Commission(amount);
             _cash -= amount + commission;
             _minimumCash = Math.Min(_minimumCash, _cash);
-            _book.ApplyBuy(request.Symbol, quantity, amount, commission);
+            _book.ApplyBuy(request.Symbol, quantity, amount, commission, date, order.Holding);
 
             return new SimulatedFill(order, date, time, kind, quantity, referencePrice, price, amount, commission, 0m,
                 Math.Abs(price - spreadReference) * quantity, _cash, barVolume, Sale: null);

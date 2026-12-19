@@ -102,6 +102,7 @@ public static partial class BacktestCommandLine
         var cash = options.RequiredDecimal("cash");
         var from = options.Date("from");
         var to = options.Date("to");
+        var adjustmentsPath = options.Value("adjustments");
         var common = CommonOptions.Read(options);
 
         var parameters = options.Parameters();
@@ -170,7 +171,29 @@ public static partial class BacktestCommandLine
 
         watchlist = common.WithRecordedDays(watchlist, data.BarsDirectory);
 
-        var engine = new BacktestEngine(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings);
+        // The factor table (docs/price-adjustment-format.md): a position carried over a split or rights day is adjusted.
+        PriceAdjustments? adjustments = null;
+        if (adjustmentsPath is not null)
+        {
+            if (!File.Exists(adjustmentsPath))
+            {
+                throw new UsageException($"--adjustments 파일 '{adjustmentsPath}'가 없습니다.");
+            }
+
+            try
+            {
+                adjustments = PriceAdjustments.Load(adjustmentsPath);
+            }
+            catch (PriceAdjustmentFormatException ex)
+            {
+                throw new InvalidOperationException($"--adjustments 파일을 쓸 수 없습니다: {ex.Message}", ex);
+            }
+
+            output.WriteLine($"가격 조정 계수 표: {adjustmentsPath} ({adjustments.Count:N0}행). 날을 넘긴 보유는 계수 날에 수량·평균 매수가를 고칩니다 (단주는 기준가로 현금 정산).");
+        }
+
+        var engine = new BacktestEngine(
+            new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings, adjustments: adjustments);
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
 
         var summaryText = ReportWriter.WriteAll(outDirectory, result, registration?.IsFrameworkCheck ?? false);
@@ -967,6 +990,9 @@ public static partial class BacktestCommandLine
           --flatten-at <HH:mm|off>   이 시각부터 규칙을 부르지 않고 전량 매도. off 면 넘깁니다.
                                      없으면 --risk-settings 의 Risk:MarketSession:FlattenTime (기본 15:15) 을 씁니다.
           --proceeds <방식>          판 돈을 다시 쓰는 때: same-day(기본) | next-day.
+          --adjustments <파일>       가격 조정 계수 표(factors.csv, mf-history adjustments). 날을 넘긴
+                                     보유를 계수 날(분할·권리락)에 고칩니다: 수량 ÷ r, 평균 매수가 × r,
+                                     단주는 기준가로 현금 정산. 없으면 고치지 않습니다 (run 만).
           --target-daily-return <비율>  견줄 하루 수익률 잣대 (기본 0.01 = 1%).
           --risk-settings <파일>     "Risk" 항목이 든 JSON (워커의 appsettings.json 과 같은 꼴).
                                      없으면 워커의 코드 기본값을 씁니다.

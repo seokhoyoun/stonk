@@ -100,6 +100,7 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 | `--slippage-ticks <N>` | `0` | 미끄러짐으로 더 잃는 틱 수 |
 | `--flatten-at <HH:mm\|off>` | `15:15` | 이 시각부터 규칙을 부르지 않고 전량 매도. `off`면 다음 날로 넘깁니다 |
 | `--proceeds <방식>` | `same-day` | 판 돈을 다시 쓰는 때: `same-day` 또는 `next-day` |
+| `--adjustments <파일>` | (없음) | `run`만. 가격 조정 계수 표([price-adjustment-format.md](price-adjustment-format.md)). 날을 넘긴 보유를 계수 날에 고칩니다: 수량 ÷ r, 평균 매수가 × r, 단주는 기준가로 현금 정산 ([holding-period.md](holding-period.md)의 12.1). 없으면 고치지 않습니다 |
 | `--target-daily-return <비율>` | `0.01` | 견줄 하루 수익률 잣대 (1%) |
 | `--risk-settings <파일>` | 워커의 코드 기본값 | `"Risk"` 항목이 든 JSON. 워커의 `appsettings.json`을 그대로 줄 수 있습니다 |
 | `--param <이름=값>` | 없음 | 규칙에 넘길 값 (여러 번 쓸 수 있음) |

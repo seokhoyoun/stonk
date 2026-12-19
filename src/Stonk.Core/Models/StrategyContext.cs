@@ -35,4 +35,26 @@ public sealed record StrategyContext(
 
     /// <summary>The close of the bar that just closed: the newest price a rule may use.</summary>
     public decimal LastPrice => Bars[^1].Close;
+
+    /// <summary>
+    /// Finished daily bars of <see cref="Symbol"/> before today, oldest first, in prices adjusted to this morning
+    /// (docs/holding-period.md 4.2, 5.3: a bar of day u is multiplied by the factors after u up to today, never by a
+    /// later one). Empty when no daily bars are known. Nothing of today is in it.
+    /// </summary>
+    public IReadOnlyList<DailyBar> DailyBars { get; init; } = [];
+
+    /// <summary>The symbol's rank in the feed used today (1 is first), or <c>null</c> when it is not in it or no feed is used.</summary>
+    public int? Rank { get; init; }
+
+    /// <summary>The trading day the holding in <see cref="Symbol"/> was bought, or <c>null</c> when nothing is held or it is not known.</summary>
+    public DateOnly? BoughtOn { get; init; }
+
+    /// <summary>
+    /// Trading days since <see cref="BoughtOn"/>: 0 on the day it was bought, 1 on the next trading day
+    /// (docs/holding-period.md 1, 보유 일수). <c>null</c> when nothing is held or it cannot be counted.
+    /// </summary>
+    public int? DaysHeld { get; init; }
+
+    /// <summary>The holding style of the holding in <see cref="Symbol"/>, or <c>null</c> when nothing is held or it is not known.</summary>
+    public HoldingStyle? Holding { get; init; }
 }

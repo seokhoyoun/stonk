@@ -57,6 +57,22 @@ public sealed record VirtualFillRecord(
 /// <summary>A position the virtual account still holds.</summary>
 public sealed record VirtualPositionRecord(string Symbol, int Quantity, decimal AveragePrice, decimal? LastPrice);
 
+/// <summary>A factor day applied to a virtual position carried into a new day (docs/holding-period.md 6.5).</summary>
+/// <param name="CashInLieu">Virtual cash paid for the fractions of a share, at the base price.</param>
+/// <param name="NetPnL">What the fractions realized: cash minus their part of the cost and of the buy commission.</param>
+public sealed record VirtualAdjustmentRecord(
+    string Symbol,
+    int QuantityBefore,
+    int QuantityAfter,
+    decimal AveragePriceBefore,
+    decimal AveragePriceAfter,
+    decimal CashInLieu,
+    decimal NetPnL,
+    IReadOnlyList<VirtualAdjustmentDay> Days);
+
+/// <summary>One factor day of a <see cref="VirtualAdjustmentRecord"/>.</summary>
+public sealed record VirtualAdjustmentDay(DateOnly Date, decimal Factor, decimal PreviousClose, decimal BasePrice);
+
 /// <summary>Order counts of a virtual day.</summary>
 public sealed record VirtualOrderCounts(int Submitted, int Refused, int Filled, int Lapsed);
 
@@ -158,6 +174,7 @@ public sealed class VirtualAccount : IRecipeUseLog
     private readonly ILogger<VirtualAccount> _logger;
     private readonly TimeZoneInfo _zone;
     private readonly string? _directory;
+    private readonly IPriceAdjustmentSource _adjustments;
 
     private bool _loaded;
     private bool _folderReady;
@@ -170,8 +187,10 @@ public sealed class VirtualAccount : IRecipeUseLog
         IOptions<RiskConfig> riskConfig,
         OrderSubmissionGate gate,
         TimeProvider timeProvider,
-        ILogger<VirtualAccount> logger)
+        ILogger<VirtualAccount> logger,
+        IPriceAdjustmentSource? adjustments = null)
     {
+        _adjustments = adjustments ?? FixedPriceAdjustmentSource.None;
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _session = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value.MarketSession;
         _gate = gate ?? throw new ArgumentNullException(nameof(gate));
@@ -319,10 +338,12 @@ public sealed class VirtualAccount : IRecipeUseLog
             }
 
             _account.StartDay();
+            var adjusted = AdjustCarriedPositions(marketDate, _state?.Day);
             _state = new StateFile
             {
                 Day = marketDate,
-                StartEquity = _account.Equity
+                StartEquity = _account.Equity,
+                Adjustments = adjusted.Count == 0 ? null : adjusted
             };
             Save();
 
@@ -334,6 +355,89 @@ public sealed class VirtualAccount : IRecipeUseLog
                     marketDate, Describe(positions));
             }
         }
+    }
+
+    /// <summary>
+    /// When and how each virtual position was bought (docs/holding-period.md H5). Virtual accounts saved before H5
+    /// read back with unknown buy dates and the same-day style.
+    /// </summary>
+    public IReadOnlyList<HoldingInfo> Holdings
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _account?.Holdings ?? [];
+            }
+        }
+    }
+
+    /// <summary>The factor days applied to the positions carried into the current day (empty when none).</summary>
+    public IReadOnlyList<VirtualAdjustmentRecord> AdjustmentsToday
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _state?.Adjustments?.ToList() ?? [];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Positions carried over a factor day (분할·병합·권리락) since <paramref name="since"/>: quantity ÷ r, average price × r,
+    /// the fractions of a share paid out in virtual cash at the base price (docs/holding-period.md 6.5).
+    /// </summary>
+    private List<VirtualAdjustmentRecord> AdjustCarriedPositions(DateOnly marketDate, DateOnly? since)
+    {
+        if (_account is null || since is not { } from || from >= marketDate || _account.Positions.Count == 0)
+        {
+            return [];
+        }
+
+        IReadOnlyList<PositionAdjustment> changed;
+        try
+        {
+            changed = _account.ApplyPriceAdjustments(_adjustments.Current.AsOf(marketDate), from);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _logger.LogError(
+                ex,
+                "[VIRTUAL] Virtual positions NOT adjusted for {Date:yyyy-MM-dd}: the price adjustment table could not be used.",
+                marketDate);
+            return [];
+        }
+
+        var records = new List<VirtualAdjustmentRecord>();
+        foreach (var adjustment in changed)
+        {
+            var days = adjustment.Applied.Select(a => new VirtualAdjustmentDay(a.Date, a.Factor, a.PreviousClose, a.BasePrice)).ToList();
+            records.Add(new VirtualAdjustmentRecord(
+                adjustment.Symbol,
+                adjustment.QuantityBefore,
+                adjustment.QuantityAfter,
+                adjustment.AveragePriceBefore,
+                adjustment.AveragePriceAfter,
+                adjustment.CashInLieu,
+                adjustment.Net,
+                days));
+            _logger.LogWarning(
+                "[VIRTUAL] Virtual position adjusted for a factor day: {Symbol} {Days}: {Before} shares at {AverageBefore} became {After} shares at {AverageAfter}, " +
+                "virtual cash for fractions of a share {Cash} (realized {Net}).",
+                adjustment.Symbol,
+                string.Join(", ", days.Select(d => $"{d.Date:yyyy-MM-dd} r={d.Factor.ToString(CultureInfo.InvariantCulture)}")),
+                adjustment.QuantityBefore,
+                Money(adjustment.AveragePriceBefore),
+                adjustment.QuantityAfter,
+                Money(adjustment.AveragePriceAfter),
+                Money(adjustment.CashInLieu),
+                Money(adjustment.Net));
+        }
+
+        return records;
     }
 
     /// <summary>The virtual account as the trading rule and RiskGuard see it while DryRun is on.</summary>
@@ -843,5 +947,8 @@ public sealed class VirtualAccount : IRecipeUseLog
 
         /// <summary>The recipes whose rule traded the day (absent in files from before schema version 2).</summary>
         public List<VirtualRecipeRecord> Recipes { get; set; } = [];
+
+        /// <summary>Factor days applied when the day was opened. Missing in files written before H5.</summary>
+        public List<VirtualAdjustmentRecord>? Adjustments { get; set; }
     }
 }
