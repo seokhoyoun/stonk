@@ -364,6 +364,42 @@ internal sealed class FakeBarClient(TimeProvider time) : IMinuteBarClient
 }
 
 /// <summary>An exchange calendar from a table. Days not in the table have the default status.</summary>
+/// <summary>Daily bars made up per symbol; every question is noted with the time it was asked.</summary>
+internal sealed class FakeDailyBarClient(TimeProvider time) : IDailyBarClient
+{
+    public List<(string Symbol, DateOnly Through, int Count, DateTimeOffset At)> Requests { get; } = [];
+
+    /// <summary>An exception to throw for a symbol, or <c>null</c> to answer.</summary>
+    public Func<string, Exception?>? ThrowFor { get; set; }
+
+    public static DailyBar Generated(string symbol, DateOnly date)
+    {
+        var price = 10_000m + date.DayNumber % 100 * 10m + int.Parse(symbol[3..], System.Globalization.CultureInfo.InvariantCulture) % 7;
+        return new DailyBar(symbol, date, price, price + 50m, price - 50m, price + 10m, 1_000 + date.DayNumber % 10);
+    }
+
+    public Task<IReadOnlyList<DailyBar>> GetDailyBarsAsync(string symbol, DateOnly through, int count, CancellationToken cancellationToken = default)
+    {
+        Requests.Add((symbol, through, count, time.GetUtcNow()));
+        if (ThrowFor?.Invoke(symbol) is { } error)
+        {
+            throw error;
+        }
+
+        var bars = new List<DailyBar>();
+        for (var date = through; bars.Count < count; date = date.AddDays(-1))
+        {
+            if (date.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday))
+            {
+                bars.Add(Generated(symbol, date));
+            }
+        }
+
+        bars.Reverse();
+        return Task.FromResult<IReadOnlyList<DailyBar>>(bars);
+    }
+}
+
 internal sealed class FakeCalendar : IMarketCalendar
 {
     public TradingDayStatus Default { get; set; } = TradingDayStatus.Open;

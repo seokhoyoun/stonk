@@ -15,6 +15,12 @@ namespace Stonk.Worker.MarketData;
 /// a <see cref="MinuteBarBundle"/> of version 2 with the day's bars and its
 /// <see cref="TradingDayRecord"/>) into the outbox folder (docs/data-sync.md).
 ///
+/// - With <c>MarketData:DailyBarsEnabled</c>, a day that has a daily-bar file (<see cref="DailyBars"/>) goes
+///   out with it as <c>bars/YYYY-MM-DD/daily.csv</c>, which makes the archive version 3. A day already written
+///   without one is written once more when its daily-bar file appears; later changes to that file alone (a
+///   new symbol's history) do not write the day again, so they never send the whole window again. With the
+///   setting off, this does exactly what it did before: version 2, the same days, the same bytes.
+///
 /// - Today is written only once the day's final bars are stored; earlier days whenever
 ///   they have bars and are not in the outbox's ledger yet, so days missed while the
 ///   worker was down are caught up.
@@ -52,6 +58,7 @@ public sealed class DataOutbox
     private readonly string _timeZoneId;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DataOutbox> _logger;
+    private readonly bool _dailyBars;
 
     private readonly Queue<DateOnly> _queue = new();
     private string? _planKey;
@@ -72,7 +79,8 @@ public sealed class DataOutbox
         IMarketCalendar calendar,
         IOptions<RiskConfig> riskConfig,
         TimeProvider timeProvider,
-        ILogger<DataOutbox> logger)
+        ILogger<DataOutbox> logger,
+        IOptions<MarketDataOptions>? marketData = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
@@ -81,6 +89,7 @@ public sealed class DataOutbox
         _timeZoneId = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value.MarketSession.TimeZoneId;
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _dailyBars = marketData?.Value.DailyBarsEnabled == true;
     }
 
     public bool Enabled => _options.Enabled;
@@ -93,7 +102,8 @@ public sealed class DataOutbox
     /// </summary>
     /// <param name="todayIsFinal">The final bars of <paramref name="today"/> are stored.</param>
     /// <param name="backfillIdle">The backfill has nothing left to fetch right now.</param>
-    public bool Step(DateOnly today, bool todayIsFinal, bool backfillIdle)
+    /// <param name="dailyGeneration"><see cref="DailyBars.Generation"/>: the days are looked at again when it changes.</param>
+    public bool Step(DateOnly today, bool todayIsFinal, bool backfillIdle, int dailyGeneration = 0)
     {
         if (!_options.Enabled)
         {
@@ -108,7 +118,7 @@ public sealed class DataOutbox
 
         try
         {
-            var planKey = $"{today:yyyy-MM-dd}|{todayIsFinal}|{backfillIdle}";
+            var planKey = $"{today:yyyy-MM-dd}|{todayIsFinal}|{backfillIdle}|{dailyGeneration}";
             if (planKey != _planKey)
             {
                 PrepareFolder();
@@ -225,7 +235,9 @@ public sealed class DataOutbox
 
             // Written from these files and either confirmed or still waiting in the outbox:
             // nothing to do. An archive lost before its upload was confirmed is written again.
-            if (written && (uploaded || File.Exists(Path.Combine(_options.Directory, DailyArchive.FileName(date)))))
+            // With the daily bars on, a day whose daily-bar file appeared after it was written goes out once more.
+            if (written && (uploaded || File.Exists(Path.Combine(_options.Directory, DailyArchive.FileName(date))))
+                && !DailyFileDue(ledger, date))
             {
                 continue;
             }
@@ -259,7 +271,8 @@ public sealed class DataOutbox
             manifest = MinuteBarBundle.Export(
                 store, date, date, path, _timeProvider,
                 new Dictionary<DateOnly, TradingDayRecord> { [date] = record },
-                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead,
+                dailyBarPath: _dailyBars ? _storage.DailyStore.GetPath : null);
         }
         catch (MinuteBarBundleException ex)
         {
@@ -276,13 +289,20 @@ public sealed class DataOutbox
             Sha256 = Sha256OfFile(path),
             Bytes = new FileInfo(path).Length
         };
+        if (manifest.DailyBars is { Count: > 0 } dailies)
+        {
+            ledger.Dailies ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            ledger.Dailies[Format(date)] = dailies[0].Sha256;
+        }
+
         SaveLedger(ledger);
 
         if (_plannedCount <= 1)
         {
             _logger.LogInformation(
-                "Data outbox: wrote {File} ({Symbols} symbol(s), {Bars} bars, watchlist {Watchlist}, session {Session}).",
+                "Data outbox: wrote {File} ({Symbols} symbol(s), {Bars} bars, daily bars {Daily}, watchlist {Watchlist}, session {Session}).",
                 Path.GetFileName(path), manifest.SymbolCount, manifest.BarCount,
+                manifest.DailyBars is { Count: > 0 } daily ? daily[0].Rows + " symbol(s)" : "none",
                 record.Watchlist is null ? "not recorded" : record.Watchlist.Symbols.Count + " symbol(s)",
                 record.Session.Status);
         }
@@ -545,6 +565,14 @@ public sealed class DataOutbox
         }
     }
 
+    /// <summary>
+    /// With the daily bars on: the day has a daily-bar file, and no archive of it carried one yet.
+    /// </summary>
+    private bool DailyFileDue(Ledger ledger, DateOnly date) =>
+        _dailyBars
+        && ledger.Dailies?.ContainsKey(Format(date)) != true
+        && File.Exists(_storage.DailyStore.GetPath(date));
+
     private static string Format(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     /// <summary>
@@ -562,6 +590,13 @@ public sealed class DataOutbox
 
         /// <summary>The last archive of each day the upload receipts confirmed.</summary>
         public Dictionary<string, ArchiveEntry> Uploaded { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Only with the daily bars on: the days an archive carried a daily-bar file for (SHA-256 of that file).
+        /// Absent otherwise, so the ledger of a server with the setting off is byte for byte what it was.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public Dictionary<string, string>? Dailies { get; set; }
     }
 
     private sealed class ArchiveEntry

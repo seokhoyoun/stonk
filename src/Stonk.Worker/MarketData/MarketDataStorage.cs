@@ -9,12 +9,15 @@ namespace Stonk.Worker.MarketData;
 /// <c>state/</c> the backfill progress. Only <c>minute/</c> ever goes into a daily bundle.
 /// <c>extra/</c> (only with <c>MarketData:ExtraBarsEnabled</c>) holds the bars fetched for the
 /// research PC's list until their own archives are confirmed uploaded (<see cref="ExtraBars"/>).
+/// <c>daily/</c> (only with <c>MarketData:DailyBarsEnabled</c>) holds the daily bars, one file per day
+/// (<see cref="DailyBars"/>, docs/daily-bar-format.md); it has its own window, apart from <c>minute/</c>.
 /// </summary>
 public sealed class MarketDataStorage
 {
     public const string MinuteFolder = "minute";
     public const string StateFolder = "state";
     public const string ExtraFolder = "extra";
+    public const string DailyFolder = "daily";
 
     private readonly MarketDataOptions _options;
 
@@ -31,6 +34,11 @@ public sealed class MarketDataStorage
 
     /// <summary>Extra bars for the research PC (<see cref="ExtraBars"/>); made only when that is on.</summary>
     public string ExtraDirectory => Path.Combine(_options.DataDirectory, ExtraFolder);
+
+    /// <summary>The daily bars (<see cref="DailyBars"/>); made only when that is on.</summary>
+    public string DailyDirectory => Path.Combine(_options.DataDirectory, DailyFolder);
+
+    public DailyBarStore DailyStore => new(DailyDirectory, DailyBarFile.SourceTossDaily);
 
     public MinuteBarStore Store => new(MinuteDirectory);
 

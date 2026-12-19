@@ -48,7 +48,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, diag dart");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, daily-bars, daily-compare, diag dart");
             }
 
             return args[0] switch
@@ -66,9 +66,11 @@ public static class MfHistoryCommand
                 "diag" => await DiagAsync(args[1..], safeOutput, environment, keyDirectory, dart, redactor, proxyLine, proxy?.InUse ?? false, cancellationToken)
                     .ConfigureAwait(false),
                 "adjustments" => Adjustments(Options.Parse(args[1..], AdjustmentsOptions), safeOutput, environment, redactor),
+                "daily-bars" => DailyBars(Options.Parse(args[1..], DailyBarsOptions), safeOutput, environment, redactor),
+                "daily-compare" => DailyCompare(Options.Parse(args[1..], DailyCompareOptions), safeOutput, environment, redactor),
                 "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, diag dart")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, daily-bars, daily-compare, diag dart")
             };
         }
         catch (ResearchUsageException ex)
@@ -547,6 +549,52 @@ public static class MfHistoryCommand
         return new AdjustmentBuild(store, bars, output).Run(from, to);
     }
 
+    /// <summary>
+    /// <c>daily-bars</c>: the data.go.kr prices already fetched as daily-bar files in <c>derived/daily/</c>
+    /// (docs/holding-period.md H2, docs/daily-bar-format.md), see <see cref="DailyBarsBuild.Build"/>.
+    /// </summary>
+    private static int DailyBars(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var (from, to) = Range(options);
+        var (_, store) = Open(options, environment, redactor);
+        return new DailyBarsBuild(store, output).Build(from, to, options.Flags.Contains("force"));
+    }
+
+    /// <summary>
+    /// <c>daily-compare</c>: the server's Toss daily bars against data.go.kr's and the last minute close, on every day of the
+    /// price folder (<c>--data</c> or the config's <c>"data"</c>) that has them, see <see cref="DailyBarsBuild.Compare"/>.
+    /// </summary>
+    private static int DailyCompare(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var (from, to) = Range(options);
+        var (config, store) = Open(options, environment, redactor);
+        var data = !string.IsNullOrWhiteSpace(options.Value("data")) ? options.Value("data") : config.Data;
+        if (string.IsNullOrWhiteSpace(data))
+        {
+            throw new ResearchUsageException("시세 폴더가 필요합니다: --data <시세 폴더> 또는 설정 파일의 \"data\".");
+        }
+
+        data = ResearchConfig.ExpandHome(data);
+        if (!Directory.Exists(data))
+        {
+            throw new ResearchUsageException($"시세 폴더 '{data}'가 없습니다.");
+        }
+
+        return new DailyBarsBuild(store, output).Compare(data, from, to);
+    }
+
+    private static (DateOnly? From, DateOnly? To) Range(Options options)
+    {
+        var from = options.Date("from");
+        var to = options.Date("to");
+        if (from is not null && to is not null && from > to)
+        {
+            throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        return (from, to);
+    }
+
     private static (int TopN, DateOnly? From, DateOnly? To, MfHistoryStore Store, Stonk.Core.MarketData.MinuteBarStore Data, ExtraStatus? Status, string? StatusPath)
         BarsInputs(Options options, ResearchEnvironment environment, SecretRedactor redactor, TextWriter output)
     {
@@ -706,7 +754,9 @@ public static class MfHistoryCommand
     private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "archives", "top-n", "from", "to"];
     private static readonly string[] BarsCoverageOptions = BarsRequestOptions;
     private static readonly string[] AdjustmentsOptions = ["dir", "config", "data", "from", "to"];
-    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver", "no-download" };
+    private static readonly string[] DailyBarsOptions = ["dir", "config", "from", "to", "force"];
+    private static readonly string[] DailyCompareOptions = ["dir", "config", "data", "from", "to"];
+    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver", "no-download", "force" };
 
     private sealed class Options
     {

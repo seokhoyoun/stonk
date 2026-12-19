@@ -60,6 +60,8 @@ public sealed record DailyArchiveImport(
 /// docs/minute-bar-format.md) that <c>backtest run --data</c> reads as it is. Each day
 /// folder also holds the day's record (<c>day.json</c>, the watchlist the worker watched)
 /// and <c>import.json</c> (which archive it came from, and which extra archives added symbols to it).
+/// Archives of version 2 and 3 are both taken; a version 3 archive also leaves the server's daily bars of the
+/// day in the day folder as <c>daily.csv</c> (docs/daily-bar-format.md), which the minute-bar readers skip.
 ///
 /// After the daily archives, the extra archives in <c>&lt;archives&gt;/extra/</c> are added symbol file by
 /// symbol file (<see cref="ExtraArchiveImporter"/>, docs/magic-formula-history.md section 7). Because they run
@@ -157,7 +159,8 @@ public static class DailyArchiveImporter
             var info = new ImportInfo(name, archiveSha, manifest.CreatedAt);
             WriteImportInfo(unpackedDay, info);
             var summary = $"종목 {manifest.SymbolCount}개, 봉 {manifest.BarCount}개" +
-                          (HasWatchlist(unpackedDay, date) ? ", 그날의 감시 종목 있음" : ", 그날의 감시 종목 기록 없음");
+                          (HasWatchlist(unpackedDay, date) ? ", 그날의 감시 종목 있음" : ", 그날의 감시 종목 기록 없음") +
+                          (manifest.DailyBars is { Count: > 0 } daily ? $", 토스 일봉 {daily[0].Rows}종목" : string.Empty);
 
             if (!Directory.Exists(dayDirectory))
             {

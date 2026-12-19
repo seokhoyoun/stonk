@@ -85,6 +85,13 @@ public static class TossServiceCollectionExtensions
             sp.GetRequiredService<ILogger<TossMinuteBarClient>>(),
             sp.GetService<TimeProvider>()));
 
+        // Daily candles (docs/daily-bar-format.md): the same API client, so the same one token and
+        // the same candle rate limit group as the minute bars. Only the market-data side uses it,
+        // only while the market is closed, and only with MarketData:DailyBarsEnabled.
+        services.AddSingleton<IDailyBarClient>(sp => new TossDailyBarClient(
+            sp.GetRequiredService<TossApiClient>(),
+            sp.GetRequiredService<ILogger<TossDailyBarClient>>()));
+
         services.AddSingleton<IMarketCalendar>(sp => new TossMarketCalendar(
             sp.GetRequiredService<TossApiClient>(),
             sp.GetRequiredService<IOptions<TossOptions>>(),

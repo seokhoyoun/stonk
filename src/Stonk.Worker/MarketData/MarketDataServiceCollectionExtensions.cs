@@ -32,8 +32,30 @@ public static class MarketDataServiceCollectionExtensions
         services.AddSingleton<MarketDataWatchlist>();
         services.AddSingleton<IPreviousCloseProvider, RecordedPreviousCloseProvider>();
         services.AddSingleton<ExtraBars>();
+
+        // Off unless MarketData:DailyBarsEnabled. The symbols held are read (never changed) from the
+        // order records and the virtual account, when the worker has them.
+        services.AddSingleton(sp => new DailyBars(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<MarketDataOptions>>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<Stonk.Core.Models.RiskConfig>>(),
+            sp.GetRequiredService<MarketDataStorage>(),
+            sp.GetRequiredService<IDailyBarClient>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<DailyBars>>(),
+            () => HeldSymbols(sp)));
         services.AddSingleton<MarketDataService>();
         services.AddSingleton<RecordingOnlyBarPoller>();
         return services;
+    }
+
+    private static IReadOnlyList<string> HeldSymbols(IServiceProvider services)
+    {
+        var real = services.GetService<Stonk.Core.Trading.OrderLedger>()?.Positions ?? [];
+        var simulated = services.GetService<Stonk.Worker.Virtual.VirtualAccount>()?.Positions ?? [];
+        return real.Concat(simulated)
+            .Where(p => p.Quantity > 0)
+            .Select(p => p.Symbol)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
     }
 }

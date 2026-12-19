@@ -47,6 +47,7 @@ internal sealed class MarketDataHarness : IDisposable
         Symbols = symbols.Length == 0 ? [A] : [.. symbols];
         Time = FakeTimeProvider.FromKst(2026, 12, 16, 10, 0); // a Wednesday, market open
         Client = new FakeBarClient(Time);
+        DailyClient = new FakeDailyBarClient(Time);
         Service = CreateService();
     }
 
@@ -82,6 +83,15 @@ internal sealed class MarketDataHarness : IDisposable
     public FakeTimeProvider Time { get; }
 
     public FakeBarClient Client { get; }
+
+    public FakeDailyBarClient DailyClient { get; }
+
+    /// <summary>The symbols the daily bars count as held.</summary>
+    public List<string> Held { get; } = [];
+
+    public CapturingLogger<DailyBars> DailyLog { get; private set; } = new();
+
+    public DailyBars Daily { get; private set; } = null!;
 
     public CapturingLogger<MarketDataService> Log { get; private set; } = new();
 
@@ -154,10 +164,13 @@ internal sealed class MarketDataHarness : IDisposable
             Calendar,
             Microsoft.Extensions.Options.Options.Create(Risk),
             Time,
-            OutboxLog);
+            OutboxLog,
+            options);
         Outbox = outbox;
         ExtraLog = new CapturingLogger<ExtraBars>();
         Extra = new ExtraBars(options, Microsoft.Extensions.Options.Options.Create(OutboxOptions), Storage, Client, Time, ExtraLog);
+        DailyLog = new CapturingLogger<DailyBars>();
+        Daily = new DailyBars(options, Microsoft.Extensions.Options.Options.Create(Risk), Storage, DailyClient, Time, DailyLog, () => Held.ToList());
         return new MarketDataService(
             options,
             Broker,
@@ -173,6 +186,7 @@ internal sealed class MarketDataHarness : IDisposable
             DayLog,
             outbox,
             new MarketDataDiskGuard(options, Storage, DiskLog, () => FreeBytes),
-            Extra);
+            Extra,
+            Daily);
     }
 }

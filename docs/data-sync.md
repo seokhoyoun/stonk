@@ -58,7 +58,7 @@
 
 ## 하루 묶음에 든 것
 
-이름은 `stonk-day-YYYY-MM-DD.tar.gz`이고, 안은 [market-data.md의 묶음](market-data.md#묶음으로-내보내고-가져오기)과 같은 형식의 **버전 2**입니다. 날짜 하나만 듭니다.
+이름은 `stonk-day-YYYY-MM-DD.tar.gz`이고, 안은 [market-data.md의 묶음](market-data.md#묶음으로-내보내고-가져오기)과 같은 형식의 **버전 2**입니다. 날짜 하나만 듭니다. 서버에서 일봉을 켜면(`MarketData__DailyBarsEnabled`, 기본 꺼짐) 그날의 일봉 파일이 있는 날은 `bars/YYYY-MM-DD/daily.csv`를 더한 **버전 3**입니다 ([daily-bar-format.md](daily-bar-format.md#하루-묶음-형식-3)). `import-days`는 2와 3을 모두 받고, `daily.csv`는 그날 폴더의 분봉 옆에 남습니다.
 
 ```text
 bars/2026-12-16/005930.csv      # 분봉 파일, 서버의 것 그대로 (docs/minute-bar-format.md)
@@ -111,7 +111,7 @@ manifest.json                   # 목록: 파일마다 크기와 SHA-256, 그리
 
 워커는 장중(정규장 시간이고 장 운영 정보가 "열림"인 동안)에 매매 루프와 같은 방법으로 감시 종목(매매 종목)과 기록 종목을 정하고([market-data.md의 "감시 종목과 피드"](market-data.md#감시-종목과-피드)), 처음 본 목록과 바뀐 것을 서버의 `/var/lib/stonk-worker/market-data/state/days/YYYY-MM-DD.json`에 적습니다. 목록이 바뀔 때만 씁니다. 이 기록은 묶음을 끈 서버에서도 쌓이므로, 나중에 묶음을 켜면 그 전의 날에도 감시 종목이 들어갑니다.
 
-버전 1 묶음(`market-data export`)은 그대로 읽힙니다. 버전 2를 모르는 예전 검증 도구는 `day.json`을 "들어 있으면 안 되는 항목"으로 보고 거절합니다.
+버전 1 묶음(`market-data export`)은 그대로 읽힙니다. 버전 2를 모르는 예전 검증 도구는 `day.json`을 "들어 있으면 안 되는 항목"으로 보고 거절합니다. 마찬가지로 버전 3을 모르는 예전 도구는 버전 3 묶음을 거절하므로, 서버에서 일봉을 켜기 전에 연구용 PC를 먼저 올리십시오.
 
 ## 서버: 하루 묶음을 내놓는 쪽 (워커)
 
