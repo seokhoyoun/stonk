@@ -195,6 +195,14 @@ public static class ResearchCommandLine
                               미리 보기 검사: 그날의 피드를 모든 자료로 한 번, 그날 − N일 뒤에 접수된 공시와 그날 뒤의
                               시세를 지우거나 엉뚱하게 바꾼 사본으로 한 번 만들어 바이트까지 같은지 봅니다. 아무것도
                               쓰지 않습니다. 다르면 끝 코드 1.
+          mf-history compare [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--filing-lag-days N] [--no-download]
+                             [--remote <원격>] [--folder <폴더>] [--rclone <경로>] [--dir <폴더>] [--config <설정 파일>]
+                              서버 스크리너의 성적표(magic-formula-YYYY-MM-DD.md)를 sync 와 같은 rclone 로그인으로
+                              <원격>:<폴더>/magic-formula 에서 raw/scorecards/ 로 받고, 같은 날 다시 만든 feeds/D.json 과
+                              견줍니다: 상위 30 겹침, 스피어만 순위 상관, 회사마다 ROC·EY·시가총액 차이(%), 한쪽에만 있는
+                              회사와 까닭, 실적 시즌, 성적표의 외국 회사 수. 기준: 실적 시즌 밖의 날마다 25/30 이상.
+                              못 미친 날은 reports/mf-history-compare.md 맨 위에. 못 미치면 끝 코드 1.
+                              --no-download: 받지 않고 받아 둔 성적표만 견줌.
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

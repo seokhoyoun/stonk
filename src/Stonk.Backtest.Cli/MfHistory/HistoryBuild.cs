@@ -73,8 +73,19 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         NoPrices
     }
 
-    /// <summary>What one day came to: the feed's bytes (a written day) and the day's report.</summary>
-    public sealed record DayResult(DateOnly Day, DayStatus Status, byte[]? Feed, string? Report, int Ranked, string? Reason);
+    /// <summary>
+    /// What one day came to: the feed's bytes (a written day) and the day's report; for a day that was built (written
+    /// or bad), also the ranking and why every company at or above the line was left out (<c>mf-history compare</c>).
+    /// </summary>
+    public sealed record DayResult(DateOnly Day, DayStatus Status, byte[]? Feed, string? Report, int Ranked, string? Reason)
+    {
+        public IReadOnlyList<RankedCompany> Ranking { get; init; } = [];
+
+        public IReadOnlyList<CompanyView> Companies { get; init; } = [];
+    }
+
+    /// <summary>One company at or above the line on one day: left out and why, its latest period and industry code.</summary>
+    public sealed record CompanyView(string Code, string Name, ExclusionReason? Excluded, string? Detail, DateOnly? LatestEnd, string? FsDiv, string? Industry);
 
     // ---- the inputs, read once ----
 
@@ -381,13 +392,20 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         var version = AccountTableVersion(outcomes);
         var reason = problems.Count == 0 ? null : string.Join("; ", problems);
         var report = DayReport(day, market, candidates, outcomes, ranked, previousRanked, reason, version);
+        var companies = outcomes
+            .Select(o => new CompanyView(o.Company.Stock.Code, o.Company.Stock.Name, o.Company.Excluded, o.Company.Detail, o.Latest?.End, o.Latest?.FsDiv, o.Industry))
+            .ToList();
         if (reason is not null)
         {
-            return new DayResult(day, DayStatus.BadDay, null, report, ranked.Count, reason);
+            return new DayResult(day, DayStatus.BadDay, null, report, ranked.Count, reason) { Ranking = ranked, Companies = companies };
         }
 
         var feed = MakeFeed(ranked, day, version);
-        return new DayResult(day, DayStatus.Written, JsonSerializer.SerializeToUtf8Bytes(feed, FeedPublisher.JsonOptions), report, ranked.Count, null);
+        return new DayResult(day, DayStatus.Written, JsonSerializer.SerializeToUtf8Bytes(feed, FeedPublisher.JsonOptions), report, ranked.Count, null)
+        {
+            Ranking = ranked,
+            Companies = companies
+        };
     }
 
     /// <summary>The screener's feed, marked as rebuilt: producer, sourceDocId with the tool's and the account table's versions.</summary>
@@ -578,7 +596,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
     // ---- reports ----
 
-    private static string ReasonText(ExclusionReason reason) => reason switch
+    internal static string ReasonText(ExclusionReason reason) => reason switch
     {
         ExclusionReason.FinancialIndustry => "금융 (DART 업종코드, 이름의 금융지주)",
         ExclusionReason.SpecialVehicle => "스팩·리츠·인프라·신탁 (그날의 종목명)",

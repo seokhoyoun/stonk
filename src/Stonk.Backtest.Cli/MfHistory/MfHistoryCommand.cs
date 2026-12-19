@@ -10,7 +10,8 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// (DART's company list, the share code ↔ 고유번호 links, company overviews and periodic-report lists) and
 /// <c>fetch --dart-fs</c> (the full financial statements of each period those reports cover); step 5, <c>filings</c>
 /// (the account table read over those statements into <c>derived/filings/</c>); step 6, <c>build</c> (a feed for
-/// <c>--feed-history</c> per trading day, and <c>--probe</c>, the look-ahead check of one day).
+/// <c>--feed-history</c> per trading day, and <c>--probe</c>, the look-ahead check of one day); step 7, <c>compare</c>
+/// (the server's scorecards against the rebuilt feeds).
 /// Everything the command prints passes through a <see cref="SecretRedactor"/> holding the keys.
 /// </summary>
 public static class MfHistoryCommand
@@ -33,7 +34,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare");
             }
 
             return args[0] switch
@@ -44,9 +45,11 @@ public static class MfHistoryCommand
                     .ConfigureAwait(false),
                 "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                "compare" or "bars-request" or "bars-coverage" =>
+                "compare" => await CompareAsync(Options.Parse(args[1..], CompareOptions), safeOutput, safeError, environment, redactor, cancellationToken)
+                    .ConfigureAwait(false),
+                "bars-request" or "bars-coverage" =>
                     throw new ResearchUsageException($"mf-history {args[0]} 은(는) 아직 없습니다 (docs/magic-formula-history.md 9의 다음 단계)."),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare")
             };
         }
         catch (ResearchUsageException ex)
@@ -295,6 +298,75 @@ public static class MfHistoryCommand
         return await new HistoryBuild(store, lag, output).RunAsync(from, to, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// <c>compare</c>: the server's scorecards come the way <c>sync</c> brings the day archives (rclone copy of
+    /// <c>&lt;remote&gt;:&lt;folder&gt;/magic-formula</c> into <c>raw/scorecards/</c>, remote and folder from the options or
+    /// the config file), then <see cref="HistoryCompare"/> sets them against the rebuilt feeds.
+    /// </summary>
+    private static async Task<int> CompareAsync(
+        Options options,
+        TextWriter output,
+        TextWriter error,
+        ResearchEnvironment environment,
+        SecretRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        var lag = FilingLag(options);
+        var from = options.Date("from");
+        var to = options.Date("to");
+        if (from is not null && to is not null && from > to)
+        {
+            throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        var (config, store) = Open(options, environment, redactor);
+        if (!options.Flags.Contains("no-download"))
+        {
+            static string? Pick(string? option, string? fromConfig) =>
+                !string.IsNullOrWhiteSpace(option) ? option : string.IsNullOrWhiteSpace(fromConfig) ? null : fromConfig;
+
+            var remote = Pick(options.Value("remote"), config.Remote);
+            var folder = (Pick(options.Value("folder"), config.Folder) ?? ResearchConfig.DefaultFolder).Trim('/', '\\');
+            var rclone = Pick(options.Value("rclone"), config.Rclone) is { } r ? ResearchConfig.ExpandHome(r) : environment.DefaultRcloneProgram ?? "rclone";
+            if (remote is null)
+            {
+                throw new ResearchUsageException(
+                    "--remote (rclone 원격 이름)이 필요합니다. 옵션으로 주거나 설정 파일의 \"remote\"에 적으십시오 (sync 와 같은 것). " +
+                    "받아 둔 성적표만 견주려면: --no-download");
+            }
+
+            if (remote.Contains(':') || remote.StartsWith('-') || folder.StartsWith('-'))
+            {
+                throw new ResearchUsageException("--remote 는 rclone 원격 이름만 (':' 없이), --folder 는 그 안의 폴더입니다.");
+            }
+
+            var destination = store.PathOf(HistoryCompare.ScorecardFolder);
+            Directory.CreateDirectory(destination);
+            var source = $"{remote}:{folder}/magic-formula";
+            output.WriteLine($"받기: rclone copy {source} {destination} ({HistoryCompare.ScorecardPattern})");
+            var download = await SyncCommand.RunRcloneAsync(
+                rclone,
+                ["copy", source, destination, "--include", HistoryCompare.ScorecardPattern, "--max-depth", "1"],
+                output,
+                error,
+                cancellationToken).ConfigureAwait(false);
+            if (download == SyncCommand.RcloneMissing)
+            {
+                error.WriteLine($"실패: rclone을 실행할 수 없습니다 ('{rclone}'). rclone을 설치하고 PATH에 두거나 --rclone <경로> 로 알려 주십시오 (docs/data-sync.md).");
+                error.WriteLine("이미 받아 둔 성적표만 견주려면: --no-download");
+                return SyncCommand.ExitRcloneMissing;
+            }
+
+            if (download != 0)
+            {
+                error.WriteLine($"실패: rclone이 끝 코드 {download}로 끝났습니다. 위 메시지를 보십시오. 받기가 끝나지 않아 견주지 않았습니다.");
+                return BacktestCommandLine.ExitFailed;
+            }
+        }
+
+        return new HistoryCompare(store, lag, output).Run(from, to);
+    }
+
     private static int Probe(MfHistoryStore store, DateOnly day, int lag, SecretRedactor redactor, TextWriter output)
     {
         var scratchRoot = Path.Combine(Path.GetTempPath(), $"stonk-mf-probe-{Guid.NewGuid():N}");
@@ -396,7 +468,8 @@ public static class MfHistoryCommand
     private static readonly string[] FilingsOptions = ["dir", "config", "accounts", "filing-lag-days"];
     private static readonly string[] BuildOptions = ["dir", "config", "from", "to", "filing-lag-days", "probe"];
     private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "no-naver"];
-    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver" };
+    private static readonly string[] CompareOptions = ["dir", "config", "from", "to", "filing-lag-days", "no-download", "remote", "folder", "rclone"];
+    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver", "no-download" };
 
     private sealed class Options
     {

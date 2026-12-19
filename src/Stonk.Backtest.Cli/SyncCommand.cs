@@ -104,10 +104,10 @@ public static class SyncCommand
         return string.IsNullOrWhiteSpace(value) ? null : ResearchConfig.ExpandHome(value);
     }
 
-    private const int RcloneMissing = int.MinValue;
+    internal const int RcloneMissing = int.MinValue;
 
     /// <summary>Runs rclone and passes its output through. Returns its exit code, or <see cref="RcloneMissing"/> if it cannot start.</summary>
-    private static async Task<int> RunRcloneAsync(
+    internal static async Task<int> RunRcloneAsync(
         string program,
         string[] arguments,
         TextWriter output,
