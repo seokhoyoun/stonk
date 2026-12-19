@@ -12,14 +12,25 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// prints one line per way: the HTTP status and DART status, or the exception's kind and what it says, and how long
 /// it took. Each call is taken from today's share like any other. The key is in the address only and every line
 /// passes through the redactor. The way that goes through when the default does not names the setting to write.
+/// <para>
+/// Every way goes through the proxy the tool chose (<see cref="OutboundProxy"/>), the curl way too (given to curl
+/// explicitly), except "프록시 안 씀". When the proxy is an HTTP one, one more line shows what it answers to a bare
+/// <c>CONNECT</c> (its first line, or that it closed without one), and, after a 200, whether a TLS handshake and a
+/// GET without the key go through that tunnel (<see cref="ProxyTunnelProbe"/>); the proxy's address is not printed.
+/// </para>
 /// </summary>
+/// <param name="handler">Tests: the handler every .NET way uses. Null: a real one per way.</param>
+/// <param name="curl">Makes the curl way's handler; null: curl is not there and the curl way is skipped.</param>
+/// <param name="proxy">The tool's proxy (null: none or unreadable), for the CONNECT line.</param>
 public sealed class DartDiagnosis(
     Uri baseUrl,
     string key,
     DailyBudget budget,
     SecretRedactor redactor,
     TextWriter output,
-    HttpMessageHandler? handler)
+    HttpMessageHandler? handler,
+    Func<DartConnection, HttpMessageHandler>? curl = null,
+    OutboundProxy? proxy = null)
 {
     /// <summary>The company asked about: 삼성전자, which any key may ask about. The answer is not kept.</summary>
     public const string ProbeCorpCode = "00126380";
@@ -29,11 +40,13 @@ public sealed class DartDiagnosis(
     /// <summary>One way of calling, and the setting that makes fetch call that way (null: none, only for looking).</summary>
     public sealed record Way(string Name, DartConnection Connection, string? Setting, Version? HttpVersion = null, bool Twice = false);
 
-    public static IReadOnlyList<Way> Ways(DartConnection configured, bool proxyInUse)
+    public static IReadOnlyList<Way> Ways(DartConnection configured, bool proxyInUse, bool curlThere = false)
     {
+        var asConfigured = configured;
+        configured = configured with { Client = configured.UsesCurl ? null : configured.Client };
         var ways = new List<Way>
         {
-            new("지금 설정 그대로", configured, null),
+            new("지금 설정 그대로", asConfigured, null),
             new("HTTP/1.1 고정", configured, null, HttpVersion.Version11),
             new("HTTP/2 시도", configured, null, HttpVersion.Version20),
             new("연결 재사용 끔 (Connection: close)", configured with { KeepAlive = false }, "\"keepAlive\": false"),
@@ -44,6 +57,11 @@ public sealed class DartDiagnosis(
             new("압축 요청 안 함 (Accept-Encoding 없음)", configured with { Compression = false }, "\"compression\": false"),
             new("User-Agent curl 꼴", configured with { UserAgent = "curl/8.5.0" }, "\"userAgent\": \"curl/8.5.0\"")
         };
+        if (curlThere)
+        {
+            ways.Add(new Way("curl 로 부름", configured with { Client = DartConnection.Curl }, "\"client\": \"curl\""));
+        }
+
         if (OperatingSystem.IsLinux())
         {
             ways.Add(new Way("암호 묶음 .NET 기본 (리눅스, 넓히기 전)", configured with { WideCiphers = false }, null));
@@ -63,8 +81,10 @@ public sealed class DartDiagnosis(
     /// <summary>Runs every way; 0 when the configured way went through, 1 when it did not.</summary>
     public async Task<int> RunAsync(DartConnection configured, bool proxyInUse, CancellationToken ct)
     {
-        var ways = Ways(configured, proxyInUse);
-        output.WriteLine($"실행 환경: {RuntimeInformation.OSDescription.Trim()}, {RuntimeInformation.FrameworkDescription}{TlsLibrary()}");
+        var ways = Ways(configured, proxyInUse, curl is not null);
+        var curlVersion = curl is null ? null : await CurlVersionAsync(configured, ct).ConfigureAwait(false);
+        output.WriteLine($"실행 환경: {RuntimeInformation.OSDescription.Trim()}, {RuntimeInformation.FrameworkDescription}{TlsLibrary()}, " +
+                         (curl is null ? "curl 없음 (curl 방식은 건너뜁니다)" : curlVersion ?? "curl 있음 (판을 읽지 못함)"));
         output.WriteLine("DART 연결 설정: " + (configured.Describe() is { Length: > 0 } d ? d : "기본") + $" (User-Agent {configured.UserAgent})");
         output.WriteLine($"company.json 을 {ways.Count}가지 방식으로 부릅니다: {CallsFor(ways)}건, 오늘 몫에서 뺍니다 (남은 몫 {budget.Remaining(MfApi.Dart):N0}건). 키는 가립니다.");
         if (!proxyInUse)
@@ -72,6 +92,7 @@ public sealed class DartDiagnosis(
             output.WriteLine("  (프록시 변수가 없어 '프록시 안 씀'은 '지금 설정 그대로'와 같으므로 건너뜁니다.)");
         }
 
+        await ProbeProxyAsync(ct).ConfigureAwait(false);
         var through = new List<Way>();
         var defaultThrough = false;
         for (var i = 0; i < ways.Count; i++)
@@ -107,7 +128,10 @@ public sealed class DartDiagnosis(
         if (through.FirstOrDefault(w => w.Setting is not null) is { } fix)
         {
             output.WriteLine($"결과: 지금 설정으로는 닿지 않고 '{fix.Name}'으로는 닿습니다. 설정 파일에 " +
-                             $"\"mfHistoryDartConnection\": {{{fix.Setting}}} 를 적고 fetch 를 다시 돌려 주십시오.");
+                             $"\"mfHistoryDartConnection\": {{{fix.Setting}}} 를 적고 fetch 를 다시 돌려 주십시오." +
+                             (fix.Connection.UsesCurl && OperatingSystem.IsLinux()
+                                 ? $" (적지 않아도 리눅스에서는 .NET 호출이 {DartClient.SwitchToCurlAfter}번 잇달아 끊기면 fetch 가 curl 로 바꿉니다.)"
+                                 : string.Empty));
         }
         else if (through.Count > 0)
         {
@@ -128,8 +152,16 @@ public sealed class DartDiagnosis(
     /// <summary>The way's call (two for <see cref="Way.Twice"/>, on one client), or null when today's share is used up.</summary>
     private async Task<List<Result>?> TryAsync(Way way, CancellationToken ct)
     {
-        var ownHandler = handler is null;
-        using var client = new HttpClient(handler ?? DartClient.CreateHandler(way.Connection), disposeHandler: ownHandler)
+        if (way.Connection.UsesCurl && curl is null)
+        {
+            return [new Result(false, "curl 을 찾지 못해 부르지 않았습니다 (PATH)")];
+        }
+
+        var useCurl = way.Connection.UsesCurl;
+        var ownHandler = useCurl || handler is null;
+        using var client = new HttpClient(
+            useCurl ? curl!(way.Connection) : handler ?? DartClient.CreateHandler(way.Connection),
+            disposeHandler: ownHandler)
         {
             Timeout = System.Threading.Timeout.InfiniteTimeSpan
         };
@@ -195,6 +227,10 @@ public sealed class DartDiagnosis(
         {
             return new Result(false, $"시간 초과 ({Timeout.TotalSeconds:0}초) {Took(watch)}");
         }
+        catch (CurlNotFoundException ex)
+        {
+            return new Result(false, Clean($"curl 을 실행하지 못함: {DartClient.ErrorText(ex, redactor)} {Took(watch)}"));
+        }
         catch (Exception ex) when (ex is HttpRequestException or IOException or System.Security.Authentication.AuthenticationException or InvalidDataException)
         {
             var kind = ex is HttpRequestException h ? $"{ex.GetType().Name}({h.HttpRequestError})" : ex.GetType().Name;
@@ -211,6 +247,32 @@ public sealed class DartDiagnosis(
 
             return new Result(false, Clean($"{kind}: {DartClient.ErrorText(ex, redactor)} {Took(watch)}"));
         }
+    }
+
+    private async Task<string?> CurlVersionAsync(DartConnection configured, CancellationToken ct)
+    {
+        using var probe = curl!(configured with { Client = DartConnection.Curl });
+        return probe is CurlHandler real ? await real.VersionAsync(ct).ConfigureAwait(false) : "curl (시험용)";
+    }
+
+    /// <summary>The CONNECT line (see the class comment); one line, nothing taken from today's share.</summary>
+    private async Task ProbeProxyAsync(CancellationToken ct)
+    {
+        var target = new Uri(baseUrl, "company.json");
+        var entry = proxy?.For(target);
+        if (entry is null)
+        {
+            return;
+        }
+
+        if (entry.Kind != "http")
+        {
+            output.WriteLine($"  [프록시] {entry.Kind} 프록시라 CONNECT 시험은 건너뜁니다 (아래 줄들은 모두 이 프록시를 지납니다).");
+            return;
+        }
+
+        var result = await ProxyTunnelProbe.RunAsync(entry.Address, target, ProxyTunnelProbe.Timeout, ct).ConfigureAwait(false);
+        output.WriteLine(Clean("  [프록시] " + result));
     }
 
     private static string Took(Stopwatch watch) => string.Create(CultureInfo.InvariantCulture, $"({watch.ElapsedMilliseconds}ms)");

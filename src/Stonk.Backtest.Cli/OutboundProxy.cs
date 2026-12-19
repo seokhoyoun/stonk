@@ -102,6 +102,9 @@ public sealed class OutboundProxy : IWebProxy
 
     public Uri? GetProxy(Uri destination) => Pick(destination)?.Address;
 
+    /// <summary>The proxy entry for <paramref name="destination"/> (kind, address, credential), or null for direct.</summary>
+    public Entry? For(Uri destination) => Pick(destination);
+
     public bool IsBypassed(Uri host) => Pick(host) is null;
 
     private Entry? Pick(Uri destination)
