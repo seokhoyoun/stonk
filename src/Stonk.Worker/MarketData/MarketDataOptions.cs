@@ -116,6 +116,39 @@ public sealed class MarketDataOptions
     /// </summary>
     public int ExtraMaxMegabytes { get; set; } = 512;
 
+    /// <summary>
+    /// Off by default. When on, the worker also fetches Toss daily candles (<c>interval=1d</c>, <c>adjusted=false</c>)
+    /// of the recording list (the trading list and the feed's top <see cref="RecordTopN"/>) and the symbols held,
+    /// into <c>daily/YYYY-MM-DD.csv</c> (docs/daily-bar-format.md), and the daily archive of a day that has one
+    /// carries it (archive version 3). Only while the market is closed and the clock is outside
+    /// [<see cref="Stonk.Core.Models.MarketSessionConfig.MarketOpenTime"/> − <see cref="DailyBarsQuietMinutesBeforeOpen"/>,
+    /// <see cref="DailyBarsFetchAfter"/>), one query at a time through the same candle client, token and rate limit
+    /// as everything else. A failure is logged and skipped; it never reaches the trading loop.
+    /// When off, nothing is fetched, read or written for it.
+    /// </summary>
+    public bool DailyBarsEnabled { get; set; }
+
+    /// <summary>
+    /// Market time from which today's daily candle counts as final. A domestic daily candle holds KRX and NXT
+    /// together, and NXT trades until 20:00, so the default waits half an hour past that. Before it the
+    /// fetch goes up to the day before.
+    /// </summary>
+    public TimeOnly DailyBarsFetchAfter { get; set; } = new(20, 30);
+
+    /// <summary>
+    /// No daily-bar query from this many minutes before the session opens: the morning belongs to the trading loop.
+    /// </summary>
+    public int DailyBarsQuietMinutesBeforeOpen { get; set; } = 60;
+
+    /// <summary>How many trading days are fetched for a symbol the first time (about a year; two queries).</summary>
+    public int DailyBarsHistoryDays { get; set; } = 260;
+
+    /// <summary>
+    /// Daily-bar files older than this many calendar days are deleted from the server (about 300 trading days).
+    /// Apart from <see cref="KeepDays"/>: the minute window does not touch them. 0 keeps everything.
+    /// </summary>
+    public int DailyBarsKeepDays { get; set; } = 450;
+
     /// <summary>Seconds between two checks for work while there is none.</summary>
     public int IdleSeconds { get; set; } = 5;
 }

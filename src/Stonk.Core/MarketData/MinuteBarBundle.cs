@@ -28,10 +28,25 @@ public sealed record MinuteBarBundleDayFile(
     long Bytes,
     string Sha256);
 
+/// <summary>One day's daily-bar file (docs/daily-bar-format.md) inside a bundle of version 3.</summary>
+/// <param name="Path">Path inside the bundle, e.g. <c>bars/2026-12-16/daily.csv</c>.</param>
+/// <param name="Rows">How many symbols the file has a bar for.</param>
+public sealed record MinuteBarBundleDailyFile(
+    string Path,
+    DateOnly Date,
+    string Source,
+    int Rows,
+    long Bytes,
+    string Sha256);
+
 /// <summary>What a bundle holds, so the receiving side can tell that nothing is missing or damaged.</summary>
 /// <param name="Days">
 /// Version 2 only: the trading-day records (watchlist and session, <see cref="TradingDayRecord"/>)
 /// the bundle holds. Absent in version 1.
+/// </param>
+/// <param name="DailyBars">
+/// Version 3 only: the daily-bar files (<see cref="DailyBarFile"/>) the bundle holds, one per day at most.
+/// Absent in versions 1 and 2.
 /// </param>
 /// <param name="Kind">
 /// Optional. <c>"extra"</c> marks an archive of extra bars the server fetched for the research PC's list
@@ -55,7 +70,9 @@ public sealed record MinuteBarBundleManifest(
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     IReadOnlyList<MinuteBarBundleDayFile>? Days = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    string? Kind = null);
+    string? Kind = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<MinuteBarBundleDailyFile>? DailyBars = null);
 
 /// <summary>Thrown when a bundle is damaged, incomplete, or holds something it must not.</summary>
 public sealed class MinuteBarBundleException : Exception
@@ -86,6 +103,12 @@ public static partial class MinuteBarBundle
 
     /// <summary>The version of a bundle that also carries trading-day records.</summary>
     public const int FormatVersionWithDays = 2;
+
+    /// <summary>
+    /// The version of a bundle that carries trading-day records and daily-bar files
+    /// (<c>bars/&lt;date&gt;/daily.csv</c>, docs/daily-bar-format.md). Everything of version 2 is in it as it was.
+    /// </summary>
+    public const int FormatVersionWithDailyBars = 3;
     public const string ManifestName = "manifest.json";
     public const string BarsFolder = "bars";
 
@@ -115,6 +138,9 @@ public static partial class MinuteBarBundle
     /// of every exported day that has one. <paramref name="unixFileMode"/> is set on the file
     /// before it gets its final name (ignored on Windows). With <paramref name="includeSymbol"/> only
     /// the files of the symbols it accepts go in; <paramref name="kind"/> is written into the manifest.
+    /// With <paramref name="dailyBarPath"/> (which needs <paramref name="dayRecords"/>), the daily-bar file it names for
+    /// an exported day goes in as <c>bars/&lt;date&gt;/daily.csv</c> when that file exists; a bundle holding at least
+    /// one is version 3, otherwise it stays version 2.
     /// </summary>
     public static MinuteBarBundleManifest Export(
         MinuteBarStore store,
@@ -125,9 +151,15 @@ public static partial class MinuteBarBundle
         IReadOnlyDictionary<DateOnly, TradingDayRecord>? dayRecords = null,
         UnixFileMode? unixFileMode = null,
         Func<DateOnly, string, bool>? includeSymbol = null,
-        string? kind = null)
+        string? kind = null,
+        Func<DateOnly, string?>? dailyBarPath = null)
     {
         ArgumentNullException.ThrowIfNull(store);
+        if (dailyBarPath is not null && dayRecords is null)
+        {
+            throw new ArgumentException("Daily-bar files go only into a bundle with day records (version 3 builds on version 2).");
+        }
+
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
         if (from > to)
         {
@@ -141,6 +173,7 @@ public static partial class MinuteBarBundle
 
         var files = new List<MinuteBarBundleFile>();
         var days = dayRecords is null ? null : new List<MinuteBarBundleDayFile>();
+        var dailies = new List<MinuteBarBundleDailyFile>();
         MinuteBarBundleManifest manifest;
         try
         {
@@ -171,6 +204,16 @@ public static partial class MinuteBarBundle
                         days.Add(new MinuteBarBundleDayFile(recordPath, date, recordBytes.LongLength, Sha256Hex(recordBytes)));
                     }
 
+                    if (dailyBarPath is not null && symbols.Count > 0 && dailyBarPath(date) is { } dailySource && File.Exists(dailySource))
+                    {
+                        var dailyBytes = ReadAllBytesShared(dailySource);
+                        var dailyPath = $"{BarsFolder}/{Format(date)}/{DailyBarFile.DayFolderFileName}";
+                        var daily = ParseDaily(dailyBytes, date, dailySource);
+                        WriteEntry(tar, dailyPath, dailyBytes);
+                        dailies.Add(new MinuteBarBundleDailyFile(
+                            dailyPath, date, daily.Source, daily.Bars.Count, dailyBytes.LongLength, Sha256Hex(dailyBytes)));
+                    }
+
                     foreach (var symbol in symbols)
                     {
                         var bytes = ReadAllBytesShared(store.GetPath(date, symbol));
@@ -182,7 +225,8 @@ public static partial class MinuteBarBundle
                     }
                 }
 
-                manifest = BuildManifest(files, from, to, (timeProvider ?? TimeProvider.System).GetUtcNow(), days, kind);
+                manifest = BuildManifest(files, from, to, (timeProvider ?? TimeProvider.System).GetUtcNow(), days, kind,
+                    dailies.Count > 0 ? dailies : null);
                 WriteEntry(tar, ManifestName, Utf8NoBom.GetBytes(JsonSerializer.Serialize(manifest, JsonOptions) + "\n"));
             }
 
@@ -244,7 +288,7 @@ public static partial class MinuteBarBundle
                 // Nothing but the manifest and bar files, each a plain file under an exact name.
                 var name = entry.Name;
                 if (entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile)
-                    || !(name == ManifestName || BarEntryRegex().IsMatch(name) || DayEntryRegex().IsMatch(name)))
+                    || !(name == ManifestName || BarEntryRegex().IsMatch(name) || DayEntryRegex().IsMatch(name) || DailyEntryRegex().IsMatch(name)))
                 {
                     throw new MinuteBarBundleException(
                         $"The bundle holds an entry that does not belong in it: '{name}' ({entry.EntryType}).");
@@ -307,16 +351,22 @@ public static partial class MinuteBarBundle
             throw new MinuteBarBundleException($"{ManifestName} is not a {FormatName} manifest.");
         }
 
-        if (manifest.Version is not (FormatVersion or FormatVersionWithDays))
+        if (manifest.Version is not (FormatVersion or FormatVersionWithDays or FormatVersionWithDailyBars))
         {
             throw new MinuteBarBundleException(
-                $"Bundle version {manifest.Version} is not supported (this reader understands versions {FormatVersion} and {FormatVersionWithDays}).");
+                $"Bundle version {manifest.Version} is not supported (this reader understands versions {FormatVersion}, {FormatVersionWithDays} and {FormatVersionWithDailyBars}).");
         }
 
-        if ((manifest.Version == FormatVersionWithDays) != (manifest.Days is not null))
+        if ((manifest.Version >= FormatVersionWithDays) != (manifest.Days is not null))
         {
             throw new MinuteBarBundleException(
                 $"{ManifestName} of version {manifest.Version} " + (manifest.Days is null ? "has no list of day records." : "must not list day records."));
+        }
+
+        if ((manifest.Version == FormatVersionWithDailyBars) != (manifest.DailyBars is not null))
+        {
+            throw new MinuteBarBundleException(
+                $"{ManifestName} of version {manifest.Version} " + (manifest.DailyBars is null ? "has no list of daily-bar files." : "must not list daily-bar files."));
         }
 
         var listed = new HashSet<string>(StringComparer.Ordinal);
@@ -388,6 +438,38 @@ public static partial class MinuteBarBundle
             }
         }
 
+        foreach (var daily in manifest.DailyBars ?? [])
+        {
+            var expectedPath = $"{BarsFolder}/{Format(daily?.Date ?? default)}/{DailyBarFile.DayFolderFileName}";
+            if (daily?.Path is null || daily.Path != expectedPath || !listed.Add(daily.Path))
+            {
+                throw new MinuteBarBundleException($"{ManifestName} lists an invalid or repeated daily-bar file: '{daily?.Path}'.");
+            }
+
+            if (!barDates.Contains(daily.Date))
+            {
+                throw new MinuteBarBundleException($"'{daily.Path}' is a daily-bar file for a day without minute bars in the bundle.");
+            }
+
+            var path = Path.Combine(directory, daily.Path.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(path))
+            {
+                throw new MinuteBarBundleException($"'{daily.Path}' is listed in the manifest but missing from the bundle.");
+            }
+
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.LongLength != daily.Bytes || !string.Equals(Sha256Hex(bytes), daily.Sha256, StringComparison.Ordinal))
+            {
+                throw new MinuteBarBundleException($"'{daily.Path}' does not match its hash in the manifest; the bundle is damaged.");
+            }
+
+            var content = ParseDaily(bytes, daily.Date, daily.Path);
+            if (content.Bars.Count != daily.Rows || content.Source != daily.Source)
+            {
+                throw new MinuteBarBundleException($"'{daily.Path}' does not hold what the manifest says ({daily.Rows} rows, source {daily.Source}).");
+            }
+        }
+
         var barsRoot = Path.Combine(directory, BarsFolder);
         var present = Directory.Exists(barsRoot)
             ? Directory.EnumerateFiles(barsRoot, "*", SearchOption.AllDirectories)
@@ -421,12 +503,13 @@ public static partial class MinuteBarBundle
         DateOnly to,
         DateTimeOffset createdAt,
         IReadOnlyList<MinuteBarBundleDayFile>? days,
-        string? kind = null)
+        string? kind = null,
+        IReadOnlyList<MinuteBarBundleDailyFile>? dailies = null)
     {
         var dates = files.Select(f => f.Date).Distinct().Order().ToList();
         return new MinuteBarBundleManifest(
             Format: FormatName,
-            Version: days is null ? FormatVersion : FormatVersionWithDays,
+            Version: dailies is not null ? FormatVersionWithDailyBars : days is null ? FormatVersion : FormatVersionWithDays,
             CreatedAt: createdAt,
             RequestedFrom: from,
             RequestedTo: to,
@@ -440,7 +523,8 @@ public static partial class MinuteBarBundle
             Sources: files.Select(f => f.Source).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList(),
             Files: files.ToList(),
             Days: days?.ToList(),
-            Kind: kind);
+            Kind: kind,
+            DailyBars: dailies?.ToList());
     }
 
     private static MinuteBarFileContent ParseEntry(byte[] bytes, string symbol, DateOnly date, string path)
@@ -459,6 +543,26 @@ public static partial class MinuteBarBundle
         {
             throw new MinuteBarBundleException(
                 $"'{path}' says symbol={content.Symbol} date={Format(content.Date)}, but its place says {symbol} {Format(date)}.");
+        }
+
+        return content;
+    }
+
+    private static DailyBarFileContent ParseDaily(byte[] bytes, DateOnly date, string path)
+    {
+        DailyBarFileContent content;
+        try
+        {
+            content = DailyBarFile.Parse(Utf8NoBom.GetString(bytes), path);
+        }
+        catch (FormatException ex)
+        {
+            throw new MinuteBarBundleException(ex.Message, ex);
+        }
+
+        if (content.Date != date)
+        {
+            throw new MinuteBarBundleException($"'{path}' says date={Format(content.Date)}, but its place says {Format(date)}.");
         }
 
         return content;
@@ -491,4 +595,7 @@ public static partial class MinuteBarBundle
 
     [GeneratedRegex(@"^bars/[0-9]{4}-[0-9]{2}-[0-9]{2}/day\.json$", RegexOptions.CultureInvariant)]
     private static partial Regex DayEntryRegex();
+
+    [GeneratedRegex(@"^bars/[0-9]{4}-[0-9]{2}-[0-9]{2}/daily\.csv$", RegexOptions.CultureInvariant)]
+    private static partial Regex DailyEntryRegex();
 }

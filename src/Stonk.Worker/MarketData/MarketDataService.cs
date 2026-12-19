@@ -16,7 +16,9 @@ namespace Stonk.Worker.MarketData;
 ///   3. during the session, notes the day's trading and recording lists and session (<see cref="TradingDayLog"/>);
 ///   4. only while the market is closed, one step: first the whole of today once more
 ///      from the broker (after the close, for the final values), then one daily archive
-///      into the outbox when that is on (<see cref="DataOutbox"/>, disk only), then the
+///      into the outbox when that is on (<see cref="DataOutbox"/>, disk only), then one symbol's
+///      daily bars when those are on (<see cref="DailyBars"/>, off unless <c>MarketData:DailyBarsEnabled</c>;
+///      never in the hour before the open, never before the evening for the day itself), then the
 ///      next missing symbol-day of the past from the broker, and only when all of that had
 ///      nothing to do, one step of the research PC's extra bars (<see cref="ExtraBars"/>, off
 ///      unless <c>MarketData:ExtraBarsEnabled</c>; it never writes into <c>minute/</c>).
@@ -47,6 +49,7 @@ public sealed class MarketDataService
     private readonly DataOutbox? _outbox;
     private readonly MarketDataDiskGuard? _diskGuard;
     private readonly ExtraBars? _extra;
+    private readonly DailyBars? _daily;
     private DateOnly? _todayFinalFor;
     private ReleasedDays? _released;
     private DateOnly? _releasedOn;
@@ -90,7 +93,8 @@ public sealed class MarketDataService
         TradingDayLog? dayLog = null,
         DataOutbox? outbox = null,
         MarketDataDiskGuard? diskGuard = null,
-        ExtraBars? extra = null)
+        ExtraBars? extra = null,
+        DailyBars? daily = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _brokerInfo = brokerInfo ?? throw new ArgumentNullException(nameof(brokerInfo));
@@ -108,6 +112,7 @@ public sealed class MarketDataService
         _outbox = outbox;
         _diskGuard = diskGuard;
         _extra = extra;
+        _daily = daily;
     }
 
     /// <summary>
@@ -205,6 +210,7 @@ public sealed class MarketDataService
             var lowDisk = _diskGuard?.IsLow() == true;
             var worked = await FetchTodayStepAsync(store, lists, lowDisk, today, local, cancellationToken).ConfigureAwait(false)
                          || StepOutbox(today)
+                         || (_daily is { Enabled: true } && await _daily.StepAsync(lists.Recording, local, lowDisk, cancellationToken).ConfigureAwait(false))
                          || (!lowDisk && await BackfillStepAsync(store, lists.Recording, today, cancellationToken).ConfigureAwait(false))
                          || (_extra is { Enabled: true } && await _extra.StepAsync(store, today, lowDisk, cancellationToken).ConfigureAwait(false));
             if (worked)
@@ -341,7 +347,11 @@ public sealed class MarketDataService
 
         try
         {
-            return _outbox.Step(today, IsTodayFinal(today), backfillIdle: _backfillPlanKey is not null && _backfillQueue.Count == 0);
+            return _outbox.Step(
+                today,
+                IsTodayFinal(today),
+                backfillIdle: _backfillPlanKey is not null && _backfillQueue.Count == 0,
+                dailyGeneration: _daily is { Enabled: true } ? _daily.Generation : 0);
         }
         catch (Exception ex)
         {

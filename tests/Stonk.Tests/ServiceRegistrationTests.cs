@@ -66,6 +66,8 @@ public sealed class ServiceRegistrationTests
         // What the program sees as the broker is the adapter behind the DryRun gate.
         Assert.IsType<DryRunBrokerClient>(provider.GetRequiredService<IBrokerClient>());
         Assert.IsType<TossMinuteBarClient>(provider.GetRequiredService<IMinuteBarClient>());
+        Assert.IsType<TossDailyBarClient>(provider.GetRequiredService<IDailyBarClient>());
+        Assert.False(provider.GetRequiredService<Stonk.Worker.MarketData.DailyBars>().Enabled);
         Assert.IsType<TossMarketCalendar>(provider.GetRequiredService<IMarketCalendar>());
         Assert.Same(provider.GetRequiredService<ITossTokenManager>(), provider.GetRequiredService<ITossTokenManager>());
         Assert.IsType<RecordedPreviousCloseProvider>(provider.GetRequiredService<IPreviousCloseProvider>());
