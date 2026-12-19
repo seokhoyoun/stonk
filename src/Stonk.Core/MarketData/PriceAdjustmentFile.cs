@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Stonk.Core.MarketData;
@@ -30,6 +31,9 @@ public static class PriceAdjustmentFile
 
     /// <summary>The largest allowed gap, in won, between <c>previous_close × factor</c> and <c>base_price</c> (the factor is rounded).</summary>
     public const decimal BasePriceTolerance = 0.01m;
+
+    /// <summary>Largest factor table file accepted by the server's fetch unit and <c>adjustments verify</c> (2 MB).</summary>
+    public const int MaxBytes = 2 * 1024 * 1024;
 
     private const int Columns = 10;
 
@@ -120,6 +124,110 @@ public static class PriceAdjustmentFile
         }
 
         return rows;
+    }
+
+    /// <summary>Result of checking a factor table file on disk (<see cref="VerifyFile"/>).</summary>
+    public sealed record Verification(
+        IReadOnlyList<PriceAdjustment>? Rows,
+        string? Sha256,
+        string? Error);
+
+    /// <summary>
+    /// Reads and validates a factor table file from disk, enforcing <see cref="MaxBytes"/>, non-empty content,
+    /// a trailing newline (catching truncated downloads), valid UTF-8, and every row rule in <see cref="Read(TextReader, string)"/>.
+    /// Never throws for I/O or format errors: returns <see cref="Verification.Error"/> instead.
+    /// </summary>
+    public static Verification VerifyFile(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return new Verification(null, null, "no file path given.");
+        }
+
+        byte[] bytes;
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                return new Verification(null, null, $"file '{path}' does not exist.");
+            }
+
+            if (info.Length == 0)
+            {
+                return new Verification(null, null, "the file is empty.");
+            }
+
+            if (info.Length > MaxBytes)
+            {
+                return new Verification(null, null, $"the file is larger than {MaxBytes} bytes.");
+            }
+
+            bytes = File.ReadAllBytes(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return new Verification(null, null, $"could not read file: {ex.Message}");
+        }
+
+        if (bytes.Length == 0)
+        {
+            return new Verification(null, null, "the file is empty.");
+        }
+
+        if (bytes.Length > MaxBytes)
+        {
+            return new Verification(null, null, $"the file is larger than {MaxBytes} bytes.");
+        }
+
+        if (bytes[^1] != (byte)'\n')
+        {
+            return new Verification(null, null, "the file does not end with a newline (truncated).");
+        }
+
+        string text;
+        try
+        {
+            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            text = bytes.AsSpan().StartsWith("\xEF\xBB\xBF"u8)
+                ? utf8.GetString(bytes.AsSpan(3))
+                : utf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            return new Verification(null, null, "the file is not valid UTF-8.");
+        }
+
+        try
+        {
+            using var reader = new StringReader(text);
+            var rows = Read(reader, Path.GetFileName(path));
+            var sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            return new Verification(rows, sha, null);
+        }
+        catch (PriceAdjustmentFormatException ex)
+        {
+            return new Verification(null, null, ex.Message);
+        }
+    }
+
+    /// <summary>One-line verdict printed by both <c>Stonk.Worker adjustments verify</c> and <c>stonk-research adjustments verify</c>.</summary>
+    public static string DescribeVerification(Verification result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        if (result.Rows is null || result.Sha256 is null)
+        {
+            return $"refused: {result.Error ?? "unknown error"}";
+        }
+
+        var rows = result.Rows;
+        var symbols = rows.Select(r => r.Symbol).Distinct(StringComparer.Ordinal).Count();
+        var range = rows.Count == 0
+            ? "none"
+            : $"{rows.Min(r => r.Date):yyyy-MM-dd}..{rows.Max(r => r.Date):yyyy-MM-dd}";
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"ok rows={rows.Count} symbols={symbols} range={range} sha256={result.Sha256}");
     }
 
     private static PriceAdjustment ParseRow(string line, string source, int lineNumber)

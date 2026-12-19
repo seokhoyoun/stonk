@@ -92,6 +92,12 @@ public static class TossServiceCollectionExtensions
             sp.GetRequiredService<TossApiClient>(),
             sp.GetRequiredService<ILogger<TossDailyBarClient>>()));
 
+        // Daily price limits (docs/holding-period.md 5.4, H3): the same API client, so the same one token
+        // and the MARKET_DATA rate limit group. Only runs before the open when MarketData:BasePriceEstimateEnabled.
+        services.AddSingleton<IPriceLimitClient>(sp => new TossPriceLimitClient(
+            sp.GetRequiredService<TossApiClient>(),
+            sp.GetRequiredService<ILogger<TossPriceLimitClient>>()));
+
         services.AddSingleton<IMarketCalendar>(sp => new TossMarketCalendar(
             sp.GetRequiredService<TossApiClient>(),
             sp.GetRequiredService<IOptions<TossOptions>>(),

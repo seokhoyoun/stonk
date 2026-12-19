@@ -112,6 +112,7 @@ public static class ResearchCommandLine
             "sync" => await SyncCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
             "recipe" => RecipeVerifyCommand.Run(args[1..], output, error, environment.Time),
             "bar-request" => BarRequestVerifyCommand.Run(args[1..], output, error, environment.Time),
+            "adjustments" => AdjustmentsVerifyCommand.Run(args[1..], output, error),
             "mf-history" => await MfHistory.MfHistoryCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
             _ => await BacktestCommandLine.RunAsync(args, output, error, cancellationToken: cancellationToken).ConfigureAwait(false)
         };
@@ -161,6 +162,9 @@ public static class ResearchCommandLine
           bar-request verify <파일>
                               서버가 빠진 분봉 목록을 받을 때 하는 검사를 먼저 해 봅니다 (docs/bar-request-format.md).
                               "ok id=... symbols=... pairs=..." 한 줄이면 서버가 받습니다.
+          adjustments verify <파일>
+                              서버가 가격 조정 계수 표를 받을 때 하는 검사를 먼저 해 봅니다 (docs/price-adjustment-format.md).
+                              "ok rows=... symbols=... range=... sha256=..." 한 줄이면 서버가 받습니다.
           mf-history status [--dir <폴더>] [--config <설정 파일>]
                               지난날의 마법공식 순위를 다시 만드는 일의 폴더, 키, 오늘의 호출 몫을 보여 줍니다
                               (docs/magic-formula-history.md). 폴더는 설정 파일의 "mfHistory" 에서 읽습니다.
@@ -229,6 +233,10 @@ public static class ResearchCommandLine
                               상장주식수 비, ±30% 갭, 에코프로 2024-04-25 r = 0.2)과 표시(분할·병합, 권리락, 재상장, 인적분할
                               의심, ISIN 바뀜)는 reports/adjustments.md 에. 시세 폴더가 있으면 분봉의 갭도 봅니다. 원본은
                               고치지 않고 부르는 것도 없습니다.
+          mf-history adjustments-compare [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+                              하루 묶음(형식 3)이 가져온 서버의 아침 기준가 추정(<시세 폴더>/YYYY-MM-DD/base-prices.csv)을
+                              계수 표(derived/adjustments/factors.csv) 및 공공데이터포털 기준가(clpr − vs)와 견주고
+                              어긋난 수를 reports/adjustments-compare.md 에 씁니다. 부르는 것은 없습니다.
           mf-history daily-bars [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--force] [--dir <폴더>] [--config <설정 파일>]
                               --datago 로 받아 둔 시세를 날마다 일봉 파일 하나로 derived/daily/YYYY-MM-DD.csv 에 씁니다
                               (docs/daily-bar-format.md, source=data-go-kr, 상장폐지 종목 포함, 그날 실제 가격). 서버가

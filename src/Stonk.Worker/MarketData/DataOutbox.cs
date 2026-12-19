@@ -59,6 +59,7 @@ public sealed class DataOutbox
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DataOutbox> _logger;
     private readonly bool _dailyBars;
+    private readonly bool _basePrices;
 
     private readonly Queue<DateOnly> _queue = new();
     private string? _planKey;
@@ -90,6 +91,7 @@ public sealed class DataOutbox
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _dailyBars = marketData?.Value.DailyBarsEnabled == true;
+        _basePrices = marketData?.Value.BasePriceEstimateEnabled == true;
     }
 
     public bool Enabled => _options.Enabled;
@@ -103,7 +105,8 @@ public sealed class DataOutbox
     /// <param name="todayIsFinal">The final bars of <paramref name="today"/> are stored.</param>
     /// <param name="backfillIdle">The backfill has nothing left to fetch right now.</param>
     /// <param name="dailyGeneration"><see cref="DailyBars.Generation"/>: the days are looked at again when it changes.</param>
-    public bool Step(DateOnly today, bool todayIsFinal, bool backfillIdle, int dailyGeneration = 0)
+    /// <param name="basePriceGeneration"><see cref="MorningBasePrices.Generation"/>: the days are looked at again when it changes.</param>
+    public bool Step(DateOnly today, bool todayIsFinal, bool backfillIdle, int dailyGeneration = 0, int basePriceGeneration = 0)
     {
         if (!_options.Enabled)
         {
@@ -118,7 +121,7 @@ public sealed class DataOutbox
 
         try
         {
-            var planKey = $"{today:yyyy-MM-dd}|{todayIsFinal}|{backfillIdle}|{dailyGeneration}";
+            var planKey = $"{today:yyyy-MM-dd}|{todayIsFinal}|{backfillIdle}|{dailyGeneration}|{basePriceGeneration}";
             if (planKey != _planKey)
             {
                 PrepareFolder();
@@ -237,7 +240,8 @@ public sealed class DataOutbox
             // nothing to do. An archive lost before its upload was confirmed is written again.
             // With the daily bars on, a day whose daily-bar file appeared after it was written goes out once more.
             if (written && (uploaded || File.Exists(Path.Combine(_options.Directory, DailyArchive.FileName(date))))
-                && !DailyFileDue(ledger, date))
+                && !DailyFileDue(ledger, date)
+                && !BasePriceFileDue(ledger, date))
             {
                 continue;
             }
@@ -272,7 +276,8 @@ public sealed class DataOutbox
                 store, date, date, path, _timeProvider,
                 new Dictionary<DateOnly, TradingDayRecord> { [date] = record },
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead,
-                dailyBarPath: _dailyBars ? _storage.DailyStore.GetPath : null);
+                dailyBarPath: _dailyBars ? _storage.DailyStore.GetPath : null,
+                basePricePath: _basePrices ? _storage.BasePriceStore.GetPath : null);
         }
         catch (MinuteBarBundleException ex)
         {
@@ -293,6 +298,12 @@ public sealed class DataOutbox
         {
             ledger.Dailies ??= new Dictionary<string, string>(StringComparer.Ordinal);
             ledger.Dailies[Format(date)] = dailies[0].Sha256;
+        }
+
+        if (manifest.BasePrices is { Count: > 0 } basePrices)
+        {
+            ledger.BasePrices ??= new Dictionary<string, string>(StringComparer.Ordinal);
+            ledger.BasePrices[Format(date)] = basePrices[0].Sha256;
         }
 
         SaveLedger(ledger);
@@ -573,6 +584,14 @@ public sealed class DataOutbox
         && ledger.Dailies?.ContainsKey(Format(date)) != true
         && File.Exists(_storage.DailyStore.GetPath(date));
 
+    /// <summary>
+    /// With morning base-price estimates on: the day has a base-price estimate file, and no archive of it carried one yet.
+    /// </summary>
+    private bool BasePriceFileDue(Ledger ledger, DateOnly date) =>
+        _basePrices
+        && ledger.BasePrices?.ContainsKey(Format(date)) != true
+        && File.Exists(_storage.BasePriceStore.GetPath(date));
+
     private static string Format(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     /// <summary>
@@ -597,6 +616,13 @@ public sealed class DataOutbox
         /// </summary>
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public Dictionary<string, string>? Dailies { get; set; }
+
+        /// <summary>
+        /// Only with morning base-price estimates on: the days an archive carried a base-price estimate file for (SHA-256).
+        /// Absent otherwise, so the ledger of a server with the setting off is byte for byte what it was.
+        /// </summary>
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public Dictionary<string, string>? BasePrices { get; set; }
     }
 
     private sealed class ArchiveEntry

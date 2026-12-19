@@ -1,6 +1,6 @@
 # 며칠, 몇 주, 몇 달 들고 가는 매매 (보유 기간) 설계
 
-> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md))과 H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md))만 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
+> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md)), H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md)), H3(계수 표 받기 유닛 `stonk-adjustments-fetch`, 서버의 장전 가격제한 조회 기반 아침 기준가 추정(기본 꺼짐)과 하루 묶음 적재·실패 시 당일 판단 건너뜀, 연구용 PC의 추정 대조 `mf-history adjustments-compare`, [price-adjustment-format.md](price-adjustment-format.md))까지 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
 >
 > **과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.** 들고 가는 매매는 시장이 오른 기간에는 아무 힘이 없어도 돈을 번 것처럼 보인다 (8.2의 "알고 쓸 한계").
 

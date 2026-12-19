@@ -68,6 +68,11 @@ public sealed class ServiceRegistrationTests
         Assert.IsType<TossMinuteBarClient>(provider.GetRequiredService<IMinuteBarClient>());
         Assert.IsType<TossDailyBarClient>(provider.GetRequiredService<IDailyBarClient>());
         Assert.False(provider.GetRequiredService<Stonk.Worker.MarketData.DailyBars>().Enabled);
+        Assert.IsType<TossPriceLimitClient>(provider.GetRequiredService<IPriceLimitClient>());
+        Assert.False(provider.GetRequiredService<Stonk.Worker.MarketData.MorningBasePrices>().Enabled);
+        Assert.Same(
+            provider.GetRequiredService<Stonk.Worker.MarketData.MorningBasePrices>(),
+            provider.GetRequiredService<IMorningBasePriceGate>());
         Assert.IsType<TossMarketCalendar>(provider.GetRequiredService<IMarketCalendar>());
         Assert.Same(provider.GetRequiredService<ITossTokenManager>(), provider.GetRequiredService<ITossTokenManager>());
         Assert.IsType<RecordedPreviousCloseProvider>(provider.GetRequiredService<IPreviousCloseProvider>());

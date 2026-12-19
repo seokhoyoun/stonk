@@ -50,6 +50,14 @@ if (args.Length >= 1 && args[0] == BarRequestCommand.Name)
     return BarRequestCommand.Run(args[1..], Console.Out, Console.Error);
 }
 
+// "adjustments verify <file>" checks a price adjustment factor table (docs/price-adjustment-format.md)
+// and prints one line. It reads no settings, never starts the trading loop and never calls the broker.
+if (args.Length >= 1 && args[0] == AdjustmentsCommand.Name)
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    return AdjustmentsCommand.Run(args[1..], Console.Out, Console.Error);
+}
+
 // "magic-formula run" collects, ranks and publishes the magic-formula feed
 // (docs/magic-formula.md), run by its own systemd unit on its own account. It reads no
 // worker setting, builds none of the worker's services and never calls the broker.

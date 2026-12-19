@@ -160,7 +160,8 @@ public static class DailyArchiveImporter
             WriteImportInfo(unpackedDay, info);
             var summary = $"종목 {manifest.SymbolCount}개, 봉 {manifest.BarCount}개" +
                           (HasWatchlist(unpackedDay, date) ? ", 그날의 감시 종목 있음" : ", 그날의 감시 종목 기록 없음") +
-                          (manifest.DailyBars is { Count: > 0 } daily ? $", 토스 일봉 {daily[0].Rows}종목" : string.Empty);
+                          (manifest.DailyBars is { Count: > 0 } daily ? $", 토스 일봉 {daily[0].Rows}종목" : string.Empty) +
+                          (manifest.BasePrices is { Count: > 0 } bp ? $", 아침 기준가 추정 {bp[0].Rows}종목" : string.Empty);
 
             if (!Directory.Exists(dayDirectory))
             {
