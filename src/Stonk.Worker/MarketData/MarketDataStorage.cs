@@ -18,6 +18,7 @@ public sealed class MarketDataStorage
     public const string StateFolder = "state";
     public const string ExtraFolder = "extra";
     public const string DailyFolder = "daily";
+    public const string BasePricesFolder = "base-prices";
 
     private readonly MarketDataOptions _options;
 
@@ -39,6 +40,11 @@ public sealed class MarketDataStorage
     public string DailyDirectory => Path.Combine(_options.DataDirectory, DailyFolder);
 
     public DailyBarStore DailyStore => new(DailyDirectory, DailyBarFile.SourceTossDaily);
+
+    /// <summary>Morning base-price estimates (<see cref="MorningBasePrices"/>); made only when that is on.</summary>
+    public string BasePricesDirectory => Path.Combine(_options.DataDirectory, BasePricesFolder);
+
+    public BasePriceEstimateStore BasePriceStore => new(BasePricesDirectory, BasePriceEstimateFile.SourceTossPriceLimits);
 
     public MinuteBarStore Store => new(MinuteDirectory);
 

@@ -43,6 +43,21 @@ public static class MarketDataServiceCollectionExtensions
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<DailyBars>>(),
             () => HeldSymbols(sp)));
+
+        // Off unless MarketData:BasePriceEstimateEnabled (docs/holding-period.md 5.4, H3).
+        services.AddSingleton<Stonk.Core.MarketData.IPriceAdjustmentSource, FilePriceAdjustmentSource>();
+        services.AddSingleton(sp => new MorningBasePrices(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<MarketDataOptions>>(),
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<Stonk.Core.Models.RiskConfig>>(),
+            sp.GetRequiredService<MarketDataStorage>(),
+            sp.GetRequiredService<IPriceLimitClient>(),
+            sp.GetRequiredService<IMarketCalendar>(),
+            sp.GetRequiredService<IRiskGuard>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<MorningBasePrices>>(),
+            () => HeldSymbols(sp)));
+        services.AddSingleton<IMorningBasePriceGate>(sp => sp.GetRequiredService<MorningBasePrices>());
+
         services.AddSingleton<MarketDataService>();
         services.AddSingleton<RecordingOnlyBarPoller>();
         return services;

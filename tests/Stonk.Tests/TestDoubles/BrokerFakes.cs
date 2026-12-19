@@ -400,6 +400,30 @@ internal sealed class FakeDailyBarClient(TimeProvider time) : IDailyBarClient
     }
 }
 
+/// <summary>Price limits made up per symbol; every call is recorded with the time it was made.</summary>
+internal sealed class FakePriceLimitClient(TimeProvider time) : IPriceLimitClient
+{
+    public List<(string Symbol, DateTimeOffset At)> Requests { get; } = [];
+
+    /// <summary>Per-symbol limits. Symbols absent here use a default 70,000 base (91,000 / 49,000).</summary>
+    public Dictionary<string, (decimal? Upper, decimal? Lower)> Limits { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>An exception to throw for a symbol, or <c>null</c> to answer.</summary>
+    public Func<string, Exception?>? ThrowFor { get; set; }
+
+    public Task<PriceLimit> GetPriceLimitAsync(string symbol, CancellationToken cancellationToken = default)
+    {
+        Requests.Add((symbol, time.GetUtcNow()));
+        if (ThrowFor?.Invoke(symbol) is { } error)
+        {
+            throw error;
+        }
+
+        var (upper, lower) = Limits.TryGetValue(symbol, out var pair) ? pair : (91_000m, 49_000m);
+        return Task.FromResult(new PriceLimit(symbol, time.GetUtcNow(), upper, lower, "KRW"));
+    }
+}
+
 internal sealed class FakeCalendar : IMarketCalendar
 {
     public TradingDayStatus Default { get; set; } = TradingDayStatus.Open;

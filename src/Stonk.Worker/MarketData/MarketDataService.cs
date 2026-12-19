@@ -50,6 +50,7 @@ public sealed class MarketDataService
     private readonly MarketDataDiskGuard? _diskGuard;
     private readonly ExtraBars? _extra;
     private readonly DailyBars? _daily;
+    private readonly MorningBasePrices? _morningBasePrices;
     private DateOnly? _todayFinalFor;
     private ReleasedDays? _released;
     private DateOnly? _releasedOn;
@@ -94,7 +95,8 @@ public sealed class MarketDataService
         DataOutbox? outbox = null,
         MarketDataDiskGuard? diskGuard = null,
         ExtraBars? extra = null,
-        DailyBars? daily = null)
+        DailyBars? daily = null,
+        MorningBasePrices? morningBasePrices = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _brokerInfo = brokerInfo ?? throw new ArgumentNullException(nameof(brokerInfo));
@@ -113,6 +115,7 @@ public sealed class MarketDataService
         _diskGuard = diskGuard;
         _extra = extra;
         _daily = daily;
+        _morningBasePrices = morningBasePrices;
     }
 
     /// <summary>
@@ -208,7 +211,8 @@ public sealed class MarketDataService
         {
             var lists = await _watchlist.ResolveListsAsync(cancellationToken).ConfigureAwait(false);
             var lowDisk = _diskGuard?.IsLow() == true;
-            var worked = await FetchTodayStepAsync(store, lists, lowDisk, today, local, cancellationToken).ConfigureAwait(false)
+            var worked = (_morningBasePrices is { Enabled: true } && await _morningBasePrices.StepAsync(lists.Trading, local, lowDisk, cancellationToken).ConfigureAwait(false))
+                         || await FetchTodayStepAsync(store, lists, lowDisk, today, local, cancellationToken).ConfigureAwait(false)
                          || StepOutbox(today)
                          || (_daily is { Enabled: true } && await _daily.StepAsync(lists.Recording, local, lowDisk, cancellationToken).ConfigureAwait(false))
                          || (!lowDisk && await BackfillStepAsync(store, lists.Recording, today, cancellationToken).ConfigureAwait(false))
@@ -351,7 +355,8 @@ public sealed class MarketDataService
                 today,
                 IsTodayFinal(today),
                 backfillIdle: _backfillPlanKey is not null && _backfillQueue.Count == 0,
-                dailyGeneration: _daily is { Enabled: true } ? _daily.Generation : 0);
+                dailyGeneration: _daily is { Enabled: true } ? _daily.Generation : 0,
+                basePriceGeneration: _morningBasePrices is { Enabled: true } ? _morningBasePrices.Generation : 0);
         }
         catch (Exception ex)
         {

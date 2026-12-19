@@ -48,7 +48,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, daily-bars, daily-compare, diag dart");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart");
             }
 
             return args[0] switch
@@ -66,11 +66,12 @@ public static class MfHistoryCommand
                 "diag" => await DiagAsync(args[1..], safeOutput, environment, keyDirectory, dart, redactor, proxyLine, proxy?.InUse ?? false, cancellationToken)
                     .ConfigureAwait(false),
                 "adjustments" => Adjustments(Options.Parse(args[1..], AdjustmentsOptions), safeOutput, environment, redactor),
+                "adjustments-compare" => AdjustmentsCompareCommand(Options.Parse(args[1..], AdjustmentsCompareOptions), safeOutput, environment, redactor),
                 "daily-bars" => DailyBars(Options.Parse(args[1..], DailyBarsOptions), safeOutput, environment, redactor),
                 "daily-compare" => DailyCompare(Options.Parse(args[1..], DailyCompareOptions), safeOutput, environment, redactor),
                 "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, daily-bars, daily-compare, diag dart")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart")
             };
         }
         catch (ResearchUsageException ex)
@@ -553,6 +554,25 @@ public static class MfHistoryCommand
     /// <c>daily-bars</c>: the data.go.kr prices already fetched as daily-bar files in <c>derived/daily/</c>
     /// (docs/holding-period.md H2, docs/daily-bar-format.md), see <see cref="DailyBarsBuild.Build"/>.
     /// </summary>
+    private static int AdjustmentsCompareCommand(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var (from, to) = Range(options);
+        var (config, store) = Open(options, environment, redactor);
+        var data = !string.IsNullOrWhiteSpace(options.Value("data")) ? options.Value("data") : config.Data;
+        if (string.IsNullOrWhiteSpace(data))
+        {
+            throw new ResearchUsageException("시세 폴더가 필요합니다: --data <시세 폴더> 또는 설정 파일의 \"data\".");
+        }
+
+        data = ResearchConfig.ExpandHome(data);
+        if (!Directory.Exists(data))
+        {
+            throw new ResearchUsageException($"시세 폴더 '{data}'가 없습니다.");
+        }
+
+        return new AdjustmentsCompare(store, output).Run(data, from, to);
+    }
+
     private static int DailyBars(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
     {
         var (from, to) = Range(options);
@@ -754,6 +774,7 @@ public static class MfHistoryCommand
     private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "archives", "top-n", "from", "to"];
     private static readonly string[] BarsCoverageOptions = BarsRequestOptions;
     private static readonly string[] AdjustmentsOptions = ["dir", "config", "data", "from", "to"];
+    private static readonly string[] AdjustmentsCompareOptions = ["dir", "config", "data", "from", "to"];
     private static readonly string[] DailyBarsOptions = ["dir", "config", "from", "to", "force"];
     private static readonly string[] DailyCompareOptions = ["dir", "config", "data", "from", "to"];
     private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver", "no-download", "force" };

@@ -48,6 +48,7 @@ internal sealed class MarketDataHarness : IDisposable
         Time = FakeTimeProvider.FromKst(2026, 12, 16, 10, 0); // a Wednesday, market open
         Client = new FakeBarClient(Time);
         DailyClient = new FakeDailyBarClient(Time);
+        PriceLimitClient = new FakePriceLimitClient(Time);
         Service = CreateService();
     }
 
@@ -86,12 +87,18 @@ internal sealed class MarketDataHarness : IDisposable
 
     public FakeDailyBarClient DailyClient { get; }
 
+    public FakePriceLimitClient PriceLimitClient { get; }
+
     /// <summary>The symbols the daily bars count as held.</summary>
     public List<string> Held { get; } = [];
 
     public CapturingLogger<DailyBars> DailyLog { get; private set; } = new();
 
     public DailyBars Daily { get; private set; } = null!;
+
+    public CapturingLogger<MorningBasePrices> MorningBasePricesLog { get; private set; } = new();
+
+    public MorningBasePrices MorningBasePrices { get; private set; } = null!;
 
     public CapturingLogger<MarketDataService> Log { get; private set; } = new();
 
@@ -171,6 +178,18 @@ internal sealed class MarketDataHarness : IDisposable
         Extra = new ExtraBars(options, Microsoft.Extensions.Options.Options.Create(OutboxOptions), Storage, Client, Time, ExtraLog);
         DailyLog = new CapturingLogger<DailyBars>();
         Daily = new DailyBars(options, Microsoft.Extensions.Options.Options.Create(Risk), Storage, DailyClient, Time, DailyLog, () => Held.ToList());
+        var riskGuard = new RiskGuard(Risk, Time, Calendar);
+        MorningBasePricesLog = new CapturingLogger<MorningBasePrices>();
+        MorningBasePrices = new MorningBasePrices(
+            options,
+            Microsoft.Extensions.Options.Options.Create(Risk),
+            Storage,
+            PriceLimitClient,
+            Calendar,
+            riskGuard,
+            Time,
+            MorningBasePricesLog,
+            () => Held.ToList());
         return new MarketDataService(
             options,
             Broker,
@@ -180,13 +199,14 @@ internal sealed class MarketDataHarness : IDisposable
             watchlist,
             Client,
             Calendar,
-            new RiskGuard(Risk, Time, Calendar),
+            riskGuard,
             Time,
             Log,
             DayLog,
             outbox,
             new MarketDataDiskGuard(options, Storage, DiskLog, () => FreeBytes),
             Extra,
-            Daily);
+            Daily,
+            MorningBasePrices);
     }
 }

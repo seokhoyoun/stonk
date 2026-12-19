@@ -49,6 +49,9 @@
 ├── bar-requests/                     # 연구용 PC → 서버. 빠진 분봉 목록 (bar-request-format.md)
 │   ├── current.json                  # 서버가 받아 가는 목록 (stonk-bar-request-fetch, 켰을 때만)
 │   └── history/                      # 지난 목록. 서버는 읽지 않습니다
+├── adjustments/                      # 연구용 PC → 서버. 가격 조정 계수 표 (price-adjustment-format.md)
+│   ├── factors.csv                   # 서버가 받아 가는 계수 표 (stonk-adjustments-fetch, 켰을 때만)
+│   └── history/                      # 지난 계수 표. 서버는 읽지 않습니다
 └── magic-formula/                    # 서버 → 사람. 마법공식 성적표 (stonk-magic-formula-upload, magic-formula.md)
     └── magic-formula-2026-12-18.md
 ```
@@ -58,7 +61,7 @@
 
 ## 하루 묶음에 든 것
 
-이름은 `stonk-day-YYYY-MM-DD.tar.gz`이고, 안은 [market-data.md의 묶음](market-data.md#묶음으로-내보내고-가져오기)과 같은 형식의 **버전 2**입니다. 날짜 하나만 듭니다. 서버에서 일봉을 켜면(`MarketData__DailyBarsEnabled`, 기본 꺼짐) 그날의 일봉 파일이 있는 날은 `bars/YYYY-MM-DD/daily.csv`를 더한 **버전 3**입니다 ([daily-bar-format.md](daily-bar-format.md#하루-묶음-형식-3)). `import-days`는 2와 3을 모두 받고, `daily.csv`는 그날 폴더의 분봉 옆에 남습니다.
+이름은 `stonk-day-YYYY-MM-DD.tar.gz`이고, 안은 [market-data.md의 묶음](market-data.md#묶음으로-내보내고-가져오기)과 같은 형식의 **버전 2**입니다. 날짜 하나만 듭니다. 서버에서 일봉(`MarketData__DailyBarsEnabled`, 기본 꺼짐)이나 아침 기준가 추정(`MarketData__BasePriceEstimateEnabled`, 기본 꺼짐)을 켜면 그날의 파일이 있는 날은 `bars/YYYY-MM-DD/daily.csv`와 `bars/YYYY-MM-DD/base-prices.csv`를 더한 **버전 3**입니다 ([daily-bar-format.md](daily-bar-format.md#하루-묶음-형식-3), [price-adjustment-format.md](price-adjustment-format.md)). `import-days`는 2와 3을 모두 받고, 두 파일은 그날 폴더의 분봉 옆에 남습니다.
 
 ```text
 bars/2026-12-16/005930.csv      # 분봉 파일, 서버의 것 그대로 (docs/minute-bar-format.md)

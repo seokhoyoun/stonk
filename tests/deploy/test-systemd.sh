@@ -29,7 +29,7 @@ chmod 0755 "$WORK"
 SERVER_PID=""
 GH_PID=""
 cleanup() {
-  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer stonk-bar-request-fetch.timer stonk-status-publish.timer \
+  systemctl stop stonk-worker.service stonk-update.service stonk-data-sync.timer stonk-recipe-fetch.timer stonk-bar-request-fetch.timer stonk-adjustments-fetch.timer stonk-status-publish.timer \
     stonk-magic-formula.timer stonk-magic-formula-upload.timer 2>/dev/null || true
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
   if [ -n "$GH_PID" ]; then kill "$GH_PID" 2>/dev/null || true; fi
@@ -692,6 +692,89 @@ fi
 [ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
   && pass "the worker kept running, not restarted, through every bar request fetch" || bad "the worker was stopped or restarted by the bar request fetch"
 rm -f "$placed"
+
+echo "== adjustments fetch (stonk-adjustments-fetch)"
+# Off by default: install.sh never turns it on, not even once the remote and the login are there.
+[ "$(systemctl is-enabled stonk-adjustments-fetch.timer 2>/dev/null || true)" = disabled ] \
+  && pass "install.sh leaves the adjustments fetch timer off, also with a remote configured" || bad "adjustments fetch timer enabled by install.sh"
+[ "$(stat -c '%a %U' /var/lib/stonk/adjustments)" = "755 stonk-sync" ] && pass "/var/lib/stonk/adjustments is 0755 stonk-sync" || bad "/var/lib/stonk/adjustments $(stat -c '%a %U' /var/lib/stonk/adjustments)"
+runuser -u stonk -- touch /var/lib/stonk/adjustments/probe 2> /dev/null && bad "the worker account can write the adjustments folder" || pass "the worker account cannot write the adjustments folder"
+rm -f /var/lib/stonk/adjustments/probe
+
+# Runs stonk-adjustments-fetch.service once; prints its log, then "exit=<0|1>".
+run_adj_fetch() {
+  local cursor rc=0
+  cursor="$(journal_cursor)"
+  systemctl start stonk-adjustments-fetch.service || rc=1
+  journalctl --no-pager -o cat -u stonk-adjustments-fetch.service --after-cursor="$cursor" | sed 's/^/    | /' >&2
+  journalctl --no-pager -o cat -u stonk-adjustments-fetch.service --after-cursor="$cursor"
+  echo "exit=$rc"
+}
+
+make_factors() {
+  printf 'symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_dividend,kind,flags\n'
+  printf '100020,2024-04-15,2024-04-12,20000,%s,%s,1,,rights,\n' "${1:-10000}" "${2:-0.5}"
+}
+
+install -d -m 0755 /opt/fake-remote/stonk-data/adjustments
+remote_factors=/opt/fake-remote/stonk-data/adjustments/factors.csv
+placed_factors=/var/lib/stonk/adjustments/factors.csv
+if [ -n "${REAL_BUNDLE:-}" ]; then
+  validator_dir=/opt/stonk-adjustments-check
+  rm -rf "$validator_dir"
+  mkdir -p "$validator_dir"
+  tar -xzf "$REAL_BUNDLE" -C "$validator_dir" --strip-components=1 --no-same-owner
+  echo "STONK_ADJUSTMENTS_VALIDATOR=$validator_dir/Stonk.Worker" >> /etc/stonk-sync/sync.env
+
+  # No setting: empty STONK_SYNC_REMOTE in sync.env.
+  make_factors 10000 0.5 > "$remote_factors"
+  sed -i 's/^STONK_SYNC_REMOTE=.*/STONK_SYNC_REMOTE=/' /etc/stonk-sync/sync.env
+  out="$(run_adj_fetch)"
+  grep -q 'not configured' <<< "$out" && grep -q 'exit=0' <<< "$out" && [ ! -e "$placed_factors" ] \
+    && pass "adjustments fetch not configured: one line, success, nothing placed" || bad "unconfigured adjustments fetch: $out"
+  sed -i 's/^STONK_SYNC_REMOTE=.*/STONK_SYNC_REMOTE=testremote/' /etc/stonk-sync/sync.env
+
+  # Placed: checked by the real worker binary in the unit's sandbox.
+  out="$(run_adj_fetch)"
+  grep -q 'installed the adjustments table from the remote: rows=1 symbols=1 range=2024-04-15..2024-04-15' <<< "$out" && grep -q 'exit=0' <<< "$out" \
+    && pass "a good factor table is checked by the real worker binary in the unit's sandbox and placed" || bad "good factors: $out"
+  cmp -s "$remote_factors" "$placed_factors" && pass "the placed factor table is the remote's file" || bad "placed factors differs"
+  [ "$(stat -c '%a %U' "$placed_factors")" = "644 stonk-sync" ] && pass "the factor table is 0644 stonk-sync" || bad "factors $(stat -c '%a %U' "$placed_factors")"
+  runuser -u stonk -- cat "$placed_factors" > /dev/null && pass "the worker account can read the factor table" || bad "the worker account cannot read the factor table"
+  grep -q 'READABLE\|BROKER KEY' <<< "$out" && bad "the adjustments fetch can see the worker's settings or data" || pass "the adjustments fetch cannot see stonk.env, the worker's data or the broker key"
+  placed_factors_sha="$(sha256sum "$placed_factors")"
+
+  # Same: nothing changes.
+  out="$(run_adj_fetch)"
+  grep -q 'unchanged' <<< "$out" && grep -q 'exit=0' <<< "$out" && [ "$(sha256sum "$placed_factors")" = "$placed_factors_sha" ] \
+    && pass "the same factor table again: unchanged, success" || bad "same factors: $out"
+
+  # Check fails: refused by Stonk.Worker adjustments verify.
+  make_factors 10000 0.25 > "$remote_factors"
+  out="$(run_adj_fetch)"
+  grep -q 'refused the adjustments table on the remote (refused: ' <<< "$out" && grep -q 'exit=1' <<< "$out" && [ "$(sha256sum "$placed_factors")" = "$placed_factors_sha" ] \
+    && pass "a factor table the worker's check refuses is logged, the unit fails, and the current table stays" || bad "refused factors: $out"
+
+  # Too big: larger than 2 MB.
+  { head -c 2100000 /dev/zero | tr '\0' 'a'; printf '\n'; } > "$remote_factors"
+  out="$(run_adj_fetch)"
+  grep -q 'larger than 2097152 bytes' <<< "$out" && grep -q 'exit=1' <<< "$out" && [ "$(sha256sum "$placed_factors")" = "$placed_factors_sha" ] \
+    && pass "an oversized factor table download leaves the current table in place" || bad "oversized factors: $out"
+
+  # Missing on remote.
+  rm -f "$remote_factors"
+  out="$(run_adj_fetch)"
+  grep -q 'no adjustments table on the remote' <<< "$out" && grep -q 'exit=0' <<< "$out" && [ "$(sha256sum "$placed_factors")" = "$placed_factors_sha" ] \
+    && pass "a factor table gone from the remote leaves the current table in place" || bad "missing factors: $out"
+  sed -i '/^STONK_ADJUSTMENTS_VALIDATOR=/d' /etc/stonk-sync/sync.env
+  rm -rf "$validator_dir"
+else
+  bad "REAL_BUNDLE is not set"
+fi
+
+[ "$(systemctl is-active stonk-worker.service || true)" = active ] && [ "$(systemctl show -p MainPID --value stonk-worker.service)" = "$worker_pid" ] \
+  && pass "the worker kept running, not restarted, through every adjustments fetch" || bad "the worker was stopped or restarted by the adjustments fetch"
+rm -f "$placed_factors"
 rm -f /usr/local/bin/rclone /var/lib/stonk/recipes/current.json
 rm -rf /opt/fake-remote
 
