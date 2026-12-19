@@ -42,6 +42,7 @@ Stonk.sln
 │   ├── data-sync.md         # 가격 데이터를 서버에서 연구용 PC로 (하루 묶음, 구글 드라이브, rclone, import-days)
 │   ├── dashboard.md         # 상태 페이지: 서버가 암호화한 상태 파일, 올리는 유닛, GitHub Pages의 페이지, 한 번 할 일
 │   ├── minute-bar-format.md # 분 단위 시세 파일 형식 (v1)
+│   ├── bar-request-format.md # 빠진 분봉 목록 형식 (연구용 PC → 서버, 종목코드와 날짜만)
 │   ├── recipes.md           # 규칙의 종류와 숫자, 레시피 파일 형식, 서버가 레시피를 쓰는 법
 │   ├── rule-search.md       # 규칙의 숫자 찾기: 탐색(유전 알고리즘), 앞뒤 기간 확인, 순위, 레시피 쓰기 (search)
 │   ├── recipe-examples/     # 예시 레시피 (숫자는 지어낸 것)

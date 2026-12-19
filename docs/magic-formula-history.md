@@ -1,6 +1,6 @@
 # 지난날의 마법공식 순위를 다시 만들기 (설계)
 
-> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`)와 8단계(검증 쪽의 감시 종목 시세 비율과 `producer`)만 코드가 있고, 빠진 분봉 받기는 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
+> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1~7단계(`mf-history status`, 키 읽기, 하루 몫, `mf-history fetch --datago`, `mf-history fetch --dart-companies`, `mf-history fetch --dart-fs`, `mf-history filings`, `mf-history build`, `mf-history compare`), 8단계(검증 쪽의 감시 종목 시세 비율과 `producer`), 9단계(빠진 분봉 목록 `mf-history bars-request`와 `bar-request verify`, [bar-request-format.md](bar-request-format.md))만 코드가 있고, 서버가 빠진 분봉을 받는 쪽(10~12단계)은 아직 없습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
 
 연구용 PC의 `search`와 `run`이 지난날을 돌릴 때, 그날 아침에 알 수 있었던 마법공식 목록을 쓰게 하려는 것입니다. 지금은 그날의 목록이 없으면 오늘의 목록(또는 시세가 있는 모든 종목)으로 지난날을 돌리게 됩니다. 나중에 좋아진 종목만 골라 과거를 돌리는 셈이고(미리 보기 편향), 그사이 상장폐지된 회사는 목록에 아예 없습니다(생존 편향). [backtest.md의 "감시 종목"](backtest.md#감시-종목)이 이미 경고하는 문제입니다.
 
@@ -376,6 +376,16 @@ stonk-research mf-history compare [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--filin
 - 실적 시즌의 날은 `--filing-lag-days 0`으로도 메모리에서 다시 만들어 그 판의 상위 30 겹침을 함께 적습니다.
 - 끝에 화면과 `reports/mf-history-compare.md`(맨 위에 못 미친 날, 다음에 판정, 성적표의 외국 회사 수, 날마다의 표, 견주지 못한 날), 날마다 `reports/mf-history-compare-D.md`. 못 미친 날이 있으면 끝 코드 1, 견준 날이 하나도 없어도 1, 통과나 "아직 판단 못함"(실적 시즌 밖의 날이 5일 미만)은 0입니다.
 
+### 빠진 분봉 목록 명령 (9단계부터 있음)
+
+```text
+stonk-research mf-history bars-request [--top-n N] [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+stonk-research bar-request verify <목록 파일>
+```
+
+- `build`와 `sync`를 돌린 뒤에 돌립니다. 키를 쓰지 않고 아무것도 부르지 않습니다.
+- 목록의 형식, 검사, 만드는 규칙, 올리는 명령은 [bar-request-format.md](bar-request-format.md)에 있습니다. 화면에 목록의 종목 수와 쌍 수가 찍힙니다. [7의 어림](#얼마나-걸리는가-계산-어림)은 그 수로 고칩니다.
+
 ### 날마다 이어 받기 (처음 받은 뒤)
 
 - **data.go.kr**: 새 거래일마다 2건. 앞 영업일 것은 그날 13시 뒤에 나옵니다. `fetch --datago`가 받을 수 있는 마지막 날(13시 전이면 그저께, 뒤면 어제)까지 남은 날만 받습니다.
@@ -487,12 +497,12 @@ stonk-research sync  <─────────────────── 
 
 ### 연구용 PC: 목록 만들기와 올리기
 
-`stonk-research mf-history bars-request --top-n 30`(제안)이 목록을 만듭니다.
+`stonk-research mf-history bars-request --top-n 30`이 목록을 만듭니다 (9단계, 형식과 명령은 [bar-request-format.md](bar-request-format.md)).
 
 1. `feeds/`의 피드마다 그 피드가 감시 종목이 되는 거래일 T(`--feed-history`와 같은 고르는 규칙)와 앞 `--top-n` 종목을 구합니다. 그것이 검증이 그날 찾을 (종목, T)입니다.
-2. 시세 폴더에 `T/<종목>.csv`가 이미 있는 것, 앞서 받은 `extra/`의 상태 파일이 "토스에 없음"이라고 한 것, 시세(data.go.kr)가 그날 그 종목의 거래량을 0으로 준 것(거래정지 등, 봉이 없는 것이 맞음)을 뺍니다.
+2. 시세 폴더에 `T/<종목>.csv`가 이미 있는 것, 시세(data.go.kr)가 그날 그 종목의 거래량을 0으로 준 것(거래정지 등, 봉이 없는 것이 맞음)을 뺍니다. 앞서 받은 `extra/`의 상태 파일이 "토스에 없음"이라고 한 것을 빼는 것은 그 파일이 생기는 12단계에서 더합니다.
 3. 남은 것을 종목마다 날짜 목록으로 묶어 `request.json`에 씁니다. 같은 내용을 `state/bar-requests/`에도 남깁니다.
-4. 서버와 같은 검사(`stonk-research bar-request verify`, 워커의 검사와 같은 코드)를 통과해야 씁니다.
+4. 서버와 같은 검사(`stonk-research bar-request verify`, `Stonk.Core`의 `BarRequestFile`. 워커의 검사도 10단계에서 같은 코드를 씀)를 통과해야 씁니다.
 
 ```json
 {
