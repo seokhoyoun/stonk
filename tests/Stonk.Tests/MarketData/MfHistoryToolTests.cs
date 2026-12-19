@@ -175,9 +175,9 @@ public sealed class MfHistoryToolTests : IDisposable
     {
         Assert.Equal(2, (await Tool("mf-history")).ExitCode);
         Assert.Equal(2, (await Tool("mf-history", "nope")).ExitCode);
-        var (code, _, error) = await Tool("mf-history", "bars-coverage");
+        var (code, _, error) = await Tool("mf-history", "bars-coverage"); // exists since step 12; here there is no folder
         Assert.Equal(2, code);
-        Assert.Contains("아직 없습니다", error, StringComparison.Ordinal);
+        Assert.Contains("mf-history 폴더가 필요합니다", error, StringComparison.Ordinal);
     }
 
     [Fact]

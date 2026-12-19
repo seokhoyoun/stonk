@@ -67,8 +67,8 @@ public sealed class ResearchToolTests : IDisposable
     }
 
     /// <summary>
-    /// A stand-in for rclone: records its arguments, and for "copy" copies the day archives of the fake remote
-    /// into the destination (its third argument). <paramref name="exitCode"/> other than 0 fails instead.
+    /// A stand-in for rclone: records its arguments (every call, appended), and for "copy" copies the day archives of
+    /// the fake remote into the destination (its third argument; for the extra/ call too, where import-days ignores them). <paramref name="exitCode"/> other than 0 fails instead.
     /// </summary>
     private string FakeRclone(int exitCode = 0)
     {
@@ -79,7 +79,7 @@ public sealed class ResearchToolTests : IDisposable
                 cmd,
                 $"""
                 @echo off
-                echo %* > "{CallLog}"
+                echo %* >> "{CallLog}"
                 if not "{exitCode}"=="0" (
                   echo fake rclone: failing on purpose 1>&2
                   exit /b {exitCode}
@@ -95,7 +95,7 @@ public sealed class ResearchToolTests : IDisposable
             sh,
             $"""
             #!/usr/bin/env bash
-            printf '%s\n' "$@" > '{CallLog}'
+            printf '%s\n' "$@" >> '{CallLog}'
             if [ "{exitCode}" != 0 ]; then
               echo "fake rclone: failing on purpose" >&2
               exit {exitCode}

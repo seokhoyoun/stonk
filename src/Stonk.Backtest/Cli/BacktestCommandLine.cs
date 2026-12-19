@@ -490,7 +490,18 @@ public static partial class BacktestCommandLine
             throw new UsageException($"묶음 폴더 '{archives}'가 없습니다.");
         }
 
-        var result = DailyArchiveImporter.Import(archives, dataDirectory);
+        return ImportDays(archives, dataDirectory, closes: null, output);
+    }
+
+    /// <summary>
+    /// <c>import-days</c>: the daily archives, then the extra archives of <c>&lt;archives&gt;/extra/</c>, checked
+    /// against <paramref name="closes"/> (<c>stonk-research sync</c> gives the data.go.kr closes; without them no
+    /// extra file is added).
+    /// </summary>
+    public static int ImportDays(string archives, string dataDirectory, ExtraCloseLookup? closes, TextWriter output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        var result = DailyArchiveImporter.Import(archives, dataDirectory, closes);
         foreach (var item in result.Results.Where(r => r.Outcome != DailyArchiveOutcome.Unchanged))
         {
             var label = item.Outcome switch
@@ -518,7 +529,26 @@ public static partial class BacktestCommandLine
                 $"시세가 없고 휴장일인지 모르는 평일 {result.UnknownWeekdays.Count}일 (휴장일이거나 서버가 기록하지 못한 날): {FormatDates(result.UnknownWeekdays)}");
         }
 
-        if (result.Count(DailyArchiveOutcome.Refused) > 0)
+        if (result.Extras is { } extras)
+        {
+            foreach (var item in extras.Results.Where(r => r.Refused || r.Added.Count > 0 || r.Mismatched.Count > 0 || r.LeftAlone > 0))
+            {
+                output.WriteLine($"  {(item.Refused ? "거절" : item.LeftAlone > 0 ? "둠" : "더함")}  {item.FileName}: {item.Detail}");
+            }
+
+            output.WriteLine(
+                $"더하는 묶음 {extras.Archives}개: 종목·날 {extras.Added}개 더함, 이미 있음 {extras.AlreadyThere}, 거절 {extras.Refused}, 종가 어긋남 {extras.Mismatched}." +
+                (extras.LeftAlone > 0 ? $" 묶음에서 오지 않은 날이라 둔 것 {extras.LeftAlone}." : string.Empty));
+            if (extras.NoClose > 0)
+            {
+                output.WriteLine(closes is null
+                    ? $"  종가를 대조할 시세가 없어 더하지 않은 종목·날 {extras.NoClose}개: 더하는 묶음은 data.go.kr 종가와 대조한 뒤에만 넣습니다. " +
+                      "'stonk-research sync' 로 가져오십시오 (설정 파일의 \"mfHistory\" 폴더의 받아 둔 시세를 씁니다)."
+                    : $"  그날 data.go.kr 종가가 없어 더하지 않은 종목·날 {extras.NoClose}개: 'stonk-research mf-history fetch --datago' 뒤에 다시 가져오면 더합니다.");
+            }
+        }
+
+        if (result.Count(DailyArchiveOutcome.Refused) > 0 || result.Extras is { Refused: > 0 })
         {
             output.WriteLine("거절한 묶음은 시세 폴더를 바꾸지 않았습니다. 다시 받아 같은 명령을 돌리십시오.");
             return ExitFailed;

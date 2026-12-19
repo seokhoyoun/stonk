@@ -50,6 +50,8 @@ public sealed class MfHistoryBarsRequestTests : IDisposable
 
     private string ConfigPath => Path.Combine(_root, "config", "config.json");
 
+    private string Archives => Path.Combine(_root, "archives");
+
     private string RequestFile => Path.Combine(Folder, BarsRequest.RequestPath);
 
     private MfHistoryStore Store() => new(Folder, new SecretRedactor([]));
@@ -72,7 +74,7 @@ public sealed class MfHistoryBarsRequestTests : IDisposable
     private async Task<(int ExitCode, string Output, string Error)> Run(params string[] args)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { mfHistory = Folder, data = Data }));
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { mfHistory = Folder, data = Data, archives = Archives }));
         var output = new StringWriter();
         var error = new StringWriter();
         var code = await ResearchCommandLine.RunAsync(args, output, error, Environment(), Ct);
@@ -251,6 +253,100 @@ public sealed class MfHistoryBarsRequestTests : IDisposable
         Assert.Contains("시세 폴더", error, StringComparison.Ordinal);
         Assert.Equal(2, (await Run("mf-history", "bars-request", "--top-n", "0")).ExitCode);
         Assert.False(File.Exists(RequestFile));
+    }
+
+    // ---- step 12: the server's status file, bars-coverage ----
+
+    /// <summary>
+    /// The server's answers for the six missing pairs of <see cref="PlaceFolder"/> but one (D on 11-21 is in no list),
+    /// and C on 11-21 marked as added by an extra archive in that day's import.json.
+    /// </summary>
+    private void PlaceStatus()
+    {
+        var path = ExtraStatus.PathIn(Archives);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, $$"""
+            {
+              "format": "stonk-extra-status",
+              "version": 1,
+              "updatedAt": "2025-11-23T20:00:00Z",
+              "requestId": "20251122-090000",
+              "totals": { "fetched": 1 },
+              "pairs": [
+                { "symbol": "{{A}}", "date": "2025-11-18", "status": "unknown-symbol" },
+                { "symbol": "{{B}}", "date": "2025-11-20", "status": "no-bars" },
+                { "symbol": "{{B}}", "date": "2025-11-21", "status": "fetched" },
+                { "symbol": "{{C}}", "date": "2025-11-18", "status": "failed", "attempts": 5 },
+                { "symbol": "{{C}}", "date": "2025-11-20", "status": "on-server" },
+                { "symbol": "{{C}}", "date": "2025-11-21", "status": "fetched" }
+              ]
+            }
+            """);
+        File.WriteAllText(Path.Combine(Data, "2025-11-21", "import.json"), $$"""
+            { "extras": [ { "archive": "stonk-extra-2025-11-21-01.tar.gz", "sha256": "00", "symbols": ["{{C}}"] } ] }
+            """);
+    }
+
+    [Fact]
+    public async Task BarsRequest_LeavesOutThePairsTheServerSaysTheBrokerDoesNotHave()
+    {
+        PlaceFolder();
+        PlaceStatus();
+
+        var (code, output, error) = await Run("mf-history", "bars-request");
+
+        Assert.True(code == 0, output + error);
+        Assert.Contains("토스에 없다고 한 것(봉 없음, 없는 종목) 2개는 뺐습니다 (상태 파일의 목록 20251122-090000)", output, StringComparison.Ordinal);
+        Assert.Contains("목록: 종목 3개, 쌍 4개", output, StringComparison.Ordinal);
+        var items = BarRequestFile.Read(RequestFile, Day(11, 24)).Request!.Items.ToDictionary(i => i.Symbol, i => i.Dates.ToArray());
+        Assert.False(items.ContainsKey(A));                 // unknown-symbol
+        Assert.Equal([Day(11, 21)], items[B]);              // 11-20: no-bars
+        Assert.Equal([Day(11, 18), Day(11, 20)], items[C]); // failed and on-server stay
+        Assert.Equal([Day(11, 21)], items[D]);
+
+        // A status file that is not one is reported and not used: nothing is left out.
+        File.WriteAllText(ExtraStatus.PathIn(Archives), """{ "format": "something-else", "version": 1, "pairs": [] }""");
+        var bad = await Run("mf-history", "bars-request");
+        Assert.Equal(0, bad.ExitCode);
+        Assert.Contains("쓰지 않습니다", bad.Output, StringComparison.Ordinal);
+        Assert.Contains("목록: 종목 4개, 쌍 6개", bad.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task BarsCoverage_SortsEveryWatchedPair_AndWritesTheReport()
+    {
+        PlaceFolder();
+
+        // Before the server has answered anything: every missing pair is still to come.
+        var before = await Run("mf-history", "bars-coverage");
+        Assert.True(before.ExitCode == 0, before.Output + before.Error);
+        Assert.Contains("서버의 상태 파일이 없습니다", before.Output, StringComparison.Ordinal);
+        Assert.Contains("남은 것 6개", before.Output, StringComparison.Ordinal);
+
+        PlaceStatus();
+        var (code, output, error) = await Run("mf-history", "bars-coverage");
+        Assert.True(code == 0, output + error);
+        Assert.Contains("종목·날 9개", output, StringComparison.Ordinal);
+        Assert.Contains("남은 것 4개", output, StringComparison.Ordinal);
+
+        var report = File.ReadAllText(Path.Combine(Folder, BarsCoverage.ReportPath));
+        foreach (var (kind, count) in new[]
+                 {
+                     (BarsCoverage.Kind.InDaily, 1), (BarsCoverage.Kind.Extra, 1), (BarsCoverage.Kind.Halted, 1),
+                     (BarsCoverage.Kind.NoBars, 1), (BarsCoverage.Kind.UnknownSymbol, 1), (BarsCoverage.Kind.FetchedNotAdded, 1),
+                     (BarsCoverage.Kind.OnServer, 1), (BarsCoverage.Kind.Failed, 1), (BarsCoverage.Kind.Pending, 1)
+                 })
+        {
+            Assert.Contains($"| {BarsCoverage.Label(kind)} | {count} | 11.1% |", report, StringComparison.Ordinal);
+        }
+
+        Assert.Contains("| 합 | 9 | 100.0% |", report, StringComparison.Ordinal);
+        Assert.Contains("목록 20251122-090000, 서버가 쓴 때 2025-11-23T20:00:00Z", report, StringComparison.Ordinal);
+        Assert.Contains($"- {A}: 1일 (2025-11-18)", report, StringComparison.Ordinal);
+        foreach (var forbidden in new[] { FakeDartKey, FakeDataGoKey, Close, MarketCap })
+        {
+            Assert.DoesNotContain(forbidden, report, StringComparison.Ordinal);
+        }
     }
 
     // ---- the shared check ----
