@@ -8,7 +8,7 @@ public sealed class ResearchUsageException(string message) : Exception(message);
 /// <summary>
 /// The research tool's command line: every backtest command exactly as <see cref="BacktestCommandLine"/>
 /// has it (run, search, import-days, verify-bundle, generate-synthetic, strategies), plus
-/// <c>sync</c>, <c>recipe verify</c>, <c>mf-history</c> and <c>--version</c>, and the optional newer-release notice.
+/// <c>sync</c>, <c>recipe verify</c>, <c>bar-request verify</c>, <c>mf-history</c> and <c>--version</c>, and the optional newer-release notice.
 /// </summary>
 public static class ResearchCommandLine
 {
@@ -111,6 +111,7 @@ public static class ResearchCommandLine
         {
             "sync" => await SyncCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
             "recipe" => RecipeVerifyCommand.Run(args[1..], output, error, environment.Time),
+            "bar-request" => BarRequestVerifyCommand.Run(args[1..], output, error, environment.Time),
             "mf-history" => await MfHistory.MfHistoryCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
             _ => await BacktestCommandLine.RunAsync(args, output, error, cancellationToken: cancellationToken).ConfigureAwait(false)
         };
@@ -154,6 +155,9 @@ public static class ResearchCommandLine
           recipe verify <파일>
                               서버가 레시피를 받을 때 하는 검사를 먼저 해 봅니다 (워커의 recipe verify 와 같음).
                               "ok id=... sha256=..." 한 줄이면 서버가 받습니다.
+          bar-request verify <파일>
+                              서버가 빠진 분봉 목록을 받을 때 하는 검사를 먼저 해 봅니다 (docs/bar-request-format.md).
+                              "ok id=... symbols=... pairs=..." 한 줄이면 서버가 받습니다.
           mf-history status [--dir <폴더>] [--config <설정 파일>]
                               지난날의 마법공식 순위를 다시 만드는 일의 폴더, 키, 오늘의 호출 몫을 보여 줍니다
                               (docs/magic-formula-history.md). 폴더는 설정 파일의 "mfHistory" 에서 읽습니다.
@@ -203,6 +207,12 @@ public static class ResearchCommandLine
                               회사와 까닭, 실적 시즌, 성적표의 외국 회사 수. 기준: 실적 시즌 밖의 날마다 25/30 이상.
                               못 미친 날은 reports/mf-history-compare.md 맨 위에. 못 미치면 끝 코드 1.
                               --no-download: 받지 않고 받아 둔 성적표만 견줌.
+          mf-history bars-request [--top-n N] [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+                              --feed-history feeds/ 가 거래일마다 고를 상위 N(기본 30) 종목 가운데 시세 폴더에 분봉이 없는
+                              (종목, 날)을 모아 request.json 에 씁니다 (같은 것을 state/bar-requests/ 에도). 시세가 그날
+                              거래량 0이라 한 것은 뺍니다. 종목코드와 날짜만 들고, 서버와 같은 검사를 통과해야 씁니다.
+                              종목 수와 쌍 수를 찍고, 올리는 rclone 명령을 보여 줍니다 (docs/bar-request-format.md).
+                              시세 폴더는 --data 나 설정 파일의 "data" (sync 가 넣는 곳).
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.
