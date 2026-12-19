@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Rules.Blocks;
@@ -30,7 +32,7 @@ namespace Stonk.Backtest.Search;
 /// The server never runs it: the worker runs <see cref="BlockRule"/> (one call per
 /// symbol per minute, where simple matters more than fast).
 /// </summary>
-public sealed class FastBlockRule : ITradingStrategy
+public sealed class FastBlockRule : ITradingStrategy, IFlatScreen
 {
     private static readonly Task<TradeSignal?> NoSignal = Task.FromResult<TradeSignal?>(null);
 
@@ -40,18 +42,25 @@ public sealed class FastBlockRule : ITradingStrategy
     private readonly TimeOnly _marketOpen;
     private readonly Dictionary<string, SymbolDay> _days = new(StringComparer.Ordinal);
 
-    private FastBlockRule(BlockRule rule, Func<EntryFigure>[] newEntries, ExitTest[] exits)
+    private FastBlockRule(BlockRule rule, Func<EntryFigure>[] newEntries, ExitTest[] exits, string entryKey)
     {
         _rule = rule;
         _newEntries = newEntries;
         _exits = exits;
         _marketOpen = rule.Settings.MarketOpen;
+        EntryKey = entryKey;
     }
 
     /// <summary>The reference rule it stands for.</summary>
     public BlockRule Reference => _rule;
 
     public string Name => _rule.Name;
+
+    /// <summary>The entry blocks with their numbers, in order, and the market open: all that <see cref="MayEnter"/> reads.</summary>
+    public string EntryKey { get; }
+
+    /// <summary>The rule buys nothing on a bar that closes at or after the latest holding time (BlockRule.Enter).</summary>
+    public TimeOnly? LatestEntryClose => _rule.ExitBy;
 
     /// <summary>
     /// The fast interpreter of <paramref name="rule"/>, or <c>null</c> when the rule has a
@@ -61,18 +70,20 @@ public sealed class FastBlockRule : ITradingStrategy
     {
         ArgumentNullException.ThrowIfNull(rule);
         var entries = new Func<EntryFigure>[rule.Entries.Count];
+        var key = new StringBuilder("open=").Append(rule.Settings.MarketOpen.Ticks);
         for (var i = 0; i < entries.Length; i++)
         {
-            Func<EntryFigure>? figure = rule.Entries[i] switch
+            // Every number a figure reads goes into the key, so equal keys are equal figures.
+            (Func<EntryFigure>? figure, string what) = rule.Entries[i] switch
             {
-                OpeningRangeBreakoutBlock b => () => new BreakoutFigure(b.RangeEnd),
-                OversoldReboundBlock b => () => new ReboundFigure(b.DropPercent, b.ReboundPercent),
-                GapBlock b => () => new GapFigure(b.Down, b.GapPercent),
-                VwapDistanceBlock b => () => new VwapDistanceFigure(b.Below, b.DistancePercent),
-                RsiReboundBlock b => () => new RsiFigure(b.Period, b.Level),
-                VolumeSurgeBlock b => () => new VolumeSurgeFigure(b.SurgeMultiple, b.LookbackBars),
-                TimeWindowBlock b => () => new TimeWindowFigure(b.StartMinute, b.LengthMinutes, b.MarketOpen),
-                _ => null
+                OpeningRangeBreakoutBlock b => (() => new BreakoutFigure(b.RangeEnd), Key("orb", b.RangeEnd.Ticks)),
+                OversoldReboundBlock b => (() => new ReboundFigure(b.DropPercent, b.ReboundPercent), Key("rebound", b.DropPercent, b.ReboundPercent)),
+                GapBlock b => (() => new GapFigure(b.Down, b.GapPercent), Key("gap", b.Down, b.GapPercent)),
+                VwapDistanceBlock b => (() => new VwapDistanceFigure(b.Below, b.DistancePercent), Key("vwap", b.Below, b.DistancePercent)),
+                RsiReboundBlock b => (() => new RsiFigure(b.Period, b.Level), Key("rsi", b.Period, b.Level)),
+                VolumeSurgeBlock b => (() => new VolumeSurgeFigure(b.SurgeMultiple, b.LookbackBars), Key("volume", b.SurgeMultiple, b.LookbackBars)),
+                TimeWindowBlock b => (() => new TimeWindowFigure(b.StartMinute, b.LengthMinutes, b.MarketOpen), Key("time", b.StartMinute, b.LengthMinutes, b.MarketOpen.Ticks)),
+                _ => ((Func<EntryFigure>?)null, string.Empty)
             };
             if (figure is null)
             {
@@ -80,6 +91,7 @@ public sealed class FastBlockRule : ITradingStrategy
             }
 
             entries[i] = figure;
+            key.Append('&').Append(what);
         }
 
         var exits = new ExitTest[rule.Exits.Count];
@@ -102,7 +114,26 @@ public sealed class FastBlockRule : ITradingStrategy
             exits[i] = test;
         }
 
-        return new FastBlockRule(rule, entries, exits);
+        return new FastBlockRule(rule, entries, exits, key.ToString());
+    }
+
+    private static string Key(string block, params object[] numbers) =>
+        block + "(" + string.Join(",", numbers.Select(n => Convert.ToString(n, CultureInfo.InvariantCulture))) + ")";
+
+    /// <summary>
+    /// Not holding: whether the combination turns true on the last bar (true now, not true on
+    /// the bar before), the bar is at or after the open and has a price. The same answer
+    /// <see cref="EvaluateAsync"/> gives before it calls the reference rule, leaving the latest
+    /// holding time to <see cref="LatestEntryClose"/>.
+    /// </summary>
+    public bool MayEnter(IReadOnlyList<MinuteBar> bars, decimal? previousClose)
+    {
+        ArgumentNullException.ThrowIfNull(bars);
+        var last = bars[^1];
+        var day = CatchUp(last.Symbol, bars, previousClose);
+        return last.Time >= _marketOpen
+            && last.Close > 0m
+            && day.AllTrueNow && (day.Count == 1 || !day.AllTrueBefore);
     }
 
     public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default)
@@ -140,23 +171,24 @@ public sealed class FastBlockRule : ITradingStrategy
     /// previous close, or bars that are not the ones already read followed by more
     /// start the day over from its first bar.
     /// </summary>
-    private SymbolDay CatchUp(StrategyContext context)
+    private SymbolDay CatchUp(StrategyContext context) => CatchUp(context.Symbol, context.Bars, context.Session.PreviousClose);
+
+    private SymbolDay CatchUp(string symbol, IReadOnlyList<MinuteBar> bars, decimal? previousClose)
     {
-        var bars = context.Bars;
-        if (!_days.TryGetValue(context.Symbol, out var day))
+        if (!_days.TryGetValue(symbol, out var day))
         {
             day = new SymbolDay(_newEntries.Length);
-            _days[context.Symbol] = day;
+            _days[symbol] = day;
         }
 
-        var previousClose = context.Session.PreviousClose;
+        var date = bars[^1].Date;
         if (day.Read == 0
             || day.Read > bars.Count
             || !ReferenceEquals(bars[day.Read - 1], day.LastRead)
-            || day.Date != context.LastBar.Date
+            || day.Date != date
             || day.PreviousClose != previousClose)
         {
-            day.Start(context.LastBar.Date, previousClose, _newEntries);
+            day.Start(date, previousClose, _newEntries);
         }
 
         for (var i = day.Read; i < bars.Count; i++)

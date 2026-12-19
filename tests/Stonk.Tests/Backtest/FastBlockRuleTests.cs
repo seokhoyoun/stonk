@@ -373,6 +373,103 @@ public sealed class FastBlockRuleTests
         Assert.Same(unknown, EntryScreen.Wrap(unknown));
     }
 
+    // ---- entry signals counted first (step 8) ----
+
+    /// <summary>The fast interpreter, hidden behind a plain rule: the engine cannot skip a bar with it.</summary>
+    private sealed class Unscreened(ITradingStrategy rule) : ITradingStrategy
+    {
+        public string Name => rule.Name;
+
+        public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default) =>
+            rule.EvaluateAsync(context, cancellationToken);
+    }
+
+    /// <summary>A rule that never trades.</summary>
+    private sealed class Never : ITradingStrategy
+    {
+        public string Name => "never";
+
+        public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default) =>
+            Task.FromResult<TradeSignal?>(null);
+    }
+
+    [Fact]
+    public async Task OnHundredsOfRandomCombinations_TheEntryCount_SaysNoSignal_OnlyWhenTheBacktestHasNone()
+    {
+        var random = new Random(62_008);
+        var settings = Enumerable.Range(0, 300).Select(_ => RandomSetting(random)).ToList();
+        var none = 0;
+        var some = 0;
+        var gate = new object();
+        var runs = DataSets.Value.Count * settings.Count;
+        await Parallel.ForEachAsync(Enumerable.Range(0, runs), Ct, async (run, ct) =>
+        {
+            var i = run / DataSets.Value.Count;
+            var setting = settings[i];
+            var (name, data, backtest) = DataSets.Value[run % DataSets.Value.Count];
+            var what = $"#{i} on {name}: {Describe(setting)}";
+            var ruleSettings = RuleSettings.FromRisk(backtest.Risk, $"count-{i}");
+            var engine = new BacktestEngine(data, new AllDataSymbolsWatchlist(), backtest);
+
+            // The engine's skip of the screened bars changes nothing.
+            var screened = await engine.RunAsync(Fast(setting, ruleSettings), ct);
+            var unscreened = await engine.RunAsync(new Unscreened(Fast(setting, ruleSettings)), ct);
+            AssertSameToTheByte(unscreened, screened, what);
+
+            var fast = Fast(setting, ruleSettings);
+            var earliest = EntrySignals.EarliestEntryClose(fast, data, new AllDataSymbolsWatchlist(), backtest, ct);
+            var maySignal = EntrySignals.MaySignal(earliest, fast.LatestEntryClose);
+            if (screened.Signals.Count > 0)
+            {
+                // The first signal is a buy on a bar the count saw.
+                Assert.True(maySignal, what);
+                var first = screened.Signals[0];
+                Assert.Equal(OrderSide.Buy, first.Side);
+                Assert.True(screened.Signals.Where(s => s.Side == OrderSide.Buy).Min(s => s.Time) >= earliest, what);
+            }
+
+            if (!maySignal)
+            {
+                // No signal: the backtest of a rule that never trades, to the byte.
+                Assert.Empty(screened.Signals);
+                AssertSameToTheByte(await engine.RunAsync(new Never(), ct), screened, what);
+            }
+
+            lock (gate)
+            {
+                none += maySignal ? 0 : 1;
+                some += maySignal ? 1 : 0;
+            }
+        });
+
+        TestContext.Current.TestOutputHelper?.WriteLine($"{runs} backtests: {none} without a bar to buy on, {some} with one");
+        Assert.True(none >= 30, $"only {none} without a bar to buy on");
+        Assert.True(some >= 300, $"only {some} with a bar to buy on");
+    }
+
+    [Fact]
+    public void TheEntryKey_IsTheSame_ForTheSameEntryWithOtherExits_AndDiffers_ForOtherEntryNumbers()
+    {
+        var ruleSettings = RuleSettings.FromRisk(new RiskConfig());
+        var random = new Random(5);
+        for (var i = 0; i < 50; i++)
+        {
+            var setting = RandomSetting(random);
+            var other = RandomSetting(random);
+            var sameEntry = other with { Entry = setting.Entry };
+            if (BlockCatalog.Check(sameEntry) is not null)
+            {
+                continue;
+            }
+
+            Assert.Equal(Fast(setting, ruleSettings).EntryKey, Fast(sameEntry, ruleSettings).EntryKey);
+            if (Describe(setting).Split(" | ")[0] != Describe(other).Split(" | ")[0])
+            {
+                Assert.NotEqual(Fast(setting, ruleSettings).EntryKey, Fast(other, ruleSettings).EntryKey);
+            }
+        }
+    }
+
     // ---- faster ----
 
     [Fact]

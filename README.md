@@ -45,6 +45,7 @@ Stonk.sln
 │   ├── bar-request-format.md # 빠진 분봉 목록 형식 (연구용 PC → 서버, 종목코드와 날짜만)
 │   ├── recipes.md           # 규칙의 종류와 숫자, 레시피 파일 형식, 서버가 레시피를 쓰는 법
 │   ├── rule-search.md       # 규칙의 숫자 찾기: 탐색(유전 알고리즘), 앞뒤 기간 확인, 순위, 레시피 쓰기 (search)
+│   ├── colab.md             # Colab Pro CPU 런타임 하나에서 search 돌리기 (Drive, 이어 하기)
 │   ├── recipe-examples/     # 예시 레시피 (숫자는 지어낸 것)
 │   ├── release.md           # 릴리스 내는 법, 릴리스 구성, 서버가 당겨 갈 때 지킬 것
 │   └── server-setup.md      # 리눅스 서버 설치, 토스증권 연결 확인, 자동 업데이트 스크립트 운영, 되돌리기
