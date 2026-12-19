@@ -27,12 +27,21 @@ public sealed class MfHistoryDartHttpTests : IDisposable
 
     private readonly string _root = Path.Combine(Path.GetTempPath(), $"stonk-mf-darthttp-{Guid.NewGuid():N}");
     private readonly FakeTimeProvider _time = FakeTimeProvider.FromKst(2025, 1, 20, 14, 0);
+    private readonly List<SocketsHttpHandler> _handlers = [];
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     public MfHistoryDartHttpTests() => Directory.CreateDirectory(_root);
 
-    public void Dispose() => Directory.Delete(_root, recursive: true);
+    public void Dispose()
+    {
+        foreach (var handler in _handlers)
+        {
+            handler.Dispose();
+        }
+
+        Directory.Delete(_root, recursive: true);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -320,6 +329,7 @@ public sealed class MfHistoryDartHttpTests : IDisposable
         var store = new MfHistoryStore(_root, new SecretRedactor([FakeDartKey]));
         var budget = DailyBudget.Load(store, _time, 100, 0);
         var handler = DartClient.CreateHandler(connection);
+        _handlers.Add(handler);
         handler.UseProxy = false; // the process-wide proxy (if a test set one) must not take the loopback call
         handler.ConnectCallback = async (_, ct) =>
         {
@@ -398,14 +408,14 @@ public sealed class MfHistoryDartHttpTests : IDisposable
                     connections.Add(Task.Run(() => ServeAsync(tcp)));
                 }
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException
+                                       || (ex is InvalidOperationException && _stop.IsCancellationRequested))
             {
             }
-            catch (SocketException)
+            finally
             {
+                await Task.WhenAll(connections);
             }
-
-            await Task.WhenAll(connections);
         }
 
         private async Task ServeAsync(TcpClient tcp)
@@ -440,7 +450,7 @@ public sealed class MfHistoryDartHttpTests : IDisposable
                         }
                     }
                 }
-                catch (Exception ex) when (ex is IOException or OperationCanceledException or AuthenticationException or ObjectDisposedException)
+                catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or AuthenticationException or ObjectDisposedException)
                 {
                     // The client went away (or refused what it got); nothing to do.
                 }
@@ -482,18 +492,23 @@ public sealed class MfHistoryDartHttpTests : IDisposable
 
         public async ValueTask DisposeAsync()
         {
+            // Cancel before stopping the listener: TcpListener.AcceptTcpClientAsync checks whether the
+            // listener is active before checking the cancellation token, so Stop() before _loop ends
+            // can make AcceptAsync throw InvalidOperationException ("Not listening").
             await _stop.CancelAsync();
-            _listener.Stop();
             try
             {
                 await _loop;
             }
-            catch (Exception ex) when (ex is OperationCanceledException or SocketException)
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException)
             {
             }
-
-            Certificate.Dispose();
-            _stop.Dispose();
+            finally
+            {
+                _listener.Dispose();
+                Certificate.Dispose();
+                _stop.Dispose();
+            }
         }
     }
 }
