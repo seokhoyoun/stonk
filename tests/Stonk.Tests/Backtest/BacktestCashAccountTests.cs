@@ -94,7 +94,7 @@ public sealed class BacktestCashAccountTests
     [Fact]
     public async Task SecondBuyInTheSameMinute_CannotSpendCashTheFirstAlreadyReserved()
     {
-        // Two symbols evaluated in the same minute see the same balance, as in the live loop.
+        // After the first buy is accepted, the second symbol in the same minute sees the reduced orderable cash.
         var data = new InMemoryMinuteBarSource()
             .Add(A, Wednesday, [Flat(A, Wednesday, "09:00", 10_000), Flat(A, Wednesday, "09:01", 10_000)])
             .Add(B, Wednesday, [Flat(B, Wednesday, "09:00", 10_000), Flat(B, Wednesday, "09:01", 10_000)]);
@@ -102,10 +102,10 @@ public sealed class BacktestCashAccountTests
 
         var result = await RunAsync(data, strategy, Settings(), new FixedWatchlist([A, B]));
 
-        // Both rules saw 1,000,000 orderable and asked for 60 x 10,000. The first reserves 600,300;
-        // the second needs 600,300 but only 399,700 is left.
+        // The first saw 1,000,000 orderable and reserved 600,300; the second saw 399,700 left,
+        // still asked for 60 x 10,000, and was refused at submission.
         Assert.Equal(2, result.Signals.Count);
-        Assert.All(strategy.Contexts.Take(2), c => Assert.Equal(1_000_000m, c.Balance.OrderableCash));
+        Assert.Equal([1_000_000m, 399_700m], strategy.Contexts.Take(2).Select(c => c.Balance.OrderableCash));
         var fill = Assert.Single(result.Fills);
         Assert.Equal(A, fill.Symbol);
         var rejected = Assert.Single(result.RejectedOrders);

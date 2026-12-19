@@ -191,7 +191,7 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 - 매수의 크기는 `--risk-settings`의 `Risk:MaxSingleOrderAmount`(없으면 코드 기본값 1,000,000원)에서 온다. 서버와 같은 크기로 재려면 서버의 값을 담은 파일을 준다.
 - 보고서의 "규칙" 줄과 `summary.json`의 `strategy`에 `recipe <id> (<종류>)`가 찍힌다.
 
-같은 레시피를 같은 봉에서 검증 도구와 실전 루프의 가상 체결(DryRun, 중간에 재시작하는 경우 포함)로 돌리면 주문(종목, 방향, 수량, 판단한 분)과 체결 하나하나가 같다 (시험 `ARecipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`, 형식 2는 전일 종가를 쓰는 갭 조합을 포함해 `AFormat2Recipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`). 둘이 다를 수 있는 곳은 [architecture.md](architecture.md)의 "검증 도구와 다른 곳"과 [backtest.md](backtest.md#실전과-검증이-그래도-다른-곳)에 있다. 그중 하나: 같은 분에 여러 종목을 살 때 검증은 그 분에 한 번 찍은 잔고를, 실전은 종목마다 그때의 잔고를 본다. 현금이 넉넉하면 매수 크기가 같고, 모자라면 다를 수 있다.
+같은 레시피를 같은 봉에서 검증 도구와 실전 루프의 가상 체결(DryRun, 중간에 재시작하는 경우 포함)로 돌리면 주문(종목, 방향, 수량, 판단한 분)과 체결 하나하나가 같다 (시험 `ARecipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`, 형식 2는 전일 종가를 쓰는 갭 조합을 포함해 `AFormat2Recipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`, 같은 분 3건 매수의 빠듯한 현금 경계는 `ThreeBuysInOneMinute_WithThreeMillionCash_GiveTheSameShareCounts_InTheBacktestAndInVirtualFills`). 같은 분에 여러 종목을 살 때도 앞 매수가 접수되면 검증이 잔고를 다시 읽으므로, 현금이 빠듯할 때의 수량까지 가상 체결(DryRun)과 같다. 둘이 다를 수 있는 곳은 [architecture.md](architecture.md)의 "검증 도구와 다른 곳"과 [backtest.md](backtest.md#실전과-검증이-그래도-다른-곳)에 있다.
 
 ## 레시피가 서버로 오는 길
 
