@@ -20,6 +20,12 @@ public sealed class ResearchEnvironment
     /// <summary>Reads an environment variable (the API keys). Tests replace it so a real key on the machine is never read.</summary>
     public Func<string, string?> GetEnvironmentVariable { get; init; } = Environment.GetEnvironmentVariable;
 
+    /// <summary>The HTTP handler for data.go.kr and DART (mf-history fetch). Null: a real one. Tests put a fake server here.</summary>
+    public HttpMessageHandler? MfHistoryHttpHandler { get; init; }
+
+    /// <summary>Waits between and before retrying calls. Null: <see cref="Task.Delay(TimeSpan, CancellationToken)"/>. Tests advance a fake clock.</summary>
+    public Func<TimeSpan, CancellationToken, Task>? Delay { get; init; }
+
     /// <summary>True if the update check was turned off by the environment (STONK_RESEARCH_NO_UPDATE_CHECK).</summary>
     public bool UpdateCheckDisabledByEnvironment { get; init; } =
         !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(ResearchCommandLine.NoUpdateCheckVariable));

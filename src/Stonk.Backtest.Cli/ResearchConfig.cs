@@ -36,8 +36,14 @@ public sealed class ResearchConfig
     /// <summary>Today's share of DART calls (default <see cref="Stonk.Backtest.Cli.MfHistory.DailyBudget.DefaultDartCalls"/>).</summary>
     public int? MfHistoryDartDailyCalls { get; init; }
 
-    /// <summary>Today's share of KRX calls (default <see cref="Stonk.Backtest.Cli.MfHistory.DailyBudget.DefaultKrxCalls"/>).</summary>
-    public int? MfHistoryKrxDailyCalls { get; init; }
+    /// <summary>Today's share of data.go.kr calls, both services together (default <see cref="Stonk.Backtest.Cli.MfHistory.DailyBudget.DefaultDataGoCalls"/>).</summary>
+    public int? MfHistoryDataGoDailyCalls { get; init; }
+
+    /// <summary>
+    /// The data.go.kr address the two 금융위원회 services hang under (default
+    /// <see cref="Stonk.Backtest.Cli.MfHistory.DataGoApi.DefaultBaseUrl"/>). Only for when it moves; https only.
+    /// </summary>
+    public string? MfHistoryDataGoUrl { get; init; }
 
     public const string DefaultFolder = "stonk-data";
 

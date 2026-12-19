@@ -9,14 +9,14 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// <summary>
 /// How many calls each API may still take today (<c>state/budget.json</c>, docs/magic-formula-history.md, 4).
 /// The day is the Korean date; a file from another day counts as nothing used. The share is set a little
-/// under the provider's daily limit (DART 18,000 of 20,000, KRX 8,000 of 10,000) and can be changed in the
+/// under the provider's daily limit (DART 18,000 of 20,000, data.go.kr 8,000 of 10,000 per service) and can be changed in the
 /// config file. <see cref="Take"/> writes the file before the call is made, so a crash never under-counts.
 /// </summary>
 public sealed class DailyBudget
 {
     public const string FileName = "budget.json";
     public const int DefaultDartCalls = 18_000;
-    public const int DefaultKrxCalls = 8_000;
+    public const int DefaultDataGoCalls = 8_000;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -45,16 +45,16 @@ public sealed class DailyBudget
             TimeZoneInfo.ConvertTime(time.GetUtcNow(), MarketTimeZone.Resolve(new RiskConfig().MarketSession.TimeZoneId)).DateTime);
 
     /// <summary>Reads today's use. Nothing is written until a call is taken.</summary>
-    public static DailyBudget Load(MfHistoryStore store, TimeProvider time, int dartCalls, int krxCalls)
+    public static DailyBudget Load(MfHistoryStore store, TimeProvider time, int dartCalls, int dataGoCalls)
     {
-        if (dartCalls < 0 || krxCalls < 0)
+        if (dartCalls < 0 || dataGoCalls < 0)
         {
             throw new InvalidOperationException("하루 호출 몫은 0 이상이어야 합니다.");
         }
 
         var today = KoreanToday(time);
-        var limits = new Dictionary<MfApi, int> { [MfApi.Dart] = dartCalls, [MfApi.Krx] = krxCalls };
-        var used = new Dictionary<MfApi, ApiUse> { [MfApi.Dart] = new(), [MfApi.Krx] = new() };
+        var limits = new Dictionary<MfApi, int> { [MfApi.Dart] = dartCalls, [MfApi.DataGo] = dataGoCalls };
+        var used = new Dictionary<MfApi, ApiUse> { [MfApi.Dart] = new(), [MfApi.DataGo] = new() };
 
         var path = store.BudgetPath;
         if (File.Exists(path))
@@ -76,7 +76,7 @@ public sealed class DailyBudget
                 && day == today)
             {
                 used[MfApi.Dart] = file.Dart ?? new ApiUse();
-                used[MfApi.Krx] = file.Krx ?? new ApiUse();
+                used[MfApi.DataGo] = file.DataGo ?? new ApiUse();
             }
         }
 
@@ -87,7 +87,7 @@ public sealed class DailyBudget
 
     public int Used(MfApi api) => _used[api].Calls;
 
-    /// <summary>True once the provider refused for its own limit today (DART 020, KRX limit); no more calls today.</summary>
+    /// <summary>True once the provider refused for its own limit today (DART 020, data.go.kr 22); no more calls today.</summary>
     public bool StoppedByProvider(MfApi api) => _used[api].StoppedByProvider;
 
     public int Remaining(MfApi api) => StoppedByProvider(api) ? 0 : Math.Max(0, Limit(api) - Used(api));
@@ -118,7 +118,7 @@ public sealed class DailyBudget
         {
             Day = Day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             Dart = _used[MfApi.Dart],
-            Krx = _used[MfApi.Krx]
+            DataGo = _used[MfApi.DataGo]
         };
         _store.WriteAtomic(Path.Combine(MfHistoryStore.State, FileName), JsonSerializer.SerializeToUtf8Bytes(file, JsonOptions));
     }
@@ -127,7 +127,7 @@ public sealed class DailyBudget
     {
         public string? Day { get; init; }
         public ApiUse? Dart { get; init; }
-        public ApiUse? Krx { get; init; }
+        public ApiUse? DataGo { get; init; }
     }
 
     public sealed class ApiUse
