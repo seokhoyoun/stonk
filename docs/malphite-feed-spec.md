@@ -38,7 +38,7 @@ All files MUST be UTF-8 encoded JSON objects using `camelCase` property names.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `schemaVersion` | `string` | Yes | Contract version in `MAJOR.MINOR` format. Current value: `"1.0"`. |
-| `producer` | `string` | Yes | Producer identifier: `"malphite"` (the outside bot), or `"stonk"` when the server's own `stonk-magic-formula` unit wrote the feed ([magic-formula.md](magic-formula.md)). Consumers only require a non-empty string. |
+| `producer` | `string` | Yes | Producer identifier: `"malphite"` (the outside bot), or `"stonk"` when the server's own `stonk-magic-formula` unit wrote the feed ([magic-formula.md](magic-formula.md)), or `"stonk-pit"` for a past day's feed rebuilt on the research PC from what was public that day (`stonk-research mf-history build`, [magic-formula-history.md](magic-formula-history.md)). Consumers only require a non-empty string. |
 | `methodology` | `string` | Yes | Screening methodology identifier. Expected value: `"selffund-4196-classic-magic-formula"`. |
 | `asOfDate` | `string` | Yes | Market data reference date in ISO-8601 date format (`YYYY-MM-DD`, KST). |
 | `generatedAt` | `string` | Yes | Feed generation timestamp in ISO-8601 format with explicit UTC offset (e.g. `2026-12-16T08:15:00+09:00`). |

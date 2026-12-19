@@ -65,6 +65,23 @@ public sealed class MfHistoryStore(string root, SecretRedactor redactor)
         AtomicFile.Write(PathOf(relative), compressed.ToArray());
     }
 
+    /// <summary>
+    /// Writes a feed (<c>feeds/D.json</c>) the way the screener puts its feed in place: a temporary file in the same
+    /// folder (not <c>*.json</c>, so <c>--feed-history</c> never reads it), read back with the worker's own reader,
+    /// then renamed. Refused, like every other file, if it holds a key.
+    /// </summary>
+    public Task WriteFeedAsync(string relative, byte[] bytes, CancellationToken ct)
+    {
+        if (redactor.Contains(bytes))
+        {
+            throw new InvalidOperationException($"'{relative}'에 쓸 내용에 API 키가 들어 있어 쓰지 않았습니다.");
+        }
+
+        var path = PathOf(relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return Stonk.Screener.Publishing.FeedPublisher.WriteAtomicAsync(path, bytes, ct);
+    }
+
     /// <summary>Reads a file written by <see cref="WriteGzipAtomic"/>, uncompressed.</summary>
     public byte[] ReadGzip(string relative)
     {
