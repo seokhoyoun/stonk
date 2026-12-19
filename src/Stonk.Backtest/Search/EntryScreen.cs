@@ -1,6 +1,7 @@
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
+using Stonk.Core.Rules.Blocks;
 
 namespace Stonk.Backtest.Search;
 
@@ -25,9 +26,13 @@ namespace Stonk.Backtest.Search;
 /// </summary>
 public static class EntryScreen
 {
-    /// <summary>The rule wrapped with its screen, or the rule itself for a type that has none.</summary>
+    /// <summary>
+    /// The rule wrapped with its screen, a block combination as its fast interpreter
+    /// (<see cref="FastBlockRule"/>), or the rule itself for a type that has neither.
+    /// </summary>
     public static ITradingStrategy Wrap(ITradingStrategy rule) => rule switch
     {
+        BlockRule blocks => FastBlockRule.TryCreate(blocks) ?? rule,
         OpeningRangeBreakoutRule breakout => new Screened(breakout, () => new BreakoutDay(breakout.RangeEnd)),
         OversoldReboundRule rebound => new Screened(rebound, () => new ReboundDay(rebound.DropPercent, rebound.ReboundPercent)),
         _ => rule
