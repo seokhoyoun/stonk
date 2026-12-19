@@ -149,6 +149,8 @@ public static class SearchReportWriter
             json.WriteNumber("minTrades", outcome.Settings.MinTrades);
             json.WriteNumber("seed", outcome.Settings.Seed);
             WritePeriod(json, "holdoutPeriod", outcome.HoldoutFrom, outcome.HoldoutTo);
+            WriteOverfitting(json, outcome);
+            WriteTimeLimit(json, outcome);
             if (outcome.Chosen is { } chosen && rule is not null)
             {
                 json.WriteString("trustMost", TrustMost);
@@ -160,6 +162,7 @@ public static class SearchReportWriter
             else
             {
                 json.WriteString("reason", NoTradeReason(outcome));
+                WriteCriteriaNotMet(json, outcome);
                 if (outcome.Picked is { } pick)
                 {
                     WritePart(json, "holdout", outcome.Holdout!);
@@ -201,6 +204,18 @@ public static class SearchReportWriter
             json.WriteNumber("checkShare", outcome.Settings.CheckShare);
             json.WriteNumber("holdoutShare", outcome.Settings.HoldoutShare);
             json.WriteNumber("minTrades", outcome.Settings.MinTrades);
+            json.WriteNumber("minTradedDays", outcome.Settings.MinTradedDays);
+            json.WriteNumber("minTradedSymbols", outcome.Settings.MinTradedSymbols);
+            json.WriteNumber("deflatedSharpeThreshold", DeflatedSharpe.Threshold);
+            if (outcome.Settings.TimeLimit is { } limit)
+            {
+                json.WriteNumber("timeLimitHours", Math.Round(limit.TotalHours, 4));
+            }
+            else
+            {
+                json.WriteNull("timeLimitHours");
+            }
+
             json.WriteNumber("keepPerType", outcome.Settings.KeepPerType);
             if (outcome.Settings.Blocks)
             {
@@ -246,6 +261,11 @@ public static class SearchReportWriter
                 json.WriteNumber("tried", item.Evaluated);
                 json.WriteNumber("keptForCheck", item.KeptForCheck);
                 json.WriteNumber("generations", item.Generations);
+                if (item.StoppedBy is { } stoppedBy)
+                {
+                    json.WriteString("stoppedBy", stoppedBy);
+                }
+
                 if (item.BestSearchReturnRate is { } best)
                 {
                     json.WriteNumber("bestSearchTotalReturnRate", Math.Round(best, 6));
@@ -255,6 +275,7 @@ public static class SearchReportWriter
             }
 
             json.WriteEndArray();
+            WriteTimeLimit(json, outcome);
             if (outcome.Settings.Blocks)
             {
                 json.WriteStartArray("searchByFoldAndStructure");
@@ -276,6 +297,15 @@ public static class SearchReportWriter
                 json.WriteEndArray();
             }
 
+            WriteOverfitting(json, outcome);
+            json.WriteStartArray("criteria");
+            foreach (var criterion in outcome.Criteria)
+            {
+                WriteCriterion(json, criterion);
+            }
+
+            json.WriteEndArray();
+            WriteCriteriaNotMet(json, outcome);
             json.WriteString("picked", outcome.Picked?.Key);
             if (outcome.Holdout is { } holdout)
             {
@@ -351,6 +381,7 @@ public static class SearchReportWriter
                 $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대{StallText(outcome)}, 규칙 종류 {string.Join(", ", outcome.Settings.Types().Select(t => t.Name))}."));
         b.AppendLine(Inv(
             $"시도한 후보 {outcome.CandidatesTried}개 (모든 접기를 합해, 서로 다른 규칙과 숫자), 돌린 검증 {outcome.BacktestsRun}번, 걸린 시간 {outcome.Elapsed.TotalSeconds:0.0}초."));
+        b.AppendLine(TimeText(outcome));
         b.AppendLine(Inv($"거래가 {outcome.Settings.MinTrades}번보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각)."));
         if (outcome.Settings.Blocks)
         {
@@ -407,22 +438,28 @@ public static class SearchReportWriter
             b.AppendLine();
         }
 
+        AppendCriteria(b, outcome);
+        b.AppendLine();
         if (outcome.Chosen is { } chosen && FormatOneRule(chosen) is { } rule)
         {
-            b.AppendLine($"레시피: {rule.RuleType} {Numbers(rule.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 아무것도 하지 않는 것보다 나았습니다).");
+            b.AppendLine($"레시피: {rule.RuleType} {Numbers(rule.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다).");
         }
         else if (outcome.Chosen is { } combination)
         {
-            b.AppendLine($"레시피: no-trade (매매하지 않음). 1등 {Describe(combination)}은 확인 기간과 남겨 둔 기간 모두에서 아무것도 하지 않는 것보다 나았지만,");
+            b.AppendLine($"레시피: no-trade (매매하지 않음). 1등 {Describe(combination)}은 내보내는 기준을 모두 만족했지만,");
             b.AppendLine("  블록 조합은 레시피 형식 2로만 쓸 수 있고 탐색은 9단계 전까지 형식 1만 씁니다 (docs/rule-blocks.md).");
         }
         else if (outcome.Picked is not null)
         {
-            b.AppendLine("레시피: no-trade (매매하지 않음). 1등이 남겨 둔 기간에서 아무것도 하지 않는 것(수익 0)보다 낫지 않았습니다.");
+            b.AppendLine("레시피: no-trade (매매하지 않음). 1등이 남겨 둔 기간에서 기준을 모두 만족하지 못했습니다 (위의 못 미친 기준).");
+        }
+        else if (outcome.Ranked.Count > 0)
+        {
+            b.AppendLine("레시피: no-trade (매매하지 않음). 1등이 확인 기간에서 기준을 모두 만족하지 못해 남겨 둔 기간을 읽지 않았습니다 (위의 못 미친 기준).");
         }
         else
         {
-            b.AppendLine("레시피: no-trade (매매하지 않음). 확인 기간에서 아무것도 하지 않는 것(수익 0)보다 나은 후보가 없었습니다.");
+            b.AppendLine("레시피: no-trade (매매하지 않음). 순위에 든 후보가 없습니다.");
         }
 
         b.AppendLine($"  id {stamp.Id}, 쓸 수 있는 날 {Day(stamp.ValidFrom)} ~ {Day(stamp.ValidTo)}.");
@@ -436,10 +473,153 @@ public static class SearchReportWriter
         outcome.Chosen is not null
             ? NeedsFormat2
             : outcome.Picked is not null
-            ? "the top ranked candidate did not make money on the held-back last stretch (not above zero)"
+            ? "the top ranked candidate did not meet every condition on the held-back last stretch: " + NotMetText(outcome)
             : outcome.Ranked.Count == 0
                 ? "no candidate had enough trades and made money on its search part and had enough trades on its check part"
-                : "no ranked candidate did better than doing nothing on its check part";
+                : "the top ranked candidate did not meet every condition on its check part, so the held-back last stretch was not read: " + NotMetText(outcome);
+
+    private static string NotMetText(SearchOutcome outcome) =>
+        string.Join("; ", outcome.Criteria.Where(c => c.Met == false).Select(c => $"{c.Name} {c.Actual} (needs {c.Required})"));
+
+    /// <summary>The trial count, the bar and the deflated Sharpe ratios (docs/rule-blocks.md 3.1).</summary>
+    private static void WriteOverfitting(Utf8JsonWriter json, SearchOutcome outcome)
+    {
+        json.WriteStartObject("deflatedSharpe");
+        json.WriteNumber("threshold", DeflatedSharpe.Threshold);
+        json.WriteNumber("trialsThisSearch", outcome.CandidatesTried);
+        json.WriteNumber("trialsEarlierSearches", outcome.EarlierTrials);
+        json.WriteNumber("earlierSearches", outcome.EarlierSearches);
+        json.WriteNumber("triedSharpeVariance", Math.Round(outcome.TrialSharpeVariance, 4));
+        WriteDeflated(json, "check", outcome.CheckDeflatedSharpe);
+        WriteDeflated(json, "holdout", outcome.HoldoutDeflatedSharpe);
+        json.WriteEndObject();
+    }
+
+    private static void WriteDeflated(Utf8JsonWriter json, string name, DeflatedSharpeResult? result)
+    {
+        if (result is null)
+        {
+            json.WriteNull(name);
+            return;
+        }
+
+        json.WriteStartObject(name);
+        json.WriteNumber("trials", result.Trials);
+        json.WriteNumber("noEdgeSharpeVariance", Math.Round(result.SharpeVariance, 6));
+        json.WriteNumber("expectedMaxSharpe", Math.Round(result.ExpectedMaxSharpe, 4));
+        json.WriteNumber("dailySharpe", Math.Round(result.Sharpe, 4));
+        json.WriteNumber("probability", Math.Round(result.Probability, 4));
+        json.WriteBoolean("passes", result.Passes);
+        json.WriteEndObject();
+    }
+
+    private static void WriteCriterion(Utf8JsonWriter json, ExportCriterion criterion)
+    {
+        json.WriteStartObject();
+        json.WriteString("name", criterion.Name);
+        if (criterion.Met is { } met)
+        {
+            json.WriteBoolean("met", met);
+            json.WriteString("actual", criterion.Actual);
+        }
+        else
+        {
+            json.WriteNull("met");
+            json.WriteString("notLookedAt", criterion.Actual);
+        }
+
+        json.WriteString("required", criterion.Required);
+        json.WriteEndObject();
+    }
+
+    /// <summary>The conditions not met, with the value found (docs/rule-blocks.md 3.3); those not looked at are not listed.</summary>
+    private static void WriteCriteriaNotMet(Utf8JsonWriter json, SearchOutcome outcome)
+    {
+        json.WriteStartArray("criteriaNotMet");
+        foreach (var criterion in outcome.Criteria.Where(c => c.Met == false))
+        {
+            WriteCriterion(json, criterion);
+        }
+
+        json.WriteEndArray();
+    }
+
+    /// <summary>Whether the time limit stopped the search, and then how far each fold and rule type got (docs/rule-blocks.md 5.4).</summary>
+    private static void WriteTimeLimit(Utf8JsonWriter json, SearchOutcome outcome)
+    {
+        json.WriteBoolean("stoppedByTimeLimit", outcome.TimeLimitReached);
+        if (!outcome.TimeLimitReached)
+        {
+            return;
+        }
+
+        json.WriteStartArray("generationsAtTimeLimit");
+        foreach (var item in outcome.FoldTypes)
+        {
+            json.WriteStartObject();
+            json.WriteNumber("fold", item.Fold);
+            json.WriteString("ruleType", item.RuleType);
+            json.WriteNumber("generations", item.Generations);
+            json.WriteEndObject();
+        }
+
+        json.WriteEndArray();
+    }
+
+    /// <summary>Search time against the limit, and how far each fold got when the limit stopped it.</summary>
+    private static string TimeText(SearchOutcome outcome)
+    {
+        var limit = outcome.Settings.TimeLimit is { } l ? "한도 " + Duration(l) : "한도 없음 (--time-limit off)";
+        if (!outcome.TimeLimitReached)
+        {
+            return $"탐색 시간 {Duration(outcome.SearchTime)} ({limit}. 이어 하기 전의 탐색 시간을 포함하고, 확인·남겨 둔 기간·보고서 시간은 세지 않습니다).";
+        }
+
+        var reached = string.Join(", ", outcome.FoldTypes.Select(f => Inv($"접기 {f.Fold} {f.RuleType} {f.Generations}세대")));
+        return $"주의: 탐색 시간이 {limit}에 닿아 멈췄습니다 (탐색 시간 {Duration(outcome.SearchTime)}). 그때까지 찾은 것에 같은 기준을 적용했습니다. 돈 세대: {reached} " +
+            Inv($"(설정 {outcome.Settings.Generations}세대).");
+    }
+
+    /// <summary>A time as hours, minutes or seconds, whichever reads best (the time limit and the search time).</summary>
+    public static string Duration(TimeSpan time) =>
+        time.TotalHours >= 1d ? Inv($"{time.TotalHours:0.##}시간") : time.TotalMinutes >= 1d ? Inv($"{time.TotalMinutes:0.#}분") : Inv($"{time.TotalSeconds:0.#}초");
+
+    /// <summary>The conditions of docs/rule-blocks.md 3.3, each met, not met or not looked at, and the deflated Sharpe ratios behind them.</summary>
+    private static void AppendCriteria(StringBuilder b, SearchOutcome outcome)
+    {
+        b.AppendLine("레시피를 내보내는 기준 (모두 만족해야 합니다. docs/rule-blocks.md 3.3):");
+        var trials = outcome.CandidatesTried + outcome.EarlierTrials;
+        b.AppendLine(outcome.EarlierSearches > 0
+            ? Inv($"  시도한 후보 N = 이번 탐색 {outcome.CandidatesTried}개 + 같은 남겨 둔 기간의 이전 탐색 {outcome.EarlierSearches}번의 {outcome.EarlierTrials}개 = {trials}개 (시도 장부 {TrialLedger.FileName}).")
+            : Inv($"  시도한 후보 N = {trials}개 (시도 장부 {TrialLedger.FileName}에 같은 남겨 둔 기간의 이전 탐색이 없습니다)."));
+        if (outcome.CheckDeflatedSharpe is { } check)
+        {
+            b.AppendLine(Inv(
+                $"  확인 기간: 1등의 하루 Sharpe {check.Sharpe:0.###}, 기준선(아무 힘 없는 후보 N개 중 최고의 기대 Sharpe) {check.ExpectedMaxSharpe:0.###}, deflated Sharpe {check.Probability:0.0000}."));
+        }
+
+        if (outcome.HoldoutDeflatedSharpe is { } held)
+        {
+            b.AppendLine(Inv(
+                $"  남겨 둔 기간: N = 이 기간을 읽은 횟수 {held.Trials}번, 하루 Sharpe {held.Sharpe:0.###}, 기준선 {held.ExpectedMaxSharpe:0.###}, deflated Sharpe {held.Probability:0.0000}."));
+        }
+
+        foreach (var criterion in outcome.Criteria)
+        {
+            var mark = criterion.Met switch
+            {
+                true => "[만족]",
+                false => "[못 미침]",
+                null => "[보지 않음]"
+            };
+            b.AppendLine($"  {mark} {criterion.Korean}: {criterion.Actual} (기준 {criterion.Required})");
+        }
+
+        var notMet = outcome.Criteria.Where(c => c.Met == false).ToList();
+        b.AppendLine(notMet.Count == 0
+            ? outcome.Chosen is null && outcome.Ranked.Count == 0 ? "  순위에 든 후보가 없어 기준을 볼 후보가 없습니다." : "  못 미친 기준: 없음."
+            : "  못 미친 기준: " + string.Join(", ", notMet.Select(c => $"{c.Korean} ({c.Name})")) + ".");
+    }
 
     private static void AppendCandidate(StringBuilder b, SearchCandidate c, string rank)
     {
@@ -533,7 +713,7 @@ public static class SearchReportWriter
             return " (일찍 멈추지 않음)";
         }
 
-        var stopped = outcome.FoldTypes.Count(f => f.Generations < outcome.Settings.Generations);
+        var stopped = outcome.FoldTypes.Count(f => f.StoppedBy == FoldTypeSummary.StoppedByStall);
         return Inv($" (1등의 성적이 {outcome.Settings.StallGenerations}세대 동안 나아지지 않으면 멈춤: {outcome.FoldTypes.Count}개 가운데 {stopped}개가 일찍 멈춤)");
     }
 

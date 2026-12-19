@@ -226,7 +226,7 @@ public sealed partial class RuleSearchTests
             {
                 var engine = new BacktestEngine(data, new AllDataSymbolsWatchlist(), Backtest() with { From = stretch.From, To = stretch.To });
                 var result = await engine.RunAsync(type.Create(rule.Value.Numbers, RuleSettings.FromRisk(Backtest().Risk)), Ct);
-                Assert.Equal(stretch, PartResult.Of(BacktestSummary.From(result), stretch.From, stretch.To));
+                Assert.Equal(stretch, PartResult.Of(result, stretch.From, stretch.To));
             }
         }
 

@@ -330,6 +330,9 @@ public static partial class BacktestCommandLine
             CheckShare = options.Decimal("check-share") ?? defaults.CheckShare,
             HoldoutShare = options.Decimal("holdout-share") ?? defaults.HoldoutShare,
             MinTrades = options.Int("min-trades") ?? defaults.MinTrades,
+            MinTradedDays = options.Int("min-traded-days") ?? defaults.MinTradedDays,
+            MinTradedSymbols = options.Int("min-traded-symbols") ?? defaults.MinTradedSymbols,
+            TimeLimit = TimeLimitOption(options, defaults.TimeLimit),
             KeepPerType = options.Int("keep") ?? defaults.KeepPerType,
             StallGenerations = StallOption(options) ?? defaults.StallGenerations,
             Threads = options.Int("threads") ?? cpu.Threads,
@@ -415,9 +418,29 @@ public static partial class BacktestCommandLine
             _ when noResume => $"이어 하지 않습니다 (--resume off). 처음부터 돌고, 상태는 {checkpointPath}에 새로 씁니다.",
             _ => $"상태를 세대마다 {checkpointPath}에 씁니다. 끊기면 같은 명령을 다시 돌리면 이어서 돕니다."
         });
+        // The trial ledger: every search written to this folder on the same held-back stretch raises N (docs/rule-blocks.md 3.1).
+        var ledgerPath = Path.Combine(outDirectory, TrialLedger.FileName);
+        TrialLedger ledger;
+        try
+        {
+            ledger = TrialLedger.Open(ledgerPath);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new InvalidOperationException(
+                $"시도 장부 {ledgerPath}를 읽을 수 없어 멈춥니다 ({ex.Message}). 장부 없이 돌면 시도한 후보 수 N을 0부터 세게 되므로 " +
+                "그냥 지나가지 않습니다. 파일을 고치거나, 그 기간의 이전 탐색을 세지 않아도 된다면 지우고 다시 돌리십시오.",
+                ex);
+        }
+
+        output.WriteLine(
+            $"시도 장부: {ledgerPath} (이전 탐색 {ledger.Count.ToString(Invariant)}번이 있습니다. 같은 남겨 둔 기간의 탐색이 시도한 후보는 모두 N에 들어갑니다).");
+        output.WriteLine(search.TimeLimit is { } limit
+            ? $"탐색 시간 한도: {SearchReportWriter.Duration(limit)} (닿으면 새 세대를 시작하지 않고 그때까지 찾은 것으로 끝냅니다. 이어 하기 전의 탐색 시간도 셉니다)."
+            : "탐색 시간 한도: 없음 (--time-limit off).");
         output.WriteLine();
 
-        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint);
+        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger);
         var outcome = await runner
             .RunAsync(e => output.WriteLine(e.Message), cancellationToken)
             .ConfigureAwait(false);
@@ -451,6 +474,37 @@ public static partial class BacktestCommandLine
         var recipeBytes = File.ReadAllBytes(Path.Combine(outDirectory, SearchReportWriter.RecipeFileName));
         output.WriteLine($"  {SearchReportWriter.RecipeFileName} sha256={Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(recipeBytes))}");
         return ExitOk;
+    }
+
+    /// <summary>
+    /// <c>--time-limit</c>: <c>off</c>, or a time such as <c>6h</c>, <c>90m</c> or <c>30s</c> (a bare number is hours).
+    /// </summary>
+    private static TimeSpan? TimeLimitOption(Options options, TimeSpan? fallback)
+    {
+        var text = options.Value("time-limit");
+        if (text is null)
+        {
+            return fallback;
+        }
+
+        if (text == "off")
+        {
+            return null;
+        }
+
+        var (number, unit) = text.Length > 0 && char.IsLetter(text[^1]) ? (text[..^1], text[^1]) : (text, 'h');
+        if (!decimal.TryParse(number, NumberStyles.Number, Invariant, out var value) || value <= 0m || value > 10_000m)
+        {
+            throw new UsageException($"--time-limit 은 off 나 6h, 90m, 30s 꼴의 시간입니다 (받은 값 '{text}').");
+        }
+
+        return unit switch
+        {
+            'h' => TimeSpan.FromHours((double)value),
+            'm' => TimeSpan.FromMinutes((double)value),
+            's' => TimeSpan.FromSeconds((double)value),
+            _ => throw new UsageException($"--time-limit 의 단위는 h, m, s 입니다 (받은 값 '{text}').")
+        };
     }
 
     /// <summary><c>--stall-generations</c>: a number, or <c>off</c> (0) to always run every generation.</summary>
@@ -920,6 +974,8 @@ public static partial class BacktestCommandLine
         search 의 옵션 (run 의 --data --cash --from --to --symbols --feed-history --top-n,
         비용·체결·정리·--risk-settings 옵션을 그대로 받습니다. --strategy, --recipe, --param 은 없습니다):
           --out <폴더>               search-report.txt, search-ranking.json, recipe.json 을 쓸 폴더. 필수.
+                                     시도 장부 search-ledger.json 도 여기에 쌓입니다: 같은 남겨 둔 기간을 다시 탐색할수록
+                                     시도한 후보 수 N이 커져 deflated Sharpe의 기준선이 올라갑니다.
           --seed <정수>              탐색의 씨앗 (기본 1). 같은 씨앗, 같은 시세, 같은 옵션이면 같은 순위.
           --population <N>           세대마다 후보 수 (규칙 종류마다, 접기마다; 기본 40. --blocks on 이면 접기마다 한 집단).
           --generations <N>          세대 수 (기본 15).
@@ -927,7 +983,14 @@ public static partial class BacktestCommandLine
           --holdout-share <비율>     기간의 맨 끝에 남겨 두는 몫 (기본 0.2). 탐색도 순위도 읽지 않고,
                                      고른 후보 하나만 고른 뒤에 한 번 돌립니다. 여기서 0보다 낫지 않으면 no-trade.
           --check-share <비율>       남겨 둔 기간 앞의 날들 가운데 끝에서 확인에만 쓰는 몫 (기본 0.3).
-          --min-trades <N>           찾는 기간과 확인 기간 각각에 필요한 최소 거래 수 (기본 20).
+          --min-trades <N>           찾는 기간, 확인 기간, 남겨 둔 기간 각각에 필요한 최소 거래 수 (기본 30).
+          --min-traded-days <N>      레시피를 내려면 확인 기간과 남겨 둔 기간 각각에서 거래가 있었던 서로 다른 날 (기본 5).
+          --min-traded-symbols <N>   레시피를 내려면 확인 기간과 남겨 둔 기간 각각에서 거래한 서로 다른 종목 (기본 3).
+                                     레시피는 이 기준과 deflated Sharpe 0.95 이상을 확인 기간과 남겨 둔 기간 모두에서
+                                     만족해야 나옵니다 (docs/rule-blocks.md 3.3). 0.95는 바꿀 수 없습니다.
+          --time-limit <시간|off>    탐색 시간 한도 (기본 6h. 예: 90m, 30s). 닿으면 새 세대를 시작하지 않고 그때까지 찾은
+                                     것에 같은 기준을 적용합니다. 이어 하기 전의 탐색 시간도 셉니다. 더 크게 주고 같은 명령을
+                                     다시 돌리면 이어서 더 찾습니다.
           --keep <N>                 접기마다 규칙 종류마다(--blocks on 이면 진입 구조마다) 확인으로 넘기는 후보 수 (기본 5).
           --stall-generations <N|off>  1등의 성적이 N세대 동안 나아지지 않으면 그 규칙 종류의 탐색을 멈춥니다 (기본 3). off 면 모든 세대.
           --threads <N>              동시에 돌리는 검증 수 (기본: 쓸 수 있는 CPU 수. 리눅스 cgroup 할당을 따릅니다).

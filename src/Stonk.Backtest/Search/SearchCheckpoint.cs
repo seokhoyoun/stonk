@@ -25,7 +25,9 @@ public enum CheckpointStart
 /// where it stopped instead of starting over (docs/rule-search.md, "이어 하기").
 ///
 /// What is saved is every backtest already finished: its stretch of days, its rule
-/// and numbers, and its result. The search itself keeps no other state worth saving:
+/// and numbers, and its result; and the search time after each generation, so the time
+/// limit counts only real search time across runs and a run the limit stopped stops at
+/// the same generation when it is run again (docs/rule-blocks.md 5.4). The search itself keeps no other state worth saving:
 /// its random numbers come from the seed, and every step after that depends only on
 /// results. So a resumed search runs the same steps from the start, takes the results
 /// it already has from here instead of running those backtests again, and ends with
@@ -40,7 +42,7 @@ public sealed class SearchCheckpoint
 {
     public const string FileName = "search-checkpoint.json";
     private const string Kind = "stonk-search-checkpoint";
-    private const int Version = 1;
+    private const int Version = 2;
 
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -50,13 +52,15 @@ public sealed class SearchCheckpoint
 
     private readonly Lock _gate = new();
     private readonly Dictionary<string, Entry> _entries;
+    private readonly List<long> _searchTicks;
     private bool _dirty;
 
-    private SearchCheckpoint(string path, string fingerprint, Dictionary<string, Entry> entries)
+    private SearchCheckpoint(string path, string fingerprint, Dictionary<string, Entry> entries, List<long>? searchTicks = null)
     {
         Path = path;
         Fingerprint = fingerprint;
         _entries = entries;
+        _searchTicks = searchTicks ?? [];
     }
 
     public string Path { get; }
@@ -108,7 +112,7 @@ public sealed class SearchCheckpoint
             saved = null;
         }
 
-        if (saved is null || saved.Kind != Kind || saved.Version != Version || saved.Entries is null)
+        if (saved is null || saved.Kind != Kind || saved.Version != Version || saved.Entries is null || saved.SearchTicks is null)
         {
             start = CheckpointStart.Unreadable;
             return new SearchCheckpoint(path, fingerprint, new Dictionary<string, Entry>(StringComparer.Ordinal));
@@ -127,7 +131,42 @@ public sealed class SearchCheckpoint
             entries[KeyOf(entry.Result.From, entry.Result.To, entry.Candidate)] = entry;
         }
 
-        return new SearchCheckpoint(path, fingerprint, entries);
+        return new SearchCheckpoint(path, fingerprint, entries, saved.SearchTicks);
+    }
+
+    /// <summary>
+    /// The search time counted after the <paramref name="generation"/>-th generation (from 0, in the
+    /// order the search runs them over folds and rule types) of the run this state was saved by
+    /// (docs/rule-blocks.md 5.4).
+    /// </summary>
+    public bool TryGetSearchTime(int generation, out TimeSpan total)
+    {
+        lock (_gate)
+        {
+            if (generation >= 0 && generation < _searchTicks.Count)
+            {
+                total = TimeSpan.FromTicks(_searchTicks[generation]);
+                return true;
+            }
+        }
+
+        total = TimeSpan.Zero;
+        return false;
+    }
+
+    /// <summary>Notes the search time after the next generation (<paramref name="generation"/> must be the number already held).</summary>
+    public void AddSearchTime(int generation, TimeSpan total)
+    {
+        lock (_gate)
+        {
+            if (generation != _searchTicks.Count)
+            {
+                throw new InvalidOperationException($"Search time of generation {generation} added after {_searchTicks.Count}.");
+            }
+
+            _searchTicks.Add(total.Ticks);
+            _dirty = true;
+        }
     }
 
     /// <summary>A finished backtest of <paramref name="candidate"/> (<see cref="RuleSearch.KeyOf"/>) from <paramref name="from"/> to <paramref name="to"/>.</summary>
@@ -170,7 +209,7 @@ public sealed class SearchCheckpoint
             }
 
             var entries = _entries.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => e.Value).ToList();
-            bytes = JsonSerializer.SerializeToUtf8Bytes(new Saved(Kind, Version, Fingerprint, entries), Json);
+            bytes = JsonSerializer.SerializeToUtf8Bytes(new Saved(Kind, Version, Fingerprint, entries, [.. _searchTicks]), Json);
             _dirty = false;
         }
 
@@ -197,5 +236,6 @@ public sealed class SearchCheckpoint
 
     private sealed record Entry(string Candidate, PartResult Result, bool Synthetic);
 
-    private sealed record Saved(string Kind, int Version, string Fingerprint, List<Entry>? Entries);
+    /// <param name="SearchTicks">The search time after each generation, in ticks (docs/rule-blocks.md 5.4).</param>
+    private sealed record Saved(string Kind, int Version, string Fingerprint, List<Entry>? Entries, List<long>? SearchTicks);
 }
