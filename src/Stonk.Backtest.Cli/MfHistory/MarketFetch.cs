@@ -205,6 +205,18 @@ public sealed class MarketFetch(MfHistoryStore store, DataGoClient client, Daily
     /// <summary>The summaries are derived: a file that cannot be read is rebuilt from raw, not an error.</summary>
     private Dictionary<string, MarketDay> LoadSummaries()
     {
+        var summaries = ReadSummaries(store);
+        if (summaries is null)
+        {
+            output.WriteLine($"'{store.PathOf(SummaryPath)}'를 읽을 수 없어 받아 둔 원본에서 다시 만듭니다 (다시 받지 않습니다).");
+        }
+
+        return summaries ?? [];
+    }
+
+    /// <summary><c>derived/market-days.json</c> by day (<c>yyyy-MM-dd</c>): empty when not there yet, null when it cannot be read.</summary>
+    public static Dictionary<string, MarketDay>? ReadSummaries(MfHistoryStore store)
+    {
         var path = store.PathOf(SummaryPath);
         if (!File.Exists(path))
         {
@@ -217,8 +229,7 @@ public sealed class MarketFetch(MfHistoryStore store, DataGoClient client, Daily
         }
         catch (JsonException)
         {
-            output.WriteLine($"'{path}'를 읽을 수 없어 받아 둔 원본에서 다시 만듭니다 (다시 받지 않습니다).");
-            return [];
+            return null;
         }
     }
 

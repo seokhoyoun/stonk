@@ -10,9 +10,11 @@
     <RootNamespace>Stonk.Backtest.Cli</RootNamespace>
   </PropertyGroup>
 
-  <!-- Stonk.Backtest and Stonk.Core only: no broker adapter, so no broker code in the research tool. -->
+  <!-- Stonk.Backtest, Stonk.Screener (its formula and its polite Naver client, for mf-history) and Stonk.Core only:
+       no broker adapter, so no broker code in the research tool. -->
   <ItemGroup>
     <ProjectReference Include="..\Stonk.Backtest\Stonk.Backtest.csproj" />
+    <ProjectReference Include="..\Stonk.Screener\Stonk.Screener.csproj" />
   </ItemGroup>
 
 </Project>

@@ -143,7 +143,7 @@ public sealed class MarketDay
             .ToHashSet(StringComparer.Ordinal);
 
     /// <summary>A short code as the rest of the system writes it: <c>A005930</c> → <c>005930</c>.</summary>
-    private static string Normalize(string? code)
+    public static string Normalize(string? code)
     {
         code = code?.Trim() ?? string.Empty;
         return code.Length == 7 && code[0] == 'A' ? code[1..] : code;
