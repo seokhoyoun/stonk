@@ -18,7 +18,7 @@ namespace Stonk.Tests.Backtest;
 /// The rule search (docs/rule-search.md), on made-up bars only. The searches here
 /// are kept tiny so the suite stays fast; they check the method, not any rule.
 /// </summary>
-public sealed class RuleSearchTests : IDisposable
+public sealed partial class RuleSearchTests : IDisposable
 {
     private static readonly string[] Symbols = ["005930", "000660", "035420"];
     private static readonly DateOnly FirstDay = new(2026, 1, 5);
@@ -476,6 +476,38 @@ public sealed class RuleSearchTests : IDisposable
         using var ranking = JsonDocument.Parse(SearchReportWriter.FormatRanking(first));
         Assert.Equal(2, ranking.RootElement.GetProperty("settings").GetProperty("stallGenerations").GetInt32());
         Assert.True(ranking.RootElement.GetProperty("searchByFoldAndType")[0].TryGetProperty("generations", out _));
+    }
+
+    /// <summary>
+    /// The search of the two old rule types gives, to the byte, the ranking and the recipe it
+    /// gave before the structure search came in (docs/rule-blocks.md step 6). The hashes were
+    /// taken from the search as it was before that step, on these settings and made-up bars, with
+    /// line ends made <c>\n</c> (the indented JSON writer uses the platform's own).
+    /// </summary>
+    [Fact]
+    public async Task TheOldRuleTypes_GiveTheSameRankingAndRecipe_AsTheSearchBeforeTheStructureSearch()
+    {
+        var cases = new (string Name, Func<InMemoryMinuteBarSource> Data, SearchSettings Settings, string Expected)[]
+        {
+            ("planted", () => Planted(28), Small(), "0b5853acce21b20a81447f9942dc8ea912033b20328549bc2cbbd8c75cbe984e"),
+            ("noise", () => Noise(25, seed: 5), Small(), "036e0e9c50bfc172c461054656acecc89191a5a0a89635c6226cc88cacbead12"),
+            ("two-folds", () => Planted(31), Small(folds: 2, checkShare: 0.4m) with { Population = 6, Generations = 4 }, "6e45796f0a9f976865996526476ab75950007b025a4e417f4bdafffee9b0c944"),
+            ("stall", () => Planted(25), Small() with { Population = 6, Generations = 12, StallGenerations = 2 }, "725d192134a78744f57d74ca28ebb75f13d8d809ce6703f06b3c009450ca3889"),
+            ("rebound-only", () => Noise(30, seed: 8), Small(seed: 9) with { RuleTypes = [RuleCatalog.OversoldRebound], MinTrades = 2 }, "13b3bd860a2475244c1fcc06a1586fc115e21584e7dd731f02fed9777e5de975"),
+            ("traps", () => Planted(30, trapDays: 6), Small(seed: 21) with { Population = 10, Generations = 4 }, "2229f069c41783c67f9093fafb15a9d8a402b8a292e33814ead6c7720bafab75")
+        };
+
+        var actual = new List<string>();
+        foreach (var (name, data, settings, _) in cases)
+        {
+            var outcome = await Search(data(), settings);
+            var bytes = System.Text.Encoding.UTF8.GetBytes(SearchReportWriter.FormatRanking(outcome).ReplaceLineEndings("\n"))
+                .Concat(System.Text.Encoding.UTF8.GetBytes(System.Text.Encoding.UTF8.GetString(SearchReportWriter.FormatRecipe(outcome, Stamp())).ReplaceLineEndings("\n")))
+                .ToArray();
+            actual.Add(name + "=" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)));
+        }
+
+        Assert.Equal(cases.Select(c => c.Name + "=" + c.Expected), actual);
     }
 
     [Fact]

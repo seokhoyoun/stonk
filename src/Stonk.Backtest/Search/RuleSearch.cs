@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using Stonk.Backtest.Data;
 using Stonk.Core.Rules;
+using Stonk.Core.Rules.Blocks;
 
 namespace Stonk.Backtest.Search;
 
@@ -41,7 +42,10 @@ public sealed record SearchSettings
     /// </summary>
     public int MinTrades { get; init; } = 20;
 
-    /// <summary>Best candidates of each rule type, per fold, that go on to be checked.</summary>
+    /// <summary>
+    /// Best candidates of each rule type (with <see cref="Blocks"/>, of each entry
+    /// structure), per fold, that go on to be checked.
+    /// </summary>
     public int KeepPerType { get; init; } = 5;
 
     /// <summary>
@@ -60,8 +64,22 @@ public sealed record SearchSettings
     /// </summary>
     public bool ScreenEntries { get; init; } = true;
 
-    /// <summary>Rule types to search; <c>null</c> for every type in <see cref="RuleCatalog"/> that has numbers.</summary>
+    /// <summary>
+    /// Rule types to search; <c>null</c> for every type in <see cref="RuleCatalog"/> that has numbers.
+    /// With <see cref="Blocks"/>, the entry blocks the combinations may use; <c>null</c> for every block.
+    /// </summary>
     public IReadOnlyList<string>? RuleTypes { get; init; }
+
+    /// <summary>
+    /// Searches block combinations, structure and numbers together (docs/rule-blocks.md 2.1,
+    /// 2.2), instead of the numbers of each old rule type. Off by default until the search
+    /// writes format 2 recipes (step 9); a combination the old format cannot carry is not
+    /// written as a recipe.
+    /// </summary>
+    public bool Blocks { get; init; }
+
+    /// <summary>Most entry blocks a combination of the structure search has (<c>maxEntryBlocks</c>, the owner's decision: 2).</summary>
+    public int MaxEntryBlocks { get; init; } = 2;
 
     public void Validate()
     {
@@ -95,6 +113,30 @@ public sealed record SearchSettings
             throw new ArgumentException("At least 1 thread is needed.");
         }
 
+        if (Blocks)
+        {
+            if (MaxEntryBlocks < 1 || MaxEntryBlocks > BlockCatalog.MaxEntryBlocks)
+            {
+                throw new ArgumentException($"The most entry blocks of a combination must be 1 to {BlockCatalog.MaxEntryBlocks}.");
+            }
+
+            foreach (var name in RuleTypes ?? [])
+            {
+                if (!BlockCatalog.TryGetEntry(name, out _))
+                {
+                    throw new ArgumentException(
+                        $"'{name}' is not an entry block. Blocks: {string.Join(", ", BlockCatalog.Entries.Select(t => t.Name))}");
+                }
+            }
+
+            if (EntryBlocks().All(t => !t.StandsAlone))
+            {
+                throw new ArgumentException("The entry blocks to search need at least one that can be used alone (time-window cannot).");
+            }
+
+            return;
+        }
+
         foreach (var name in RuleTypes ?? [])
         {
             if (!RuleCatalog.TryGet(name, out var type) || type.Numbers.Count == 0)
@@ -108,6 +150,10 @@ public sealed record SearchSettings
     /// <summary>The rule types this search covers, in catalog order.</summary>
     public IReadOnlyList<RuleType> Types() =>
         Searchable().Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
+
+    /// <summary>The entry blocks the structure search may use, in catalog order.</summary>
+    public IReadOnlyList<EntryBlockType> EntryBlocks() =>
+        BlockCatalog.Entries.Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
 
     private static IEnumerable<RuleType> Searchable() => RuleCatalog.All.Where(t => t.Numbers.Count > 0);
 }
@@ -156,8 +202,21 @@ public sealed record SearchCandidate(
     PartResult? Check,
     string? Excluded)
 {
-    public string Key => RuleSearch.KeyOf(RuleType, Numbers);
+    /// <summary>
+    /// The block combination when <see cref="RuleType"/> is <c>blocks</c> (then
+    /// <see cref="Numbers"/> lists its numbers flat); <c>null</c> for an old rule type.
+    /// </summary>
+    public BlockRuleSetting? Blocks { get; init; }
+
+    public string Key => Blocks is null ? RuleSearch.KeyOf(RuleType, Numbers) : RuleSearch.KeyOf(Blocks);
+
+    /// <summary>The entry structure: the rule type, or the entry blocks' names joined by <c>&amp;</c>.</summary>
+    public string Structure => Blocks is null ? RuleType : RuleSearch.StructureOf(Blocks.Entry.Select(e => e.Block));
 }
+
+/// <summary>What the structure search did for one entry structure in one fold.</summary>
+/// <param name="Evaluated">Distinct combinations of this structure backtested on the fold's search part.</param>
+public sealed record FoldStructureSummary(int Fold, string Structure, int Evaluated, int KeptForCheck, decimal? BestSearchReturnRate);
 
 /// <summary>What one rule type's search in one fold did.</summary>
 /// <param name="Generations">Generations run: fewer than the setting when the leader stalled (<see cref="SearchSettings.StallGenerations"/>).</param>
@@ -192,6 +251,9 @@ public sealed record SearchOutcome(
     string WatchlistDescription,
     TimeSpan Elapsed)
 {
+    /// <summary>With the structure search: per fold, each entry structure it tried, in name order. Empty otherwise.</summary>
+    public IReadOnlyList<FoldStructureSummary> FoldStructures { get; init; } = [];
+
     /// <summary>
     /// Each day of the period (holdout included): the watched symbols and how many had bars.
     /// Counted after the holdout run, for the report and <c>daily.csv</c> only.
@@ -227,9 +289,6 @@ public sealed record SearchEvent(SearchEventKind Kind, int Fold, string? RuleTyp
 public sealed class RuleSearch
 {
     private const int TournamentSize = 3;
-    private const double MutationChance = 0.3;
-    private const double MutationScale = 0.15;
-    private const decimal DecimalStep = 0.1m;
 
     private readonly IMinuteBarSource _source;
     private readonly IWatchlistSource _watchlist;
@@ -292,7 +351,16 @@ public sealed class RuleSearch
             CultureInfo.InvariantCulture,
             $"seed={_settings.Seed} population={_settings.Population} generations={_settings.Generations} folds={_settings.Folds} " +
             $"check={_settings.CheckShare} holdout={_settings.HoldoutShare} minTrades={_settings.MinTrades} keep={_settings.KeepPerType} " +
-            $"stall={_settings.StallGenerations} types={string.Join(",", _settings.Types().Select(t => t.Name))}"));
+            $"stall={_settings.StallGenerations} types={string.Join(",", _settings.Blocks ? [] : _settings.Types().Select(t => t.Name))}"));
+        if (_settings.Blocks)
+        {
+            // Only with the structure search, so the old search's state stays usable.
+            Text(string.Create(
+                CultureInfo.InvariantCulture,
+                $"blocks maxEntryBlocks={_settings.MaxEntryBlocks} entryBlocks={string.Join(",", _settings.EntryBlocks().Select(t => t.Name))}"));
+            Text(BlockDefinitions.Describe());
+        }
+
         Text(JsonSerializer.Serialize(_backtest));
         Text(_watchlist.Describe());
 
@@ -341,6 +409,46 @@ public sealed class RuleSearch
             ",",
             numbers.OrderBy(n => n.Key, StringComparer.Ordinal).Select(n => n.Key + "=" + n.Value.ToString("0.###", CultureInfo.InvariantCulture)));
 
+    /// <summary>
+    /// A block combination's key: <c>blocks|</c>, its numbers flat (<c>&lt;block&gt;.&lt;number&gt;</c>
+    /// and the exit numbers) as for a rule type, and the optional exits that are on.
+    /// The same for the same blocks whatever order they are written in.
+    /// </summary>
+    public static string KeyOf(BlockRuleSetting setting)
+    {
+        ArgumentNullException.ThrowIfNull(setting);
+        var key = KeyOf(BlockCatalog.RuleType, FlatNumbers(setting));
+        var exits = BlockCatalog.OptionalExits.Where(t => setting.OptionalExits.Contains(t.Name, StringComparer.Ordinal)).Select(t => t.Name).ToList();
+        return exits.Count == 0 ? key : key + "|" + string.Join("+", exits);
+    }
+
+    /// <summary>An entry structure's name: the entry blocks' names in name order, joined by <c>&amp;</c>.</summary>
+    public static string StructureOf(IEnumerable<string> blocks) => string.Join("&", blocks.Order(StringComparer.Ordinal));
+
+    /// <summary>
+    /// A combination's numbers as one list: <c>&lt;block&gt;.&lt;number&gt;</c> and the exit
+    /// numbers, as a format 2 recipe's numbers are logged.
+    /// </summary>
+    public static IReadOnlyDictionary<string, decimal> FlatNumbers(BlockRuleSetting setting)
+    {
+        ArgumentNullException.ThrowIfNull(setting);
+        var flat = new SortedDictionary<string, decimal>(StringComparer.Ordinal);
+        foreach (var entry in setting.Entry)
+        {
+            foreach (var (name, value) in entry.Numbers)
+            {
+                flat[$"{entry.Block}.{name}"] = value;
+            }
+        }
+
+        foreach (var (name, value) in setting.ExitNumbers)
+        {
+            flat[name] = value;
+        }
+
+        return flat;
+    }
+
     public async Task<SearchOutcome> RunAsync(Action<SearchEvent>? progress = null, CancellationToken cancellationToken = default)
     {
         var stopwatch = Stopwatch.StartNew();
@@ -353,8 +461,12 @@ public sealed class RuleSearch
 
         // The search and the ranking never see a day after this one.
         var rankingEnd = plan.RankingEnd;
-        var types = _settings.Types();
+        // One population per old rule type, or one of block combinations for the structure search.
+        IReadOnlyList<SearchSpace> spaces = _settings.Blocks
+            ? [new BlockSpace(_settings.EntryBlocks(), _settings.MaxEntryBlocks)]
+            : _settings.Types().Select(t => (SearchSpace)new TypeSpace(t)).ToList();
         var foldTypes = new List<FoldTypeSummary>();
+        var foldStructures = new List<FoldStructureSummary>();
         var checkedCandidates = new List<SearchCandidate>();
         var tried = 0;
 
@@ -367,20 +479,33 @@ public sealed class RuleSearch
                 $"접기 {fold.Number}/{folds.Count}: 찾는 기간 {Day(fold.SearchFrom)} ~ {Day(fold.SearchTo)} ({fold.SearchDays}일)"));
 
             var kept = new List<Scored>();
-            for (var t = 0; t < types.Count; t++)
+            for (var t = 0; t < spaces.Count; t++)
             {
-                var type = types[t];
-                var (evaluated, generations) = await SearchTypeAsync(fold, folds.Count, t, type, searchSource, progress, cancellationToken).ConfigureAwait(false);
+                var space = spaces[t];
+                var (evaluated, generations) = await SearchSpaceAsync(fold, folds.Count, t, space, searchSource, progress, cancellationToken).ConfigureAwait(false);
                 tried += evaluated.Count;
-                var best = evaluated.Values
-                    .Where(s => s.Result.Trades >= _settings.MinTrades && s.Result.TotalReturnRate > 0m)
-                    .OrderByDescending(s => s.Score)
-                    .ThenBy(s => s.Genome.Key, StringComparer.Ordinal)
-                    .Take(_settings.KeepPerType)
-                    .ToList();
-                kept.AddRange(best);
+
+                // The best of each entry structure go on, so one structure cannot take every place.
+                var keptHere = 0;
+                foreach (var structure in evaluated.Values.GroupBy(s => s.Genome.Structure, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
+                {
+                    var best = structure
+                        .Where(Qualifies)
+                        .OrderByDescending(s => s.Score)
+                        .ThenBy(s => s.Genome.Key, StringComparer.Ordinal)
+                        .Take(_settings.KeepPerType)
+                        .ToList();
+                    kept.AddRange(best);
+                    keptHere += best.Count;
+                    if (_settings.Blocks)
+                    {
+                        foldStructures.Add(new FoldStructureSummary(
+                            fold.Number, structure.Key, structure.Count(), best.Count, structure.Max(s => s.Result.TotalReturnRate)));
+                    }
+                }
+
                 foldTypes.Add(new FoldTypeSummary(
-                    fold.Number, type.Name, evaluated.Count, best.Count,
+                    fold.Number, space.Name, evaluated.Count, keptHere,
                     evaluated.Count == 0 ? null : evaluated.Values.Max(s => s.Result.TotalReturnRate),
                     generations));
             }
@@ -403,7 +528,7 @@ public sealed class RuleSearch
                 var excluded = check.Trades < _settings.MinTrades
                     ? $"{check.Trades} trade(s) on the check part, fewer than {_settings.MinTrades}"
                     : null;
-                checkedCandidates.Add(new SearchCandidate(kept[i].Genome.Type.Name, kept[i].Genome.Numbers(), fold.Number, kept[i].Result, check, excluded));
+                checkedCandidates.Add(kept[i].Genome.ToCandidate(fold.Number, kept[i].Result, check, excluded));
             }
 
             progress?.Invoke(new SearchEvent(SearchEventKind.FoldCheckFinished, fold.Number, null, 0, $"접기 {fold.Number}/{folds.Count}: 확인 끝"));
@@ -437,7 +562,7 @@ public sealed class RuleSearch
             progress?.Invoke(new SearchEvent(
                 SearchEventKind.HoldoutStarted, 0, picked.RuleType, 0,
                 $"남겨 둔 기간 {Day(plan.HoldoutFrom)} ~ {Day(plan.HoldoutTo)} ({plan.HoldoutDays}일): 고른 후보 하나만 한 번 돌립니다"));
-            var genome = Genome.Of(picked.RuleType, picked.Numbers);
+            var genome = Genome.Of(picked);
             holdout = (await EvaluateAllAsync([genome], new DateLimitedMinuteBarSource(_source, periodEnd), plan.HoldoutFrom, plan.HoldoutTo, cancellationToken)
                 .ConfigureAwait(false))[0];
             _checkpoint?.Save();
@@ -473,15 +598,16 @@ public sealed class RuleSearch
             _watchlist.Describe(),
             stopwatch.Elapsed)
         {
-            WatchlistDays = WatchlistCoverage.Measure(_watchlist, _source, dates)
+            WatchlistDays = WatchlistCoverage.Measure(_watchlist, _source, dates),
+            FoldStructures = foldStructures
         };
     }
 
-    private async Task<(Dictionary<string, Scored> Evaluated, int Generations)> SearchTypeAsync(
+    private async Task<(Dictionary<string, Scored> Evaluated, int Generations)> SearchSpaceAsync(
         SearchFold fold,
         int foldCount,
         int typeIndex,
-        RuleType type,
+        SearchSpace space,
         IMinuteBarSource searchSource,
         Action<SearchEvent>? progress,
         CancellationToken cancellationToken)
@@ -492,20 +618,30 @@ public sealed class RuleSearch
         var population = new List<Genome>();
         for (var i = 0; i < _settings.Population; i++)
         {
-            population.Add(RandomGenome(type, random));
+            population.Add(space.Random(random));
         }
 
         List<Scored> scored = [];
         decimal? bestScore = null;
+        var bestByStructure = new Dictionary<string, decimal>(StringComparer.Ordinal);
         var unchanged = 0;
         var generation = 1;
         for (; generation <= _settings.Generations; generation++)
         {
             var fresh = population.Where(g => !evaluated.ContainsKey(g.Key)).DistinctBy(g => g.Key).ToList();
             var results = await EvaluateAllAsync(fresh, searchSource, fold.SearchFrom, fold.SearchTo, cancellationToken).ConfigureAwait(false);
+            // A structure's leader among the candidates that could go on to the check rising
+            // (or a structure getting its first such candidate) is progress too.
+            var structureRose = false;
             for (var i = 0; i < fresh.Count; i++)
             {
-                evaluated[fresh[i].Key] = new Scored(fresh[i], results[i], Score(results[i]));
+                var item = new Scored(fresh[i], results[i], Score(results[i]));
+                evaluated[fresh[i].Key] = item;
+                if (Qualifies(item) && (!bestByStructure.TryGetValue(item.Genome.Structure, out var was) || item.Score > was))
+                {
+                    bestByStructure[item.Genome.Structure] = item.Score;
+                    structureRose = true;
+                }
             }
 
             _checkpoint?.Save();
@@ -518,7 +654,9 @@ public sealed class RuleSearch
             var leader = scored[0];
             // The leader's score, not its numbers: other numbers that do exactly as well
             // (an exit that never triggers, say) are not progress.
-            if (bestScore is { } before && leader.Score <= before)
+            // With one structure (an old rule type) this is the leader's score alone: a structure's
+            // qualifying leader cannot rise without the leader rising (it scores above every other).
+            if (bestScore is { } before && leader.Score <= before && !structureRose)
             {
                 unchanged++;
             }
@@ -529,11 +667,11 @@ public sealed class RuleSearch
             }
 
             progress?.Invoke(new SearchEvent(
-                SearchEventKind.GenerationDone, fold.Number, type.Name, generation,
+                SearchEventKind.GenerationDone, fold.Number, space.Name, generation,
                 string.Create(
                     CultureInfo.InvariantCulture,
-                    $"접기 {fold.Number}/{foldCount} {type.Name} 세대 {generation}/{_settings.Generations}: " +
-                    $"시도 {evaluated.Count}개, 찾는 기간의 1등 {leader.Result.TotalReturnRate:P2} (거래 {leader.Result.Trades}번)")));
+                    $"접기 {fold.Number}/{foldCount} {space.Name} 세대 {generation}/{_settings.Generations}: " +
+                    $"시도 {evaluated.Count}개{StructuresText(evaluated)}, 찾는 기간의 1등 {leader.Result.TotalReturnRate:P2} (거래 {leader.Result.Trades}번){LeaderText(leader)}")));
 
             if (generation == _settings.Generations)
             {
@@ -545,17 +683,27 @@ public sealed class RuleSearch
             if (_settings.StallGenerations > 0 && unchanged >= _settings.StallGenerations)
             {
                 progress?.Invoke(new SearchEvent(
-                    SearchEventKind.StoppedEarly, fold.Number, type.Name, generation,
-                    $"접기 {fold.Number}/{foldCount} {type.Name}: 1등의 성적이 {_settings.StallGenerations}세대 동안 나아지지 않아 여기서 멈춥니다 " +
+                    SearchEventKind.StoppedEarly, fold.Number, space.Name, generation,
+                    $"접기 {fold.Number}/{foldCount} {space.Name}: 1등의 성적이 {_settings.StallGenerations}세대 동안 나아지지 않아 여기서 멈춥니다 " +
                     $"(세대 {generation}/{_settings.Generations})"));
                 break;
             }
 
-            population = Breed(type, scored, random);
+            population = Breed(space, scored, random);
         }
 
         return (evaluated, Math.Min(generation, _settings.Generations));
     }
+
+    private string StructuresText(Dictionary<string, Scored> evaluated) =>
+        _settings.Blocks
+            ? string.Create(CultureInfo.InvariantCulture, $" (구조 {evaluated.Values.Select(s => s.Genome.Structure).Distinct(StringComparer.Ordinal).Count()}가지)")
+            : "";
+
+    private string LeaderText(Scored leader) => _settings.Blocks ? " " + leader.Genome.Structure : "";
+
+    /// <summary>Could go on to the check: enough trades, and money made on the search part.</summary>
+    private bool Qualifies(Scored s) => s.Result.Trades >= _settings.MinTrades && s.Result.TotalReturnRate > 0m;
 
     /// <summary>Higher is better. A candidate with too few trades ranks below every candidate with enough.</summary>
     private decimal Score(PartResult result) =>
@@ -563,7 +711,7 @@ public sealed class RuleSearch
             ? result.TotalReturnRate
             : -1m - (decimal)(_settings.MinTrades - result.Trades) / _settings.MinTrades;
 
-    private List<Genome> Breed(RuleType type, List<Scored> ranked, Random random)
+    private List<Genome> Breed(SearchSpace space, List<Scored> ranked, Random random)
     {
         var next = new List<Genome>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -583,17 +731,7 @@ public sealed class RuleSearch
             {
                 var a = Tournament(ranked, random);
                 var b = Tournament(ranked, random);
-                var values = new decimal[type.Numbers.Count];
-                for (var i = 0; i < values.Length; i++)
-                {
-                    values[i] = random.Next(2) == 0 ? a.Values[i] : b.Values[i];
-                    if (random.NextDouble() < MutationChance)
-                    {
-                        values[i] = Mutate(type.Numbers[i], values[i], random);
-                    }
-                }
-
-                var candidate = new Genome(type, values);
+                var candidate = space.Child(a, b, random);
                 if (candidate.IsValid && seen.Add(candidate.Key))
                 {
                     child = candidate;
@@ -601,7 +739,7 @@ public sealed class RuleSearch
             }
 
             // A small space can run out of new children; a random one keeps the population full.
-            next.Add(child ?? RandomGenome(type, random));
+            next.Add(child ?? space.Random(random));
         }
 
         return next;
@@ -616,60 +754,6 @@ public sealed class RuleSearch
         }
 
         return ranked[best].Genome;
-    }
-
-    private static Genome RandomGenome(RuleType type, Random random)
-    {
-        for (var attempt = 0; ; attempt++)
-        {
-            var values = type.Numbers.Select(n => Draw(n, random)).ToArray();
-            var genome = new Genome(type, values);
-            if (genome.IsValid || attempt >= 1_000)
-            {
-                return genome.IsValid
-                    ? genome
-                    : throw new InvalidOperationException($"No valid numbers found for {type.Name}.");
-            }
-        }
-    }
-
-    /// <summary>
-    /// A random value in the number's range. Whole numbers are drawn evenly; percentages
-    /// evenly on a log scale, so 0.5% and 1% are as likely as 10% and 20%.
-    /// </summary>
-    private static decimal Draw(RuleNumber number, Random random)
-    {
-        if (number.IsInteger)
-        {
-            return random.Next((int)number.Min, (int)number.Max + 1);
-        }
-
-        var low = Math.Log((double)number.Min);
-        var high = Math.Log((double)number.Max);
-        return Snap(number, Math.Exp(low + random.NextDouble() * (high - low)));
-    }
-
-    private static decimal Mutate(RuleNumber number, decimal value, Random random)
-    {
-        // A normal step (Box-Muller) of MutationScale of the range, on the same scale Draw uses.
-        var gaussian = Math.Sqrt(-2.0 * Math.Log(1.0 - random.NextDouble())) * Math.Cos(2.0 * Math.PI * random.NextDouble());
-        if (number.IsInteger)
-        {
-            var step = gaussian * MutationScale * (double)(number.Max - number.Min);
-            return Snap(number, (double)value + step);
-        }
-
-        var low = Math.Log((double)number.Min);
-        var high = Math.Log((double)number.Max);
-        return Snap(number, Math.Exp(Math.Log((double)value) + gaussian * MutationScale * (high - low)));
-    }
-
-    /// <summary>Onto the number's grid (whole numbers, or steps of 0.1) and inside its range.</summary>
-    private static decimal Snap(RuleNumber number, double value)
-    {
-        var step = number.IsInteger ? 1m : DecimalStep;
-        var snapped = Math.Round((decimal)value / step, MidpointRounding.AwayFromZero) * step;
-        return Math.Clamp(snapped, number.Min, number.Max);
     }
 
     private async Task<PartResult[]> EvaluateAllAsync(
@@ -730,7 +814,7 @@ public sealed class RuleSearch
     {
         var settings = _backtest with { From = from, To = to };
         var engine = new BacktestEngine(source, _watchlist, settings);
-        var rule = genome.Type.Create(genome.Numbers(), _ruleSettings);
+        var rule = genome.CreateRule(_ruleSettings);
         var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
         Interlocked.Increment(ref _backtestsRun);
@@ -745,40 +829,4 @@ public sealed class RuleSearch
     private static string Day(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     private sealed record Scored(Genome Genome, PartResult Result, decimal Score);
-
-    private sealed class Genome
-    {
-        public Genome(RuleType type, decimal[] values)
-        {
-            Type = type;
-            Values = values;
-            Key = KeyOf(type.Name, Numbers());
-            IsValid = type.Check(Numbers()) is null;
-        }
-
-        public RuleType Type { get; }
-
-        public static Genome Of(string ruleType, IReadOnlyDictionary<string, decimal> numbers)
-        {
-            var type = RuleCatalog.TryGet(ruleType, out var found) ? found : throw new InvalidOperationException($"Unknown rule type {ruleType}.");
-            return new Genome(type, type.Numbers.Select(n => numbers[n.Name]).ToArray());
-        }
-
-        public decimal[] Values { get; }
-
-        public string Key { get; }
-
-        public bool IsValid { get; }
-
-        public IReadOnlyDictionary<string, decimal> Numbers()
-        {
-            var numbers = new SortedDictionary<string, decimal>(StringComparer.Ordinal);
-            for (var i = 0; i < Values.Length; i++)
-            {
-                numbers[Type.Numbers[i].Name] = Values[i];
-            }
-
-            return numbers;
-        }
-    }
 }

@@ -333,13 +333,20 @@ public static partial class BacktestCommandLine
             KeepPerType = options.Int("keep") ?? defaults.KeepPerType,
             StallGenerations = StallOption(options) ?? defaults.StallGenerations,
             Threads = options.Int("threads") ?? cpu.Threads,
-            RuleTypes = typesText is null ? null : SplitList(typesText)
+            RuleTypes = typesText is null ? null : SplitList(typesText),
+            Blocks = OnOff(options, "blocks") ?? defaults.Blocks,
+            MaxEntryBlocks = options.Int("max-entry-blocks") ?? defaults.MaxEntryBlocks
         };
         var recipeId = options.Value("recipe-id");
         var validFrom = options.Date("valid-from");
         var validTo = options.Date("valid-to");
         options.RejectUnknown();
         common.Validate();
+
+        if (!search.Blocks && options.Value("max-entry-blocks") is not null)
+        {
+            throw new UsageException("--max-entry-blocks 는 --blocks on 과 함께 씁니다.");
+        }
 
         if (recipeId is not null && !RecipeIdPattern().IsMatch(recipeId))
         {
@@ -914,19 +921,22 @@ public static partial class BacktestCommandLine
         비용·체결·정리·--risk-settings 옵션을 그대로 받습니다. --strategy, --recipe, --param 은 없습니다):
           --out <폴더>               search-report.txt, search-ranking.json, recipe.json 을 쓸 폴더. 필수.
           --seed <정수>              탐색의 씨앗 (기본 1). 같은 씨앗, 같은 시세, 같은 옵션이면 같은 순위.
-          --population <N>           세대마다 후보 수 (규칙 종류마다, 접기마다; 기본 40).
+          --population <N>           세대마다 후보 수 (규칙 종류마다, 접기마다; 기본 40. --blocks on 이면 접기마다 한 집단).
           --generations <N>          세대 수 (기본 15).
           --folds <N>                앞뒤 기간 나눔(접기) 수 (기본 3. 기간이 짧으면 줄입니다).
           --holdout-share <비율>     기간의 맨 끝에 남겨 두는 몫 (기본 0.2). 탐색도 순위도 읽지 않고,
                                      고른 후보 하나만 고른 뒤에 한 번 돌립니다. 여기서 0보다 낫지 않으면 no-trade.
           --check-share <비율>       남겨 둔 기간 앞의 날들 가운데 끝에서 확인에만 쓰는 몫 (기본 0.3).
           --min-trades <N>           찾는 기간과 확인 기간 각각에 필요한 최소 거래 수 (기본 20).
-          --keep <N>                 접기마다 규칙 종류마다 확인으로 넘기는 후보 수 (기본 5).
+          --keep <N>                 접기마다 규칙 종류마다(--blocks on 이면 진입 구조마다) 확인으로 넘기는 후보 수 (기본 5).
           --stall-generations <N|off>  1등의 성적이 N세대 동안 나아지지 않으면 그 규칙 종류의 탐색을 멈춥니다 (기본 3). off 면 모든 세대.
           --threads <N>              동시에 돌리는 검증 수 (기본: 쓸 수 있는 CPU 수. 리눅스 cgroup 할당을 따릅니다).
           --resume <on|off>          --out 의 search-checkpoint.json 으로 이어 하기 (기본 on). 같은 설정, 같은 시세일 때만
                                      이어서 돕니다. off 면 처음부터 돌고 그 파일을 새로 씁니다.
-          --types <a,b>              찾을 규칙 종류 (기본 숫자가 있는 모든 종류).
+          --types <a,b>              찾을 규칙 종류 (기본 숫자가 있는 모든 종류). --blocks on 이면 쓸 진입 블록 (기본 모든 블록).
+          --blocks <on|off>          블록 조합의 구조와 숫자를 함께 찾습니다 (기본 off. docs/rule-blocks.md).
+                                     레시피는 아직 형식 1만 씁니다: 1등이 옛 종류와 같은 조합이 아니면 no-trade.
+          --max-entry-blocks <N>     --blocks on 일 때 진입 블록을 몇 개까지 AND로 묶을지 (1~3, 기본 2).
           --recipe-id <id>           레시피 id (기본 search-<기간 끝 YYYYMMDD>-seed<씨앗>).
           --valid-from, --valid-to <YYYY-MM-DD>
                                      레시피를 쓸 수 있는 날 (기본: 기간 끝 다음 평일부터 14일).

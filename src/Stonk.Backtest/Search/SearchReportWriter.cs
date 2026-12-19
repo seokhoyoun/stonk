@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Stonk.Core.Rules;
+using Stonk.Core.Rules.Blocks;
 
 namespace Stonk.Backtest.Search;
 
@@ -79,8 +80,40 @@ public static class SearchReportWriter
         return report;
     }
 
+    /// <summary>Why a chosen block combination is not written: the search writes format 1 until step 9.</summary>
+    public const string NeedsFormat2 =
+        "the chosen candidate is a block combination that only a format 2 recipe can carry; the search writes format 1 recipes until step 9 of docs/rule-blocks.md";
+
+    /// <summary>
+    /// The candidate as a format 1 rule: an old rule type as it is, a block combination of
+    /// one old rule type's block and no optional exit as that type (the same rule, docs/rule-blocks.md 1.5).
+    /// <c>null</c> for any other combination.
+    /// </summary>
+    public static (string RuleType, IReadOnlyDictionary<string, decimal> Numbers)? FormatOneRule(SearchCandidate candidate)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        if (candidate.Blocks is not { } blocks)
+        {
+            return (candidate.RuleType, candidate.Numbers);
+        }
+
+        if (blocks.Entry.Count != 1 || blocks.OptionalExits.Count != 0 || !RuleCatalog.TryGet(blocks.Entry[0].Block, out var type))
+        {
+            return null;
+        }
+
+        var numbers = new SortedDictionary<string, decimal>(StringComparer.Ordinal);
+        foreach (var (name, value) in blocks.Entry[0].Numbers.Concat(blocks.ExitNumbers))
+        {
+            numbers[name] = value;
+        }
+
+        return type.Check(numbers) is null ? (type.Name, numbers) : null;
+    }
+
     public static byte[] FormatRecipe(SearchOutcome outcome, RecipeStamp stamp)
     {
+        var rule = outcome.Chosen is { } picked ? FormatOneRule(picked) : null;
         using var stream = new MemoryStream();
         using (var json = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
         {
@@ -92,9 +125,9 @@ public static class SearchReportWriter
             json.WriteString("validFrom", Day(stamp.ValidFrom));
             json.WriteString("validTo", Day(stamp.ValidTo));
             json.WriteStartObject("rule");
-            json.WriteString("type", outcome.Chosen?.RuleType ?? RuleCatalog.NoTrade);
+            json.WriteString("type", rule?.RuleType ?? RuleCatalog.NoTrade);
             json.WriteStartObject("numbers");
-            foreach (var (name, value) in outcome.Chosen?.Numbers ?? new Dictionary<string, decimal>())
+            foreach (var (name, value) in rule?.Numbers ?? new Dictionary<string, decimal>())
             {
                 json.WriteNumber(name, value);
             }
@@ -106,7 +139,8 @@ public static class SearchReportWriter
             json.WriteString("note", NoPromise);
             json.WriteString(
                 "method",
-                "genetic search of the rule numbers on the search part, ranked only by the later check part (walk-forward), " +
+                (outcome.Settings.Blocks ? "genetic search of block combinations (entry structure and numbers) on the search part" : "genetic search of the rule numbers on the search part") +
+                ", ranked only by the later check part (walk-forward), " +
                 "then the chosen candidate run once on a held-back last stretch that neither the search nor the ranking read");
             json.WriteBoolean("syntheticData", outcome.UsesSyntheticData);
             WritePeriod(json, "period", outcome.From, outcome.To);
@@ -115,7 +149,7 @@ public static class SearchReportWriter
             json.WriteNumber("minTrades", outcome.Settings.MinTrades);
             json.WriteNumber("seed", outcome.Settings.Seed);
             WritePeriod(json, "holdoutPeriod", outcome.HoldoutFrom, outcome.HoldoutTo);
-            if (outcome.Chosen is { } chosen)
+            if (outcome.Chosen is { } chosen && rule is not null)
             {
                 json.WriteString("trustMost", TrustMost);
                 WritePart(json, "holdout", outcome.Holdout!);
@@ -126,11 +160,11 @@ public static class SearchReportWriter
             else
             {
                 json.WriteString("reason", NoTradeReason(outcome));
-                if (outcome.Picked is { } picked)
+                if (outcome.Picked is { } pick)
                 {
                     WritePart(json, "holdout", outcome.Holdout!);
                     json.WritePropertyName("picked");
-                    WriteCandidate(json, picked, rank: 1);
+                    WriteCandidate(json, pick, rank: 1);
                 }
                 else if (outcome.Ranked.FirstOrDefault() is { } best)
                 {
@@ -168,6 +202,20 @@ public static class SearchReportWriter
             json.WriteNumber("holdoutShare", outcome.Settings.HoldoutShare);
             json.WriteNumber("minTrades", outcome.Settings.MinTrades);
             json.WriteNumber("keepPerType", outcome.Settings.KeepPerType);
+            if (outcome.Settings.Blocks)
+            {
+                // Only with the structure search, so the old search's file stays as it was.
+                json.WriteBoolean("blocks", true);
+                json.WriteNumber("maxEntryBlocks", outcome.Settings.MaxEntryBlocks);
+                json.WriteStartArray("entryBlocks");
+                foreach (var block in outcome.Settings.EntryBlocks())
+                {
+                    json.WriteStringValue(block.Name);
+                }
+
+                json.WriteEndArray();
+            }
+
             json.WriteNumber("initialCash", outcome.Backtest.InitialCash);
             json.WriteNumber("budgetPerBuy", outcome.Backtest.Risk.MaxSingleOrderAmount);
             json.WriteEndObject();
@@ -207,6 +255,27 @@ public static class SearchReportWriter
             }
 
             json.WriteEndArray();
+            if (outcome.Settings.Blocks)
+            {
+                json.WriteStartArray("searchByFoldAndStructure");
+                foreach (var item in outcome.FoldStructures)
+                {
+                    json.WriteStartObject();
+                    json.WriteNumber("fold", item.Fold);
+                    json.WriteString("structure", item.Structure);
+                    json.WriteNumber("tried", item.Evaluated);
+                    json.WriteNumber("keptForCheck", item.KeptForCheck);
+                    if (item.BestSearchReturnRate is { } best)
+                    {
+                        json.WriteNumber("bestSearchTotalReturnRate", Math.Round(best, 6));
+                    }
+
+                    json.WriteEndObject();
+                }
+
+                json.WriteEndArray();
+            }
+
             json.WriteString("picked", outcome.Picked?.Key);
             if (outcome.Holdout is { } holdout)
             {
@@ -214,8 +283,10 @@ public static class SearchReportWriter
                 WritePart(json, "holdout", holdout);
             }
 
-            json.WriteString("chosen", outcome.Chosen?.Key ?? RuleCatalog.NoTrade);
-            if (outcome.Chosen is null)
+            // What the recipe says: a choice it cannot carry (a block combination before step 9) is no-trade there too.
+            var written = outcome.Chosen is { } choice && FormatOneRule(choice) is not null ? choice : null;
+            json.WriteString("chosen", written?.Key ?? RuleCatalog.NoTrade);
+            if (written is null)
             {
                 json.WriteString("noTradeReason", NoTradeReason(outcome));
             }
@@ -273,11 +344,22 @@ public static class SearchReportWriter
         b.AppendLine($"감시 종목: {outcome.WatchlistDescription}");
         b.AppendLine(WatchlistCoverage.Of(outcome.WatchlistDays).Describe());
         b.AppendLine(Inv($"시작 금액 {outcome.Backtest.InitialCash:N0}원, 매수 한 번의 한도 {outcome.Backtest.Risk.MaxSingleOrderAmount:N0}원 (탐색이 바꾸지 않습니다)."));
-        b.AppendLine(Inv(
-            $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대{StallText(outcome)}, 규칙 종류 {string.Join(", ", outcome.Settings.Types().Select(t => t.Name))}."));
+        b.AppendLine(outcome.Settings.Blocks
+            ? Inv(
+                $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대{StallText(outcome)}, 블록 조합(구조와 숫자): 진입 블록 1~{outcome.Settings.MaxEntryBlocks}개, 쓸 수 있는 블록 {string.Join(", ", outcome.Settings.EntryBlocks().Select(t => t.Name))}.")
+            : Inv(
+                $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대{StallText(outcome)}, 규칙 종류 {string.Join(", ", outcome.Settings.Types().Select(t => t.Name))}."));
         b.AppendLine(Inv(
             $"시도한 후보 {outcome.CandidatesTried}개 (모든 접기를 합해, 서로 다른 규칙과 숫자), 돌린 검증 {outcome.BacktestsRun}번, 걸린 시간 {outcome.Elapsed.TotalSeconds:0.0}초."));
         b.AppendLine(Inv($"거래가 {outcome.Settings.MinTrades}번보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각)."));
+        if (outcome.Settings.Blocks)
+        {
+            var structures = outcome.FoldStructures.Select(f => f.Structure).Distinct(StringComparer.Ordinal).Count();
+            var keptStructures = outcome.FoldStructures.Where(f => f.KeptForCheck > 0).Select(f => f.Structure).Distinct(StringComparer.Ordinal).Count();
+            b.AppendLine(Inv(
+                $"진입 구조(진입 블록의 묶음) {structures}가지를 시도했고, 그 가운데 {keptStructures}가지에서 후보가 확인 기간으로 갔습니다 (접기마다, 구조마다 많아야 {outcome.Settings.KeepPerType}개)."));
+        }
+
         b.AppendLine();
         b.AppendLine("접기 (찾는 기간 -> 확인 기간; 확인 기간은 그 접기의 탐색이 보지 않은 날들):");
         foreach (var fold in outcome.Folds)
@@ -318,16 +400,21 @@ public static class SearchReportWriter
         b.AppendLine();
         if (outcome.Picked is { } picked && outcome.Holdout is { } held)
         {
-            b.AppendLine($"남겨 둔 기간의 결과 (가장 믿을 만한 숫자): {picked.RuleType} {Numbers(picked.Numbers)}");
+            b.AppendLine($"남겨 둔 기간의 결과 (가장 믿을 만한 숫자): {Describe(picked)}");
             b.AppendLine(Inv(
                 $"       {Day(held.From)}~{Day(held.To)}: 하루 평균 {held.AverageDailyReturnRate:P3}, 합계 {held.TotalReturnRate:P2}, 최대 낙폭 {held.MaxDrawdownRate:P2}, 거래 {held.Trades}번, 이긴 비율 {held.WinRate:P0}"));
             b.AppendLine("       확인 기간의 성적은 1등을 고르는 데도 썼으므로 그 1등에게 좋게 나옵니다. 이 숫자는 고른 뒤에 처음 본 날들의 것입니다.");
             b.AppendLine();
         }
 
-        if (outcome.Chosen is { } chosen)
+        if (outcome.Chosen is { } chosen && FormatOneRule(chosen) is { } rule)
         {
-            b.AppendLine($"레시피: {chosen.RuleType} {Numbers(chosen.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 아무것도 하지 않는 것보다 나았습니다).");
+            b.AppendLine($"레시피: {rule.RuleType} {Numbers(rule.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 아무것도 하지 않는 것보다 나았습니다).");
+        }
+        else if (outcome.Chosen is { } combination)
+        {
+            b.AppendLine($"레시피: no-trade (매매하지 않음). 1등 {Describe(combination)}은 확인 기간과 남겨 둔 기간 모두에서 아무것도 하지 않는 것보다 나았지만,");
+            b.AppendLine("  블록 조합은 레시피 형식 2로만 쓸 수 있고 탐색은 9단계 전까지 형식 1만 씁니다 (docs/rule-blocks.md).");
         }
         else if (outcome.Picked is not null)
         {
@@ -346,7 +433,9 @@ public static class SearchReportWriter
     }
 
     private static string NoTradeReason(SearchOutcome outcome) =>
-        outcome.Picked is not null
+        outcome.Chosen is not null
+            ? NeedsFormat2
+            : outcome.Picked is not null
             ? "the top ranked candidate did not make money on the held-back last stretch (not above zero)"
             : outcome.Ranked.Count == 0
                 ? "no candidate had enough trades and made money on its search part and had enough trades on its check part"
@@ -355,7 +444,7 @@ public static class SearchReportWriter
     private static void AppendCandidate(StringBuilder b, SearchCandidate c, string rank)
     {
         var check = c.Check!;
-        b.AppendLine($"  {rank,3}. {c.RuleType} {Numbers(c.Numbers)} (접기 {c.Fold})");
+        b.AppendLine($"  {rank,3}. {Describe(c)} (접기 {c.Fold})");
         b.AppendLine(Inv(
             $"       확인 {Day(check.From)}~{Day(check.To)}: 하루 평균 {check.AverageDailyReturnRate:P3}, 합계 {check.TotalReturnRate:P2}, 최대 낙폭 {check.MaxDrawdownRate:P2}, 거래 {check.Trades}번, 이긴 비율 {check.WinRate:P0}"));
         b.AppendLine(Inv(
@@ -378,6 +467,18 @@ public static class SearchReportWriter
         }
 
         json.WriteEndObject();
+        if (candidate.Blocks is { } blocks)
+        {
+            json.WriteString("structure", candidate.Structure);
+            json.WriteStartArray("optionalExits");
+            foreach (var name in blocks.OptionalExits)
+            {
+                json.WriteStringValue(name);
+            }
+
+            json.WriteEndArray();
+        }
+
         json.WriteNumber("fold", candidate.Fold);
         WritePart(json, "search", candidate.Search);
         if (candidate.Check is { } check)
@@ -414,6 +515,12 @@ public static class SearchReportWriter
         json.WriteStringValue(Day(to));
         json.WriteEndArray();
     }
+
+    /// <summary>The rule type and numbers; for a block combination also the optional exits that are on.</summary>
+    private static string Describe(SearchCandidate c) =>
+        c.Blocks is { OptionalExits.Count: > 0 } blocks
+            ? $"{c.RuleType} {Numbers(c.Numbers)} + {string.Join(", ", blocks.OptionalExits)}"
+            : $"{c.RuleType} {Numbers(c.Numbers)}";
 
     private static string Numbers(IReadOnlyDictionary<string, decimal> numbers) =>
         "[" + string.Join(", ", numbers.Select(n => $"{n.Key}={n.Value.ToString("0.###", Invariant)}")) + "]";
