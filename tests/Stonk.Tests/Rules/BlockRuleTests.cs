@@ -352,7 +352,7 @@ public sealed class BlockRuleTests
         Assert.Contains("the exit has no number(s) quantity", Check([Orb(15)], new Dictionary<string, decimal>(exit) { ["quantity"] = 10 }));
         Assert.Contains("exitByMinute must be between 10 and 375", Check([Rebound()], new Dictionary<string, decimal>(exit) { ["exitByMinute"] = 376 }));
         Assert.Contains("exitByMinute must be later than rangeMinutes", Check([Rebound(), Orb(60)]));
-        Assert.Contains("unknown exit block vwap-target", Check([Orb(15)], optional: ["vwap-target"])); // comes with step 2
+        Assert.Contains("unknown exit block trailing-stop", Check([Orb(15)], optional: ["trailing-stop"]));
 
         Assert.Throws<ArgumentException>(() => BlockCatalog.Create(new BlockRuleSetting([], exit, []), Settings1M));
     }
