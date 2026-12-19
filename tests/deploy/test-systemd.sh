@@ -416,15 +416,29 @@ fi
 cat > /usr/local/bin/rclone <<'FAKE_RCLONE'
 #!/usr/bin/env bash
 echo "fake rclone: $1 $2 $3"
-# "check": every archive in the outbox is reported as matching the remote.
+# "check": every file in the outbox that matches --include is reported as
+# matching the remote (FAKE_RCLONE_CHECK_NONE=1: none is).
 if [ "$1" = check ]; then
   source_dir="$2"
+  include='stonk-day-*.tar.gz'
   while [ $# -gt 0 ]; do
     if [ "$1" = --match ]; then shift; match_file="$1"; fi
+    if [ "$1" = --include ]; then shift; include="$1"; fi
     shift
   done
-  [ -n "${match_file:-}" ] && find "$source_dir" -maxdepth 1 -type f -name 'stonk-day-*.tar.gz' -printf '%f\n' > "$match_file"
+  if [ -n "${match_file:-}" ]; then
+    if [ "${FAKE_RCLONE_CHECK_NONE:-0}" = 1 ]; then : > "$match_file"
+    else find "$source_dir" -maxdepth 1 -type f -name "$include" -printf '%f\n' > "$match_file"; fi
+  fi
   exit "${FAKE_RCLONE_CHECK_EXIT:-0}"
+fi
+# "copy" into <folder>/extra: says which files it was given to read.
+if [ "$1" = copy ] && [[ "$3" == */extra ]]; then
+  for f in "$2"/stonk-extra-*.tar.gz "$2"/stonk-extra-status.json; do
+    [ -e "$f" ] || continue
+    if cat "$f" > /dev/null; then echo "fake rclone: extra readable ${f##*/}"; else echo "fake rclone: extra NOT readable ${f##*/}"; fi
+  done
+  exit "${FAKE_RCLONE_EXTRA_EXIT:-0}"
 fi
 if cat "$2"/stonk-day-*.tar.gz > /dev/null; then echo "fake rclone: outbox readable"; else echo "fake rclone: outbox NOT readable"; fi
 if cat /var/lib/stonk-worker/market-data/kept > /dev/null 2>&1; then echo "fake rclone: worker data READABLE"; else echo "fake rclone: worker data not readable"; fi
@@ -453,6 +467,35 @@ runuser -u stonk -- touch /var/lib/stonk/sync-receipts/probe 2> /dev/null && bad
 rm -f /var/lib/stonk/sync-receipts/probe
 out="$(run_sync)"
 [ "$(grep -c '^stonk-day-2026-12-16.tar.gz' "$receipts")" = 1 ] && pass "a second run keeps one receipt per archive" || bad "receipts after a second run: $(cat "$receipts")"
+grep -q 'extra' <<< "$out" && bad "without extra bars the upload still mentions them: $out" || pass "without extra bars the upload does exactly what it did before (no extra copy, no extra line)"
+
+# Extra bars for the research PC (MarketData__ExtraBarsEnabled): their own
+# folder on the remote, their own receipts, and nothing deleted by the upload.
+extra_archive=/var/lib/stonk-worker/outbox/stonk-extra-2023-03-02-01.tar.gz
+echo 'not a real extra archive' > "$extra_archive"
+echo '{"format":"stonk-extra-status"}' > /var/lib/stonk-worker/outbox/stonk-extra-status.json
+chown stonk:stonk "$extra_archive" /var/lib/stonk-worker/outbox/stonk-extra-status.json
+chmod 0640 "$extra_archive" /var/lib/stonk-worker/outbox/stonk-extra-status.json
+echo 'FAKE_RCLONE_CHECK_NONE=1' >> /etc/stonk-sync/sync.env
+out="$(run_sync)"
+sed -i '/^FAKE_RCLONE_CHECK_NONE=/d' /etc/stonk-sync/sync.env
+grep -q 'fake rclone: copy /var/lib/stonk-worker/outbox testremote:stonk-data/extra' <<< "$out" && pass "extra bars are copied to <remote>:<folder>/extra" || bad "extra copy arguments: $out"
+grep -q 'extra readable stonk-extra-2023-03-02-01.tar.gz' <<< "$out" && grep -q 'extra readable stonk-extra-status.json' <<< "$out" \
+  && pass "the upload can read the extra archive and the extra status" || bad "extra files not readable: $out"
+grep -q '^stonk-extra-' "$receipts" && bad "an extra archive got a receipt the check did not confirm" || pass "no receipt for an extra archive the remote does not hold intact"
+grep -q 'extra done; 0 of 1 extra archive(s) confirmed' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "unconfirmed extra archives: said, success" || bad "unconfirmed extra run: $out"
+[ -f "$extra_archive" ] && pass "the upload deletes nothing (the worker deletes only after a receipt)" || bad "the extra archive was deleted by the upload"
+out="$(run_sync)"
+expected="$(printf 'stonk-extra-2023-03-02-01.tar.gz\t%s\t%s\t' "$(stat -c %s "$extra_archive")" "$(sha256sum "$extra_archive" | cut -d' ' -f1)")"
+grep -q "^$expected" "$receipts" && pass "a confirmed extra archive gets a receipt with its size and SHA-256" || bad "no extra receipt: $(cat "$receipts")"
+grep -q '^stonk-extra-status.json' "$receipts" && bad "the extra status got a receipt" || pass "the extra status is uploaded but never receipted"
+grep -q '^stonk-day-2026-12-16.tar.gz' "$receipts" && pass "the daily archive's receipt is kept next to the extra one" || bad "daily receipt lost: $(cat "$receipts")"
+echo 'FAKE_RCLONE_EXTRA_EXIT=1' >> /etc/stonk-sync/sync.env
+out="$(run_sync)"
+sed -i '/^FAKE_RCLONE_EXTRA_EXIT=/d' /etc/stonk-sync/sync.env
+grep -q 'extra upload failed' <<< "$out" && grep -q 'exit=1' <<< "$out" && pass "a failed extra upload is logged and the unit fails" || bad "failed extra upload: $out"
+[ -f "$extra_archive" ] && pass "a failed extra upload deletes nothing" || bad "the extra archive is gone after a failed upload"
+rm -f "$extra_archive" /var/lib/stonk-worker/outbox/stonk-extra-status.json
 
 echo 'FAKE_RCLONE_EXIT=1' >> /etc/stonk-sync/sync.env
 out="$(run_sync)"

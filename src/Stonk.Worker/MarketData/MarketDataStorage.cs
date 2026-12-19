@@ -6,12 +6,15 @@ namespace Stonk.Worker.MarketData;
 /// <summary>
 /// The folders under <see cref="MarketDataOptions.DataDirectory"/>:
 /// <c>minute/</c> holds the minute-bar files (docs/minute-bar-format.md) and
-/// <c>state/</c> the backfill progress. Only <c>minute/</c> ever goes into a bundle.
+/// <c>state/</c> the backfill progress. Only <c>minute/</c> ever goes into a daily bundle.
+/// <c>extra/</c> (only with <c>MarketData:ExtraBarsEnabled</c>) holds the bars fetched for the
+/// research PC's list until their own archives are confirmed uploaded (<see cref="ExtraBars"/>).
 /// </summary>
 public sealed class MarketDataStorage
 {
     public const string MinuteFolder = "minute";
     public const string StateFolder = "state";
+    public const string ExtraFolder = "extra";
 
     private readonly MarketDataOptions _options;
 
@@ -25,6 +28,9 @@ public sealed class MarketDataStorage
     public string MinuteDirectory => Path.Combine(_options.DataDirectory, MinuteFolder);
 
     public string StateDirectory => Path.Combine(_options.DataDirectory, StateFolder);
+
+    /// <summary>Extra bars for the research PC (<see cref="ExtraBars"/>); made only when that is on.</summary>
+    public string ExtraDirectory => Path.Combine(_options.DataDirectory, ExtraFolder);
 
     public MinuteBarStore Store => new(MinuteDirectory);
 

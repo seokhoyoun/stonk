@@ -17,7 +17,9 @@ namespace Stonk.Worker.MarketData;
 ///   4. only while the market is closed, one step: first the whole of today once more
 ///      from the broker (after the close, for the final values), then one daily archive
 ///      into the outbox when that is on (<see cref="DataOutbox"/>, disk only), then the
-///      next missing symbol-day of the past from the broker.
+///      next missing symbol-day of the past from the broker, and only when all of that had
+///      nothing to do, one step of the research PC's extra bars (<see cref="ExtraBars"/>, off
+///      unless <c>MarketData:ExtraBarsEnabled</c>; it never writes into <c>minute/</c>).
 /// The symbols are the recording list (<see cref="MarketDataWatchlist"/>). Below the free-disk
 /// floor (<see cref="MarketDataDiskGuard"/>) the backfill and the after-close fetch of the
 /// symbols that are not traded pause; the trading list's are still fetched.
@@ -44,6 +46,7 @@ public sealed class MarketDataService
     private readonly TradingDayLog? _dayLog;
     private readonly DataOutbox? _outbox;
     private readonly MarketDataDiskGuard? _diskGuard;
+    private readonly ExtraBars? _extra;
     private DateOnly? _todayFinalFor;
     private ReleasedDays? _released;
     private DateOnly? _releasedOn;
@@ -86,7 +89,8 @@ public sealed class MarketDataService
         ILogger<MarketDataService> logger,
         TradingDayLog? dayLog = null,
         DataOutbox? outbox = null,
-        MarketDataDiskGuard? diskGuard = null)
+        MarketDataDiskGuard? diskGuard = null,
+        ExtraBars? extra = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _brokerInfo = brokerInfo ?? throw new ArgumentNullException(nameof(brokerInfo));
@@ -103,6 +107,7 @@ public sealed class MarketDataService
         _dayLog = dayLog;
         _outbox = outbox;
         _diskGuard = diskGuard;
+        _extra = extra;
     }
 
     /// <summary>
@@ -200,7 +205,8 @@ public sealed class MarketDataService
             var lowDisk = _diskGuard?.IsLow() == true;
             var worked = await FetchTodayStepAsync(store, lists, lowDisk, today, local, cancellationToken).ConfigureAwait(false)
                          || StepOutbox(today)
-                         || (!lowDisk && await BackfillStepAsync(store, lists.Recording, today, cancellationToken).ConfigureAwait(false));
+                         || (!lowDisk && await BackfillStepAsync(store, lists.Recording, today, cancellationToken).ConfigureAwait(false))
+                         || (_extra is { Enabled: true } && await _extra.StepAsync(store, today, lowDisk, cancellationToken).ConfigureAwait(false));
             if (worked)
             {
                 _consecutiveErrors = 0;

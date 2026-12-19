@@ -94,6 +94,7 @@
 | 장중, 분이 끝나고 30초 뒤부터 그 분 안에 | 기록 쪽이 매매하지 않는 기록 종목마다 끝난 봉을 받아 기록기에 넘깁니다 | 분마다 종목당 1번 (170종목이면 분당 170번) |
 | 장 마감 40분 뒤부터 (16:10~) | 기록 종목과 그날 기록된 종목의 하루를 다시 받아 파일을 바꿉니다 (`toss-candles`) | 종목당 2~3번 |
 | 그 뒤의 장 밖 시간 | 기록 종목의 과거 분봉 가운데 아직 없는 날을 최근 날부터 받습니다. 기본은 1,500일 전까지이고, 토스증권에 봉이 있는 2022-11-23보다 앞으로는 가지 않습니다. 올라간 것이 확인되어 서버에서 비운 날은 다시 받지 않습니다 | 종목·날 하나에 2번쯤 |
+| 그 뒤의 장 밖 시간, 켰을 때만 | 연구용 PC가 보낸 빠진 분봉 목록의 종목·날을 받습니다 (`MarketData:ExtraBarsEnabled`, 기본은 꺼짐). 위의 모든 일이 할 일이 없을 때만 돌고, `minute/`가 아니라 `extra/`에 씁니다 ([bar-request-format.md의 "서버가 받기"](bar-request-format.md#서버가-받기-워커-marketdataextrabarsenabled)) | 종목·날 하나에 2번쯤 |
 | 장 밖 시간 | 하루 묶음을 켰으면: 올라간 것이 확인된 날 가운데 창 밖의 날을 비웁니다. 껐으면: 하루에 한 번 보관 기간이 지난 날과 용량 한도를 넘긴 가장 오래된 날을 지웁니다 | 없음 |
 
 - **과거 분봉은 스스로, 이어서 받습니다.** 프로그램이 시작하면 없는 날의 목록을 만들고, 장 밖 시간에만 하나씩 받습니다. 받은 날은 파일이 곧 기록이고, 증권사가 봉을 주지 않은 날(휴장일)은 `state/backfill.json`에 적어 다시 묻지 않습니다. 중간에 프로그램이 교체되거나 꺼져도 다음에 남은 것부터 이어 갑니다.
@@ -112,6 +113,7 @@
 - **받자마자 무효가 된 토큰은 곧바로 다시 받지 않습니다.** 같은 키로 토큰을 받는 다른 프로그램이 있다는 뜻이고, 다시 받으면 그쪽 토큰을 끊어 서로 끝없이 끊게 되기 때문입니다. 1분을 기다리고, 되풀이되면 2분, 4분으로 늘려 32분까지 기다립니다. 그동안의 증권사 호출은 `token-contention` 오류로 실패합니다.
 - 상태 폴더가 없는 서버(재설치 전)에서는 매매 프로그램이 토큰을 메모리에만 두고 경고를 한 번 남깁니다. 이때는 사람이 돌리는 명령이 토큰을 나눠 쓸 수 없으므로, 그 명령들은 돌지 않고 멈춥니다.
 - 토큰, 클라이언트 아이디, 시크릿은 로그에 쓰지 않습니다 (시험이 확인합니다).
+- 연구용 PC의 빠진 분봉 받기(`MarketData:ExtraBarsEnabled`)는 따로 프로세스를 띄우지 않고 매매 프로그램 안의 기록 쪽이 합니다. 그래서 이 토큰 하나와 위의 호출 간격 하나를 그대로 나눠 쓰고, 토큰을 따로 받지 않습니다.
 
 ## 감시 종목과 피드
 
@@ -179,18 +181,21 @@
 ```text
 /var/lib/stonk-worker/               # systemd가 만드는 매매 프로그램의 상태 폴더 (StateDirectory)
 ├── market-data/                     # MarketData:DataDirectory
-│   ├── minute/                      # 분봉 파일. 묶음에는 이 안의 것만 들어갑니다
+│   ├── minute/                      # 분봉 파일. 하루 묶음에는 이 안의 것만 들어갑니다
 │   │   ├── 2026-12-16/
 │   │   │   ├── 005930.csv
 │   │   │   └── 000660.csv
 │   │   └── 2026-12-17/
 │   │       └── 005930.csv
+│   ├── extra/                       # 연구용 PC의 목록으로 받은 빠진 분봉 (ExtraBarsEnabled를 켰을 때만, 올라간 것이 확인되면 지움)
 │   └── state/
+│       ├── extra.json               # 빠진 분봉 목록의 종목·날마다 받은 결과와 쓴 묶음 (켰을 때만)
 │       ├── backfill.json            # 과거 분봉을 물었는데 봉이 없던 종목·날
 │       ├── released.json            # 올라간 것이 확인되어 서버에서 비운 날 (하루 묶음을 켰을 때)
 │       ├── days/2026-12-16.json     # 그날 워커가 본 감시 종목과 장 시간 (data-sync.md)
 │       └── outbox.json              # 하루 묶음으로 쓴 날 (DataOutbox를 켰을 때, data-sync.md)
 ├── outbox/                          # 하루 묶음 stonk-day-YYYY-MM-DD.tar.gz (DataOutbox를 켰을 때)
+│                                    # 빠진 분봉 묶음 stonk-extra-YYYY-MM-DD-NN.tar.gz와 stonk-extra-status.json (ExtraBarsEnabled를 켰을 때)
 └── toss/
     ├── token.json                   # 접근 토큰 (0600). 묶음에 들어가지 않습니다
     └── token.json.lock
@@ -215,7 +220,10 @@
 | `MarketData:AfterCloseDelayMinutes` | `40` | 장 마감 뒤 몇 분을 기다렸다 받을지. 16:00까지 바뀌는 봉이 있어 그 뒤로 잡았습니다 |
 | `MarketData:BackfillEnabled` | `true` | 과거 분봉을 스스로 받습니다 |
 | `MarketData:BackfillDays` | `1500` | 며칠 전까지 받을지. 토스증권에 봉이 있는 날(2022-11-23)과 보관 기간보다 앞으로는 가지 않습니다 |
-| `MarketData:FetchPauseMilliseconds` | `300` | 장 마감 뒤 다시 받기와 과거 분봉 받기에서 종목·날 하나마다 쉬는 시간 |
+| `MarketData:FetchPauseMilliseconds` | `300` | 장 마감 뒤 다시 받기, 과거 분봉 받기, 빠진 분봉 받기에서 종목·날 하나마다 쉬는 시간 |
+| `MarketData:ExtraBarsEnabled` | `false` | 연구용 PC의 빠진 분봉 목록을 받습니다. 끄면 목록 파일이 있어도 읽지 않습니다. 하루 묶음(`DataOutbox:Enabled`)이 켜져 있어야 돕니다 ([bar-request-format.md](bar-request-format.md#서버가-받기-워커-marketdataextrabarsenabled)) |
+| `MarketData:ExtraRequestFile` | `/var/lib/stonk/bar-requests/current.json` | 그 목록 (`stonk-bar-request-fetch`가 놓음, 워커는 읽기만) |
+| `MarketData:ExtraMaxMegabytes` | `512` | 받았지만 올라간 것이 확인되지 않은 빠진 분봉(`extra/`의 파일과 그 묶음)의 합의 한도. 닿으면 업로드 확인을 기다립니다 |
 | `Worker:BarSettleSeconds` | `3` | 분이 끝나고 몇 초 뒤부터 그 분의 봉을 물을지 |
 | `Worker:MaxBarEvaluationDelaySeconds` | `30` | 끝난 지 이보다 오래된 봉은 적기만 하고 규칙에 묻지 않습니다 |
 

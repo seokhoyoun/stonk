@@ -31,6 +31,7 @@ public static class MarketDataServiceCollectionExtensions
         services.AddSingleton<IMinuteBarSink>(sp => sp.GetRequiredService<MinuteBarRecorder>());
         services.AddSingleton<MarketDataWatchlist>();
         services.AddSingleton<IPreviousCloseProvider, RecordedPreviousCloseProvider>();
+        services.AddSingleton<ExtraBars>();
         services.AddSingleton<MarketDataService>();
         services.AddSingleton<RecordingOnlyBarPoller>();
         return services;

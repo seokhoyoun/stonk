@@ -57,7 +57,7 @@ stonk-research mf-history bars-request [--top-n N] [--data <시세 폴더>] [--f
 3. 남은 것을 종목마다 날짜로 묶어 위 형식으로 만들고, **같은 검사를 그 바이트에 돌려** 통과해야 `<mf-history>/request.json`과 `<mf-history>/state/bar-requests/request-<requestId>.json`에 씁니다. 통과하지 못하면(예: 쌍이 50,000개를 넘음) 아무것도 쓰지 않고 끝 코드 1.
 4. 화면에 거래일 수, 감시한 종목·날 수, 그 가운데 분봉이 있는 것·거래량 0·빠진 것, **목록의 종목 수와 쌍 수**, 검사 줄, 올리는 rclone 명령을 찍습니다. 같은 자료로 같은 때에 두 번 돌리면 같은 바이트입니다.
 
-키를 쓰지 않고 아무것도 부르지 않습니다. 서버가 "토스에 없음"이라고 알려 온 쌍을 빼는 것은 서버의 상태 파일(`stonk-extra-status.json`)이 생긴 뒤(12단계)에 더합니다. 그때까지는 다시 돌리면 그런 쌍도 다시 목록에 들지만, 서버는 받은 결과를 적어 두므로 다시 묻지 않습니다.
+키를 쓰지 않고 아무것도 부르지 않습니다. 서버가 "토스에 없음"이라고 알려 온 쌍을 빼는 것은 서버가 쓰는 상태 파일(`stonk-extra-status.json`, 아래 "서버가 받기")을 연구용 PC가 받게 되는 12단계에서 더합니다. 그때까지는 다시 돌리면 그런 쌍도 다시 목록에 들지만, 서버는 받은 결과를 적어 두므로 다시 묻지 않습니다.
 
 ## 올리기 (사람이 돌림)
 
@@ -68,18 +68,18 @@ rclone copyto <mf-history>/request.json "<remote>:stonk-data/bar-requests/histor
 rclone copyto <mf-history>/request.json "<remote>:stonk-data/bar-requests/current.json"
 ```
 
-새 목록은 앞 목록을 바꿉니다. 서버는 켜 두었으면 하루 세 번 `current.json`을 받아 놓습니다 (아래). 그 목록의 분봉을 받는 것(워커)은 11단계이고 아직 없습니다.
+새 목록은 앞 목록을 바꿉니다. 서버는 켜 두었으면 하루 세 번 `current.json`을 받아 놓고(아래 "서버가 받아 놓기"), 워커가 따로 켜 두었으면 그 목록의 분봉을 받습니다(아래 "서버가 받기").
 
 ## 서버가 받아 놓기 (`stonk-bar-request-fetch`)
 
-[레시피 받기](recipes.md#서버-받아서-놓기-stonk-recipe-fetch)를 그대로 본뜬 스크립트와 유닛입니다. `deploy/linux`에 있고 `install.sh`가 설치합니다. 가격 묶음을 올리는 계정(`stonk-sync`), rclone 로그인, `/etc/stonk-sync/sync.env`를 함께 씁니다. **목록을 받아 검사하고 제자리에 둘 뿐, 분봉은 아직 받지 않습니다** (워커가 받는 것은 [magic-formula-history.md 9의 11단계](magic-formula-history.md#9-구현-단계-작은-pr)이고, 그때도 따로 켜는 설정 뒤에 둡니다).
+[레시피 받기](recipes.md#서버-받아서-놓기-stonk-recipe-fetch)를 그대로 본뜬 스크립트와 유닛입니다. `deploy/linux`에 있고 `install.sh`가 설치합니다. 가격 묶음을 올리는 계정(`stonk-sync`), rclone 로그인, `/etc/stonk-sync/sync.env`를 함께 씁니다. **목록을 받아 검사하고 제자리에 둘 뿐, 분봉은 받지 않습니다.** 분봉은 워커가 따로 켜는 설정 뒤에서 받습니다 (아래 "서버가 받기").
 
 | 파일 | 하는 일 |
 | --- | --- |
 | `/usr/local/bin/stonk-bar-request-fetch` | 아래를 한 번 합니다 |
 | `stonk-bar-request-fetch.service` | 위 스크립트를 `stonk-sync` 계정으로, 가장 낮은 CPU·디스크 우선순위와 10분 제한으로 돌립니다. 워커의 유닛과 어떤 의존도 없습니다. 워커의 설정(`/etc/stonk`)과 데이터(`/var/lib/stonk-worker`)는 보지 못하고, 쓸 수 있는 곳은 자기 폴더와 `/var/lib/stonk/bar-requests`뿐입니다 |
 | `stonk-bar-request-fetch.timer` | 하루 세 번, 장 밖 (16:45, 20:45, 02:45 한국 시간, 5분 안의 무작위 지연). 놓친 실행은 서버가 켜진 뒤 곧 합니다. **기본은 꺼져 있고 `install.sh`는 켜지 않습니다** (원격 이름과 rclone 로그인이 있어도) |
-| `/var/lib/stonk/bar-requests/` | 목록 폴더. `stonk-sync`가 주인(0755), 목록은 0644. 워커(`stonk`)는 읽을 수만 있습니다 (아직 읽지 않음) |
+| `/var/lib/stonk/bar-requests/` | 목록 폴더. `stonk-sync`가 주인(0755), 목록은 0644. 워커(`stonk`)는 읽을 수만 있습니다 (`MarketData__ExtraBarsEnabled`를 켰을 때만 읽음) |
 
 한 번 돌 때 하는 일:
 
@@ -131,3 +131,76 @@ rclone copyto <mf-history>/request.json "<remote>:stonk-data/bar-requests/curren
    연구용 PC가 목록을 올렸으면 `installed the bar request from the remote: id=…`가, 아직이면 `no bar request on the remote`가 보입니다. `symbols`와 `pairs`가 연구용 PC의 `bars-request`가 찍은 수와 같아야 합니다.
 
 끄려면 `sudo systemctl disable --now stonk-bar-request-fetch.timer`. 놓인 목록은 그대로 남고, 매매에는 영향이 없습니다.
+
+## 서버가 받기 (워커, `MarketData:ExtraBarsEnabled`)
+
+놓인 목록의 (종목, 날)마다 분봉을 받아 하루 묶음과 같은 길로 연구용 PC에 보내는 일입니다 ([magic-formula-history.md 9의 11단계](magic-formula-history.md#9-구현-단계-작은-pr), 설계는 [7](magic-formula-history.md#서버-받기-워커-장-밖-시간)). **기본은 꺼져 있고, 꺼진 서버에서는 목록 파일이 있어도 읽지 않으며 하는 일이 바이트까지 예전과 같습니다** (시험 `ExtraBarsTests`가 확인합니다).
+
+| 설정 (`/etc/stonk/stonk.env`) | 기본값 | 뜻 |
+| --- | --- | --- |
+| `MarketData__ExtraBarsEnabled` | `false` | 켜면 목록의 분봉을 받습니다 |
+| `MarketData__ExtraRequestFile` | `/var/lib/stonk/bar-requests/current.json` | 위 유닛이 놓는 목록. 워커는 읽기만 합니다 |
+| `MarketData__ExtraMaxMegabytes` | `512` | 받았지만 올라간 것이 확인되지 않은 것(`extra/`의 파일과 그 묶음)의 합의 한도. 닿으면 업로드 확인을 기다립니다 |
+
+**언제.** 장이 열렸을 수 있는 동안에는 하지 않습니다. 장 밖에서도 기록 쪽의 다른 일(장 마감 뒤 다시 받기, 하루 묶음 쓰기, 과거 분봉 받기)이 모두 할 일이 없을 때(또는 과거 분봉 받기가 용량 한도로 기다릴 때)만 한 걸음씩 합니다. 디스크 여유가 `MarketData__LowDiskFreeMegabytes` 아래면 받지 않습니다. 하루 묶음(`DataOutbox__Enabled`)이 꺼져 있으면 내보낼 길이 없으므로 받지 않고, 그렇다고 한 줄 남깁니다.
+
+**토큰과 호출 한도.** 따로 프로세스를 띄우지 않고 매매 프로그램 안의 기록 쪽이 같은 캔들 조회(`TossMinuteBarClient.GetMinuteBarsAsync`, 15:31부터 `before`로 앞으로, `adjusted=false`)를 부릅니다. 그래서 토스 접근 토큰은 서버에 하나인 그대로이고([market-data.md의 "접근 토큰을 나눠 쓰는 것"](market-data.md#접근-토큰을-나눠-쓰는-것)), 호출은 모든 조회가 나눠 쓰는 초당 10회 간격 하나를 지나며, 종목·날 하나마다 `MarketData__FetchPauseMilliseconds`(0.3초)를 쉽니다. 한 번에 한 쌍씩만 묻습니다. 장중에는 묻지 않으므로 매매 루프의 조회와 겹치지 않습니다.
+
+**어디에.** 서버의 분봉 폴더(`minute/`)가 아니라 `market-data/extra/YYYY-MM-DD/<종목>.csv`에 [분봉 파일 형식](minute-bar-format.md) 그대로(출처 `toss-candles`) 씁니다. 서버의 창(`KeepDays`, `MaxTotalMegabytes`), 비운 날(`released.json`), 과거 분봉 받기(`backfill.json`), 하루 묶음은 바뀌지 않습니다. 서버의 `minute/D/<종목>.csv`가 있는 쌍은 묻지 않습니다 (`on-server`, 하루 묶음이 나릅니다).
+
+**결과 (`market-data/state/extra.json`, 쌍마다).**
+
+| 상태 | 뜻 |
+| --- | --- |
+| `fetched` | 봉이 와서 `extra/`에 씀 |
+| `no-bars` | 성공했지만 그날 정규장 봉이 하나도 없음 |
+| `unknown-symbol` | 4xx(400, 404, 422)가 왔고, 그 종목의 목록의 가장 늦은 날로 한 번 더 물어 같은 답(같은 HTTP 상태와 오류 코드)이 옴. 그 종목의 모든 날을 이렇게 적고 더 묻지 않음 (뒤의 목록에 같은 종목의 새 날이 와도). 그 종목에 봉을 준 날이 이미 있으면 4xx는 한 번의 실패로만 셈 |
+| `failed` | 다른 오류로 다섯 번 실패. 실패할 때마다 기록 쪽 전체가 1, 2, 4, …분(최대 60분) 물러나고, 그 쌍은 줄의 뒤로 감. 429는 토스 클라이언트가 `Retry-After`만큼 기다림. 새 목록(다른 `requestId`)이 그 쌍을 다시 넣으면 다시 시도 |
+| `on-server` | 서버의 `minute/`에 있어 묻지 않음 |
+
+한 번 답을 얻은 쌍(`failed` 말고)은 새 목록에 다시 나와도 묻지 않습니다. 다시 시작해도 남은 것부터 이어 가고, `extra/`에 파일이 있는 쌍은 상태 파일을 잃었어도 받은 것으로 봅니다. 줄은 최근 날부터, 날마다 종목끼리 모아 돌므로 날이 하나씩 끝납니다.
+
+**묶음.** 한 날의 쌍이 모두 답을 얻으면 그날 `extra/`에 새로 생긴 파일을 `stonk-extra-YYYY-MM-DD-NN.tar.gz`(하루 묶음과 같은 버전 2, `day.json` 없음, 목록에 `"kind": "extra"`)로 묶음 폴더(`DataOutbox__Directory`)에 씁니다. `NN`은 01부터이고 한 번 쓴 이름은 다시 쓰지 않습니다 (뒤에 같은 날에 종목이 더 오면 다음 번호). 같은 폴더에 `stonk-extra-status.json`(목록 아이디, 쌍마다의 상태, 상태별 합계, 받는 중에는 30분마다, 묶음을 쓰거나 목록을 끝내면 곧)을 씁니다. 둘 다 0640이고 [`stonk-data-sync`](data-sync.md#서버-올리는-쪽-stonk-data-sync)가 `<폴더>/extra/`로 올립니다.
+
+**지우기.** `stonk-data-sync`가 원격을 확인해 쓴 영수증에 이름, 크기, SHA-256이 맞게 적힌 묶음만, 그 묶음과 그것이 나른 `extra/`의 파일을 지웁니다. 확인되기 전에는 아무리 오래되어도 지우지 않고, `ExtraMaxMegabytes`에 닿으면 받기를 멈추고 기다립니다(그동안 받은 것은 곧 묶어 올라갈 수 있게 함). 확인 전에 묶음 폴더에서 사라진 묶음은 그 파일을 다음 번호로 다시 묶습니다.
+
+로그 (`journalctl -u stonk-worker`, 모두 `Extra minute bars`로 시작):
+
+| 줄 | 뜻 |
+| --- | --- |
+| `… are on: the research PC's list … is fetched into …` | 켜졌음 (한 번) |
+| `… are on, but the daily archives (DataOutbox:Enabled) are off …` | 하루 묶음이 꺼져 있어 받지 않음 (한 번) |
+| `…: there is no list at …` | 놓인 목록이 없음 |
+| `…: list <id> has N symbol-day(s) for M symbol(s); K to fetch, …` | 새 목록을 읽음 |
+| `…: the list is not used: <이유>` | 목록이 검사를 통과하지 못함. 바뀔 때까지 받지 않음 |
+| `…: the broker does not know <종목> …` | `unknown-symbol` |
+| `…: wrote stonk-extra-… (N symbol(s), M bars) into the outbox.` | 묶음 하나 |
+| `…: N archive(s) confirmed uploaded by stonk-data-sync; deleted …` | 영수증 뒤에 지움 |
+| `… are waiting: N MB not yet confirmed uploaded …` | 한도에 닿아 기다림 |
+| `…: list <id> is done …` | 목록을 다 받음 |
+
+### 켜는 법 (사람이 한 번)
+
+위 "서버에서 켜는 법"으로 목록 받기를 켰고, [data-sync.md](data-sync.md#서버에서-한-번-해야-하는-일)대로 하루 묶음(`DataOutbox__Enabled=true`)과 `stonk-data-sync.timer`가 켜져 있는 서버라고 봅니다.
+
+1. 워커가 이 설정을 아는 버전인지 봅니다 (이 변경이 든 릴리스보다 새 것). `install.sh`를 다시 돌려 새 `stonk-data-sync` 스크립트도 설치합니다 (예전 스크립트는 `extra/`를 올리지 않으므로, 워커만 새것이면 묶음이 올라가지 않고 한도에서 멈춥니다).
+
+   ```bash
+   /opt/stonk/current/Stonk.Worker --version
+   git clone --depth 1 https://github.com/seokhoyoun/stonk.git /tmp/stonk
+   sudo /tmp/stonk/deploy/linux/install.sh --no-fetch
+   ```
+
+2. `/etc/stonk/stonk.env`에 한 줄을 넣고 워커를 재시작합니다. 재시작은 장 밖 시간에 합니다.
+
+   ```bash
+   echo 'MarketData__ExtraBarsEnabled=true' | sudo tee -a /etc/stonk/stonk.env
+   sudo systemctl restart stonk-worker
+   journalctl -u stonk-worker -n 50 --no-pager | grep 'Extra minute bars'
+   ```
+
+   장 밖이고 과거 분봉 받기가 할 일이 없으면 곧 `list <id> has N symbol-day(s) …`가 보입니다. 과거 분봉 받기가 아직 돌고 있으면 그것이 끝나거나 한도로 기다릴 때 시작합니다.
+
+3. 다음 업로드 뒤에 `journalctl -u stonk-data-sync -n 20 --no-pager`에 `extra done; N of M extra archive(s) confirmed`가 보이고, 워커 로그에 `archive(s) confirmed uploaded … deleted`가 보입니다.
+
+끄려면 그 줄을 지우거나 `false`로 하고 워커를 재시작합니다. 받다 만 것은 `extra/`와 `state/extra.json`에 남고, 다시 켜면 이어 갑니다. 끈 동안 남은 묶음은 `stonk-data-sync`가 그대로 올리지만, 워커가 영수증을 읽지 않으므로 지워지지 않습니다. 매매에는 어느 쪽도 영향이 없습니다.
