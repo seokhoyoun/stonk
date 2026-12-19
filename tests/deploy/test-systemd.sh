@@ -464,7 +464,7 @@ archive=/var/lib/stonk-worker/outbox/stonk-day-2026-12-16.tar.gz
 expected="$(printf 'stonk-day-2026-12-16.tar.gz\t%s\t%s\t' "$(stat -c %s "$archive")" "$(sha256sum "$archive" | cut -d' ' -f1)")"
 grep -q "^$expected" "$receipts" 2> /dev/null && pass "the upload writes a receipt with the archive's size and SHA-256" || bad "no receipt: $(cat "$receipts" 2>&1)"
 grep -q 'confirmed on the remote' <<< "$out" && pass "the upload says how many archives it confirmed" || bad "no confirmation line: $out"
-grep -q 'fake rclone: check list: stonk-day-2026-12-16.tar.gz $' <<< "$out" && ! grep -q 'check got --include' <<< "$out" \
+grep -q 'fake rclone: check list: stonk-day-2026-12-16.tar.gz *$' <<< "$out" && ! grep -q 'check got --include' <<< "$out" \
   && pass "the check is given only the archives this run copied (no 'file not in' line for ones written meanwhile)" || bad "check arguments: $out"
 [ "$(stat -c '%a %U' /var/lib/stonk/sync-receipts)" = "755 stonk-sync" ] && pass "/var/lib/stonk/sync-receipts is 0755 stonk-sync" || bad "/var/lib/stonk/sync-receipts $(stat -c '%a %U' /var/lib/stonk/sync-receipts)"
 [ "$(stat -c '%a %U' "$receipts")" = "644 stonk-sync" ] && pass "the receipts are 0644 stonk-sync" || bad "receipts $(stat -c '%a %U' "$receipts")"
@@ -488,7 +488,7 @@ sed -i '/^FAKE_RCLONE_CHECK_NONE=/d' /etc/stonk-sync/sync.env
 grep -q 'fake rclone: copy /var/lib/stonk-worker/outbox testremote:stonk-data/extra' <<< "$out" && pass "extra bars are copied to <remote>:<folder>/extra" || bad "extra copy arguments: $out"
 grep -q 'extra readable stonk-extra-2023-03-02-01.tar.gz' <<< "$out" && grep -q 'extra readable stonk-extra-status.json' <<< "$out" \
   && pass "the upload can read the extra archive and the extra status" || bad "extra files not readable: $out"
-grep -q 'fake rclone: check list: stonk-extra-2023-03-02-01.tar.gz $' <<< "$out" && pass "the extra check is given only the extra archives" || bad "extra check arguments: $out"
+grep -q 'fake rclone: check list: stonk-extra-2023-03-02-01.tar.gz *$' <<< "$out" && pass "the extra check is given only the extra archives" || bad "extra check arguments: $out"
 grep -q '^stonk-extra-' "$receipts" && bad "an extra archive got a receipt the check did not confirm" || pass "no receipt for an extra archive the remote does not hold intact"
 grep -q 'extra done; 0 of 1 extra archive(s) confirmed' <<< "$out" && grep -q 'exit=0' <<< "$out" && pass "unconfirmed extra archives: said, success" || bad "unconfirmed extra run: $out"
 [ -f "$extra_archive" ] && pass "the upload deletes nothing (the worker deletes only after a receipt)" || bad "the extra archive was deleted by the upload"
