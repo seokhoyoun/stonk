@@ -99,3 +99,9 @@ rclone.conf
 
 # Preview files of the status page (docs/dashboard.md): made-up, but never committed.
 site/*.enc.json
+
+# Past magic-formula rankings (docs/magic-formula-history.md): the DART and KRX key files and the
+# mf-history folder live outside the repository on the research PC; these names are only a net.
+dart-api-key
+krx-api-key
+mf-history/

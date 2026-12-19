@@ -30,6 +30,15 @@ public sealed class ResearchConfig
     /// <summary>False turns the newer-release check off.</summary>
     public bool? CheckForUpdates { get; init; }
 
+    /// <summary>The mf-history folder (docs/magic-formula-history.md, 4). Never the place of the API keys.</summary>
+    public string? MfHistory { get; init; }
+
+    /// <summary>Today's share of DART calls (default <see cref="Stonk.Backtest.Cli.MfHistory.DailyBudget.DefaultDartCalls"/>).</summary>
+    public int? MfHistoryDartDailyCalls { get; init; }
+
+    /// <summary>Today's share of KRX calls (default <see cref="Stonk.Backtest.Cli.MfHistory.DailyBudget.DefaultKrxCalls"/>).</summary>
+    public int? MfHistoryKrxDailyCalls { get; init; }
+
     public const string DefaultFolder = "stonk-data";
 
     public static string DefaultPath()

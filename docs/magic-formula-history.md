@@ -1,6 +1,6 @@
 # 지난날의 마법공식 순위를 다시 만들기 (설계)
 
-> **설계 문서입니다. 아직 코드가 없습니다.** 이 문서의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
+> **설계 문서입니다.** [9](#9-구현-단계-작은-pr)의 1단계(`mf-history status`, 키 읽기, 하루 몫)만 코드가 있고, DART·KRX는 아직 부르지 않습니다. 그 밖의 명령 이름, 폴더 이름, 설정 이름은 제안입니다. 숫자는 공식 문서에서 읽은 것과, 그 위에서 계산한 어림입니다. 어느 것이 어느 쪽인지 문장마다 적었습니다.
 
 연구용 PC의 `search`와 `run`이 지난날을 돌릴 때, 그날 아침에 알 수 있었던 마법공식 목록을 쓰게 하려는 것입니다. 지금은 그날의 목록이 없으면 오늘의 목록(또는 시세가 있는 모든 종목)으로 지난날을 돌리게 됩니다. 나중에 좋아진 종목만 골라 과거를 돌리는 셈이고(미리 보기 편향), 그사이 상장폐지된 회사는 목록에 아예 없습니다(생존 편향). [backtest.md의 "감시 종목"](backtest.md#감시-종목)이 이미 경고하는 문제입니다.
 
@@ -365,6 +365,24 @@ DART 키(40자)와 KRX 키는 **연구용 PC에만** 둡니다.
   - 받은 응답을 `raw/`에 쓰기 전에 키 문자열이 들어 있지 않은지 봅니다 (들어 있으면 쓰지 않고 멈춤).
   - 시험: 지어낸 키로 모든 명령을 돌려, 표준 출력·오류, 로그, `mf-history/` 아래 모든 파일, 서버로 보내는 빠진 분봉 목록에 그 키가 한 번도 나오지 않는지 확인합니다 (지금 `StatusSnapshotTests`가 상태 파일에 키가 나오지 않는지 보는 것과 같은 꼴).
 - 서버에는 두지 않습니다. DART·KRX를 부르는 일은 서버에서 돌지 않습니다. 서버가 하는 빠진 분봉 받기는 지금의 토스증권 키만 씁니다 ([7](#7-빠진-분봉-받기-서버)).
+
+**키 넣기 (1단계부터 있음).** 키 파일은 설정 파일(`config.json`)과 같은 폴더에 둡니다. 따옴표 안에 키를 붙여 넣습니다.
+
+```powershell
+# 윈도우 (PowerShell)
+New-Item -ItemType Directory -Force "$env:APPDATA\stonk-research" | Out-Null
+Set-Content -NoNewline "$env:APPDATA\stonk-research\dart-api-key" '<DART 키>'
+Set-Content -NoNewline "$env:APPDATA\stonk-research\krx-api-key" '<KRX 키>'
+```
+
+```sh
+# 리눅스
+umask 077; mkdir -p ~/.config/stonk-research
+printf '%s' '<DART 키>' > ~/.config/stonk-research/dart-api-key
+printf '%s' '<KRX 키>' > ~/.config/stonk-research/krx-api-key
+```
+
+`stonk-research mf-history status`가 키마다 "있음 (키 파일 …)"이라고 하면 됩니다 (키 값은 보여 주지 않습니다). 폴더는 설정 파일의 `"mfHistory"`로 정하고(없으면 `--dir <폴더>`), 하루 몫은 `"mfHistoryDartDailyCalls"`(기본 18000), `"mfHistoryKrxDailyCalls"`(기본 8000)로 바꿉니다. `status`는 폴더의 파일 수, 키가 어디서 왔는지, 오늘(한국 날짜) 쓴 호출 수와 남은 수를 보여 주고, 아무것도 쓰지 않습니다. 키 파일을 쓸 수 없으면(리눅스에서 0600보다 넓음, 여러 줄) 끝 코드 1입니다.
 
 ## 7. 빠진 분봉 받기 (서버)
 
