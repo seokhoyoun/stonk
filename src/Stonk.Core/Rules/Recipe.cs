@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Stonk.Core.Interfaces;
+using Stonk.Core.Rules.Blocks;
 
 namespace Stonk.Core.Rules;
 
@@ -12,6 +13,13 @@ namespace Stonk.Core.Rules;
 /// days. It holds no code and cannot change any limit of the server (RiskGuard's
 /// limits, DryRun, the kill switch, the order caps, the flatten time): those are
 /// not in the format at all. The format is in docs/recipes.md.
+///
+/// Format version 1 names a rule type of <see cref="RuleCatalog"/> and its numbers.
+/// Format version 2 names a block combination (docs/rule-blocks.md 4.1): then
+/// <see cref="RuleType"/> is <see cref="BlockCatalog.RuleType"/>, <see cref="Blocks"/>
+/// holds the combination, and <see cref="Numbers"/> lists its numbers flat for the
+/// log and the day's records (an entry block's as <c>&lt;block&gt;.&lt;number&gt;</c>,
+/// the exit's under their own names).
 /// </summary>
 /// <param name="Evidence">
 /// What the search says about the recipe (periods tested, results). Information
@@ -29,6 +37,9 @@ public sealed record Recipe(
     string? Evidence,
     string Sha256)
 {
+    /// <summary>The block combination of a format 2 recipe; <c>null</c> for format 1.</summary>
+    public BlockRuleSetting? Blocks { get; init; }
+
     /// <summary>Why the recipe may not trade on <paramref name="marketDate"/>, or <c>null</c> when it may.</summary>
     public string? CheckDate(DateOnly marketDate) =>
         marketDate < ValidFrom || marketDate > ValidTo
@@ -39,6 +50,11 @@ public sealed record Recipe(
     public ITradingStrategy CreateRule(RuleSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        if (Blocks is not null)
+        {
+            return BlockCatalog.Create(Blocks, settings with { RecipeId = Id });
+        }
+
         if (!RuleCatalog.TryGet(RuleType, out var type))
         {
             throw new InvalidOperationException($"Unknown rule type {RuleType}.");
@@ -48,10 +64,23 @@ public sealed record Recipe(
     }
 
     /// <summary>One line for the log: id, rule, numbers, dates and file hash.</summary>
-    public string Describe() => string.Create(
+    public string Describe() => Blocks is not null ? DescribeBlocks(Blocks) : string.Create(
         CultureInfo.InvariantCulture,
         $"id={Id}, rule={RuleType}, numbers=[{string.Join(", ", Numbers.OrderBy(n => n.Key, StringComparer.Ordinal).Select(n => $"{n.Key}={n.Value}"))}], " +
         $"valid={ValidFrom:yyyy-MM-dd}..{ValidTo:yyyy-MM-dd}, sha256={Sha256[..12]}");
+
+    private string DescribeBlocks(BlockRuleSetting blocks)
+    {
+        static string Numbers(IEnumerable<KeyValuePair<string, decimal>> numbers) => string.Join(
+            ", ", numbers.OrderBy(n => n.Key, StringComparer.Ordinal).Select(n => string.Create(CultureInfo.InvariantCulture, $"{n.Key}={n.Value}")));
+
+        var entry = string.Join(" & ", blocks.Entry.Select(e => $"{e.Block}{{{Numbers(e.Numbers)}}}"));
+        var optional = blocks.OptionalExits.Count == 0 ? "none" : string.Join(", ", blocks.OptionalExits);
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"id={Id}, rule={RuleType}, entry=[{entry}], exit=[{Numbers(blocks.ExitNumbers)}], optionalExits=[{optional}], " +
+            $"valid={ValidFrom:yyyy-MM-dd}..{ValidTo:yyyy-MM-dd}, sha256={Sha256[..12]}");
+    }
 }
 
 /// <summary>The outcome of reading a recipe: the recipe, or why there is none.</summary>
@@ -64,7 +93,12 @@ public sealed record RecipeReadResult(Recipe? Recipe, string? Problem)
 public static partial class RecipeFile
 {
     public const string Kind = "stonk-recipe";
+
+    /// <summary>The format of a rule type and its numbers; what the search writes.</summary>
     public const int FormatVersion = 1;
+
+    /// <summary>The format of a block combination (docs/rule-blocks.md 4.1).</summary>
+    public const int BlocksFormatVersion = 2;
 
     /// <summary>A recipe is a few hundred bytes; a much larger file is not one.</summary>
     public const int MaxBytes = 64 * 1024;
@@ -162,9 +196,10 @@ public static partial class RecipeFile
             return RecipeReadResult.Fail("recipe has no whole-number formatVersion");
         }
 
-        if (formatVersion != FormatVersion)
+        if (formatVersion != FormatVersion && formatVersion != BlocksFormatVersion)
         {
-            return RecipeReadResult.Fail($"recipe format version {formatVersion} is not known (this program reads version {FormatVersion})");
+            return RecipeReadResult.Fail(
+                $"recipe format version {formatVersion} is not known (this program reads versions {FormatVersion} and {BlocksFormatVersion})");
         }
 
         if (!props.TryGetValue("id", out var idElement) || idElement.ValueKind != JsonValueKind.String || !IdPattern().IsMatch(idElement.GetString()!))
@@ -201,6 +236,14 @@ public static partial class RecipeFile
             return RecipeReadResult.Fail(ruleDuplicate);
         }
 
+        // Evidence is kept as text for the log and the reports only.
+        var evidence = props.TryGetValue("evidence", out var evidenceElement) ? evidenceElement.GetRawText() : null;
+
+        if (formatVersion == BlocksFormatVersion)
+        {
+            return ParseBlocks(ruleProps, id, createdAt, validFrom, validTo, evidence, sha);
+        }
+
         var unknownRule = ruleProps.Keys.Where(k => k is not ("type" or "numbers")).Order(StringComparer.Ordinal).ToList();
         if (unknownRule.Count > 0)
         {
@@ -222,24 +265,9 @@ public static partial class RecipeFile
         var numbers = new Dictionary<string, decimal>(StringComparer.Ordinal);
         if (ruleProps.TryGetValue("numbers", out var numbersElement))
         {
-            if (numbersElement.ValueKind != JsonValueKind.Object)
+            if (ReadNumbers(numbersElement, "recipe rule numbers", out numbers) is { } numbersProblem)
             {
-                return RecipeReadResult.Fail("recipe rule numbers must be an object");
-            }
-
-            if (Properties(numbersElement, out var numberProps) is { } numberDuplicate)
-            {
-                return RecipeReadResult.Fail(numberDuplicate);
-            }
-
-            foreach (var (name, value) in numberProps)
-            {
-                if (value.ValueKind != JsonValueKind.Number || !value.TryGetDecimal(out var number))
-                {
-                    return RecipeReadResult.Fail($"recipe number {name} is not a number");
-                }
-
-                numbers[name] = number;
+                return RecipeReadResult.Fail(numbersProblem);
             }
         }
         else if (type.Numbers.Count > 0)
@@ -252,12 +280,203 @@ public static partial class RecipeFile
             return RecipeReadResult.Fail(problem);
         }
 
-        // Evidence is kept as text for the log and the reports only.
-        var evidence = props.TryGetValue("evidence", out var evidenceElement) ? evidenceElement.GetRawText() : null;
-
         return new RecipeReadResult(
             new Recipe(formatVersion, id, createdAt, validFrom, validTo, typeName, numbers, evidence, sha),
             null);
+    }
+
+    /// <summary>
+    /// The <c>rule</c> of a format 2 recipe: <c>type</c> <c>"blocks"</c>, <c>entry</c>
+    /// (1 to <see cref="BlockCatalog.MaxEntryBlocks"/> objects of <c>block</c> and
+    /// <c>numbers</c>) and <c>exit</c> (<c>numbers</c>, and the optional exits
+    /// <c>previousCloseTarget</c> and <c>vwapTarget</c> as true or false, false when
+    /// left out). Anything else is refused, and the combination must pass
+    /// <see cref="BlockCatalog.Check"/>.
+    /// </summary>
+    private static RecipeReadResult ParseBlocks(
+        Dictionary<string, JsonElement> ruleProps,
+        string id,
+        DateTimeOffset createdAt,
+        DateOnly validFrom,
+        DateOnly validTo,
+        string? evidence,
+        string sha)
+    {
+        if (!ruleProps.TryGetValue("type", out var typeElement) || typeElement.ValueKind != JsonValueKind.String)
+        {
+            return RecipeReadResult.Fail("recipe rule has no type");
+        }
+
+        var typeName = typeElement.GetString()!;
+        if (typeName != BlockCatalog.RuleType)
+        {
+            return RecipeReadResult.Fail(
+                $"recipe format version {BlocksFormatVersion} is not known with rule type {typeName}: " +
+                $"version {BlocksFormatVersion} carries only rule type \"{BlockCatalog.RuleType}\" (a rule type and its numbers are version {FormatVersion})");
+        }
+
+        var unknownRule = ruleProps.Keys.Where(k => k is not ("type" or "entry" or "exit")).Order(StringComparer.Ordinal).ToList();
+        if (unknownRule.Count > 0)
+        {
+            return RecipeReadResult.Fail($"recipe rule has unknown field(s) {string.Join(", ", unknownRule)}");
+        }
+
+        if (!ruleProps.TryGetValue("entry", out var entryElement) || entryElement.ValueKind != JsonValueKind.Array)
+        {
+            return RecipeReadResult.Fail("recipe rule entry must be a list of entry blocks");
+        }
+
+        var entryCount = entryElement.GetArrayLength();
+        if (entryCount == 0 || entryCount > BlockCatalog.MaxEntryBlocks)
+        {
+            return RecipeReadResult.Fail($"recipe rule entry needs 1 to {BlockCatalog.MaxEntryBlocks} entry blocks (got {entryCount})");
+        }
+
+        var entries = new List<EntryBlockSetting>(entryCount);
+        foreach (var item in entryElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                return RecipeReadResult.Fail("recipe rule entry must hold objects of block and numbers");
+            }
+
+            if (Properties(item, out var itemProps) is { } itemDuplicate)
+            {
+                return RecipeReadResult.Fail(itemDuplicate);
+            }
+
+            var unknownItem = itemProps.Keys.Where(k => k is not ("block" or "numbers")).Order(StringComparer.Ordinal).ToList();
+            if (unknownItem.Count > 0)
+            {
+                return RecipeReadResult.Fail($"recipe entry block has unknown field(s) {string.Join(", ", unknownItem)}");
+            }
+
+            if (!itemProps.TryGetValue("block", out var blockElement) || blockElement.ValueKind != JsonValueKind.String)
+            {
+                return RecipeReadResult.Fail("recipe entry block has no block name");
+            }
+
+            var blockName = blockElement.GetString()!;
+            if (!BlockCatalog.TryGetEntry(blockName, out _))
+            {
+                return RecipeReadResult.Fail(
+                    $"entry block {blockName} is not known (this program knows {string.Join(", ", BlockCatalog.Entries.Select(t => t.Name))})");
+            }
+
+            if (!itemProps.TryGetValue("numbers", out var blockNumbers))
+            {
+                return RecipeReadResult.Fail($"recipe entry block {blockName} has no numbers");
+            }
+
+            if (ReadNumbers(blockNumbers, $"recipe entry block {blockName} numbers", out var numbers) is { } problem)
+            {
+                return RecipeReadResult.Fail(problem);
+            }
+
+            entries.Add(new EntryBlockSetting(blockName, numbers));
+        }
+
+        if (!ruleProps.TryGetValue("exit", out var exitElement) || exitElement.ValueKind != JsonValueKind.Object)
+        {
+            return RecipeReadResult.Fail("recipe rule has no exit object");
+        }
+
+        if (Properties(exitElement, out var exitProps) is { } exitDuplicate)
+        {
+            return RecipeReadResult.Fail(exitDuplicate);
+        }
+
+        var switches = new (string Field, string Block)[]
+        {
+            ("previousCloseTarget", BlockCatalog.PreviousCloseTarget),
+            ("vwapTarget", BlockCatalog.VwapTarget)
+        };
+        var unknownExit = exitProps.Keys.Where(k => k != "numbers" && switches.All(s => s.Field != k)).Order(StringComparer.Ordinal).ToList();
+        if (unknownExit.Count > 0)
+        {
+            return RecipeReadResult.Fail($"recipe rule exit has unknown field(s) {string.Join(", ", unknownExit)}");
+        }
+
+        if (!exitProps.TryGetValue("numbers", out var exitNumbersElement))
+        {
+            return RecipeReadResult.Fail("recipe rule exit has no numbers");
+        }
+
+        if (ReadNumbers(exitNumbersElement, "recipe rule exit numbers", out var exitNumbers) is { } exitProblem)
+        {
+            return RecipeReadResult.Fail(exitProblem);
+        }
+
+        var optional = new List<string>();
+        foreach (var (field, block) in switches)
+        {
+            if (!exitProps.TryGetValue(field, out var on))
+            {
+                continue;
+            }
+
+            if (on.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return RecipeReadResult.Fail($"recipe rule exit {field} must be true or false");
+            }
+
+            if (on.ValueKind == JsonValueKind.True)
+            {
+                optional.Add(block);
+            }
+        }
+
+        var setting = new BlockRuleSetting(entries, exitNumbers, optional);
+        if (BlockCatalog.Check(setting) is { } combinationProblem)
+        {
+            return RecipeReadResult.Fail(combinationProblem);
+        }
+
+        // Flat for the log, the status page and the day's virtual result.
+        var flat = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            foreach (var (name, value) in entry.Numbers)
+            {
+                flat[$"{entry.Block}.{name}"] = value;
+            }
+        }
+
+        foreach (var (name, value) in exitNumbers)
+        {
+            flat[name] = value;
+        }
+
+        return new RecipeReadResult(
+            new Recipe(BlocksFormatVersion, id, createdAt, validFrom, validTo, BlockCatalog.RuleType, flat, evidence, sha) { Blocks = setting },
+            null);
+    }
+
+    /// <summary>A JSON object of numbers by name; a message when it is not one.</summary>
+    private static string? ReadNumbers(JsonElement element, string what, out Dictionary<string, decimal> numbers)
+    {
+        numbers = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return $"{what} must be an object";
+        }
+
+        if (Properties(element, out var numberProps) is { } numberDuplicate)
+        {
+            return numberDuplicate;
+        }
+
+        foreach (var (name, value) in numberProps)
+        {
+            if (value.ValueKind != JsonValueKind.Number || !value.TryGetDecimal(out var number))
+            {
+                return $"recipe number {name} is not a number";
+            }
+
+            numbers[name] = number;
+        }
+
+        return null;
     }
 
     private static DateOnly? ReadDate(Dictionary<string, JsonElement> props, string name) =>

@@ -1,6 +1,6 @@
 # 조립식 규칙 (블록 조합) 설계
 
-> **상태: 설계 문서다. 1단계(블록의 틀, 묶는 규칙, 기준 해석기, 옛 두 종류를 블록으로), 2단계(갭, VWAP 진입 블록과 청산 블록 둘), 3단계(RSI 과매도 탈출, 거래량 급증, 시간대 블록)만 코드가 있다** (`src/Stonk.Core/Rules/Blocks`, 시험 `tests/Stonk.Tests/Rules/BlockRuleTests.cs`, `GapVwapBlockTests.cs`, `RsiVolumeTimeBlockTests.cs`). 1.3의 진입 블록 7계열이 모두 `BlockCatalog`에 있다. 그 코드는 아직 아무 곳에서도 부르지 않는다 (레시피와 서버에 잇는 것은 4단계). 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 계산 시간은 이미 잰 값에서 어림한 것이고 새로 잰 것이 아니다. 실제 시세로 얻은 결과는 하나도 없다.
+> **상태: 설계 문서다. 1단계(블록의 틀, 묶는 규칙, 기준 해석기, 옛 두 종류를 블록으로), 2단계(갭, VWAP 진입 블록과 청산 블록 둘), 3단계(RSI 과매도 탈출, 거래량 급증, 시간대 블록), 4단계(레시피 형식 2를 서버가 읽고 돌림)만 코드가 있다** (`src/Stonk.Core/Rules/Blocks`, `src/Stonk.Core/Rules/Recipe.cs`, 시험 `tests/Stonk.Tests/Rules/BlockRuleTests.cs`, `GapVwapBlockTests.cs`, `RsiVolumeTimeBlockTests.cs`, `BlockRecipeTests.cs`, `tests/Stonk.Tests/Virtual/VirtualFillBlockRecipeTests.cs`). 1.3의 진입 블록 7계열이 모두 `BlockCatalog`에 있다. 서버(워커)는 형식 2 레시피를 DryRun의 가상 체결에서만 쓴다. 연구용 쪽(5~9단계)은 아직 없어 `search`는 형식 1만 쓴다. 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 계산 시간은 이미 잰 값에서 어림한 것이고 새로 잰 것이 아니다. 실제 시세로 얻은 결과는 하나도 없다.
 >
 > **과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.** 이 설계가 하려는 것은 "돈 버는 규칙을 찾는다"가 아니라 "과거에 우연히 맞은 규칙을 걸러 내면서 더 넓게 찾는다"이다.
 
@@ -207,6 +207,8 @@
   "evidence": { "note": "EXAMPLE ONLY. 숫자는 지어낸 것이다." }
 }
 ```
+
+**단계 4에서 코드로 정한 것** (위 예와 말을 좁힌 것): `exit`의 `previousCloseTarget`과 `vwapTarget`은 빠지면 `false`이고, 있으면 `true`/`false`만 받는다. 선택 청산은 쓴 순서와 상관없이 1.4의 순서(전일 종가 목표, VWAP 목표)로 묻는다. 형식 2에 `"blocks"`가 아닌 `rule.type`을 쓰면 받지 않는다 (옛 종류는 같은 이름의 블록 하나로 쓴다). 형식 1에 `"blocks"`를 써도 받지 않는다. 로그와 가상 결과에는 숫자를 `<블록>.<숫자>`와 청산 숫자의 한 목록으로 펴서 적는다 ([recipes.md](recipes.md#형식-2-블록-조합)).
 
 받지 않는 것은 버전 1과 같은 태도다: 모르는 칸, 모르는 블록 이름, 빠졌거나 범위 밖인 숫자, 같은 계열의 두 블록, 블록이 0개이거나 4개 이상 (연구용 탐색이 내는 것은 `maxEntryBlocks`개까지다), 시간대 혼자, 함께 둘 수 없는 숫자. 받지 못하면 서버는 매매하지 않는다. 레시피에는 코드나 식을 넣을 수 없고 **서버가 아는 블록의 이름과 숫자만** 들어간다 (이슈 #19의 결정 그대로). 64KB 한도도 같다.
 

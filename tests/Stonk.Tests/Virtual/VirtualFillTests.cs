@@ -442,7 +442,8 @@ public sealed partial class VirtualFillTests : IDisposable
             (int Hour, int Minute)? start = null,
             FakeTimeProvider? time = null,
             RiskConfig? risk = null,
-            decimal cash = 1_000_000m)
+            decimal cash = 1_000_000m,
+            IPreviousCloseProvider? previousClose = null)
         {
             time ??= FakeTimeProvider.FromKst(2026, 12, 16, start!.Value.Hour, start.Value.Minute);
             risk ??= new RiskConfig();
@@ -470,7 +471,8 @@ public sealed partial class VirtualFillTests : IDisposable
                 feedOptions: Options.Create(feedOptions),
                 timeProvider: time,
                 logger: orders.Logs.For<TradingHostedService>(),
-                virtualAccount: orders.Virtual);
+                virtualAccount: orders.Virtual,
+                previousClose: previousClose);
             return new LiveLoop { Service = service, Orders = orders, Bars = bars, Time = time };
         }
 

@@ -1,0 +1,23 @@
+{
+  "kind": "stonk-recipe",
+  "formatVersion": 2,
+  "id": "example-blocks-0001",
+  "createdAt": "2026-12-20T18:00:00+09:00",
+  "validFrom": "2026-12-21",
+  "validTo": "2026-12-31",
+  "rule": {
+    "type": "blocks",
+    "entry": [
+      { "block": "gap-down", "numbers": { "gapPercent": 3.0 } },
+      { "block": "vwap-below", "numbers": { "distancePercent": 1.0 } }
+    ],
+    "exit": {
+      "numbers": { "takeProfitPercent": 2.0, "stopLossPercent": 1.0, "exitByMinute": 300 },
+      "previousCloseTarget": true,
+      "vwapTarget": false
+    }
+  },
+  "evidence": {
+    "note": "EXAMPLE ONLY. The numbers are made-up and were never tested on any data. This says nothing about profit."
+  }
+}

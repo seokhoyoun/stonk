@@ -26,9 +26,13 @@ public sealed class RecipeOptions
 /// <item>Applied only while DryRun is on (virtual fills). With DryRun off the file is
 /// not even read and nothing is signalled: a recipe for real orders needs an
 /// approval step that does not exist yet.</item>
-/// <item>No recipe, an unreadable one, an unknown kind, version or rule type, a number
-/// out of its range, or a day outside its valid dates: nothing is signalled, and
-/// one log line says why (again only when the reason changes).</item>
+/// <item>No recipe, an unreadable one, an unknown kind, version, rule type or block, a
+/// number out of its range, a block combination that is not allowed, or a day outside
+/// its valid dates: nothing is signalled, and one log line says why (again only when
+/// the reason changes).</item>
+/// <item>Format 1 recipes run their rule type's class; format 2 recipes (a block
+/// combination, docs/rule-blocks.md) run the block interpreter. Both are made by
+/// <see cref="Recipe.CreateRule"/>; this class does not tell them apart.</item>
 /// <item>The file is looked at once a minute and read again when it changed. A new
 /// recipe (or the loss of the current one) takes over only when nothing is held
 /// that the current rule bought. Until then the current rule may still sell, but
@@ -195,7 +199,21 @@ public sealed class RecipeStrategy : ITradingStrategy
             return;
         }
 
-        _active = new Loaded(next.Recipe, next.Recipe.CreateRule(RuleSettings.FromRisk(_risk)));
+        ITradingStrategy rule;
+        try
+        {
+            rule = next.Recipe.CreateRule(RuleSettings.FromRisk(_risk));
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            // RecipeFile checked the recipe, so this is not expected. Should it happen, the
+            // recipe is refused like an unreadable one: no rule, nothing signalled, one line.
+            _waiting = RecipeReadResult.Fail($"recipe {next.Recipe.Id} could not be made into a rule: {ex.Message}");
+            _active = null;
+            return;
+        }
+
+        _active = new Loaded(next.Recipe, rule);
         _waiting = null;
         _boughtToday.Clear();
     }
