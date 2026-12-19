@@ -325,6 +325,30 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         }
 
         md.AppendLine();
+        var holdingKeys = table.Accounts.Where(a => a.Where is "IS:revenue" or "IS:cost").ToList();
+        var holdingLines = all
+            .SelectMany(c => c.Periods.Where(p => p.Status == Status.Ok)
+                .SelectMany(p => holdingKeys.SelectMany(a => (p.Lines?.GetValueOrDefault(a.Key) ?? []).Select(l => (Account: a.Label, Line: l))))
+                .Distinct()
+                .Select(x => (c.CorpCode, c.Name, x.Account, x.Line)))
+            .GroupBy(x => (x.Account, x.Line))
+            .Select(g => (g.Key, Companies: g.Select(x => x.CorpCode).Distinct().Count(), Examples: g.Select(x => x.Name).Distinct().Order(StringComparer.Ordinal).Take(5).ToList()))
+            .OrderByDescending(x => x.Companies)
+            .ThenBy(x => x.Key.Account, StringComparer.Ordinal)
+            .ThenBy(x => x.Key.Line, StringComparer.Ordinal)
+            .ToList();
+        md.AppendLine("## 지주사 조정이 가져간 줄");
+        md.AppendLine();
+        md.AppendLine(inv, $"매출액(영업수익) 아래, 매출원가(영업비용) 아래에서 지주사 조정 계정이 가져간 줄 {holdingLines.Count:N0}가지, 회사 수가 많은 앞 80개. 지금 스크리너(WiseReport)는 매출액 안의 지분법이익·금융수익과 매출원가 안의 지분법손실만 뺍니다. 지주사가 아닌 회사의 줄이 많으면 표가 넓은 것입니다.");
+        md.AppendLine();
+        md.AppendLine("| 계정 | 가져간 줄 | 회사 수 | 회사 (앞 5) |");
+        md.AppendLine("| --- | --- | --- | --- |");
+        foreach (var h in holdingLines.Take(80))
+        {
+            md.AppendLine(inv, $"| {Cell(h.Key.Account)} | {Cell(h.Key.Line)} | {h.Companies:N0} | {Cell(string.Join(", ", h.Examples))} |");
+        }
+
+        md.AppendLine();
         return new ReportText(md.ToString(), console);
     }
 

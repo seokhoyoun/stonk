@@ -245,6 +245,65 @@ public sealed class MfHistoryFilingsTests : IDisposable
     }
 
     [Fact]
+    public void LeasesDerivativesAndOtherFinancialLines_GoWhereWiseReportPutsThem()
+    {
+        // WiseReport's tree (cF3002, P_ACCODE): 유동금융부채 holds 파생상품부채, (금융)리스부채, 기타유동금융부채;
+        // 비유동금융부채 the same; 단기금융자산 holds 단기대여금 and 기타단기금융자산; 기타비유동자산 holds 사용권자산
+        // and 퇴직연금 등; 유동성장기부채 the current convertible bonds; 사채 the convertible bonds.
+        var reading = AccountTable.BuiltIn().Read(
+        [
+            L("BS", "ifrs-full_CurrentAssets", "유동자산", 1_000),
+            L("BS", "ifrs-full_OtherCurrentFinancialAssets", "기타유동금융자산", 11),
+            L("BS", Custom, "단기대여금", 12),
+            L("BS", "ifrs-full_NoncurrentAssets", "비유동자산", 2_000),
+            L("BS", "ifrs-full_RightofuseAssets", "사용권자산", 21),
+            L("BS", Custom, "순확정급여자산", 22),
+            L("BS", "ifrs-full_Assets", "자산총계", 3_000),
+            L("BS", "ifrs-full_CurrentLiabilities", "유동부채", 600),
+            L("BS", "ifrs-full_CurrentLeaseLiabilities", "유동리스부채", 31),
+            L("BS", "dart_CurrentDerivativeLiabilities", "파생상품부채", 32),
+            L("BS", Custom, "기타금융부채", 33),
+            L("BS", "dart_CurrentPortionOfConvertibleBonds", "유동성전환사채", 34),
+            L("BS", "ifrs-full_NoncurrentLiabilities", "비유동부채", 400),
+            L("BS", Custom, "리스부채", 41),
+            L("BS", "ifrs-full_OtherNoncurrentFinancialLiabilities", "기타비유동금융부채", 42),
+            L("BS", "dart_ConvertibleBonds", "전환사채", 43),
+            L("BS", Custom, "장기미지급금", 44),
+            L("BS", "ifrs-full_Liabilities", "부채총계", 1_000)
+        ]);
+
+        Assert.Equal(23m, reading.Amounts["ShortTermFinancialAssets"]);
+        Assert.Equal(43m, reading.Amounts["OtherNonCurrentAssets"]);
+        Assert.Equal(96m, reading.Amounts["CurrentFinancialLiabilities"]);
+        Assert.Equal(34m, reading.Amounts["CurrentPortionOfLongTermDebt"]);
+        Assert.Equal(83m, reading.Amounts["NonCurrentFinancialLiabilities"]);
+        Assert.Equal(43m, reading.Amounts["Bonds"]);
+        Assert.Equal(44m, reading.Amounts["LongTermPayables"]);
+        Assert.Empty(reading.Unmatched);
+    }
+
+    [Fact]
+    public void EquityMethodIncomeInRevenue_IsTakenByItsStandardIdOrAnAssociateName_StillOnlyUnderRevenue()
+    {
+        var reading = AccountTable.BuiltIn().Read(
+        [
+            L("IS", "ifrs-full_Revenue", "영업수익", 900),
+            L("IS", "ifrs-full_ShareOfProfitLossOfAssociatesAndJointVenturesAccountedForUsingEquityMethod", "관계기업투자손익", 300),
+            L("IS", Custom, "금융업수익", 40),
+            L("IS", "dart_OperatingExpenses", "영업비용", 500),
+            L("IS", Custom, "관계기업투자손실", 20),
+            L("IS", "dart_OperatingIncomeLoss", "영업이익", 400),
+            L("IS", Custom, "관계기업및공동기업투자이익", 999),
+            L("IS", "ifrs-full_FinanceIncome", "금융수익", 888)
+        ]);
+
+        Assert.Equal(300m, reading.Amounts["EquityMethodIncomeInRevenue"]);
+        Assert.Equal(40m, reading.Amounts["FinancialIncomeInRevenue"]);
+        Assert.Equal(20m, reading.Amounts["EquityMethodLossInCost"]);
+        Assert.Equal(400m, reading.Amounts["OperatingIncome"]);
+    }
+
+    [Fact]
     public void AnEditedTableFile_IsCheckedWhenRead()
     {
         var bad = """{"version":"x","heads":{},"accounts":[]}""";
@@ -330,6 +389,8 @@ public sealed class MfHistoryFilingsTests : IDisposable
             list = new[]
             {
                 Row("20260316000003", "BS", "ifrs-full_CurrentAssets", "유동자산", "1,100,000"),
+                Row("20260316000003", "IS", "ifrs-full_Revenue", "영업수익", "900,000"),
+                Row("20260316000003", "IS", "-표준계정코드 미사용-", "지분법이익", "20,000"),
                 Row("20260316000003", "IS", "dart_OperatingIncomeLoss", "영업이익", "100,000")
             }
         }));
@@ -368,6 +429,7 @@ public sealed class MfHistoryFilingsTests : IDisposable
         Assert.Contains("계정 표 빈칸 비율", report);
         Assert.Contains("| 000010 | 가상전자 | 2 | 2 | 1 | 1 |", report); // one required line missing (the annual's 유동부채), one line no account took
         Assert.Contains("특정금전신탁", report);
+        Assert.Contains("| 매출액 > 지분법이익 (지주사) | (표준계정 없음) 지분법이익 | 1 | 가상전자 |", report);
         Assert.Contains("2025.12 사업", report); // the latest period for today's feed (filed 2026-03-16, today 2026-03-20)
         Assert.Contains("--filing-lag-days 1", report);
     }
@@ -379,14 +441,14 @@ public sealed class MfHistoryFilingsTests : IDisposable
         var tablePath = Path.Combine(_root, "my-accounts.json");
         var builtIn = ReadBuiltIn();
         var edited = builtIn
-            .Replace("\"version\": \"dart-accounts-1\"", "\"version\": \"dart-accounts-1-test\"", StringComparison.Ordinal)
+            .Replace("\"version\": \"dart-accounts-2\"", "\"version\": \"dart-accounts-2-test\"", StringComparison.Ordinal)
             .Replace("\"단기투자증권\"", "\"단기투자증권\", \"특정금전신탁\"", StringComparison.Ordinal);
         File.WriteAllText(tablePath, edited);
 
         var (code, output, error) = await Run("filings", "--accounts", tablePath);
         Assert.True(code == 0, output + error);
         var derived = File.ReadAllText(Path.Combine(Folder, "derived", "filings", Corp + ".json"));
-        Assert.Contains("dart-accounts-1-test", derived);
+        Assert.Contains("dart-accounts-2-test", derived);
         Assert.Contains("\"ShortTermFinancialAssets\": 5000", derived);
         Assert.Contains("| 000010 | 가상전자 | 2 | 2 | 1 | 0 |", File.ReadAllText(Path.Combine(Folder, "reports", "filings.md")));
     }
