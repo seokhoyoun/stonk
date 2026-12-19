@@ -177,6 +177,13 @@ public static class ResearchCommandLine
                               별도를. 자료 없음(013)은 state/none.json 에 적어 다시 묻지 않습니다. 오늘 몫(기본
                               18000건)을 다 쓰면 멈추고 다음 실행이 이어 받습니다. 받지 못한 (회사, 기간) 수와 남은
                               날 수를 reports/dart-fs.md 에 씁니다.
+          mf-history filings [--accounts <계정 표 파일>] [--filing-lag-days N] [--dir <폴더>] [--config <설정 파일>]
+                              --dart-fs 로 받은 재무제표를 계정 표(도구 안의 dart-accounts.json, 또는 --accounts 의
+                              고친 파일)로 읽어 회사마다 derived/filings/<고유번호>.json 에 씁니다: 기간마다 회계기간 끝,
+                              보고서와 접수일(정정 포함), 값이 쓰이기 시작하는 접수일(정정본의 값이면 정정 접수일),
+                              식에 드는 계정, 분기 3개월 영업이익(4분기 = 사업보고서 − 3분기 누적). 부르는 것은 없습니다.
+                              회사마다 찾지 못한 줄의 수, 계정 표 빈칸 비율, 맞추지 못한 줄은 reports/filings.md 에.
+                              --filing-lag-days: 접수일 ≤ 그날 − N일인 보고서만 그날 피드에 (기본 1).
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

@@ -91,12 +91,13 @@ public sealed class DartFinancialStatements(
 
     private sealed record Result(Period Period, Outcome Outcome, string? FsDiv = null, int? Year = null, string? RceptNo = null);
 
-    private sealed record Company(string CorpCode, string Code, string Name, int AccMt, List<DartCompanies.Filing>? Filings);
+    /// <summary>A company tied in <c>state/symbol-map.json</c>, its fiscal year-end month and its report list (null when not all there).</summary>
+    internal sealed record Company(string CorpCode, string Code, string Name, int AccMt, List<DartCompanies.Filing>? Filings);
 
     public async Task<int> RunAsync(DateOnly today, CancellationToken ct)
     {
         var inv = CultureInfo.InvariantCulture;
-        var companies = ReadCompanies();
+        var companies = ReadCompanies(store);
         _none = ReadNone();
 
         var periods = new List<Period>();
@@ -160,7 +161,7 @@ public sealed class DartFinancialStatements(
 
     // ---- what to ask, from step 3's files ----
 
-    private List<Company> ReadCompanies()
+    internal static List<Company> ReadCompanies(MfHistoryStore store)
     {
         if (!store.Exists(DartCompanies.SymbolMapPath))
         {
@@ -181,10 +182,10 @@ public sealed class DartFinancialStatements(
             .OrderBy(e => e.Corp, StringComparer.Ordinal)
             .ToList();
 
-        return linked.Select(e => new Company(e.Corp, e.Code, e.Name, AccMtOf(e.Corp), FilingsOf(e.Corp))).ToList();
+        return linked.Select(e => new Company(e.Corp, e.Code, e.Name, AccMtOf(store, e.Corp), FilingsOf(store, e.Corp))).ToList();
     }
 
-    private int AccMtOf(string corpCode)
+    private static int AccMtOf(MfHistoryStore store, string corpCode)
     {
         var relative = Path.Combine(MfHistoryStore.Raw, "dart", "company", corpCode + ".json.gz");
         if (!store.Exists(relative))
@@ -201,7 +202,7 @@ public sealed class DartFinancialStatements(
     }
 
     /// <summary>The company's report list kept by step 3, every page; null when it is not all there.</summary>
-    private List<DartCompanies.Filing>? FilingsOf(string corpCode)
+    private static List<DartCompanies.Filing>? FilingsOf(MfHistoryStore store, string corpCode)
     {
         var filings = new List<DartCompanies.Filing>();
         for (var page = 1; ; page++)
@@ -290,6 +291,27 @@ public sealed class DartFinancialStatements(
         }
 
         return periods.Values.OrderBy(p => p.EndYear).ThenBy(p => p.EndMonth).ThenBy(p => p.ReprtCode, StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>
+    /// The answer kept for a period (step 5 reads it): consolidated first, then separate, each <c>bsns_year</c> tried,
+    /// the first file whose <c>rcept_no</c> is one of the period's reports. Null when none is on disk.
+    /// </summary>
+    internal static (string FsDiv, int Year, byte[] Body, string RceptNo)? FindAnswer(MfHistoryStore store, Period period)
+    {
+        foreach (var fs in new[] { "CFS", "OFS" })
+        {
+            foreach (var year in period.Years)
+            {
+                var file = FileOf(period.CorpCode, year, period.ReprtCode, fs);
+                if (store.Exists(file) && store.ReadGzip(file) is var body && Matches(body, period) is { } rceptNo)
+                {
+                    return (fs, year, body, rceptNo);
+                }
+            }
+        }
+
+        return null;
     }
 
     // ---- asking ----

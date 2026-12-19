@@ -17,4 +17,9 @@
     <ProjectReference Include="..\Stonk.Screener\Stonk.Screener.csproj" />
   </ItemGroup>
 
+  <!-- mf-history's account table (docs/magic-formula-history.md, 9 step 5): a file so it can be fixed by looking. -->
+  <ItemGroup>
+    <EmbeddedResource Include="MfHistory\dart-accounts.json" LogicalName="Stonk.Backtest.Cli.MfHistory.dart-accounts.json" />
+  </ItemGroup>
+
 </Project>
