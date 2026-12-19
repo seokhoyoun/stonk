@@ -48,7 +48,8 @@ public sealed record ScreenerResult(
     IReadOnlyList<RankedCompany> Ranked,
     int? PreviousCount,
     string? FeedPath = null,
-    string? ReportPath = null);
+    string? ReportPath = null,
+    bool Forced = false);
 
 /// <summary>
 /// One run: collect, rank, check, publish. It never calls the broker; the only network
@@ -66,17 +67,23 @@ public sealed class ScreenerRun(ScreenerSettings settings, IScreenerSources sour
         var generatedAt = new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second, Kst);
         var today = DateOnly.FromDateTime(now.DateTime);
 
+        // The day the numbers are for. Normally today; on a forced run (weekend, holiday) it
+        // becomes the last trading day the sources report, so a day without a market never
+        // gets a ranking of its own.
+        var asOf = today;
+
         ScreenerResult Kept(ScreenerOutcome outcome, string reason, int listed = 0, int above = 0, int candidates = 0,
             SourceCoverage? coverage = null, IReadOnlyList<CompanyOutcome>? outcomes = null,
             IReadOnlyList<RankedCompany>? ranked = null, int? previous = null)
-            => new(outcome, reason, today, generatedAt, listed, above, candidates, coverage, outcomes ?? [], ranked ?? [], previous);
+            => new(outcome, reason, asOf, generatedAt, listed, above, candidates, coverage, outcomes ?? [], ranked ?? [], previous,
+                Forced: settings.Force);
 
-        if (now.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
+        if (!settings.Force && now.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
         {
-            return Kept(ScreenerOutcome.KeptNotTradingDay, $"{today:yyyy-MM-dd} is a weekend");
+            return Kept(ScreenerOutcome.KeptNotTradingDay, $"{today:yyyy-MM-dd} is a weekend (to run once by hand anyway: --force)");
         }
 
-        if (TimeOnly.FromDateTime(now.DateTime) < settings.EarliestRunKst)
+        if (!settings.Force && TimeOnly.FromDateTime(now.DateTime) < settings.EarliestRunKst)
         {
             return Kept(ScreenerOutcome.KeptTooEarly,
                 $"it is {now:HH:mm} Korean time; the day's prices are final only after {settings.EarliestRunKst:HH:mm}");
@@ -106,10 +113,22 @@ public sealed class ScreenerRun(ScreenerSettings settings, IScreenerSources sour
 
         // 2. Is today a trading day? Naver's and Daum's last trade dates must both be today.
         var naverDate = above.Take(10).Select(s => s.TradeDate).Max();
-        if (naverDate != today)
+        if (settings.Force && naverDate is { } last && last <= today)
+        {
+            // Forced: the numbers belong to the last trading day, whatever today is.
+            asOf = last;
+            if (asOf == today && TimeOnly.FromDateTime(now.DateTime) < settings.EarliestRunKst)
+            {
+                return Kept(ScreenerOutcome.KeptTooEarly,
+                    $"it is {now:HH:mm} Korean time; the day's prices are final only after {settings.EarliestRunKst:HH:mm}",
+                    listed.Count, above.Count);
+            }
+        }
+
+        if (naverDate != asOf)
         {
             return Kept(ScreenerOutcome.KeptNotTradingDay,
-                $"Naver's last trade date is {Describe(naverDate)}, not {today:yyyy-MM-dd}: not a trading day (or in doubt)",
+                $"Naver's last trade date is {Describe(naverDate)}, not {asOf:yyyy-MM-dd}: not a trading day (or in doubt)",
                 listed.Count, above.Count);
         }
 
@@ -121,10 +140,10 @@ public sealed class ScreenerRun(ScreenerSettings settings, IScreenerSources sour
                 listed.Count, above.Count);
         }
 
-        if (largestDaum.TradeDate != today)
+        if (largestDaum.TradeDate != asOf)
         {
             return Kept(ScreenerOutcome.KeptNotTradingDay,
-                $"Daum's last trade date is {Describe(largestDaum.TradeDate)}, not {today:yyyy-MM-dd}: not a trading day (or in doubt)",
+                $"Daum's last trade date is {Describe(largestDaum.TradeDate)}, not {asOf:yyyy-MM-dd}: not a trading day (or in doubt)",
                 listed.Count, above.Count);
         }
 
@@ -237,13 +256,13 @@ public sealed class ScreenerRun(ScreenerSettings settings, IScreenerSources sour
         }
 
         // 7. Publish: checked with the worker's own reader, then renamed into place.
-        var feed = FeedBuilder.Build(ranked, today, generatedAt, settings.MinMarketCapKrw);
+        var feed = FeedBuilder.Build(ranked, asOf, generatedAt, settings.MinMarketCapKrw);
         try
         {
             var path = await FeedPublisher.PublishAsync(feed, settings.FeedDirectory, ct).ConfigureAwait(false);
             return new ScreenerResult(ScreenerOutcome.Published,
-                $"{ranked.Count} companies ranked", today, generatedAt, listed.Count, above.Count, candidates.Count,
-                coverage, outcomes, ranked, previous, path);
+                $"{ranked.Count} companies ranked", asOf, generatedAt, listed.Count, above.Count, candidates.Count,
+                coverage, outcomes, ranked, previous, path, Forced: settings.Force);
         }
         catch (FeedPublishException ex)
         {

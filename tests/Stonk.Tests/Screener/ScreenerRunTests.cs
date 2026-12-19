@@ -130,6 +130,60 @@ public sealed class ScreenerRunTests : IDisposable
     }
 
     [Fact]
+    public async Task ForcedOnAWeekend_RanksTheLastTradingDay_NotTheWeekendDate()
+    {
+        var fake = FakeSources.WithCompanies(120);
+        var settings = _settings with { Force = true };
+
+        var result = await RunAsync(fake, FakeTimeProvider.FromKst(2026, 12, 19, 16, 5), settings);
+
+        Assert.Equal(ScreenerOutcome.Published, result.Outcome);
+        Assert.True(result.Forced);
+        Assert.Equal(new DateOnly(2026, 12, 18), result.Date);
+        var feed = await ReadWithWorkerReaderAsync(Latest, FakeTimeProvider.FromKst(2026, 12, 19, 16, 6));
+        Assert.NotNull(feed);
+        Assert.Equal(new DateOnly(2026, 12, 18), feed.AsOfDate);
+        Assert.True(File.Exists(Path.Combine(_settings.FeedDirectory, "history", "2026-12-18.json")));
+        Assert.False(File.Exists(Path.Combine(_settings.FeedDirectory, "history", "2026-12-19.json")));
+
+        var report = ReportWriter.Render(result);
+        Assert.Contains("기준일: 2026-12-18", report);
+        Assert.Contains("--force", report);
+        Assert.EndsWith("magic-formula-2026-12-18.md", ReportWriter.FileName(result.Date));
+    }
+
+    [Fact]
+    public async Task ForcedOnAWeekend_StillKeepsTheFeed_WhenTheTwoSourcesDisagree()
+    {
+        PutOldFeed(80);
+        var before = File.ReadAllBytes(Latest);
+        var fake = FakeSources.WithCompanies(120);
+        fake.DaumTradeDate = "20261217";
+
+        var result = await RunAsync(fake, FakeTimeProvider.FromKst(2026, 12, 19, 16, 5), _settings with { Force = true });
+
+        Assert.Equal(ScreenerOutcome.KeptNotTradingDay, result.Outcome);
+        Assert.Equal(before, File.ReadAllBytes(Latest));
+    }
+
+    [Fact]
+    public async Task ForcedOnAWeekdayBeforeTheClose_StillWaitsForTheClose()
+    {
+        var fake = FakeSources.WithCompanies(120);
+        var result = await RunAsync(fake, FakeTimeProvider.FromKst(2026, 12, 18, 14, 0), _settings with { Force = true });
+        Assert.Equal(ScreenerOutcome.KeptTooEarly, result.Outcome);
+        Assert.False(File.Exists(Latest));
+    }
+
+    [Fact]
+    public async Task TheWeekendMessage_PointsToForce()
+    {
+        var result = await RunAsync(FakeSources.WithCompanies(120), FakeTimeProvider.FromKst(2026, 12, 19, 16, 5));
+        Assert.Contains("--force", result.Reason);
+        Assert.False(result.Forced);
+    }
+
+    [Fact]
     public async Task BeforeTheClose_DoesNothing()
     {
         var fake = FakeSources.WithCompanies(120);
