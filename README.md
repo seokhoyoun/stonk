@@ -192,3 +192,24 @@ dotnet run --project src/Stonk.Backtest.Cli -- run --data <묶음 파일> --out 
 ## 릴리스
 
 `main`의 커밋에 `v*` 태그(예: `v0.1.0`)를 푸시하면 서버용 `linux-x64`, `linux-arm64` 자체 포함 묶음, 연구용 PC 도구(`stonk-research`의 `win-x64` zip과 `linux-x64` tar.gz), 체크섬이 GitHub Release로 올라갑니다. 서버는 릴리스를 당겨 가 교체합니다. 기본 설정에서는 장중에도 바로 교체합니다 (교체는 매매 프로그램의 재시작입니다. 주문 기록은 파일에 남으므로 낸 주문과 보유는 잊지 않습니다). 교체 금지 시간과 승인은 선택 기능입니다. 자세한 내용은 [docs/release.md](docs/release.md)를 참고하세요. 서버 설치와 자동 업데이트 스크립트(`deploy/linux/`)는 [docs/server-setup.md](docs/server-setup.md)를 참고하세요.
+
+## 이슈 제목 규칙
+
+제목 형식: `#<이슈 번호>-<Area>: <내용>`
+
+예: `#69-Server: magic-formula 수동 강제 실행 옵션 (주말 테스트용)`
+
+번호는 이슈를 만든 뒤에야 알 수 있습니다. 먼저 `<Area>: <내용>`으로 만들고, 바로 `gh issue edit <번호> --title "#<번호>-<Area>: <내용>"`으로 앞에 `#<번호>-`를 붙입니다.
+
+Area는 영어로만 씁니다.
+
+| Area | 쓰는 경우 |
+| --- | --- |
+| Server | 서버에서 켜거나 설치, 서버 코드 |
+| Research | 연구용 PC와 연구용 도구 `stonk-research` |
+| Design | 설계, 정할 것 |
+| Result | 실행 결과 보고 |
+| Bug | 고장, 오류 |
+| Process | 일하는 방식, 소통 |
+
+누가 움직이는지는 제목이 아니라 라벨(`to-ops` / `to-dev`)로 나타냅니다. 소통 규칙은 이슈 #53을 참고하세요.
