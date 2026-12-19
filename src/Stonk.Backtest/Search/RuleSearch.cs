@@ -99,11 +99,22 @@ public sealed record SearchSettings
 
     /// <summary>
     /// Searches block combinations, structure and numbers together (docs/rule-blocks.md 2.1,
-    /// 2.2), instead of the numbers of each old rule type. Off by default until the search
-    /// writes format 2 recipes (step 9); a combination the old format cannot carry is not
-    /// written as a recipe.
+    /// 2.2), instead of the numbers of each old rule type. Off by default; with it on the
+    /// recipe is format 2 unless <see cref="RecipeFormat"/> says 1.
     /// </summary>
     public bool Blocks { get; init; }
+
+    /// <summary>
+    /// The recipe format the search writes (docs/rule-blocks.md 4.4, step 9): 1 (a rule type
+    /// and its numbers; a chosen block combination no old type is the same as is then
+    /// no-trade) or 2 (a block combination; an old rule type as its own block, 1.5).
+    /// <c>null</c> for the search's own: 2 with <see cref="Blocks"/>, 1 without. It only
+    /// changes what is written, not the search, so it is not in the fingerprint.
+    /// </summary>
+    public int? RecipeFormat { get; init; }
+
+    /// <summary>The format the recipe is written in: <see cref="RecipeFormat"/>, or the search's own.</summary>
+    public int WrittenRecipeFormat => RecipeFormat ?? (Blocks ? RecipeFile.BlocksFormatVersion : RecipeFile.FormatVersion);
 
     /// <summary>Most entry blocks a combination of the structure search has (<c>maxEntryBlocks</c>, the owner's decision: 2).</summary>
     public int MaxEntryBlocks { get; init; } = 2;
@@ -148,6 +159,11 @@ public sealed record SearchSettings
         if (Threads < 1)
         {
             throw new ArgumentException("At least 1 thread is needed.");
+        }
+
+        if (RecipeFormat is { } format && format != RecipeFile.FormatVersion && format != RecipeFile.BlocksFormatVersion)
+        {
+            throw new ArgumentException($"The recipe format must be {RecipeFile.FormatVersion} or {RecipeFile.BlocksFormatVersion}.");
         }
 
         if (Blocks)

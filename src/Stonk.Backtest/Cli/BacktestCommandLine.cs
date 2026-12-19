@@ -338,7 +338,8 @@ public static partial class BacktestCommandLine
             Threads = options.Int("threads") ?? cpu.Threads,
             RuleTypes = typesText is null ? null : SplitList(typesText),
             Blocks = OnOff(options, "blocks") ?? defaults.Blocks,
-            MaxEntryBlocks = options.Int("max-entry-blocks") ?? defaults.MaxEntryBlocks
+            MaxEntryBlocks = options.Int("max-entry-blocks") ?? defaults.MaxEntryBlocks,
+            RecipeFormat = options.Int("recipe-format")
         };
         var recipeId = options.Value("recipe-id");
         var validFrom = options.Date("valid-from");
@@ -998,7 +999,9 @@ public static partial class BacktestCommandLine
                                      이어서 돕니다. off 면 처음부터 돌고 그 파일을 새로 씁니다.
           --types <a,b>              찾을 규칙 종류 (기본 숫자가 있는 모든 종류). --blocks on 이면 쓸 진입 블록 (기본 모든 블록).
           --blocks <on|off>          블록 조합의 구조와 숫자를 함께 찾습니다 (기본 off. docs/rule-blocks.md).
-                                     레시피는 아직 형식 1만 씁니다: 1등이 옛 종류와 같은 조합이 아니면 no-trade.
+                                     on 이면 레시피를 형식 2(블록 조합)로 씁니다. 서버가 v0.14.0 이상이어야 읽습니다.
+          --recipe-format <1|2>      레시피 형식 (기본: --blocks on 이면 2, 아니면 1). 1 이면 1등이 옛 종류와 같은
+                                     조합이 아닐 때 no-trade, 2 면 옛 종류도 같은 이름의 블록 하나로 씁니다.
           --max-entry-blocks <N>     --blocks on 일 때 진입 블록을 몇 개까지 AND로 묶을지 (1~3, 기본 2).
           --recipe-id <id>           레시피 id (기본 search-<기간 끝 YYYYMMDD>-seed<씨앗>).
           --valid-from, --valid-to <YYYY-MM-DD>

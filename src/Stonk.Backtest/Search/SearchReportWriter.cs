@@ -7,6 +7,12 @@ using Stonk.Core.Rules.Blocks;
 
 namespace Stonk.Backtest.Search;
 
+/// <summary>What a search's recipe carries (<see cref="SearchReportWriter.RuleToWrite(SearchOutcome)"/>).</summary>
+/// <param name="FormatVersion">1 (a rule type and its numbers) or 2 (a block combination).</param>
+/// <param name="Numbers">For format 2 the combination's numbers flat, as the server logs them.</param>
+/// <param name="Blocks">The block combination of a format 2 recipe; <c>null</c> for format 1.</param>
+public sealed record RecipeRule(int FormatVersion, string RuleType, IReadOnlyDictionary<string, decimal> Numbers, BlockRuleSetting? Blocks);
+
 /// <summary>The recipe's own fields that do not come from the search.</summary>
 /// <param name="ValidFrom">First trading day the server may use it (inclusive).</param>
 /// <param name="ValidTo">Last trading day the server may use it (inclusive).</param>
@@ -80,9 +86,13 @@ public static class SearchReportWriter
         return report;
     }
 
-    /// <summary>Why a chosen block combination is not written: the search writes format 1 until step 9.</summary>
+    /// <summary>Why a chosen block combination is not written when the search was told to write format 1 only.</summary>
     public const string NeedsFormat2 =
-        "the chosen candidate is a block combination that only a format 2 recipe can carry; the search writes format 1 recipes until step 9 of docs/rule-blocks.md";
+        "the chosen candidate is a block combination that only a format 2 recipe can carry, and the search was told to write format 1 recipes only (--recipe-format 1)";
+
+    /// <summary>Why a chosen candidate is not written when it cannot be put as a block combination (not expected to happen).</summary>
+    public const string NotABlockCombination =
+        "the chosen candidate cannot be written as a block combination the server accepts";
 
     /// <summary>
     /// The candidate as a format 1 rule: an old rule type as it is, a block combination of
@@ -111,29 +121,72 @@ public static class SearchReportWriter
         return type.Check(numbers) is null ? (type.Name, numbers) : null;
     }
 
+    /// <summary>
+    /// The candidate as a format 2 rule: a block combination as it is, an old rule type as
+    /// its own block (docs/rule-blocks.md 1.5). <c>null</c> when that is not a combination
+    /// <see cref="BlockCatalog.Check"/> accepts.
+    /// </summary>
+    public static BlockRuleSetting? FormatTwoRule(SearchCandidate candidate)
+    {
+        ArgumentNullException.ThrowIfNull(candidate);
+        var blocks = candidate.Blocks ?? BlockCatalog.FromRuleType(candidate.RuleType, candidate.Numbers);
+        return blocks is not null && BlockCatalog.Check(blocks) is null ? blocks : null;
+    }
+
+    /// <summary>
+    /// What the recipe carries, in the format the search writes
+    /// (<see cref="SearchSettings.WrittenRecipeFormat"/>); <c>null</c> for no-trade. The one
+    /// place that chooses the format: a later format (docs/holding-period.md, format 3) is
+    /// chosen here too.
+    /// </summary>
+    public static RecipeRule? RuleToWrite(SearchOutcome outcome)
+    {
+        ArgumentNullException.ThrowIfNull(outcome);
+        if (outcome.Chosen is not { } chosen)
+        {
+            return null;
+        }
+
+        if (outcome.Settings.WrittenRecipeFormat == RecipeFile.BlocksFormatVersion)
+        {
+            return FormatTwoRule(chosen) is { } blocks
+                ? new RecipeRule(RecipeFile.BlocksFormatVersion, BlockCatalog.RuleType, RuleSearch.FlatNumbers(blocks), blocks)
+                : null;
+        }
+
+        return FormatOneRule(chosen) is { } rule ? new RecipeRule(RecipeFile.FormatVersion, rule.RuleType, rule.Numbers, null) : null;
+    }
+
     public static byte[] FormatRecipe(SearchOutcome outcome, RecipeStamp stamp)
     {
-        var rule = outcome.Chosen is { } picked ? FormatOneRule(picked) : null;
+        var rule = RuleToWrite(outcome);
         using var stream = new MemoryStream();
         using (var json = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
         {
             json.WriteStartObject();
             json.WriteString("kind", RecipeFile.Kind);
-            json.WriteNumber("formatVersion", RecipeFile.FormatVersion);
+            json.WriteNumber("formatVersion", rule?.FormatVersion ?? RecipeFile.FormatVersion);
             json.WriteString("id", stamp.Id);
             json.WriteString("createdAt", stamp.CreatedAt.ToString("yyyy-MM-dd'T'HH:mm:sszzz", Invariant));
             json.WriteString("validFrom", Day(stamp.ValidFrom));
             json.WriteString("validTo", Day(stamp.ValidTo));
-            json.WriteStartObject("rule");
-            json.WriteString("type", rule?.RuleType ?? RuleCatalog.NoTrade);
-            json.WriteStartObject("numbers");
-            foreach (var (name, value) in rule?.Numbers ?? new Dictionary<string, decimal>())
+            if (rule?.Blocks is { } blocks)
             {
-                json.WriteNumber(name, value);
+                WriteBlocksRule(json, blocks);
             }
+            else
+            {
+                json.WriteStartObject("rule");
+                json.WriteString("type", rule?.RuleType ?? RuleCatalog.NoTrade);
+                json.WriteStartObject("numbers");
+                foreach (var (name, value) in rule?.Numbers ?? new Dictionary<string, decimal>())
+                {
+                    json.WriteNumber(name, value);
+                }
 
-            json.WriteEndObject();
-            json.WriteEndObject();
+                json.WriteEndObject();
+                json.WriteEndObject();
+            }
 
             json.WriteStartObject("evidence");
             json.WriteString("note", NoPromise);
@@ -182,6 +235,46 @@ public static class SearchReportWriter
 
         stream.WriteByte((byte)'\n');
         return stream.ToArray();
+    }
+
+    /// <summary>
+    /// The <c>rule</c> of a format 2 recipe (docs/recipes.md): the entry blocks in the
+    /// combination's order, each block's numbers and the exit numbers in the catalog's
+    /// order, and both optional exits written out as true or false.
+    /// </summary>
+    private static void WriteBlocksRule(Utf8JsonWriter json, BlockRuleSetting blocks)
+    {
+        json.WriteStartObject("rule");
+        json.WriteString("type", BlockCatalog.RuleType);
+        json.WriteStartArray("entry");
+        foreach (var entry in blocks.Entry)
+        {
+            BlockCatalog.TryGetEntry(entry.Block, out var type);
+            json.WriteStartObject();
+            json.WriteString("block", entry.Block);
+            json.WriteStartObject("numbers");
+            foreach (var number in type!.Numbers)
+            {
+                json.WriteNumber(number.Name, entry.Numbers[number.Name]);
+            }
+
+            json.WriteEndObject();
+            json.WriteEndObject();
+        }
+
+        json.WriteEndArray();
+        json.WriteStartObject("exit");
+        json.WriteStartObject("numbers");
+        foreach (var number in BlockCatalog.ExitNumbers)
+        {
+            json.WriteNumber(number.Name, blocks.ExitNumbers[number.Name]);
+        }
+
+        json.WriteEndObject();
+        json.WriteBoolean("previousCloseTarget", blocks.OptionalExits.Contains(BlockCatalog.PreviousCloseTarget, StringComparer.Ordinal));
+        json.WriteBoolean("vwapTarget", blocks.OptionalExits.Contains(BlockCatalog.VwapTarget, StringComparer.Ordinal));
+        json.WriteEndObject();
+        json.WriteEndObject();
     }
 
     public static string FormatRanking(SearchOutcome outcome)
@@ -313,8 +406,8 @@ public static class SearchReportWriter
                 WritePart(json, "holdout", holdout);
             }
 
-            // What the recipe says: a choice it cannot carry (a block combination before step 9) is no-trade there too.
-            var written = outcome.Chosen is { } choice && FormatOneRule(choice) is not null ? choice : null;
+            // What the recipe says: a choice it cannot carry (a block combination with --recipe-format 1) is no-trade there too.
+            var written = RuleToWrite(outcome) is not null ? outcome.Chosen : null;
             json.WriteString("chosen", written?.Key ?? RuleCatalog.NoTrade);
             if (written is null)
             {
@@ -440,14 +533,18 @@ public static class SearchReportWriter
 
         AppendCriteria(b, outcome);
         b.AppendLine();
-        if (outcome.Chosen is { } chosen && FormatOneRule(chosen) is { } rule)
+        if (outcome.Chosen is { } chosen && RuleToWrite(outcome) is { } rule)
         {
-            b.AppendLine($"레시피: {rule.RuleType} {Numbers(rule.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다).");
+            b.AppendLine(rule.Blocks is { } blocks
+                ? $"레시피 (형식 2, 블록 조합): {DescribeBlocks(blocks)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다)."
+                : $"레시피: {rule.RuleType} {Numbers(rule.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다).");
         }
         else if (outcome.Chosen is { } combination)
         {
             b.AppendLine($"레시피: no-trade (매매하지 않음). 1등 {Describe(combination)}은 내보내는 기준을 모두 만족했지만,");
-            b.AppendLine("  블록 조합은 레시피 형식 2로만 쓸 수 있고 탐색은 9단계 전까지 형식 1만 씁니다 (docs/rule-blocks.md).");
+            b.AppendLine(outcome.Settings.WrittenRecipeFormat == RecipeFile.FormatVersion
+                ? "  블록 조합은 레시피 형식 2로만 쓸 수 있는데 --recipe-format 1로 형식 1만 쓰게 했습니다 (docs/rule-blocks.md 4.4)."
+                : "  서버가 받는 블록 조합으로 쓸 수 없습니다.");
         }
         else if (outcome.Picked is not null)
         {
@@ -471,7 +568,7 @@ public static class SearchReportWriter
 
     private static string NoTradeReason(SearchOutcome outcome) =>
         outcome.Chosen is not null
-            ? NeedsFormat2
+            ? outcome.Settings.WrittenRecipeFormat == RecipeFile.FormatVersion ? NeedsFormat2 : NotABlockCombination
             : outcome.Picked is not null
             ? "the top ranked candidate did not meet every condition on the held-back last stretch: " + NotMetText(outcome)
             : outcome.Ranked.Count == 0
@@ -701,6 +798,14 @@ public static class SearchReportWriter
         c.Blocks is { OptionalExits.Count: > 0 } blocks
             ? $"{c.RuleType} {Numbers(c.Numbers)} + {string.Join(", ", blocks.OptionalExits)}"
             : $"{c.RuleType} {Numbers(c.Numbers)}";
+
+    /// <summary>A format 2 recipe's rule in one line: the entry blocks with their numbers, the exit numbers and the optional exits.</summary>
+    private static string DescribeBlocks(BlockRuleSetting blocks)
+    {
+        var entry = string.Join(" & ", blocks.Entry.Select(e => $"{e.Block} {Numbers(e.Numbers)}"));
+        var exits = blocks.OptionalExits.Count == 0 ? "" : " + " + string.Join(", ", blocks.OptionalExits);
+        return $"{entry}, 청산 {Numbers(blocks.ExitNumbers)}{exits}";
+    }
 
     private static string Numbers(IReadOnlyDictionary<string, decimal> numbers) =>
         "[" + string.Join(", ", numbers.Select(n => $"{n.Key}={n.Value.ToString("0.###", Invariant)}")) + "]";
