@@ -479,6 +479,11 @@ public sealed class MfHistoryDartFsTests : IDisposable
 
         public HttpResponseMessage Answer(HttpRequestMessage request)
         {
+            if (OpenDartShape.RefuseWithoutUserAgent(request) is { } refused)
+            {
+                return refused;
+            }
+
             var uri = request.RequestUri!;
             if (Refuse is { } status)
             {

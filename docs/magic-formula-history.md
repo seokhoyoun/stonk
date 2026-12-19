@@ -488,7 +488,7 @@ printf '%s' '<data.go.kr 디코딩 키>' > ~/.config/stonk-research/datago-api-k
 
 ### 프록시 (연구용 PC에서 DART가 바로 열리지 않을 때)
 
-DART는 해외 주소에서 오는 연결을 끊는 일이 있습니다 (#56: `corpCode.xml (연결 오류 (InvalidResponse))`). 그럴 때는 한국 주소를 거쳐 나가게 합니다. `stonk-research`의 바깥 호출(DART, data.go.kr, 네이버, 새 릴리스 확인)은 모두 표준 환경 변수를 따릅니다.
+#56의 `corpCode.xml (연결 오류 (InvalidResponse))`는 네트워크 탓이 아니었습니다: OpenDART는 User-Agent가 없는 요청에 어느 API든 `302 Found`(`/error1.html`로, 본문 없음)로 답하는데, .NET은 User-Agent를 보내지 않고 curl은 보냅니다 (같은 키로 curl은 되고 이 도구만 안 되던 까닭. 운영 PC에서 302가 아니라 `InvalidResponse`로 보인 까닭은 확인하지 못했습니다). 이제 `DartClient`는 모든 호출에 `User-Agent: stonk-research/1`을 보냅니다. 3xx(보낸 곳의 경로와 함께), .NET이 읽지 못하는 HTTP 응답(무엇이 틀렸는지 .NET이 하는 말 그대로), 풀 수 없는 본문은 다시 묻지 않고 그대로 적습니다 (키는 가림). 그래도 DART가 해외 주소에서 오는 연결을 받지 않을 때는 한국 주소를 거쳐 나가게 합니다. `stonk-research`의 바깥 호출(DART, data.go.kr, 네이버, 새 릴리스 확인)은 모두 표준 환경 변수를 따릅니다.
 
 | 변수 | 뜻 |
 | --- | --- |

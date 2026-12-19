@@ -492,6 +492,11 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
 
         public HttpResponseMessage Answer(HttpRequestMessage request)
         {
+            if (OpenDartShape.RefuseWithoutUserAgent(request) is { } refused)
+            {
+                return refused;
+            }
+
             var uri = request.RequestUri!;
             if (Refuse is { } status)
             {
@@ -509,7 +514,7 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
             switch (uri.AbsolutePath)
             {
                 case "/api/corpCode.xml":
-                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(CorpCodeZip()) };
+                    return OpenDartShape.CorpCodeZip(CorpCodeZip());
                 case "/api/company.json":
                     var c = Companies.Single(x => x.Corp == corp);
                     return Json(JsonSerializer.Serialize(new

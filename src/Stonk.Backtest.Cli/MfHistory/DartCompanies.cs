@@ -284,7 +284,8 @@ public sealed partial class DartCompanies(
             }
             else if (answer.Outcome == DartOutcome.Ok)
             {
-                _failures.Add("corpCode.xml (zip이 아닌 답)");
+                var (status, message) = answer.Body is { } body ? DartClient.StatusOf(body) : (null, null);
+                _failures.Add($"corpCode.xml (zip이 아닌 답: status={status ?? "없음"} message={message})");
             }
             else
             {
