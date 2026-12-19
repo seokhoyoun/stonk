@@ -51,6 +51,12 @@ public sealed class ResearchConfig
     /// </summary>
     public string? MfHistoryDartUrl { get; init; }
 
+    /// <summary>
+    /// How to connect to OpenDART when the defaults do not go through (issue #56; <c>mf-history diag dart</c> shows
+    /// which to change): <c>{"keepAlive": false, "tls": "1.2", "userAgent": "…", "ipv4Only": true, "compression": false}</c>.
+    /// </summary>
+    public Stonk.Backtest.Cli.MfHistory.DartConnectionSettings? MfHistoryDartConnection { get; init; }
+
     public const string DefaultFolder = "stonk-data";
 
     public static string DefaultPath()
