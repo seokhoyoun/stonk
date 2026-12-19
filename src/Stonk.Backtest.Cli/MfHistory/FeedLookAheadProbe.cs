@@ -166,9 +166,9 @@ public static class FeedLookAheadProbe
     }
 
     /// <summary>
-    /// A company's periods as D saw them, plus nonsense: a period whose values D could not know is dropped (every
-    /// other one) or kept with scrambled amounts and its dates pushed later; a quarter D could not know is
-    /// scrambled; report lines filed after D − lag are dropped.
+    /// A company's periods as D saw them, plus nonsense: a period whose values D could not know is kept with scrambled
+    /// amounts and its dates pushed later, or, when none of its reports was filed by D − lag either, dropped (every
+    /// other one); a quarter D could not know is scrambled; report lines filed after D − lag are dropped.
     /// </summary>
     public static List<DartFilings.FilingPeriod> CutPeriods(IReadOnlyList<DartFilings.FilingPeriod> periods, DateOnly day, int lag)
     {
@@ -181,7 +181,9 @@ public static class FeedLookAheadProbe
             var reports = p.Reports.Where(r => PointInTime.InFeedOf(r.Filed, day, lag)).ToList();
             if (!Known(p.ValuesFiled))
             {
-                if (unknown++ % 2 == 0)
+                // A period with a report filed by D − lag was public that day (its existence and dates, not its
+                // values: P3), so it stays; only a period nobody had filed yet may vanish.
+                if (reports.Count == 0 && unknown++ % 2 == 0)
                 {
                     continue;
                 }

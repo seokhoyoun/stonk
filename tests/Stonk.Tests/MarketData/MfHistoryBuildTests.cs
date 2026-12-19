@@ -79,7 +79,9 @@ public sealed class MfHistoryBuildTests : IDisposable
 
     /// <summary>Company 0 also has a preferred share; 1 is a bank by its industry code, 2 a holding company (kept),
     /// 3 a financial holding by its name, 4 a SPAC, 5 mixes consolidated and separate, 6 has its 2025.09 values from
-    /// a correction filed on 2025-11-20 (P3).</summary>
+    /// a correction filed on 2025-11-20 (P3), 7 its 2025.06 values from a correction filed on 2025-11-20 (P3: it
+    /// stands a quarter behind until then), 8 equity-method income in revenue larger than its operating income
+    /// (left out, adjusted EBIT &lt;= 0), 9 reports in dollars from 2025.06 (left out, not the old won periods).</summary>
     private static string Name(int i) => i switch
     {
         2 => "가상홀딩스",
@@ -219,6 +221,16 @@ public sealed class MfHistoryBuildTests : IDisposable
                 quarter["EquityMethodIncomeInRevenue"] = 1 * Billion; // the holding adjustment
             }
 
+            SortedDictionary<string, List<string>>? lines = null;
+            if (i == 8)
+            {
+                quarter["EquityMethodIncomeInRevenue"] = 100 * Billion;
+                lines = new SortedDictionary<string, List<string>>(StringComparer.Ordinal)
+                {
+                    ["EquityMethodIncomeInRevenue"] = ["(표준계정 없음) 지분법이익"]
+                };
+            }
+
             return new DartFilings.FilingPeriod(
                 end, reprt, DartFinancialStatements.ReprtName(reprt), $"{y}-12",
                 reports ?? [new DartFilings.Report($"{filed:yyyyMMdd}{i:D6}", "보고서", filed, false)],
@@ -235,13 +247,36 @@ public sealed class MfHistoryBuildTests : IDisposable
                 Cumulative: new SortedDictionary<string, decimal>(StringComparer.Ordinal),
                 Quarter: quarter,
                 QuarterKnownFrom: filed,
-                Blank: []);
+                Blank: [],
+                Lines: lines);
+        }
+
+        if (i == 7)
+        {
+            result.Add(P(2024, 6, "11012", D(2024, 8, 14)));
         }
 
         result.Add(P(2024, 9, "11014", D(2024, 11, 14)));
         result.Add(P(2024, 12, "11011", D(2025, 3, 14)));
         result.Add(P(2025, 3, "11013", D(2025, 5, 15)));
-        result.Add(P(2025, 6, "11012", D(2025, 8, 14), fs: i == 5 ? "OFS" : "CFS"));
+        if (i == 7)
+        {
+            // P3: the half-year report's values are a correction's, filed on 2025-11-20 (after the 2025.09 report).
+            var correction = D(2025, 11, 20);
+            result.Add(P(2025, 6, "11012", correction, reports:
+            [
+                new DartFilings.Report("20250814000007", "반기보고서 (2025.06)", D(2025, 8, 14), false),
+                new DartFilings.Report("20251120000007", "[기재정정]반기보고서 (2025.06)", correction, true)
+            ]) with { ValuesFromCorrection = true });
+        }
+        else if (i == 9)
+        {
+            result.Add(P(2025, 6, "11012", D(2025, 8, 14)) with { Status = DartFilings.Status.NotKrw });
+        }
+        else
+        {
+            result.Add(P(2025, 6, "11012", D(2025, 8, 14), fs: i == 5 ? "OFS" : "CFS"));
+        }
 
         var filed = i % 2 == 0 ? Wednesday : Friday;
         if (i == 6)
@@ -253,6 +288,10 @@ public sealed class MfHistoryBuildTests : IDisposable
                 new DartFilings.Report("20251112000006", "분기보고서 (2025.09)", Wednesday, false),
                 new DartFilings.Report("20251120000006", "[기재정정]분기보고서 (2025.09)", correction, true)
             ]) with { ValuesFromCorrection = true });
+        }
+        else if (i == 9)
+        {
+            result.Add(P(2025, 9, "11014", filed) with { Status = DartFilings.Status.NotKrw });
         }
         else
         {
@@ -292,7 +331,7 @@ public sealed class MfHistoryBuildTests : IDisposable
         Assert.Equal("selffund-4196-classic-magic-formula", feed.GetProperty("methodology").GetString());
         Assert.Equal("2025-11-17", feed.GetProperty("asOfDate").GetString());
         Assert.Equal("2025-11-17T23:59:00+09:00", feed.GetProperty("generatedAt").GetString());
-        Assert.Equal("stonk-mf-history-20251117-build1-dart-accounts-1", feed.GetProperty("sourceDocId").GetString());
+        Assert.Equal("stonk-mf-history-20251117-build2-dart-accounts-1", feed.GetProperty("sourceDocId").GetString());
 
         // --feed-history: the same loader as the worker; on Tuesday the Monday feed, not Tuesday's own.
         var watchlist = await DatedFeedWatchlist.LoadAsync(Path.Combine(Folder, "feeds"), 30, null, MarketTimeZone.Seoul, new TimeOnly(9, 0), Ct);
@@ -331,6 +370,63 @@ public sealed class MfHistoryBuildTests : IDisposable
         Assert.Equal(Ttm(6, Before), Ebit(D(2025, 11, 13))); // the original is out, its values are not
         Assert.Equal(Ttm(6, Before), Ebit(D(2025, 11, 20))); // the correction's own day
         Assert.Equal(Ttm(6, After), Ebit(D(2025, 11, 21)));
+    }
+
+    [Fact]
+    public async Task P3_AnOlderPeriodWaitingForItsCorrection_LeavesTheCompanyAQuarterBehind_NotOut()
+    {
+        PlaceFolder();
+        var (code, output, error) = await Run("build", "--from", "2025-11-10", "--to", "2025-11-21");
+        Assert.True(code == 0, output + error);
+
+        // Until the half-year correction counts, 2025.03 is the latest (its four quarters all known), even after the
+        // 2025.09 report is out: before this fix the four quarters ending 2025.09 had a gap and it dropped out.
+        decimal Ebit(DateOnly day) => Item(Feed(day), Code(7))!.Value.GetProperty("adjustedEbitKrw").GetDecimal();
+        var behind = Ttm(7, (2024, 6), (2024, 9), (2024, 12), (2025, 3));
+        Assert.Equal(behind, Ebit(D(2025, 11, 10)));
+        Assert.Equal(behind, Ebit(D(2025, 11, 17))); // 2025.09 was filed on Friday 11-14
+        Assert.Equal(behind, Ebit(D(2025, 11, 20)));
+        Assert.Equal(Ttm(7, After), Ebit(D(2025, 11, 21)));
+
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "mf-history-2025-11-17.md"));
+        Assert.Contains($"| {Code(7)} | 가상회사7 | 2025.03 | 6 |", report);
+        Assert.DoesNotContain($"| {Code(7)} | 가상회사7 | 2025.03 | 6 |", File.ReadAllText(Path.Combine(Folder, "reports", "mf-history-2025-11-21.md")));
+    }
+
+    [Fact]
+    public async Task ACompanyWhoseNewestStatementsAreNotInWon_IsLeftOut_NotRankedOnItsOldWonPeriods()
+    {
+        PlaceFolder();
+        var (code, output, error) = await Run("build", "--from", "2025-11-17", "--to", "2025-11-17");
+        Assert.True(code == 0, output + error);
+
+        Assert.Null(Item(Feed(D(2025, 11, 17)), Code(9)));
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "mf-history-2025-11-17.md"));
+        Assert.Contains($"| {Code(9)} | 가상회사9 | 재무 없음 | 2025.09 3분기 재무제표가 원화가 아님 (원화로 바꿀 환율이 없음) | 2025.09 |", report);
+    }
+
+    [Fact]
+    public async Task TheDayReport_GivesEveryLeftOutCompanyItsReason_AndTheFiguresBehindEbitCapitalAndEv()
+    {
+        PlaceFolder();
+        var (code, output, error) = await Run("build", "--from", "2025-11-17", "--to", "2025-11-17");
+        Assert.True(code == 0, output + error);
+
+        Assert.Null(Item(Feed(D(2025, 11, 17)), Code(8)));
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "mf-history-2025-11-17.md"));
+
+        // Every company left out has a row with its reason, the industry and name rules too.
+        Assert.Contains($"| {Code(1)} | 가상회사1 | 금융 (DART 업종코드, 이름의 금융지주) | 업종코드 64121 |", report);
+        Assert.Contains($"| {Code(4)} | 가상스팩1호 | 스팩·리츠·인프라·신탁 (그날의 종목명) |", report);
+        var ttm = Ttm(8, After);
+        var eok = (decimal x) => (x / 100_000_000m).ToString("#,0", System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Contains($"| {Code(8)} | 가상회사8 | 조정 EBIT <= 0 | 영업이익 4분기 {eok(ttm)}억 + 지주사 조정 {eok(-400 * Billion)}억 = {eok(ttm - 400 * Billion)}억 |", report);
+
+        // The holding adjustment, with the DART lines it took; the figures of a ranked company.
+        Assert.Contains($"| {Code(8)} | 가상회사8 | 26110 | {eok(ttm)} | {eok(-400 * Billion)} | {eok(ttm - 400 * Billion)} | 조정 EBIT <= 0 | (표준계정 없음) 지분법이익 |", report);
+        Assert.Contains("## 회사마다의 숫자 (억 원)", report);
+        Assert.Contains($"| {Code(2)} | 가상홀딩스 | 2025.09 |", report);
+        Assert.Contains("지주사 조정이 들어간 회사: 1", report); // ranked ones, as the server's scorecard counts them
     }
 
     [Fact]

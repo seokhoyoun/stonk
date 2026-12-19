@@ -88,12 +88,14 @@ public sealed partial class AccountTable
 
         public bool Matches(DartLine line, string normalizedName)
         {
-            if (Contains.Count > 0)
+            if (!line.Custom && Ids.Contains(line.AccountId))
             {
-                return Contains.Any(c => normalizedName.Contains(c, StringComparison.Ordinal));
+                return true;
             }
 
-            return (!line.Custom && Ids.Contains(line.AccountId)) || Names.Contains(normalizedName);
+            return Contains.Count > 0
+                ? Contains.Any(c => normalizedName.Contains(c, StringComparison.Ordinal))
+                : Names.Contains(normalizedName);
         }
     }
 

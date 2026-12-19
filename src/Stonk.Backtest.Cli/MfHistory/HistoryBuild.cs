@@ -28,7 +28,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
     public const string Producer = "stonk-pit";
 
     /// <summary>Raise when what the build makes from the same inputs changes; it goes into every feed's sourceDocId.</summary>
-    public const int ToolVersion = 1;
+    public const int ToolVersion = 2;
 
     public const string ReportPath = "reports/mf-history-build.md";
 
@@ -279,7 +279,30 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
     private sealed record Row(string Code, string Name, string Market, long Close, decimal? ChangePercent, long MarketCap);
 
     /// <summary>Why a company left, in the day's report: the screener's reasons and the history's own detail.</summary>
-    private sealed record Outcome(CompanyOutcome Company, string? Corp, string? Industry, DartFilings.FilingPeriod? Latest, bool FourQuarters, bool Adjusted, int BlankAccounts);
+    private sealed record Outcome(CompanyOutcome Company, string? Corp, string? Industry, DartFilings.FilingPeriod? Latest, bool FourQuarters, bool Adjusted, int BlankAccounts)
+    {
+        public Figures? Figures { get; init; }
+
+        /// <summary>The DART lines the holding-company adjustment took over the four quarters ("account_id 이름").</summary>
+        public IReadOnlyList<string> HoldingLines { get; init; } = [];
+
+        /// <summary>Months the latest stands behind the newest public period (P3).</summary>
+        public int Behind { get; init; }
+    }
+
+    /// <summary>The formula's figures of one company on one day, in KRW (ROC and EY in %).</summary>
+    private sealed record Figures(
+        decimal Ttm,
+        decimal Adjustment,
+        decimal Ebit,
+        decimal NetWorkingCapital,
+        decimal NetFixedAssets,
+        decimal Capital,
+        decimal NetDebt,
+        decimal NonControllingInterest,
+        decimal EnterpriseValue,
+        decimal Roc,
+        decimal Ey);
 
     /// <summary>
     /// The feed and report of <paramref name="day"/>, made only from what was public on it. Nothing is written; the
@@ -457,7 +480,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         }
 
         // Periods whose values were filed by D − lag (P3: a correction's values count from the correction).
-        var known = PointInTime.KnownOn(
+        var allKnown = PointInTime.KnownOn(
                 filings.Periods.Where(p => p.Status == DartFilings.Status.Ok),
                 p => p.ValuesFiled,
                 p => p.End,
@@ -466,12 +489,13 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             .GroupBy(p => p.End)
             .Select(g => g.Last())
             .ToList();
-        if (known.Count == 0)
+        var pick = PickLatest(filings.Periods, allKnown, day);
+        if (pick.Latest is not { } latest)
         {
-            return Out(ExclusionReason.NoStatements, "그날 쓸 수 있는 재무제표 없음");
+            return Out(ExclusionReason.NoStatements, pick.Problem ?? "그날 쓸 수 있는 재무제표 없음", pick.Stale);
         }
 
-        var latest = known[^1];
+        var known = allKnown.Where(p => p.End <= latest.End).ToList();
 
         // The quarters' three months, each only when it was known (a fourth quarter waits for both its reports) and
         // of the same consolidated/separate kind as the latest; a missing one leaves the four short.
@@ -527,7 +551,146 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         }
 
         var adjusted = outcome.Screened is { HoldingAdjustmentKrw: not 0 };
-        return new Outcome(outcome, corp, industry, latest, fourQuarters, adjusted, latest.Blank?.Count ?? 0);
+        var figures = FiguresOf(outcome, wiseReport, series, latestEnd, stock, preferredCap);
+        var holdingLines = quarters.TakeLast(4)
+            .SelectMany(q => q.Lines ?? [])
+            .Where(kv => HoldingKeys.Contains(kv.Key))
+            .SelectMany(kv => kv.Value)
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        return new Outcome(outcome, corp, industry, latest, fourQuarters, adjusted, latest.Blank?.Count ?? 0)
+        {
+            Figures = figures,
+            HoldingLines = holdingLines,
+            Behind = pick.Behind
+        };
+    }
+
+    /// <summary>The three income accounts of the holding-company adjustment.</summary>
+    private static readonly HashSet<string> HoldingKeys = new(StringComparer.Ordinal)
+    {
+        "EquityMethodIncomeInRevenue", "FinancialIncomeInRevenue", "EquityMethodLossInCost"
+    };
+
+    /// <summary>How far behind the newest public period the latest may stand (P3 can leave a company a few quarters behind).</summary>
+    public const int MaxMonthsBehind = 12;
+
+    /// <summary>The latest period chosen for a day, or why there is none; how many months it stands behind the newest public one.</summary>
+    internal sealed record LatestPick(DartFilings.FilingPeriod? Latest, string? Problem, DartFilings.FilingPeriod? Stale, int Behind);
+
+    /// <summary>
+    /// The period that stands as WiseReport's latest confirmed quarter on <paramref name="day"/> (docs, 2 "P3"):
+    /// <list type="bullet">
+    /// <item>A period is public once one of its reports (original or correction) was filed by D − lag; its existence
+    /// and filing dates are known that day even when its values are not.</item>
+    /// <item>If the newest public period's statements are not in won, the company is left out: the old won periods
+    /// would stand for a company that no longer reports in won (stonk#56: a 2023.09 figure in a 2026 ranking).</item>
+    /// <item>The latest is the newest known period whose four quarters have no period still waiting for a
+    /// correction's values (P3): while one waits, the company stands a quarter behind instead of dropping out for a
+    /// gap in its four quarters (stonk#56: the bad days after the first-quarter reports).</item>
+    /// <item>It may not stand more than <see cref="MaxMonthsBehind"/> months behind the newest public period.</item>
+    /// </list>
+    /// </summary>
+    internal LatestPick PickLatest(IReadOnlyList<DartFilings.FilingPeriod> periods, IReadOnlyList<DartFilings.FilingPeriod> known, DateOnly day)
+    {
+        bool InFeed(DateOnly? filed) => filed is { } f && PointInTime.InFeedOf(f, day, filingLagDays);
+
+        var publicPeriods = periods
+            .Where(p => p.Reports.Any(r => InFeed(r.Filed)))
+            .GroupBy(p => p.End)
+            .Select(g => g.Last())
+            .OrderBy(p => p.End)
+            .ToList();
+        if (publicPeriods.Count == 0 || known.Count == 0)
+        {
+            return new LatestPick(null, null, null, 0);
+        }
+
+        var newest = publicPeriods[^1];
+        if (newest.Status == DartFilings.Status.NotKrw)
+        {
+            return new LatestPick(null, $"{newest.End:yyyy.MM} {newest.Kind} 재무제표가 원화가 아님 (원화로 바꿀 환율이 없음)", newest, 0);
+        }
+
+        // Ok, filed, but its values (or a fourth quarter's) still wait for a correction filed after D − lag.
+        bool Waiting(DartFilings.FilingPeriod p) =>
+            p.Status == DartFilings.Status.Ok
+            && (!InFeed(p.ValuesFiled) || (p.Quarter is not null && p.QuarterKnownFrom is not null && !InFeed(p.QuarterKnownFrom)));
+
+        var oldest = newest.End.AddMonths(-MaxMonthsBehind);
+        foreach (var candidate in known.Reverse())
+        {
+            if (candidate.End < oldest)
+            {
+                break;
+            }
+
+            var from = candidate.End.AddMonths(-12);
+            if (!publicPeriods.Any(p => p.End > from && p.End <= candidate.End && Waiting(p)))
+            {
+                return new LatestPick(candidate, null, null, MonthsBetween(candidate.End, newest.End));
+            }
+        }
+
+        var stale = known[^1];
+        if (stale.End >= oldest)
+        {
+            // Every candidate waits on a correction: the newest known, its four quarters short (as before).
+            return new LatestPick(stale, null, null, MonthsBetween(stale.End, newest.End));
+        }
+
+        return new LatestPick(null, $"최근 기간 {newest.End:yyyy.MM} {newest.Kind}의 값을 쓸 수 없고, 쓸 수 있는 값은 {stale.End:yyyy.MM}까지 ({MaxMonthsBehind}개월 넘게 묵음)", stale, 0);
+    }
+
+    private static int MonthsBetween(DateOnly older, DateOnly newer) => (newer.Year - older.Year) * 12 + newer.Month - older.Month;
+
+    /// <summary>
+    /// The formula's figures for the day's report, also for a company left out for EBIT, capital or EV, made with the
+    /// screener's own functions from the same statements <see cref="CompanyScreen.Evaluate"/> was given.
+    /// </summary>
+    private static Figures? FiguresOf(CompanyOutcome outcome, WiseReportFinancials wise, IReadOnlyList<QuarterValue> series, QuarterEnd latestEnd, ListedStock stock, long preferredCap)
+    {
+        if (outcome.Screened is { } s)
+        {
+            return new Figures(s.OperatingIncome.MedianKrw, s.HoldingAdjustmentKrw, s.AdjustedEbitKrw, s.NetWorkingCapitalKrw, s.NetFixedAssetsKrw,
+                s.InvestedTangibleCapitalKrw, s.NetInterestBearingDebtKrw, s.NonControllingInterestKrw, s.EnterpriseValueKrw, s.RocPercent, s.EyPercent);
+        }
+
+        if (outcome.Excluded is not (ExclusionReason.NonPositiveEbit or ExclusionReason.NonPositiveCapital or ExclusionReason.NonPositiveEnterpriseValue))
+        {
+            return null;
+        }
+
+        var balance = WiseReportBalance.From(wise.BalanceSheet);
+        if (balance is null || CrossCheck.TrailingFour(series, latestEnd) is not { } ttm)
+        {
+            return null;
+        }
+
+        decimal LastFour(string code)
+        {
+            var income = wise.IncomeStatement;
+            decimal sum = 0;
+            for (var i = Math.Max(0, income.Quarters.Count - 4); i < income.Quarters.Count; i++)
+            {
+                sum += income.Get(code, i) ?? 0m;
+            }
+
+            return sum;
+        }
+
+        var adjustment = MagicFormula.HoldingCompanyAdjustment(
+            LastFour(WiseReportAccounts.EquityMethodIncomeInRevenue),
+            LastFour(WiseReportAccounts.FinancialIncomeInRevenue),
+            LastFour(WiseReportAccounts.EquityMethodLossInCost));
+        var ebit = ttm + adjustment;
+        var nfa = MagicFormula.NetFixedAssets(balance.PropertyPlantAndEquipment, balance.LongTermReceivables, balance.OtherNonCurrentAssets,
+            balance.NonInterestBearingNonCurrentLiabilities);
+        var capital = MagicFormula.InvestedTangibleCapital(balance.NetWorkingCapital, nfa);
+        var ev = MagicFormula.EnterpriseValue(stock.MarketCapKrw, preferredCap, balance.NonControllingInterest, balance.NetInterestBearingDebt);
+        return new Figures(ttm, adjustment, ebit, balance.NetWorkingCapital, nfa, capital, balance.NetInterestBearingDebt, balance.NonControllingInterest, ev,
+            MagicFormula.ReturnOnCapitalPercent(ebit, capital), MagicFormula.EarningsYieldPercent(ebit, ev));
     }
 
     private string MissingDetail(List<DartFilings.FilingPeriod> quarters, DartFilings.FilingPeriod latest, DateOnly day)
@@ -671,21 +834,93 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         }
 
         md.AppendLine();
-        md.AppendLine("## 뺀 회사 (재무 쪽 까닭)");
+        md.AppendLine("## 뺀 회사 (모두)");
+        md.AppendLine();
+        md.AppendLine("뺀 회사마다 까닭을 적습니다. 조정 EBIT·투입유형자본·EV로 빠진 회사는 아래 \"회사마다의 숫자\"에 그 숫자가 있습니다.");
         md.AppendLine();
         md.AppendLine("| 종목코드 | 이름 | 까닭 | 자세히 | 최근 기간 | 계정 표 빈칸 |");
         md.AppendLine("| --- | --- | --- | --- | --- | --- |");
-        foreach (var o in outcomes
-                     .Where(o => o.Company.Excluded is ExclusionReason.NoStatements or ExclusionReason.MissingQuarters or ExclusionReason.UnsplitBalanceSheet)
-                     .OrderBy(o => o.Company.Stock.Code, StringComparer.Ordinal))
+        foreach (var o in outcomes.Where(o => o.Company.Excluded is not null).OrderBy(o => o.Company.Stock.Code, StringComparer.Ordinal))
         {
             md.AppendLine(inv,
-                $"| {o.Company.Stock.Code} | {Cell(o.Company.Stock.Name)} | {ReasonText(o.Company.Excluded!.Value)} | {Cell(o.Company.Detail ?? string.Empty)} | {o.Latest?.End:yyyy.MM} | {o.BlankAccounts} |");
+                $"| {o.Company.Stock.Code} | {Cell(o.Company.Stock.Name)} | {ReasonText(o.Company.Excluded!.Value)} | {Cell(o.Company.Detail ?? ExcludedDetail(o))} | {o.Latest?.End:yyyy.MM} | {o.BlankAccounts} |");
+        }
+
+        md.AppendLine();
+        var behind = outcomes.Where(o => o.Behind > 0 && o.Latest is not null).OrderBy(o => o.Company.Stock.Code, StringComparer.Ordinal).ToList();
+        md.AppendLine("## 앞 분기에 선 회사 (P3, 정정을 기다림)");
+        md.AppendLine();
+        if (behind.Count == 0)
+        {
+            md.AppendLine("없음.");
+        }
+        else
+        {
+            md.AppendLine("가장 새 보고서는 냈지만 그 4분기 가운데 값이 정정본의 것이라 정정 접수일 전에는 쓸 수 없는 기간이 있어, 그 앞 기간을 기준 분기로 쓴 회사.");
+            md.AppendLine();
+            md.AppendLine("| 종목코드 | 이름 | 기준 분기 | 묵은 달 수 |");
+            md.AppendLine("| --- | --- | --- | --- |");
+            foreach (var o in behind)
+            {
+                md.AppendLine(inv, $"| {o.Company.Stock.Code} | {Cell(o.Company.Stock.Name)} | {o.Latest!.End:yyyy.MM} | {o.Behind} |");
+            }
+        }
+
+        md.AppendLine();
+        md.AppendLine("## 지주사 조정이 들어간 회사");
+        md.AppendLine();
+        var adjusted = outcomes.Where(o => o.Figures is { Adjustment: not 0 }).OrderBy(o => o.Company.Stock.Code, StringComparer.Ordinal).ToList();
+        if (adjusted.Count == 0)
+        {
+            md.AppendLine("없음.");
+        }
+        else
+        {
+            md.AppendLine("4분기의 (매출액 안의 지분법이익 + 금융수익) − 매출원가 안의 지분법손실을 영업이익에서 뺀 회사. 계정 표가 가져간 DART 줄을 함께 적습니다 (서버는 WiseReport의 같은 계정).");
+            md.AppendLine();
+            md.AppendLine("| 종목코드 | 이름 | 업종코드 | 영업이익 4분기 (억 원) | 조정 (억 원) | 조정 EBIT (억 원) | 까닭 | 가져간 DART 줄 |");
+            md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+            foreach (var o in adjusted)
+            {
+                var f = o.Figures!;
+                md.AppendLine(inv,
+                    $"| {o.Company.Stock.Code} | {Cell(o.Company.Stock.Name)} | {o.Industry} | {Eok(f.Ttm)} | {Eok(f.Adjustment)} | {Eok(f.Ebit)} | {(o.Company.Excluded is { } r ? ReasonText(r) : "순위에 듦")} | {Cell(string.Join("; ", o.HoldingLines))} |");
+            }
+        }
+
+        md.AppendLine();
+        md.AppendLine("## 회사마다의 숫자 (억 원)");
+        md.AppendLine();
+        md.AppendLine("식의 조각마다의 값입니다. 서버 성적표와 ROC·EY가 다른 회사는 여기서 어느 조각이 다른지 봅니다 (NWC = max(0, 영업유동자산 − 영업유동부채), 투입자본 = NWC + 순고정자산, EV = 시가총액 + 우선주 + 비지배 + 순부채).");
+        md.AppendLine();
+        md.AppendLine("| 순위 | 종목코드 | 이름 | 기준 분기 | 영업이익 4분기 | 지주사 조정 | 조정 EBIT | NWC | 순고정자산 | 투입자본 | 순부채 | 비지배 | 시가총액 | EV | ROC % | EY % | 까닭 |");
+        md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+        var rankOf = ranked.ToDictionary(r => r.Company.Stock.Code, r => r.Rank, StringComparer.Ordinal);
+        foreach (var o in outcomes.Where(o => o.Figures is not null)
+                     .OrderBy(o => rankOf.TryGetValue(o.Company.Stock.Code, out var r) ? r : int.MaxValue)
+                     .ThenBy(o => o.Company.Stock.Code, StringComparer.Ordinal))
+        {
+            var f = o.Figures!;
+            var code = o.Company.Stock.Code;
+            md.AppendLine(inv,
+                $"| {(rankOf.TryGetValue(code, out var rank) ? rank.ToString(inv) : "-")} | {code} | {Cell(o.Company.Stock.Name)} | {o.Latest?.End:yyyy.MM} | {Eok(f.Ttm)} | {Eok(f.Adjustment)} | {Eok(f.Ebit)} | {Eok(f.NetWorkingCapital)} | {Eok(f.NetFixedAssets)} | {Eok(f.Capital)} | {Eok(f.NetDebt)} | {Eok(f.NonControllingInterest)} | {Eok(o.Company.Stock.MarketCapKrw)} | {Eok(f.EnterpriseValue)} | {f.Roc:0.00} | {f.Ey:0.00} | {(o.Company.Excluded is { } why ? ReasonText(why) : string.Empty)} |");
         }
 
         md.AppendLine();
         return md.ToString();
     }
+
+    private static string Eok(decimal krw) => (krw / 100_000_000m).ToString("#,0", CultureInfo.InvariantCulture);
+
+    /// <summary>A short detail for a company the screener left out without one: the figure that went to zero or below.</summary>
+    private static string ExcludedDetail(Outcome o) => (o.Company.Excluded, o.Figures) switch
+    {
+        (ExclusionReason.NonPositiveEbit, { } f) => $"영업이익 4분기 {Eok(f.Ttm)}억 + 지주사 조정 {Eok(f.Adjustment)}억 = {Eok(f.Ebit)}억",
+        (ExclusionReason.NonPositiveCapital, { } f) => $"NWC {Eok(f.NetWorkingCapital)}억 + 순고정자산 {Eok(f.NetFixedAssets)}억 = {Eok(f.Capital)}억",
+        (ExclusionReason.NonPositiveEnterpriseValue, { } f) => $"EV {Eok(f.EnterpriseValue)}억 (순부채 {Eok(f.NetDebt)}억)",
+        (ExclusionReason.FinancialIndustry, _) => o.Industry is { Length: > 0 } i ? $"업종코드 {i}" : "이름",
+        _ => string.Empty
+    };
 
     private sealed record SummaryText(string Markdown, IReadOnlyList<string> Console);
 
