@@ -73,7 +73,7 @@ public sealed class MfHistoryBuildTests : IDisposable
     private const int Companies = 120;
     private const decimal Billion = 1_000_000_000m;
 
-    private static string Code(int i) => $"{10000 + i:D5}0";
+    internal static string Code(int i) => $"{10000 + i:D5}0";
 
     private static string Corp(int i) => $"{i + 1:D8}";
 
@@ -110,9 +110,11 @@ public sealed class MfHistoryBuildTests : IDisposable
     private static readonly (int Y, int M)[] Before = [(2024, 12), (2025, 3), (2025, 6), (2024, 9)];
     private static readonly (int Y, int M)[] After = [(2024, 12), (2025, 3), (2025, 6), (2025, 9)];
 
-    private void PlaceFolder(int companies = Companies)
+    private void PlaceFolder(int companies = Companies) => PlaceFolder(Store(), companies);
+
+    /// <summary>The made-up folder of these tests, also for <see cref="MfHistoryCompareTests"/>: 2025-11-10 to 2025-11-21.</summary>
+    internal static void PlaceFolder(MfHistoryStore store, int companies = Companies)
     {
-        var store = Store();
 
         // Prices and listed items, and the day summaries the fetch writes.
         var summaries = new SortedDictionary<string, MarketDay>(StringComparer.Ordinal);
