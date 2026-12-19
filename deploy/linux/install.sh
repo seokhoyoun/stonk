@@ -133,6 +133,9 @@ install -d -m 0755 -o stonk-sync -g stonk-sync /var/lib/stonk/recipes
 # Lists of missing minute bars: stonk-bar-request-fetch (as stonk-sync) writes
 # them; the worker (stonk) can only read them, and does not yet.
 install -d -m 0755 -o stonk-sync -g stonk-sync /var/lib/stonk/bar-requests
+# Price adjustment factor table: stonk-adjustments-fetch (as stonk-sync) writes
+# it; the worker (stonk) can only read it (docs/price-adjustment-format.md).
+install -d -m 0755 -o stonk-sync -g stonk-sync /var/lib/stonk/adjustments
 # Upload receipts: stonk-data-sync (as stonk-sync) writes which archives it has
 # checked on the remote; the worker (stonk, through the "other" bits) only reads
 # them, and frees a recorded day from this server only once its archive is listed
@@ -177,16 +180,18 @@ install -m 0755 -o root -g root "$src/stonk-update" /usr/local/bin/stonk-update
 install -m 0755 -o root -g root "$src/stonk-data-sync" /usr/local/bin/stonk-data-sync
 install -m 0755 -o root -g root "$src/stonk-recipe-fetch" /usr/local/bin/stonk-recipe-fetch
 install -m 0755 -o root -g root "$src/stonk-bar-request-fetch" /usr/local/bin/stonk-bar-request-fetch
+install -m 0755 -o root -g root "$src/stonk-adjustments-fetch" /usr/local/bin/stonk-adjustments-fetch
 install -m 0755 -o root -g root "$src/stonk-status-publish" /usr/local/bin/stonk-status-publish
 install -m 0755 -o root -g root "$src/stonk-magic-formula-upload" /usr/local/bin/stonk-magic-formula-upload
 for unit in stonk-worker.service stonk-update.service stonk-update.timer stonk-data-sync.service stonk-data-sync.timer \
   stonk-recipe-fetch.service stonk-recipe-fetch.timer stonk-bar-request-fetch.service stonk-bar-request-fetch.timer \
+  stonk-adjustments-fetch.service stonk-adjustments-fetch.timer \
   stonk-status-publish.service stonk-status-publish.timer \
   stonk-magic-formula.service stonk-magic-formula.timer stonk-magic-formula-upload.service stonk-magic-formula-upload.timer; do
   install -m 0644 -o root -g root "$src/$unit" "/etc/systemd/system/$unit"
 done
 systemctl daemon-reload
-echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync, /usr/local/bin/stonk-recipe-fetch, /usr/local/bin/stonk-bar-request-fetch, /usr/local/bin/stonk-status-publish, /usr/local/bin/stonk-magic-formula-upload and the systemd units"
+echo "installed /usr/local/bin/stonk-update, /usr/local/bin/stonk-data-sync, /usr/local/bin/stonk-recipe-fetch, /usr/local/bin/stonk-bar-request-fetch, /usr/local/bin/stonk-adjustments-fetch, /usr/local/bin/stonk-status-publish, /usr/local/bin/stonk-magic-formula-upload and the systemd units"
 
 # The upload timer goes on only once a person has configured it; it never
 # touches the worker either way.
@@ -207,6 +212,14 @@ if [ "$(systemctl is-enabled stonk-bar-request-fetch.timer 2>/dev/null || true)"
   echo "stonk-bar-request-fetch.timer is on (left as it was)"
 else
   echo "stonk-bar-request-fetch.timer left off (turn it on by hand: docs/bar-request-format.md)"
+fi
+
+# The fetch of the price adjustment factor table is turned on only by a person
+# (docs/price-adjustment-format.md); a re-install leaves it as it was.
+if [ "$(systemctl is-enabled stonk-adjustments-fetch.timer 2>/dev/null || true)" = enabled ]; then
+  echo "stonk-adjustments-fetch.timer is on (left as it was)"
+else
+  echo "stonk-adjustments-fetch.timer left off (turn it on by hand: docs/price-adjustment-format.md)"
 fi
 
 # The magic-formula screen replaces the feed the worker trades from, so it is
@@ -243,6 +256,7 @@ Next steps (by hand):
   7. optional, the status dashboard (encrypted, on GitHub Pages): docs/dashboard.md
   8. optional, the magic-formula feed made on this server: docs/magic-formula.md
   9. optional, lists of missing minute bars from the research machine: docs/bar-request-format.md
+  10. optional, price adjustment factor table from the research machine: docs/price-adjustment-format.md
 
 If the worker was already running (this was a re-install): unit changes only
 take effect when it restarts.

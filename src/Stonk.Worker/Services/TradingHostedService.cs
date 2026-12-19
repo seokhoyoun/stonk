@@ -52,6 +52,9 @@ public sealed class TradingHostedService : BackgroundService
     private readonly BarTimingStats _barTiming = new();
     private readonly VirtualAccount? _virtual;
     private readonly LiveDailyBarHistory? _dailyHistory;
+    private readonly IMorningBasePriceGate _basePriceGate;
+    private DateOnly? _loggedBasePriceBlockDay;
+    private readonly HashSet<string> _loggedBasePriceBlocked = new(StringComparer.Ordinal);
 
     private IReadOnlyList<string>? _cachedFeedSymbols;
     private IReadOnlyDictionary<string, int>? _cachedFeedRanks;
@@ -91,7 +94,8 @@ public sealed class TradingHostedService : BackgroundService
         IMinuteBarSink? barSink = null,
         IPreviousCloseProvider? previousClose = null,
         VirtualAccount? virtualAccount = null,
-        LiveDailyBarHistory? dailyHistory = null)
+        LiveDailyBarHistory? dailyHistory = null,
+        IMorningBasePriceGate? basePriceGate = null)
     {
         _brokerClient = brokerClient ?? throw new ArgumentNullException(nameof(brokerClient));
         _barClient = barClient ?? throw new ArgumentNullException(nameof(barClient));
@@ -120,6 +124,7 @@ public sealed class TradingHostedService : BackgroundService
         _previousClose = previousClose ?? NoPreviousCloseProvider.Instance;
         _virtual = virtualAccount;
         _dailyHistory = dailyHistory;
+        _basePriceGate = basePriceGate ?? NoMorningBasePriceGate.Instance;
     }
 
     /// <summary>DryRun is on and the virtual account is wired: the rule sees it, and DryRun's orders fill in it.</summary>
@@ -477,6 +482,24 @@ public sealed class TradingHostedService : BackgroundService
 
             if (signal is null)
             {
+                continue;
+            }
+
+            if (signal.Side == OrderSide.Buy && _basePriceGate.IsDecisionBlocked(symbol, marketDate))
+            {
+                if (_loggedBasePriceBlockDay != marketDate)
+                {
+                    _loggedBasePriceBlocked.Clear();
+                    _loggedBasePriceBlockDay = marketDate;
+                }
+
+                if (_loggedBasePriceBlocked.Add(symbol))
+                {
+                    _logger.LogWarning(
+                        "Blocking new buy for {Symbol} on {Date:yyyy-MM-dd}: morning base-price query failed or was not completed before the open (exits for held positions still run).",
+                        symbol, marketDate);
+                }
+
                 continue;
             }
 

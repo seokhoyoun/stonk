@@ -149,6 +149,28 @@ public sealed class MarketDataOptions
     /// </summary>
     public int DailyBarsKeepDays { get; set; } = 450;
 
+    /// <summary>
+    /// Off by default. When on, every trading morning before the open the worker queries Toss
+    /// <c>GET /api/v1/price-limits</c> for <c>trading watchlist ∪ held symbols</c>, estimates today's base price
+    /// by inverting the KRX ±30% tick-size rule into <c>base-prices/YYYY-MM-DD.csv</c> (packed into the day's
+    /// version 3 archive), and blocks new buys for any symbol whose morning query did not succeed while still
+    /// allowing exits for already-held positions (docs/holding-period.md 5.4, H3). Never runs during the session;
+    /// failures only log and skip.
+    /// </summary>
+    public bool BasePriceEstimateEnabled { get; set; }
+
+    /// <summary>Where <c>stonk-adjustments-fetch</c> places the research PC's factor table (read only).</summary>
+    public string AdjustmentsFile { get; set; } = "/var/lib/stonk/adjustments/factors.csv";
+
+    /// <summary>Minutes before the market open when the morning price-limit query window begins.</summary>
+    public int BasePriceQueryStartMinutesBeforeOpen { get; set; } = 30;
+
+    /// <summary>Minutes before the market open when the morning price-limit query window ends (strictly before open).</summary>
+    public int BasePriceQueryCutoffMinutesBeforeOpen { get; set; } = 1;
+
+    /// <summary>Morning base-price estimate files older than this many calendar days are deleted. 0 keeps everything.</summary>
+    public int BasePriceKeepDays { get; set; } = 90;
+
     /// <summary>Seconds between two checks for work while there is none.</summary>
     public int IdleSeconds { get; set; } = 5;
 }

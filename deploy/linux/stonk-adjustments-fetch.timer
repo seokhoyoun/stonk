@@ -1,0 +1,16 @@
+[Unit]
+Description=Fetch the price adjustment factor table three times a day, outside market hours
+Documentation=https://github.com/seokhoyoun/stonk/blob/main/docs/price-adjustment-format.md
+
+[Timer]
+# Off until a person turns it on (systemctl enable --now
+# stonk-adjustments-fetch.timer); install.sh never does. The research machine
+# uploads factors.csv after data.go.kr publishes (after 13:00); three looks a
+# day, all outside market hours, are enough.
+OnCalendar=*-*-* 02,16,20:55:00 Asia/Seoul
+RandomizedDelaySec=5min
+# A run missed while the server was off happens soon after boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

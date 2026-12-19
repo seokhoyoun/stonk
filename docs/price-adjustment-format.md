@@ -115,3 +115,89 @@ stonk-research mf-history adjustments [--data <시세 폴더>] [--from YYYY-MM-D
   - 권리락 줄마다 `1/r − 1` (무상증자 배정 비율의 어림, DART와 대조용), 분할·병합, 재상장(인적분할 의심), 그 밖
   - 계수가 1인 날의 ISIN 바뀜과 30거래일 넘게 빈 뒤의 첫날
 - 끝 코드는 표를 쓰면 0입니다. 검사 결과는 보고서와 화면의 수로 판단합니다.
+
+## 검사 (`adjustments verify`)
+
+```text
+stonk-research adjustments verify <계수 표 파일>
+```
+
+한 줄을 찍습니다. 통과면 `ok rows=<행 수> symbols=<종목 수> range=<첫날>..<끝날> sha256=<64자리>`와 끝 코드 0, 아니면 `refused: <까닭>`과 끝 코드 1, 인자가 틀리면 끝 코드 2입니다. 파일 크기는 **2MB**(2,097,152바이트)까지이며 빈 파일이나 마지막 줄바꿈이 없는 잘린 파일도 거절합니다. 설정도 환경 변수도 키도 읽지 않고 아무것도 부르지 않습니다. 서버 워커에도 같은 코드(`PriceAdjustmentFile.VerifyFile`)로 같은 명령이 있습니다: `Stonk.Worker adjustments verify <계수 표 파일>`.
+
+## 연구용 PC: 계수 표 올리기
+
+`mf-history adjustments`가 쓴 `derived/adjustments/factors.csv`를 [레시피 올리기](recipes.md#연구용-pc-레시피-올리기)와 같은 방식으로 올립니다 (`<remote>`와 폴더 `stonk-data`는 [data-sync.md](data-sync.md)와 같습니다).
+
+윈도우 (PowerShell):
+
+```powershell
+# 1. 서버와 같은 검사로 먼저 확인한다. "ok rows=... sha256=..." 한 줄이 나와야 한다.
+stonk-research adjustments verify C:\stonk-research\mf-history\derived\adjustments\factors.csv
+
+# 2. 올린다: 이력을 남기고, 서버가 읽을 경로를 바꾼다.
+$stamp = Get-Date -Format yyyyMMdd-HHmmss
+rclone copyto C:\stonk-research\mf-history\derived\adjustments\factors.csv "<remote>:stonk-data/adjustments/history/factors-$stamp.csv"
+rclone copyto C:\stonk-research\mf-history\derived\adjustments\factors.csv "<remote>:stonk-data/adjustments/factors.csv"
+```
+
+리눅스:
+
+```bash
+stonk-research adjustments verify ~/stonk-research/mf-history/derived/adjustments/factors.csv
+stamp="$(date +%Y%m%d-%H%M%S)"
+rclone copyto ~/stonk-research/mf-history/derived/adjustments/factors.csv "<remote>:stonk-data/adjustments/history/factors-$stamp.csv"
+rclone copyto ~/stonk-research/mf-history/derived/adjustments/factors.csv "<remote>:stonk-data/adjustments/factors.csv"
+```
+
+## 서버가 받아 놓기 (`stonk-adjustments-fetch`)
+
+[레시피 받기](recipes.md#서버-받아서-놓기-stonk-recipe-fetch)와 같은 구조입니다. `deploy/linux`에 있고 `install.sh`가 설치합니다 (`stonk-sync` 계정, rclone 로그인, `/etc/stonk-sync/sync.env` 공유).
+
+| 파일 | 하는 일 |
+| --- | --- |
+| `/usr/local/bin/stonk-adjustments-fetch` | `<remote>:<폴더>/adjustments/factors.csv`를 최대 2MB+1바이트만 읽어 `Stonk.Worker adjustments verify`로 검사하고, 통과하면 임시 이름으로 쓴 뒤 이름 바꾸기로 놓습니다 |
+| `stonk-adjustments-fetch.service` | `stonk-sync` 계정, 최저 CPU·디스크 우선순위, 워커의 `/etc/stonk`·`/var/lib/stonk-worker`는 보지 못하고 `/var/lib/stonk/adjustments`만 씁니다 |
+| `stonk-adjustments-fetch.timer` | 하루 세 번, 장 밖 (02:55, 16:55, 20:55 한국 시간, 5분 안 무작위 지연). **기본은 꺼져 있고 `install.sh`는 켜지 않습니다** |
+| `/var/lib/stonk/adjustments/factors.csv` | 폴더 `0755 stonk-sync`, 파일 `0644`. 워커(`stonk`)는 읽기만 합니다 |
+
+원격에 없는 것, 2MB 넘음, 빈 파일, 잘린 파일, 검사가 거절한 것, rclone 실패는 지금 놓인 표를 바꾸지 않습니다. 켜려면:
+
+```bash
+sudo systemctl enable --now stonk-adjustments-fetch.timer
+sudo systemctl start stonk-adjustments-fetch.service
+journalctl -u stonk-adjustments-fetch -n 20 --no-pager
+```
+
+## 서버의 아침 기준가 추정 (`MarketData:BasePriceEstimateEnabled`)
+
+공공데이터포털은 다음 영업일 13시 뒤에 나오므로, 서버가 장 시작 전에 **어제와 오늘**의 기준가를 알기 위해 아침마다 가격제한 조회(`GET /api/v1/price-limits`)로 상·하한가를 받아 KRX ±30% 호가 단위 절사 규칙을 되짚어 기준가를 추정합니다 ([holding-period.md 5.4](holding-period.md#54-서버는-계수를-어떻게-아는가), H3). **기본은 꺼짐**입니다.
+
+| 설정 (`/etc/stonk/stonk.env`) | 기본값 | 뜻 |
+| --- | --- | --- |
+| `MarketData__BasePriceEstimateEnabled` | `false` | 켜고 끔. 끄면 조회·쓰기·판단 건너뜀이 모두 동작하지 않습니다 |
+| `MarketData__AdjustmentsFile` | `/var/lib/stonk/adjustments/factors.csv` | 받아 놓은 계수 표 (읽기만) |
+| `MarketData__BasePriceQueryStartMinutesBeforeOpen` | `30` | 장 시작 몇 분 전부터 조회할지 (기본 08:30) |
+| `MarketData__BasePriceQueryCutoffMinutesBeforeOpen` | `1` | 장 시작 몇 분 전에 멈출지 (기본 08:59, 장중에는 절대 실행하지 않음) |
+| `MarketData__BasePriceKeepDays` | `90` | 이보다 오래된 추정 파일은 지움 |
+
+- **대상과 한도**: 감시 종목(`MalphiteFeed:TopN` 또는 `Worker:WatchSymbols`) ∪ 들고 있는 종목. 기존 토스 클라이언트·단일 토큰·`MARKET_DATA` 속도 제한을 그대로 쓰고, 실패는 로그만 남기고 건너뜁니다.
+- **조회 실패 시**: `BasePriceEstimateEnabled=true`일 때 아침 조회가 실패했거나 가격제한폭이 없는 종목은 그날 기준가를 모르는 것으로 보고, 매매 루프가 그 종목의 **새 매수 신호만 막습니다**. 이미 들고 있는 보유의 청산(손절·목표 수익 등 매도 신호), 분봉 기록, 장 마감 전 정리는 그대로 돕니다.
+- **보유 조정 시점 (`IPriceAdjustmentSource`)**: 워커는 `FilePriceAdjustmentSource`를 `IPriceAdjustmentSource`로 등록해 H5의 주문 기록(`OrderLedger`), 가상 계좌(`VirtualAccount`), 일봉 보기(`LiveDailyBarHistory`)에 받아 둔 `factors.csv`를 연결합니다. 기능이 꺼져 있거나 파일이 없거나 검사를 통과하지 못하면 빈 표(`PriceAdjustments.Empty`)를 돌려주어 아무것도 고치지 않습니다. 주문 기록과 가상 계좌는 자정 직후 새 날을 열 때(`OpenDay`) 받아 둔 `factors.csv`만 쓰며, 08:30~08:59에 도착하는 아침 기준가 추정에 의존하거나 장전에 보유를 다시 고치지 않습니다(아침 추정은 장전 확인·새 매수 차단·하루 묶음 기록 역할).
+- **저장 및 하루 묶음**: 서버는 `/var/lib/stonk-worker/market-data/base-prices/YYYY-MM-DD.csv`에 쓰고, `DataOutbox__Enabled=true`이면 하루 묶음(형식 버전 3)의 `bars/YYYY-MM-DD/base-prices.csv`로 싣습니다. `import-days`는 그날 폴더의 분봉 옆에 그대로 풉니다.
+
+```text
+#stonk-base-prices v1 date=2026-12-16 tz=Asia/Seoul source=toss-price-limits
+symbol,status,upper_limit,lower_limit,base_price,candidate_min,candidate_max,candidate_count,previous_close,estimated_factor,queried_at,flags
+005930,ok,91000,49000,70000,70000,70000,1,70000,1,2026-12-16T08:30:05+09:00,
+```
+
+- `status`: `ok`, `no-limits`(제한폭 없음·신규상장 등), `failed`(조회 실패).
+- 호가 단위 경계에서 같은 상·하한가를 내는 기준가가 둘이면 가운데 값을 `base_price`에 적고 `candidate_min`·`candidate_max`·`candidate_count`와 `estimated` 표시를 남깁니다. 앞 종가가 후보에 들지 않으면 `changed` 표시와 추정 계수를 적습니다.
+
+## 연구용 PC: 추정과 계수 표 대조 (`mf-history adjustments-compare`)
+
+```text
+stonk-research mf-history adjustments-compare [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+```
+
+하루 묶음(형식 3)이 가져온 `<시세 폴더>/YYYY-MM-DD/base-prices.csv`를 `derived/adjustments/factors.csv` 및 `raw/datago/stock-price/`의 공식 기준가(`clpr − vs`)와 견주어, 정확 일치·호가 경계 후보 안 일치·어긋난 수·오탐·미확인 건수를 `reports/adjustments-compare.md`에 적습니다. 부르는 것은 없습니다.
