@@ -1,5 +1,6 @@
 using Stonk.Backtest;
 using Stonk.Backtest.Data;
+using Stonk.Backtest.Reporting;
 using Stonk.Core.Feeds;
 using Stonk.Core.MarketData;
 using static Stonk.Tests.Backtest.BacktestTestKit;
@@ -26,7 +27,10 @@ public sealed class BacktestWatchlistTests : IDisposable
         }
     }
 
-    private void WriteFeed(string fileName, string asOfDate, string generatedAt, params string[] symbols)
+    private void WriteFeed(string fileName, string asOfDate, string generatedAt, params string[] symbols) =>
+        WriteFeedBy("malphite", fileName, asOfDate, generatedAt, symbols);
+
+    private void WriteFeedBy(string producer, string fileName, string asOfDate, string generatedAt, params string[] symbols)
     {
         var items = string.Join(",\n", symbols.Select((symbol, index) => $$"""
             {
@@ -48,7 +52,7 @@ public sealed class BacktestWatchlistTests : IDisposable
         File.WriteAllText(Path.Combine(_directory, fileName), $$"""
             {
               "schemaVersion": "1.0",
-              "producer": "malphite",
+              "producer": "{{producer}}",
               "methodology": "selffund-4196-classic-magic-formula",
               "asOfDate": "{{asOfDate}}",
               "generatedAt": "{{generatedAt}}",
@@ -79,7 +83,7 @@ public sealed class BacktestWatchlistTests : IDisposable
         Assert.Equal("no-feed", monday.Origin);
         Assert.Equal([A, B], tuesday.Symbols);
         Assert.Equal([A, B], wednesday.Symbols);      // the 12-17 feed did not exist on the 16th
-        Assert.Equal("feed 2026-12-15", wednesday.Origin);
+        Assert.Equal("feed 2026-12-15 (malphite)", wednesday.Origin);
         Assert.Equal([C], thursday.Symbols);
         Assert.Equal([C], friday.Symbols);
         Assert.Equal(2, watchlist.FeedCount);
@@ -153,7 +157,7 @@ public sealed class BacktestWatchlistTests : IDisposable
         var result = await RunAsync(data, strategy, Settings(), watchlist);
 
         Assert.Equal([(16, A), (17, B)], strategy.Contexts.Select(c => (c.AsOf.Day, c.Symbol)));
-        Assert.Equal(["feed 2026-12-15", "feed 2026-12-17"], result.Days.Select(d => d.WatchlistOrigin));
+        Assert.Equal(["feed 2026-12-15 (malphite)", "feed 2026-12-17 (malphite)"], result.Days.Select(d => d.WatchlistOrigin));
         Assert.All(result.Days, d => Assert.Equal(1, d.WatchedSymbolsWithData));
     }
 
@@ -177,5 +181,47 @@ public sealed class BacktestWatchlistTests : IDisposable
         Assert.Equal(2, result.Days[0].WatchedSymbols);
         Assert.Equal(1, result.Days[0].WatchedSymbolsWithData);
         Assert.Equal(A, Assert.Single(strategy.Contexts).Symbol);
+    }
+
+    [Fact]
+    public async Task ARebuiltFeedWithSymbolsWithoutBars_ShowsInDailyCsvAndTheReportHead()
+    {
+        // A rebuilt past list (stonk-pit) of three symbols; the server recorded bars for
+        // only two of them on Wednesday and for all three on Thursday: 5 of 6 symbol-days.
+        WriteFeedBy("stonk-pit", "2026-12-15.json", "2026-12-15", "2026-12-15T23:59:00+09:00", A, B, C);
+        var watchlist = await LoadAsync();
+        var data = new InMemoryMinuteBarSource()
+            .Add(A, Wednesday, [Flat(A, Wednesday, "09:00", 10_000)])
+            .Add(B, Wednesday, [Flat(B, Wednesday, "09:00", 5_000)])
+            .Add(A, Thursday, [Flat(A, Thursday, "09:00", 10_000)])
+            .Add(B, Thursday, [Flat(B, Thursday, "09:00", 5_000)])
+            .Add(C, Thursday, [Flat(C, Thursday, "09:00", 2_000)]);
+
+        var result = await RunAsync(data, new ScriptedStrategy(_ => null), Settings(), watchlist);
+
+        var daily = ReportWriter.FormatDaily(result).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.EndsWith(",3,2,feed 2026-12-15 (stonk-pit)", daily[1], StringComparison.Ordinal);
+        Assert.EndsWith(",3,3,feed 2026-12-15 (stonk-pit)", daily[2], StringComparison.Ordinal);
+
+        var coverage = WatchlistCoverage.Of(result.Days.Select(d => new WatchlistDay(d.Date, d.WatchedSymbols, d.WatchedSymbolsWithData, d.WatchlistOrigin)));
+        Assert.Equal((2, 6L, 5L, 1), (coverage.Days, coverage.Watched, coverage.WithData, coverage.DaysWithMissing));
+        Assert.Equal(5m / 6m, coverage.Share);
+
+        var summary = ReportWriter.FormatSummary(result, BacktestSummary.From(result), isFrameworkCheck: false);
+        Assert.Contains("감시 종목 가운데 시세가 있는 몫: 5 / 6 (종목·날, 83.3%), 시세가 빠진 종목이 있는 날 1일 / 2일.", summary, StringComparison.Ordinal);
+
+        // Measured outside the engine (as the search does), the counts are the same.
+        Assert.Equal(
+            result.Days.Select(d => (d.Date, d.WatchedSymbols, d.WatchedSymbolsWithData, d.WatchlistOrigin)),
+            WatchlistCoverage.Measure(watchlist, data, data.ListDates()).Select(d => (d.Date, d.Watched, d.WithData, d.Origin)));
+    }
+
+    [Fact]
+    public void NothingWatched_SaysSo_InsteadOfAShare()
+    {
+        var coverage = WatchlistCoverage.Of([new WatchlistDay(Wednesday, 0, 0, "no-feed")]);
+
+        Assert.Null(coverage.Share);
+        Assert.Equal("감시 종목 가운데 시세가 있는 몫: 감시한 종목이 없음", coverage.Describe());
     }
 }

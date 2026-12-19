@@ -406,7 +406,7 @@ public static partial class BacktestCommandLine
         output.Write(report);
         output.WriteLine();
         output.WriteLine($"결과 폴더: {outDirectory}");
-        output.WriteLine($"  {SearchReportWriter.ReportFile}, {SearchReportWriter.RankingFile}, {SearchReportWriter.RecipeFileName}");
+        output.WriteLine($"  {SearchReportWriter.ReportFile}, {SearchReportWriter.RankingFile}, {SearchReportWriter.RecipeFileName}, {SearchReportWriter.DailyFile}");
 
         // The server logs this hash and puts it in each virtual day's result: the same
         // hash there means the very file written here (docs/recipes.md).

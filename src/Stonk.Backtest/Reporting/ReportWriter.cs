@@ -80,6 +80,7 @@ public static class ReportWriter
             : $"기간: {result.Days[0].Date:yyyy-MM-dd} ~ {result.Days[^1].Date:yyyy-MM-dd} (거래일 {summary.TradingDays}일)");
         b.AppendLine($"시세 출처: {(result.DataSources.Count == 0 ? "(읽은 파일 없음)" : string.Join(", ", result.DataSources))}");
         b.AppendLine($"감시 종목: {result.WatchlistDescription}");
+        b.AppendLine(WatchlistCoverage.Of(result.Days.Select(d => new WatchlistDay(d.Date, d.WatchedSymbols, d.WatchedSymbolsWithData, d.WatchlistOrigin))).Describe());
         b.AppendLine();
 
         b.AppendLine("-- 세후 수익 (수수료, 거래세, 호가 차이를 모두 뺀 값) --");
@@ -311,7 +312,7 @@ public static class ReportWriter
 
     private static string Number(long value) => value.ToString(Invariant);
 
-    private sealed class CsvBuilder
+    internal sealed class CsvBuilder
     {
         private readonly StringBuilder _builder = new();
         private readonly int _columns;
