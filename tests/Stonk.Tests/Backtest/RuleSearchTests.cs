@@ -18,7 +18,7 @@ namespace Stonk.Tests.Backtest;
 /// The rule search (docs/rule-search.md), on made-up bars only. The searches here
 /// are kept tiny so the suite stays fast; they check the method, not any rule.
 /// </summary>
-public sealed class RuleSearchTests : IDisposable
+public sealed partial class RuleSearchTests : IDisposable
 {
     private static readonly string[] Symbols = ["005930", "000660", "035420"];
     private static readonly DateOnly FirstDay = new(2026, 1, 5);
