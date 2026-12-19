@@ -312,10 +312,10 @@ public sealed class BacktestEngine
                     continue;
                 }
 
-                // 4. The rule, once per watched symbol that has this bar. One balance
-                // snapshot for the whole minute, like the live loop's one per cycle. It is
-                // made when first needed: a symbol the screen skips changes nothing in the
-                // account, so the snapshot is the same as one made at the start of the minute.
+                // 4. The rule, once per watched symbol that has this bar. The balance
+                // snapshot is made when first needed and invalidated whenever a buy is
+                // accepted, so the next symbol in the same minute sees the reduced
+                // OrderableCash (matching DryRun's virtual account and the broker).
                 AccountBalance? balance = null;
                 foreach (var symbol in watched)
                 {
@@ -334,7 +334,7 @@ public sealed class BacktestEngine
                         continue;
                     }
 
-                    balance ??= Balance();
+                    var currentBalance = balance ??= Balance();
                     var summary = new SessionSummary(
                         session.Bars[0].Open,
                         session.High,
@@ -343,7 +343,7 @@ public sealed class BacktestEngine
                         session.PreviousClose);
                     // A frozen view: the bars closed so far and, even if the rule keeps it, never more.
                     var visibleBars = new BarPrefixView(session.Bars, session.Bars.Count);
-                    var context = StrategyContextFactory.Create(visibleBars, summary, balance, _zone);
+                    var context = StrategyContextFactory.Create(visibleBars, summary, currentBalance, _zone);
 
                     var signal = await _strategy.EvaluateAsync(context, cancellationToken).ConfigureAwait(false);
                     if (signal is null)
@@ -358,7 +358,11 @@ public sealed class BacktestEngine
                     // As in the live worker: a sell over the single-order limit goes as several orders under it.
                     foreach (var part in SellSplitter.Split(signal.ToOrderRequest(), context.LastPrice, _settings.Risk.MaxSingleOrderAmount))
                     {
-                        SubmitSignalOrder(part, context.LastPrice, balance, date, closeTime);
+                        if (SubmitSignalOrder(part, context.LastPrice, currentBalance, date, closeTime)
+                            && part.Side == OrderSide.Buy)
+                        {
+                            balance = null;
+                        }
                     }
                 }
             }
@@ -453,7 +457,7 @@ public sealed class BacktestEngine
             return BalanceWithoutHoldings(_account, now);
         }
 
-        private void SubmitSignalOrder(
+        private bool SubmitSignalOrder(
             OrderRequest request,
             decimal riskReferencePrice,
             AccountBalance balance,
@@ -466,7 +470,7 @@ public sealed class BacktestEngine
             if (!risk.IsAllowed)
             {
                 Reject(date, closeTime, request, RejectionStage.RiskGuard, risk.RejectionReason ?? "Rejected by RiskGuard.");
-                return;
+                return false;
             }
 
             // The live loop records the submission whatever the broker answers.
@@ -476,7 +480,10 @@ public sealed class BacktestEngine
             if (_account.Submit(request, date, closeTime, out _) is { } refusal)
             {
                 Reject(date, closeTime, request, RejectionStage.Submission, refusal);
+                return false;
             }
+
+            return true;
         }
 
         private void FillPendingOrders(DateOnly date, TimeOnly minute, Dictionary<string, MinuteBar> current) =>
