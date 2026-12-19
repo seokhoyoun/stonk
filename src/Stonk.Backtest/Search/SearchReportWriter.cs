@@ -162,6 +162,7 @@ public static class SearchReportWriter
             json.WriteNumber("seed", outcome.Settings.Seed);
             json.WriteNumber("population", outcome.Settings.Population);
             json.WriteNumber("generations", outcome.Settings.Generations);
+            json.WriteNumber("stallGenerations", outcome.Settings.StallGenerations);
             json.WriteNumber("foldsWanted", outcome.Settings.Folds);
             json.WriteNumber("checkShare", outcome.Settings.CheckShare);
             json.WriteNumber("holdoutShare", outcome.Settings.HoldoutShare);
@@ -196,6 +197,7 @@ public static class SearchReportWriter
                 json.WriteString("ruleType", item.RuleType);
                 json.WriteNumber("tried", item.Evaluated);
                 json.WriteNumber("keptForCheck", item.KeptForCheck);
+                json.WriteNumber("generations", item.Generations);
                 if (item.BestSearchReturnRate is { } best)
                 {
                     json.WriteNumber("bestSearchTotalReturnRate", Math.Round(best, 6));
@@ -272,7 +274,7 @@ public static class SearchReportWriter
         b.AppendLine(WatchlistCoverage.Of(outcome.WatchlistDays).Describe());
         b.AppendLine(Inv($"시작 금액 {outcome.Backtest.InitialCash:N0}원, 매수 한 번의 한도 {outcome.Backtest.Risk.MaxSingleOrderAmount:N0}원 (탐색이 바꾸지 않습니다)."));
         b.AppendLine(Inv(
-            $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대, 규칙 종류 {string.Join(", ", outcome.Settings.Types().Select(t => t.Name))}."));
+            $"탐색: 씨앗 {outcome.Settings.Seed}, 세대마다 {outcome.Settings.Population}개, {outcome.Settings.Generations}세대{StallText(outcome)}, 규칙 종류 {string.Join(", ", outcome.Settings.Types().Select(t => t.Name))}."));
         b.AppendLine(Inv(
             $"시도한 후보 {outcome.CandidatesTried}개 (모든 접기를 합해, 서로 다른 규칙과 숫자), 돌린 검증 {outcome.BacktestsRun}번, 걸린 시간 {outcome.Elapsed.TotalSeconds:0.0}초."));
         b.AppendLine(Inv($"거래가 {outcome.Settings.MinTrades}번보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각)."));
@@ -415,6 +417,18 @@ public static class SearchReportWriter
 
     private static string Numbers(IReadOnlyDictionary<string, decimal> numbers) =>
         "[" + string.Join(", ", numbers.Select(n => $"{n.Key}={n.Value.ToString("0.###", Invariant)}")) + "]";
+
+    /// <summary>How the early stop went: the setting, and how many of the fold and type searches it cut short.</summary>
+    private static string StallText(SearchOutcome outcome)
+    {
+        if (outcome.Settings.StallGenerations == 0)
+        {
+            return " (일찍 멈추지 않음)";
+        }
+
+        var stopped = outcome.FoldTypes.Count(f => f.Generations < outcome.Settings.Generations);
+        return Inv($" (1등의 성적이 {outcome.Settings.StallGenerations}세대 동안 나아지지 않으면 멈춤: {outcome.FoldTypes.Count}개 가운데 {stopped}개가 일찍 멈춤)");
+    }
 
     private static string Day(DateOnly date) => date.ToString("yyyy-MM-dd", Invariant);
 

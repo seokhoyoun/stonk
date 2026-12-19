@@ -7,6 +7,7 @@ using Stonk.Backtest.Data;
 using Stonk.Backtest.Reporting;
 using Stonk.Backtest.Search;
 using Stonk.Backtest.Synthetic;
+using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
@@ -445,6 +446,242 @@ public sealed class RuleSearchTests : IDisposable
         var empty = await Cli("search", "--data", bars, "--out", _root, "--cash", "1000000");
         Assert.Equal(BacktestCommandLine.ExitFailed, empty.ExitCode);
         Assert.Contains("너무 짧습니다", empty.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WhenTheLeaderStalls_TheSearchOfThatTypeStopsEarly_AndTheSameSeedStillGivesTheSameRanking()
+    {
+        var data = Planted(25);
+        var settings = Small() with { Population = 6, Generations = 12, StallGenerations = 2 };
+
+        var events = new List<SearchEvent>();
+        var first = await Search(data, settings with { Threads = 4 }, events.Add);
+        var second = await Search(data, settings with { Threads = 1 });
+        var everyGeneration = await Search(data, settings with { StallGenerations = 0 });
+
+        Assert.Equal(SearchReportWriter.FormatRanking(first), SearchReportWriter.FormatRanking(second));
+        Assert.Contains(first.FoldTypes, f => f.Generations < settings.Generations);
+        Assert.All(everyGeneration.FoldTypes, f => Assert.Equal(settings.Generations, f.Generations));
+        Assert.True(first.BacktestsRun < everyGeneration.BacktestsRun);
+
+        // It stops right after the leader's score has not risen for two generations.
+        foreach (var stop in events.Where(e => e.Kind == SearchEventKind.StoppedEarly))
+        {
+            var generations = events.Where(e => e.Kind == SearchEventKind.GenerationDone && e.Fold == stop.Fold && e.RuleType == stop.RuleType).ToList();
+            Assert.Equal(stop.Generation, generations.Count);
+            Assert.Equal(first.FoldTypes.Single(f => f.Fold == stop.Fold && f.RuleType == stop.RuleType).Generations, stop.Generation);
+        }
+
+        Assert.Contains(events, e => e.Kind == SearchEventKind.StoppedEarly);
+        using var ranking = JsonDocument.Parse(SearchReportWriter.FormatRanking(first));
+        Assert.Equal(2, ranking.RootElement.GetProperty("settings").GetProperty("stallGenerations").GetInt32());
+        Assert.True(ranking.RootElement.GetProperty("searchByFoldAndType")[0].TryGetProperty("generations", out _));
+    }
+
+    [Fact]
+    public async Task TheEntryScreen_ChangesNoBacktest_AndNoRanking()
+    {
+        // Every candidate's whole backtest (signals, fills, trades, days) is the same with the screen and without.
+        var noise = Noise(12, seed: 21);
+        var random = new Random(4);
+        var ruleSettings = RuleSettings.FromRisk(Backtest().Risk);
+        for (var i = 0; i < 30; i++)
+        {
+            ITradingStrategy rule = i % 2 == 0
+                ? new OpeningRangeBreakoutRule(random.Next(5, 121), 0.1m * random.Next(5, 80), 0.1m * random.Next(5, 80), random.Next(30, 390), ruleSettings)
+                : new OversoldReboundRule(0.1m * random.Next(5, 60), 0.1m * random.Next(1, 30), 0.1m * random.Next(5, 80), 0.1m * random.Next(5, 80), random.Next(30, 390), ruleSettings);
+            var engine = new BacktestEngine(noise, new AllDataSymbolsWatchlist(), Backtest());
+            var plain = await engine.RunAsync(rule, Ct);
+            var screened = await engine.RunAsync(EntryScreen.Wrap(rule), Ct);
+            Assert.NotSame(rule, EntryScreen.Wrap(rule));
+            Assert.Equal(plain.Signals, screened.Signals);
+            Assert.Equal(plain.Fills, screened.Fills);
+            Assert.Equal(plain.Trades, screened.Trades);
+            Assert.Equal(plain.RejectedOrders, screened.RejectedOrders);
+            Assert.Equal(plain.Days, screened.Days);
+            Assert.Equal(plain.Notes, screened.Notes);
+        }
+
+        // And the whole search, to the byte, on noise and on the planted pattern.
+        foreach (var data in new[] { Noise(25, seed: 5), Planted(25) })
+        {
+            var on = await Search(data, Small() with { ScreenEntries = true });
+            var off = await Search(data, Small() with { ScreenEntries = false });
+            Assert.Equal(SearchReportWriter.FormatRanking(off), SearchReportWriter.FormatRanking(on));
+            Assert.Equal(SearchReportWriter.FormatRecipe(off, Stamp()), SearchReportWriter.FormatRecipe(on, Stamp()));
+        }
+    }
+
+    [Fact]
+    public async Task ASearchCutOff_AndResumed_GivesTheSameRankingAsOneNeverCutOff()
+    {
+        var data = Planted(31);
+        var settings = Small(folds: 2, checkShare: 0.4m) with { Population = 6, Generations = 4 };
+        var whole = await Search(data, settings);
+        var path = Path.Combine(_root, "resume", SearchCheckpoint.FileName);
+        var fingerprint = new RuleSearch(data, new AllDataSymbolsWatchlist(), Backtest(), settings).Fingerprint();
+
+        // Cut off after the fifth generation, as a restarted machine would.
+        using (var cut = CancellationTokenSource.CreateLinkedTokenSource(Ct))
+        {
+            var generations = 0;
+            var checkpoint = SearchCheckpoint.Open(path, fingerprint, out var start);
+            Assert.Equal(CheckpointStart.Fresh, start);
+            var search = new RuleSearch(data, new AllDataSymbolsWatchlist(), Backtest(), settings, checkpoint);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => search.RunAsync(
+                e =>
+                {
+                    if (e.Kind == SearchEventKind.GenerationDone && ++generations == 5)
+                    {
+                        cut.Cancel();
+                    }
+                },
+                cut.Token));
+        }
+
+        Assert.True(File.Exists(path));
+        Assert.False(File.Exists(path + ".tmp"));
+        var resumed = SearchCheckpoint.Open(path, fingerprint, out var again);
+        Assert.Equal(CheckpointStart.Resumed, again);
+        Assert.True(resumed.Count > 0);
+        var saved = resumed.Count;
+
+        var rest = new RuleSearch(data, new AllDataSymbolsWatchlist(), Backtest(), settings with { Threads = 1 }, resumed);
+        var outcome = await rest.RunAsync(null, Ct);
+
+        Assert.Equal(saved, rest.BacktestsReused);
+        Assert.Equal(SearchReportWriter.FormatRanking(whole), SearchReportWriter.FormatRanking(outcome));
+        Assert.Equal(SearchReportWriter.FormatRecipe(whole, Stamp()), SearchReportWriter.FormatRecipe(outcome, Stamp()));
+        Assert.Equal(whole.BacktestsRun, outcome.BacktestsRun);
+
+        // Run again on the finished state: nothing is run, the same ranking comes out.
+        var done = new RuleSearch(data, new AllDataSymbolsWatchlist(), Backtest(), settings, SearchCheckpoint.Open(path, fingerprint, out _));
+        var replay = await done.RunAsync(null, Ct);
+        Assert.Equal(whole.BacktestsRun, done.BacktestsReused);
+        Assert.Equal(SearchReportWriter.FormatRanking(whole), SearchReportWriter.FormatRanking(replay));
+    }
+
+    [Fact]
+    public async Task ASavedState_IsNotUsed_WithOtherSettingsOrOtherData()
+    {
+        var data = Planted(25);
+        var settings = Small() with { Population = 6, Generations = 2 };
+        string Fingerprint(IMinuteBarSource source, SearchSettings s, BacktestSettings? backtest = null) =>
+            new RuleSearch(source, new AllDataSymbolsWatchlist(), backtest ?? Backtest(), s).Fingerprint();
+
+        var path = Path.Combine(_root, SearchCheckpoint.FileName);
+        var fingerprint = Fingerprint(data, settings);
+        var checkpoint = SearchCheckpoint.Open(path, fingerprint, out _);
+        await new RuleSearch(data, new AllDataSymbolsWatchlist(), Backtest(), settings, checkpoint).RunAsync(null, Ct);
+
+        // The number of threads and the entry screen change no result: still the same search.
+        Assert.Equal(fingerprint, Fingerprint(data, settings with { Threads = 1, ScreenEntries = false }));
+        Assert.Equal(fingerprint, Fingerprint(Planted(25), settings));
+        SearchCheckpoint.Open(path, Fingerprint(data, settings with { Threads = 1 }), out var same);
+        Assert.Equal(CheckpointStart.Resumed, same);
+
+        // Another seed, another early stop, other costs, other bars: not used.
+        var changedBar = Planted(25);
+        var day = changedBar.ListDates()[3];
+        var bars = changedBar.TryRead(day, Symbols[0])!.Bars.ToList();
+        bars[100] = bars[100] with { Close = bars[100].Close + 10m, High = Math.Max(bars[100].High, bars[100].Close + 10m) };
+        changedBar.Add(Symbols[0], day, bars, MinuteBarFile.SourceSynthetic);
+        foreach (var other in new[]
+        {
+            Fingerprint(data, settings with { Seed = 4 }),
+            Fingerprint(data, settings with { StallGenerations = 1 }),
+            Fingerprint(data, settings, Backtest() with { InitialCash = 5_000_000m }),
+            Fingerprint(Planted(26), settings),
+            Fingerprint(changedBar, settings)
+        })
+        {
+            Assert.NotEqual(fingerprint, other);
+            var fresh = SearchCheckpoint.Open(path, other, out var start);
+            Assert.Equal(CheckpointStart.Mismatch, start);
+            Assert.Equal(0, fresh.Count);
+        }
+
+        File.WriteAllText(path, "{ not json");
+        SearchCheckpoint.Open(path, fingerprint, out var broken);
+        Assert.Equal(CheckpointStart.Unreadable, broken);
+    }
+
+    [Fact]
+    public async Task TheCommand_ResumesTheSameSearch_AndSaysSoWhenItCannot()
+    {
+        var bars = Path.Combine(_root, "bars");
+        var store = new MinuteBarStore(bars);
+        var dates = Weekdays(25);
+        for (var d = 0; d < dates.Count; d++)
+        {
+            for (var s = 0; s < Symbols.Length; s++)
+            {
+                store.Write(dates[d], Symbols[s], MinuteBarFile.SourceSynthetic, PlantedDay(Symbols[s], dates[d], d, s));
+            }
+        }
+
+        var outDirectory = Path.Combine(_root, "search");
+        string[] Args(string seed, params string[] more) =>
+        [
+            "search", "--data", bars, "--out", outDirectory, "--cash", "10000000", "--seed", seed, "--population", "6",
+            "--generations", "3", "--folds", "1", "--min-trades", "5", "--keep", "3", "--threads", "2",
+            "--valid-from", "2026-02-02", "--recipe-id", "resume-test", .. more
+        ];
+
+        var first = await Cli(Args("3"));
+        Assert.Equal(BacktestCommandLine.ExitOk, first.ExitCode);
+        Assert.Contains("상태를 세대마다", first.Output, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(outDirectory, SearchCheckpoint.FileName)));
+        var ranking = File.ReadAllText(Path.Combine(outDirectory, SearchReportWriter.RankingFile));
+
+        var second = await Cli(Args("3"));
+        Assert.Equal(BacktestCommandLine.ExitOk, second.ExitCode);
+        Assert.Contains("이어 하기: 같은 설정, 같은 시세로", second.Output, StringComparison.Ordinal);
+        Assert.Equal(ranking, File.ReadAllText(Path.Combine(outDirectory, SearchReportWriter.RankingFile)));
+
+        var other = await Cli(Args("4"));
+        Assert.Equal(BacktestCommandLine.ExitOk, other.ExitCode);
+        Assert.Contains("이어 하지 않습니다: ", other.Output, StringComparison.Ordinal);
+        Assert.Contains("다른 설정이나 다른 시세", other.Output, StringComparison.Ordinal);
+
+        var off = await Cli(Args("4", "--resume", "off", "--stall-generations", "off"));
+        Assert.Equal(BacktestCommandLine.ExitOk, off.ExitCode);
+        Assert.Contains("--resume off", off.Output, StringComparison.Ordinal);
+
+        var bad = await Cli(Args("4", "--resume", "maybe"));
+        Assert.Equal(BacktestCommandLine.ExitUsage, bad.ExitCode);
+        var badStall = await Cli(Args("4", "--stall-generations", "-1"));
+        Assert.Equal(BacktestCommandLine.ExitUsage, badStall.ExitCode);
+    }
+
+    [Fact]
+    public void TheDefaultThreads_FollowTheCgroupQuota()
+    {
+        Assert.Equal(4, CpuBudget.Detect(4, null).Threads);
+        Assert.Equal(2, CpuBudget.Detect(4, 1.5m).Threads);
+        Assert.Contains("cgroup", CpuBudget.Detect(4, 1.5m).Reason, StringComparison.Ordinal);
+        Assert.Equal(1, CpuBudget.Detect(4, 0.5m).Threads);
+        Assert.Equal(4, CpuBudget.Detect(4, 8m).Threads);
+
+        // cgroup v2: the tightest of the process's own cgroup and those above it.
+        var files = new Dictionary<string, string>
+        {
+            ["/sys/fs/cgroup/cpu.max"] = "max 100000\n",
+            ["/sys/fs/cgroup/research.slice/cpu.max"] = "150000 100000\n",
+            ["/sys/fs/cgroup/research.slice/search.scope/cpu.max"] = "max 100000\n"
+        };
+        Assert.Equal(1.5m, CpuBudget.TightestQuota(["0::/research.slice/search.scope"], files.ContainsKey, f => files[f]));
+
+        // cgroup v1, seen from inside a container (its cgroup mounted as the root); -1 is no limit.
+        var v1 = new Dictionary<string, string>
+        {
+            ["/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us"] = "200000",
+            ["/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us"] = "100000"
+        };
+        Assert.Equal(2m, CpuBudget.TightestQuota(["4:cpu,cpuacct:/docker/abc", "1:name=systemd:/x"], v1.ContainsKey, f => v1[f]));
+        v1["/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us"] = "-1";
+        Assert.Null(CpuBudget.TightestQuota(["4:cpu,cpuacct:/docker/abc"], v1.ContainsKey, f => v1[f]));
+        Assert.Null(CpuBudget.TightestQuota([], _ => false, _ => ""));
     }
 
     private static RecipeStamp Stamp() =>

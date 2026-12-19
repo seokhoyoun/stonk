@@ -317,6 +317,9 @@ public static partial class BacktestCommandLine
         var to = options.Date("to");
         var common = CommonOptions.Read(options);
         var defaults = new SearchSettings();
+        var cpu = CpuBudget.Detect();
+        var threadsGiven = options.Value("threads") is not null;
+        var noResume = OnOff(options, "resume") == false;
         var typesText = options.Value("types");
         var search = new SearchSettings
         {
@@ -328,7 +331,8 @@ public static partial class BacktestCommandLine
             HoldoutShare = options.Decimal("holdout-share") ?? defaults.HoldoutShare,
             MinTrades = options.Int("min-trades") ?? defaults.MinTrades,
             KeepPerType = options.Int("keep") ?? defaults.KeepPerType,
-            Threads = options.Int("threads") ?? defaults.Threads,
+            StallGenerations = StallOption(options) ?? defaults.StallGenerations,
+            Threads = options.Int("threads") ?? cpu.Threads,
             RuleTypes = typesText is null ? null : SplitList(typesText)
         };
         var recipeId = options.Value("recipe-id");
@@ -370,9 +374,9 @@ public static partial class BacktestCommandLine
         var frozen = FrozenWatchlist.Freeze(watchlist, bars);
         output.WriteLine(
             $"시세를 메모리에 올렸습니다: 파일 {bars.FileCount.ToString(Invariant)}개, 봉 {bars.BarCount.ToString(Invariant)}개 " +
-            $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개.");
+            $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개 " +
+            (threadsGiven ? "(--threads)." : $"({cpu.Reason}. 다르게 하려면 --threads)."));
         output.WriteLine($"감시 종목: {frozen.Describe()}");
-        output.WriteLine();
 
         var periodDays = bars.ListDates().Where(d => (from is null || d >= from) && (to is null || d <= to)).ToList();
         try
@@ -384,9 +388,36 @@ public static partial class BacktestCommandLine
             throw new InvalidOperationException("기간이 탐색에 너무 짧습니다: " + ex.Message, ex);
         }
 
-        var outcome = await new RuleSearch(bars, frozen, settings, search)
+        // Resume: the finished backtests of an earlier run of the same search are not run again.
+        var checkpointPath = Path.Combine(outDirectory, SearchCheckpoint.FileName);
+        var fingerprint = new RuleSearch(bars, frozen, settings, search).Fingerprint();
+        var start = CheckpointStart.Fresh;
+        var checkpoint = noResume
+            ? SearchCheckpoint.Create(checkpointPath, fingerprint)
+            : SearchCheckpoint.Open(checkpointPath, fingerprint, out start);
+
+        output.WriteLine(start switch
+        {
+            CheckpointStart.Resumed =>
+                $"이어 하기: 같은 설정, 같은 시세로 끝낸 검증 {checkpoint.Count.ToString(Invariant)}개가 {checkpointPath}에 있어 이어서 돕니다. " +
+                "끝낸 세대의 줄은 다시 돌지 않고 바로 찍힙니다.",
+            CheckpointStart.Mismatch =>
+                $"이어 하지 않습니다: {checkpointPath}는 다른 설정이나 다른 시세(또는 다른 판의 도구)로 돈 것입니다. 처음부터 돌고, 그 파일은 새 상태로 바뀝니다.",
+            CheckpointStart.Unreadable =>
+                $"이어 하지 않습니다: {checkpointPath}를 읽을 수 없습니다. 처음부터 돌고, 그 파일은 새 상태로 바뀝니다.",
+            _ when noResume => $"이어 하지 않습니다 (--resume off). 처음부터 돌고, 상태는 {checkpointPath}에 새로 씁니다.",
+            _ => $"상태를 세대마다 {checkpointPath}에 씁니다. 끊기면 같은 명령을 다시 돌리면 이어서 돕니다."
+        });
+        output.WriteLine();
+
+        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint);
+        var outcome = await runner
             .RunAsync(e => output.WriteLine(e.Message), cancellationToken)
             .ConfigureAwait(false);
+        if (runner.BacktestsReused > 0)
+        {
+            output.WriteLine($"이어 하기로 다시 돌지 않은 검증 {runner.BacktestsReused.ToString(Invariant)}번 (결과에는 돌린 것으로 셉니다).");
+        }
 
         var firstDay = validFrom ?? RecipeStamp.NextWeekday(outcome.To);
         var lastDay = validTo ?? firstDay.AddDays(RecipeStamp.DefaultValidCalendarDays - 1);
@@ -414,6 +445,18 @@ public static partial class BacktestCommandLine
         output.WriteLine($"  {SearchReportWriter.RecipeFileName} sha256={Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(recipeBytes))}");
         return ExitOk;
     }
+
+    /// <summary><c>--stall-generations</c>: a number, or <c>off</c> (0) to always run every generation.</summary>
+    private static int? StallOption(Options options) =>
+        options.Value("stall-generations") is "off" ? 0 : options.Int("stall-generations");
+
+    private static bool? OnOff(Options options, string key) => options.Value(key) switch
+    {
+        null => null,
+        "on" => true,
+        "off" => false,
+        var other => throw new UsageException($"--{key} 는 on 이나 off 입니다 (받은 값 '{other}').")
+    };
 
     [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
     private static partial System.Text.RegularExpressions.Regex RecipeIdPattern();
@@ -849,7 +892,10 @@ public static partial class BacktestCommandLine
           --check-share <비율>       남겨 둔 기간 앞의 날들 가운데 끝에서 확인에만 쓰는 몫 (기본 0.3).
           --min-trades <N>           찾는 기간과 확인 기간 각각에 필요한 최소 거래 수 (기본 20).
           --keep <N>                 접기마다 규칙 종류마다 확인으로 넘기는 후보 수 (기본 5).
-          --threads <N>              동시에 돌리는 검증 수 (기본 CPU 코어 수).
+          --stall-generations <N|off>  1등의 성적이 N세대 동안 나아지지 않으면 그 규칙 종류의 탐색을 멈춥니다 (기본 3). off 면 모든 세대.
+          --threads <N>              동시에 돌리는 검증 수 (기본: 쓸 수 있는 CPU 수. 리눅스 cgroup 할당을 따릅니다).
+          --resume <on|off>          --out 의 search-checkpoint.json 으로 이어 하기 (기본 on). 같은 설정, 같은 시세일 때만
+                                     이어서 돕니다. off 면 처음부터 돌고 그 파일을 새로 씁니다.
           --types <a,b>              찾을 규칙 종류 (기본 숫자가 있는 모든 종류).
           --recipe-id <id>           레시피 id (기본 search-<기간 끝 YYYYMMDD>-seed<씨앗>).
           --valid-from, --valid-to <YYYY-MM-DD>

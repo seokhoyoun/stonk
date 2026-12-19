@@ -41,6 +41,12 @@ public sealed class BacktestIsolationTests
             .Where(t => typeof(ITradingStrategy).IsAssignableFrom(t) && !t.IsAbstract)
             .ToList();
 
+        // The search's entry screen is not a rule of its own: it wraps a Stonk.Core rule and
+        // leaves every signal to it (RuleSearchTests.TheEntryScreen_ChangesNoBacktest_AndNoRanking).
+        var screens = strategies.Where(t => t.DeclaringType == typeof(Stonk.Backtest.Search.EntryScreen)).ToList();
+        Assert.Single(screens);
+        strategies = strategies.Except(screens).ToList();
+
         Assert.Equal(2, strategies.Count);
         Assert.All(strategies, t => Assert.StartsWith("FrameworkCheck", t.Name, StringComparison.Ordinal));
         Assert.StartsWith("framework-check-", new FrameworkCheckDoNothingStrategy().Name, StringComparison.Ordinal);
