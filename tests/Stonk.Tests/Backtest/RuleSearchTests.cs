@@ -279,6 +279,40 @@ public sealed class RuleSearchTests : IDisposable
     }
 
     [Fact]
+    public async Task TheSearch_WritesDailyCsv_AndTheShareOfWatchedSymbolsWithBars()
+    {
+        // The planted bars, but the third symbol has no file on the first three days.
+        var full = Planted(28);
+        var source = new InMemoryMinuteBarSource();
+        var dates = full.ListDates();
+        for (var d = 0; d < dates.Count; d++)
+        {
+            foreach (var symbol in Symbols.Where(s => d >= 3 || s != Symbols[2]))
+            {
+                source.Add(symbol, dates[d], full.TryRead(dates[d], symbol)!.Bars, MinuteBarFile.SourceSynthetic);
+            }
+        }
+
+        var outcome = await new RuleSearch(source, new FixedWatchlist(Symbols), Backtest(), Small()).RunAsync(null, Ct);
+
+        Assert.Equal(28, outcome.WatchlistDays.Count);
+        Assert.Equal(dates, outcome.WatchlistDays.Select(d => d.Date));
+        Assert.All(outcome.WatchlistDays.Take(3), d => Assert.Equal((3, 2, "fixed"), (d.Watched, d.WithData, d.Origin)));
+        Assert.All(outcome.WatchlistDays.Skip(3), d => Assert.Equal((3, 3), (d.Watched, d.WithData)));
+
+        var report = SearchReportWriter.FormatReport(outcome, Stamp());
+        Assert.Contains("감시 종목 가운데 시세가 있는 몫: 81 / 84 (종목·날, 96.4%), 시세가 빠진 종목이 있는 날 3일 / 28일.", report, StringComparison.Ordinal);
+
+        var folder = Path.Combine(_root, "out");
+        SearchReportWriter.WriteAll(folder, outcome, Stamp());
+        var daily = File.ReadAllLines(Path.Combine(folder, SearchReportWriter.DailyFile));
+        Assert.Equal("date,watched_symbols,watched_symbols_with_data,watchlist_origin", daily[0]);
+        Assert.Equal(29, daily.Length);
+        Assert.Equal($"{dates[0]:yyyy-MM-dd},3,2,fixed", daily[1]);
+        Assert.Equal($"{dates[3]:yyyy-MM-dd},3,3,fixed", daily[4]);
+    }
+
+    [Fact]
     public async Task WhenThePickDoesNotMakeMoneyOnTheHeldBackDays_TheRecipeIsNoTrade()
     {
         // The planted pattern until the held-back stretch, then days where buying the break loses.

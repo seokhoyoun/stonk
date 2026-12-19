@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Stonk.Backtest.Data;
 using Stonk.Core.Feeds;
 using Stonk.Core.MarketData;
 
@@ -9,6 +10,73 @@ namespace Stonk.Backtest;
 /// <summary>The symbols watched on one trading day and where the list came from.</summary>
 /// <param name="Origin">Short text for the reports, e.g. <c>fixed</c> or <c>feed 2026-12-16</c>.</param>
 public sealed record WatchlistSelection(IReadOnlyList<string> Symbols, string Origin);
+
+/// <summary>
+/// How many of a day's watched symbols had bars. A watched symbol without bars is
+/// never evaluated, so a list with holes (a rebuilt past list whose symbols the
+/// server did not record) would otherwise be skipped without a word.
+/// </summary>
+public sealed record WatchlistDay(DateOnly Date, int Watched, int WithData, string Origin);
+
+/// <summary>Totals of <see cref="WatchlistDay"/> over a period, for the report heads.</summary>
+public sealed record WatchlistCoverage(int Days, long Watched, long WithData, int DaysWithMissing)
+{
+    /// <summary>Share of watched symbol-days that had bars; <c>null</c> when nothing was watched.</summary>
+    public decimal? Share => Watched == 0 ? null : (decimal)WithData / Watched;
+
+    public static WatchlistCoverage Of(IEnumerable<WatchlistDay> days)
+    {
+        ArgumentNullException.ThrowIfNull(days);
+        int count = 0, missingDays = 0;
+        long watched = 0, withData = 0;
+        foreach (var day in days)
+        {
+            count++;
+            watched += day.Watched;
+            withData += day.WithData;
+            if (day.WithData < day.Watched)
+            {
+                missingDays++;
+            }
+        }
+
+        return new WatchlistCoverage(count, watched, withData, missingDays);
+    }
+
+    /// <summary>
+    /// Each day's watchlist and how many of it had bars, counted as the engine counts:
+    /// a watched symbol has data when its file for the day holds at least one bar.
+    /// </summary>
+    public static IReadOnlyList<WatchlistDay> Measure(IWatchlistSource watchlist, IMinuteBarSource source, IEnumerable<DateOnly> dates)
+    {
+        ArgumentNullException.ThrowIfNull(watchlist);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(dates);
+        var days = new List<WatchlistDay>();
+        foreach (var date in dates)
+        {
+            var selection = watchlist.GetWatchlist(date, source.ListSymbols(date));
+            var withData = selection.Symbols.Count(s => source.TryRead(date, s) is { Bars.Count: > 0 });
+            days.Add(new WatchlistDay(date, selection.Symbols.Count, withData, selection.Origin));
+        }
+
+        return days.AsReadOnly();
+    }
+
+    /// <summary>The report-head line, the same in the backtest and the search reports.</summary>
+    public string Describe()
+    {
+        if (Share is not { } share)
+        {
+            return "감시 종목 가운데 시세가 있는 몫: 감시한 종목이 없음";
+        }
+
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"감시 종목 가운데 시세가 있는 몫: {WithData:N0} / {Watched:N0} (종목·날, {share * 100m:0.0}%), " +
+            $"시세가 빠진 종목이 있는 날 {DaysWithMissing}일 / {Days}일. 시세가 없는 종목은 규칙이 보지 않습니다 (daily.csv의 watched_symbols_with_data).");
+    }
+}
 
 /// <summary>Chooses the watched symbols for a trading day using only what was known that morning.</summary>
 public interface IWatchlistSource
@@ -148,9 +216,10 @@ public sealed class DatedFeedWatchlist : IWatchlistSource
         }
 
         var symbols = chosen.Items.Take(_topN).Select(i => i.Symbol).ToList().AsReadOnly();
+        // The producer says whose list it is: a rebuilt past list (stonk-pit) or the live feed's maker.
         return new WatchlistSelection(
             symbols,
-            "feed " + chosen.AsOfDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            "feed " + chosen.AsOfDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " (" + chosen.Producer + ")");
     }
 
     public string Describe()

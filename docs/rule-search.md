@@ -67,7 +67,8 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 
 | 파일 | 내용 |
 | --- | --- |
-| `search-report.txt` | 사람이 읽는 보고서: 기간, 접기, 남겨 둔 기간, 시도한 후보 수, 순위(상위 20개), **남겨 둔 기간의 결과**, 고른 레시피, 그리고 과거 성적이 약속이 아니라는 말 |
+| `search-report.txt` | 사람이 읽는 보고서: 기간, 감시 종목과 그 가운데 시세가 있는 몫, 접기, 남겨 둔 기간, 시도한 후보 수, 순위(상위 20개), **남겨 둔 기간의 결과**, 고른 레시피, 그리고 과거 성적이 약속이 아니라는 말 |
+| `daily.csv` | 기간(남겨 둔 기간 포함)의 날마다 `date`, `watched_symbols`(감시 종목 수), `watched_symbols_with_data`(그중 그날 시세가 있는 수), `watchlist_origin`(목록의 출처, 피드면 `producer`까지). 보고서 머리의 "감시 종목 가운데 시세가 있는 몫" 줄이 기간 전체의 비율이다. 시세가 없는 종목은 어느 후보도 보지 않는다 ([backtest.md](backtest.md#감시-종목)) |
 | `search-ranking.json` | 같은 내용 전부. 순위의 후보마다 `ruleType`, `numbers`, `fold`, `search`(찾는 기간의 결과), `check`(확인 기간의 결과). 각 결과에 기간, 거래일 수, 세후 총수익률(`totalReturnRate`), 하루 평균 수익률, 손익, 가장 큰 낙폭(`maxDrawdownRate`), 거래 수(`trades`), 이긴 비율. 그리고 `candidatesTried`(시도한 후보 수), 순위에서 뺀 후보(`excluded`)와 그 이유, `holdoutPeriod`·`holdoutDays`(남겨 둔 기간), `picked`(확인 기간으로 고른 1등), `holdout`(그 1등의 남겨 둔 기간 결과)과 `trustMost`(가장 믿을 숫자가 그것이라는 말), `chosen`(레시피가 된 것, 아니면 `no-trade`와 `noTradeReason`) |
 | `recipe.json` | 1등의 레시피, 또는 `no-trade`. 워커와 같은 검사(`RecipeFile`)를 통과한 것만 쓴다. `evidence`에 **남겨 둔 기간의 결과(`holdout`, 가장 믿을 숫자. `trustMost`)**, 찾은 기간과 확인 기간의 결과, 가장 큰 낙폭, 거래 수, 시도한 후보 수, 씨앗, 가짜 시세였는지가 들어간다. `no-trade`이면 그 이유와, 1등이 남겨 둔 기간에서 졌으면 그 1등(`picked`)과 그 결과(`holdout`), 확인 기간에서 이미 아무도 이기지 못했으면 순위 1등(`bestRanked`, 있으면)이 들어간다 |
 

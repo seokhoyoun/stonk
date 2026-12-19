@@ -297,8 +297,8 @@ public sealed class MfHistoryBuildTests : IDisposable
         // --feed-history: the same loader as the worker; on Tuesday the Monday feed, not Tuesday's own.
         var watchlist = await DatedFeedWatchlist.LoadAsync(Path.Combine(Folder, "feeds"), 30, null, MarketTimeZone.Seoul, new TimeOnly(9, 0), Ct);
         Assert.Equal(9, watchlist.FeedCount);
-        Assert.Equal("feed 2025-11-17", watchlist.GetWatchlist(D(2025, 11, 18), []).Origin);
-        Assert.Equal("feed 2025-11-18", watchlist.GetWatchlist(D(2025, 11, 20), []).Origin); // the closed day wrote none
+        Assert.Equal("feed 2025-11-17 (stonk-pit)", watchlist.GetWatchlist(D(2025, 11, 18), []).Origin);
+        Assert.Equal("feed 2025-11-18 (stonk-pit)", watchlist.GetWatchlist(D(2025, 11, 20), []).Origin); // the closed day wrote none
         Assert.Equal("no-feed", watchlist.GetWatchlist(D(2025, 11, 10), []).Origin);
         Assert.Equal(30, watchlist.GetWatchlist(D(2025, 11, 18), []).Symbols.Count);
     }

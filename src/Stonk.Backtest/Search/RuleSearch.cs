@@ -190,7 +190,14 @@ public sealed record SearchOutcome(
     SearchCandidate? Chosen,
     bool UsesSyntheticData,
     string WatchlistDescription,
-    TimeSpan Elapsed);
+    TimeSpan Elapsed)
+{
+    /// <summary>
+    /// Each day of the period (holdout included): the watched symbols and how many had bars.
+    /// Counted after the holdout run, for the report and <c>daily.csv</c> only.
+    /// </summary>
+    public IReadOnlyList<WatchlistDay> WatchlistDays { get; init; } = [];
+}
 
 public enum SearchEventKind
 {
@@ -464,7 +471,10 @@ public sealed class RuleSearch
             chosen,
             _synthetic,
             _watchlist.Describe(),
-            stopwatch.Elapsed);
+            stopwatch.Elapsed)
+        {
+            WatchlistDays = WatchlistCoverage.Measure(_watchlist, _source, dates)
+        };
     }
 
     private async Task<(Dictionary<string, Scored> Evaluated, int Generations)> SearchTypeAsync(
