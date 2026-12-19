@@ -2,7 +2,16 @@
 
 매매 규칙은 사람이 하나씩 고르지 않는다. 연구용 PC가 과거 분봉으로 규칙의 숫자를 찾아 **레시피**로 만들고, 서버는 그 레시피대로 매매한다 (설계: 이슈 #19). 이 문서는 두 쪽이 함께 쓰는 부분을 다룬다: 규칙의 종류와 숫자, 레시피 파일의 형식, 서버가 레시피를 읽고 쓰는 방법, 검증 도구로 레시피를 돌리는 법, 레시피가 연구용 PC에서 서버로 오는 길.
 
-숫자를 찾는 탐색, 앞뒤 기간 확인, 순위는 [rule-search.md](rule-search.md)에 있다 (검증 도구의 `search` 명령). 연구용 PC의 데이터는 [data-sync.md](data-sync.md). 규칙을 작은 블록의 조합으로 쓰는 설계는 [rule-blocks.md](rule-blocks.md)에 있다. 서버는 그 조합을 담은 **레시피 형식 2**를 읽고 돌린다 ([형식 2: 블록 조합](#형식-2-블록-조합)). 연구용 PC의 `search`는 아직 형식 1만 쓴다.
+숫자를 찾는 탐색, 앞뒤 기간 확인, 순위는 [rule-search.md](rule-search.md)에 있다 (검증 도구의 `search` 명령). 연구용 PC의 데이터는 [data-sync.md](data-sync.md). 규칙을 작은 블록의 조합으로 쓰는 설계는 [rule-blocks.md](rule-blocks.md)에 있다. 서버는 그 조합을 담은 **레시피 형식 2**를 읽고 돌린다 ([형식 2: 블록 조합](#형식-2-블록-조합)). 연구용 PC의 `search`는 `--blocks on`이면 형식 2를, 기본(`--blocks off`, 옛 두 종류의 숫자만 찾음)이면 형식 1을 쓰고, `no-trade`는 언제나 형식 1로 쓴다 ([rule-search.md의 "레시피의 형식"](rule-search.md#레시피의-형식)).
+
+| | 형식 1 | 형식 2 |
+| --- | --- | --- |
+| 담는 것 | 규칙 종류(`opening-range-breakout`, `oversold-rebound`, `no-trade`)와 숫자 | 진입 블록 1~3개의 묶음, 청산 숫자 셋, 선택 청산 둘 |
+| `search`가 쓸 때 | `--blocks off`(기본), `--recipe-format 1`, 그리고 모든 `no-trade` | `--blocks on`(기본 형식), `--recipe-format 2` |
+| 읽는 서버 | 모든 판 | v0.14.0 이상 (옛 판은 "모르는 `formatVersion`"으로 받지 않고 매매하지 않음) |
+| 같은 규칙 | 옛 종류 하나 | 그 종류의 블록 하나에 선택 청산 없음 (똑같이 매매한다, [rule-blocks.md](rule-blocks.md) 1.5) |
+
+[holding-period.md](holding-period.md)는 여러 날 들고 가는 레시피를 **형식 3**(형식 2에 `holding` 한 칸)으로 계획한다. 아직 없다. 형식 1·2는 언제나 당일 매매이고 그 뜻은 바뀌지 않는다.
 
 이 문서가 다루지 않는 것 (이슈 #19의 뒤 단계): **실제 주문에 레시피를 쓰기 위한 승인**. 승인 절차가 없으므로 지금 레시피는 **가상 체결(DryRun)에서만** 쓴다. 서버가 레시피를 받아 오는 것도 이것을 바꾸지 않는다.
 
@@ -205,7 +214,7 @@ search → recipe.json                       <폴더>/recipes/                  
 
 ### 연구용 PC: 레시피 올리기
 
-`search`가 쓴 `recipe.json`을 올린다 ([rule-search.md](rule-search.md)). 먼저 `history/`에 날짜를 붙여 남기고, 그다음 `current.json`을 바꾼다. 그래서 지난 레시피는 원격에 그대로 남는다. `<remote>`는 [data-sync.md](data-sync.md#한-번-rclone-설치와-로그인)에서 만든 이름이고 폴더는 기본 `stonk-data`다.
+`search`가 쓴 `recipe.json`을 올린다 ([rule-search.md](rule-search.md)). `--blocks on`으로 찾은 레시피는 형식 2이므로 **서버의 워커가 v0.14.0 이상인지 먼저 확인한다** (서버에서 `/opt/stonk/current/Stonk.Worker recipe verify <파일>`이 그 파일에 `ok … rule=blocks`를 찍으면 된다. 옛 워커는 `refused: recipe format version 2 is not known`을 찍고, 받는 유닛도 그 파일을 놓지 않아 지금의 레시피가 그대로 남는다). 먼저 `history/`에 날짜를 붙여 남기고, 그다음 `current.json`을 바꾼다. 그래서 지난 레시피는 원격에 그대로 남는다. `<remote>`는 [data-sync.md](data-sync.md#한-번-rclone-설치와-로그인)에서 만든 이름이고 폴더는 기본 `stonk-data`다.
 
 검사는 릴리스의 `stonk-research recipe verify`로 한다 ([release.md](release.md#연구용-pc-도구)). 워커의 `recipe verify`와 같은 검사, 같은 한 줄이고, 증권사 코드가 없는 도구라 연구용 PC에서 그대로 돈다. 소스에서 돌리려면 `dotnet run --project src/Stonk.Backtest.Cli -- recipe verify <파일>`(또는 서버 쪽 `dotnet run --project src/Stonk.Worker -- recipe verify <파일>`)이다.
 
@@ -368,7 +377,7 @@ journalctl -u stonk-worker --since today --no-pager | grep "Recipe"
 
 - **실제 주문용 레시피의 승인** (6단계). 그 전에는 DryRun을 끄면 레시피를 쓰지 않는다 (형식 2도). 시험 `WithDryRunOff_ARecipeIsIgnored_NotEvenRead_AndNothingIsSignalled`, `WithDryRunOff_TheLoopIgnoresARecipe_AndNoOrderIsMade`와 형식 2의 `WithDryRunOff_AFormat2RecipeIsIgnored_NotEvenRead_AndNothingIsSignalled`, `WithDryRunOff_TheLoopIgnoresAFormat2Recipe_AndNoOrderIsMade`가 이것을 지킨다. 승인 절차를 만들 때 이 문을 바꾼다.
 - 형식 1의 규칙 종류는 둘(과 `no-trade`)뿐이다. 새 조건은 종류가 아니라 블록으로 더한다 ([rule-blocks.md](rule-blocks.md)).
-- 연구용 PC의 `search`가 형식 2 레시피를 쓰는 것 ([rule-blocks.md](rule-blocks.md#6-구현-단계)의 9단계). 지금 형식 2 레시피는 손으로 쓴다.
+- 연구용 PC에서 `search --blocks on`이 쓴 형식 2 레시피를 **진짜 서버**가 받아 가상 매매하고, 그날의 가상 결과에 같은 `sha256`이 남는 것을 실제로 본 기록 ([rule-blocks.md](rule-blocks.md#6-구현-단계)의 9단계 "끝났다고 보는 것"). 같은 일을 지어낸 봉과 실전 루프의 가상 체결로 한 시험은 있다 (`VirtualFillSearchRecipeTests`).
 - 가상 결과 파일을 연구용 PC로 보내는 길. 하루 가격 묶음의 형식을 바꾸지 않으려고 넣지 않았다 ([레시피와 가상 결과를 견주기](#레시피와-가상-결과를-견주기)).
 
 ## 레시피가 오는 길: 확인한 것과 확인하지 못한 것

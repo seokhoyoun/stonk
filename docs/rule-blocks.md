@@ -1,6 +1,6 @@
 # 조립식 규칙 (블록 조합) 설계
 
-> **상태: 설계 문서다. 1단계(블록의 틀, 묶는 규칙, 기준 해석기, 옛 두 종류를 블록으로), 2단계(갭, VWAP 진입 블록과 청산 블록 둘), 3단계(RSI 과매도 탈출, 거래량 급증, 시간대 블록), 4단계(레시피 형식 2를 서버가 읽고 돌림), 5단계(연구용 가속 해석기), 6단계(구조 탐색), 7단계(시간 한도와 과적합 대책)만 코드가 있다** (`src/Stonk.Core/Rules/Blocks`, `src/Stonk.Core/Rules/Recipe.cs`, `src/Stonk.Backtest/Search/FastBlockRule.cs`, `src/Stonk.Backtest/Search/SearchSpace.cs`, `src/Stonk.Backtest/Search/DeflatedSharpe.cs`, `src/Stonk.Backtest/Search/TrialLedger.cs`, 시험 `tests/Stonk.Tests/Rules/BlockRuleTests.cs`, `GapVwapBlockTests.cs`, `RsiVolumeTimeBlockTests.cs`, `BlockRecipeTests.cs`, `tests/Stonk.Tests/Virtual/VirtualFillBlockRecipeTests.cs`, `tests/Stonk.Tests/Backtest/FastBlockRuleTests.cs`, `RuleSearchTests.Blocks.cs`, `RuleSearchTests.Guards.cs`). 1.3의 진입 블록 7계열이 모두 `BlockCatalog`에 있다. 서버(워커)는 형식 2 레시피를 DryRun의 가상 체결에서만 쓴다. 연구용 `search`는 `--blocks on`일 때 블록 조합의 구조와 숫자를 함께 찾고(기본은 지금처럼 옛 두 종류의 숫자만), 어느 쪽이든 시간 한도(기본 6시간), 시도 장부, deflated Sharpe 0.95와 3.3의 내보내는 기준을 적용한다. 8~9단계가 아직 없어 계산 줄이기와 연구용 PC의 실측이 없고 레시피는 형식 1만 쓴다 (옛 종류와 같은 조합이 아닌 1등은 `no-trade`). 3.2의 거래 수 기준(30번, 5일, 3종목)은 실제 시세로 확인하지 않은 초안 그대로다. 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 5절의 탐색 시간은 이미 잰 값에서 어림한 것이고, 새로 잰 것은 4.2의 검증 한 번의 시간(지어낸 시세)뿐이다. 실제 시세로 얻은 결과는 하나도 없다.
+> **상태: 설계 문서다. 1단계(블록의 틀, 묶는 규칙, 기준 해석기, 옛 두 종류를 블록으로), 2단계(갭, VWAP 진입 블록과 청산 블록 둘), 3단계(RSI 과매도 탈출, 거래량 급증, 시간대 블록), 4단계(레시피 형식 2를 서버가 읽고 돌림), 5단계(연구용 가속 해석기), 6단계(구조 탐색), 7단계(시간 한도와 과적합 대책), 8단계(계산 줄이기), 9단계(`search`가 형식 2 레시피를 씀)의 코드가 있다** (`src/Stonk.Core/Rules/Blocks`, `src/Stonk.Core/Rules/Recipe.cs`, `src/Stonk.Backtest/Search/FastBlockRule.cs`, `src/Stonk.Backtest/Search/SearchSpace.cs`, `src/Stonk.Backtest/Search/DeflatedSharpe.cs`, `src/Stonk.Backtest/Search/TrialLedger.cs`, 시험 `tests/Stonk.Tests/Rules/BlockRuleTests.cs`, `GapVwapBlockTests.cs`, `RsiVolumeTimeBlockTests.cs`, `BlockRecipeTests.cs`, `tests/Stonk.Tests/Virtual/VirtualFillBlockRecipeTests.cs`, `tests/Stonk.Tests/Backtest/FastBlockRuleTests.cs`, `RuleSearchTests.Blocks.cs`, `RuleSearchTests.Guards.cs`, `RuleSearchTests.Format2.cs`, `tests/Stonk.Tests/Virtual/VirtualFillSearchRecipeTests.cs`). 1.3의 진입 블록 7계열이 모두 `BlockCatalog`에 있다. 서버(워커)는 형식 2 레시피를 DryRun의 가상 체결에서만 쓴다. 연구용 `search`는 `--blocks on`일 때 블록 조합의 구조와 숫자를 함께 찾고(기본은 지금처럼 옛 두 종류의 숫자만), 어느 쪽이든 시간 한도(기본 6시간), 시도 장부, deflated Sharpe 0.95와 3.3의 내보내는 기준을 적용한다. `--blocks on`의 레시피는 형식 2다 (`no-trade`는 형식 1, `--recipe-format 1`이면 예전처럼 형식 1만). 남은 것은 운영에서 하는 일뿐이다: 연구용 PC와 Colab에서의 실측(8단계), 그리고 연구용 PC가 쓴 형식 2 레시피를 진짜 서버가 받아 그날의 가상 결과에 같은 `sha256`을 남기는 것을 보는 일(9단계의 "끝났다고 보는 것"). 3.2의 거래 수 기준(30번, 5일, 3종목)은 실제 시세로 확인하지 않은 초안 그대로다. 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 5절의 탐색 시간은 이미 잰 값에서 어림한 것이고, 새로 잰 것은 4.2의 검증 한 번의 시간(지어낸 시세)뿐이다. 실제 시세로 얻은 결과는 하나도 없다.
 >
 > **과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.** 이 설계가 하려는 것은 "돈 버는 규칙을 찾는다"가 아니라 "과거에 우연히 맞은 규칙을 걸러 내면서 더 넓게 찾는다"이다.
 
@@ -289,6 +289,16 @@
 - **배포 순서가 중요하다**: 형식 2를 모르는 옛 서버는 형식 2 레시피를 "모르는 `formatVersion`"으로 받지 않고 매매하지 않는다 (안전한 쪽). 그래서 **서버를 먼저 새 판으로 올리고, 그 뒤에 연구용 PC가 형식 2를 쓰게 한다** (단계 4가 9보다 먼저).
 - 연구용 PC의 `search`는 형식 2를 쓰도록 바뀐 뒤에도 옛 두 종류의 조합을 낼 수 있고(그것도 블록 조합이므로), 옵션으로 형식 1만 쓰게 하는 길은 남긴다. 지금 서버에 놓여 있는 형식 1 레시피는 그대로 쓸 수 있는 날까지 쓴다.
 
+**단계 9에서 코드로 정한 것** (`src/Stonk.Backtest/Search/SearchReportWriter.cs`, `SearchSettings.RecipeFormat`. 서버 코드(`Stonk.Core`, `Stonk.Worker`)는 바꾸지 않았다):
+
+- `search`의 옵션 `--recipe-format <1|2>`. 기본은 탐색을 따른다: `--blocks on`이면 2, `--blocks off`면 1. 그래서 옛 종류의 탐색은 순위도 레시피도 단계 8까지와 바이트까지 같다. 쓰는 파일만 바꾸므로 이어 하기의 확인값과 시도 장부에 들어가지 않는다.
+- 형식 2: 1등 조합을 그대로 쓴다. 옛 종류와 같은 조합(그 종류의 블록 하나, 선택 청산 없음)도 블록으로 쓴다 (위의 "그것도 블록 조합이므로"). `--blocks off`에 `--recipe-format 2`를 주면 옛 종류의 1등을 같은 이름의 블록 하나로 쓴다 (`BlockCatalog.FromRuleType`, 1.5의 "똑같다").
+- 형식 1 (`--recipe-format 1`): 단계 8까지 그대로. 옛 종류와 같은 조합은 그 종류로, 아닌 조합이 1등이면 `no-trade`와 그 이유.
+- **`no-trade`는 언제나 형식 1이다.** 형식 2의 `rule.type`은 `"blocks"`뿐이고(4.1의 "단계 4에서 코드로 정한 것"), 매매하지 않는 레시피를 블록으로 쓸 길은 없다. 형식 1의 `no-trade`는 옛 서버도 읽는다.
+- 형식 2의 `exit`에는 `previousCloseTarget`과 `vwapTarget`을 언제나 `true`/`false`로 적는다 (빠지면 `false`이지만, 읽는 사람이 헷갈리지 않게). 진입 블록은 탐색이 둔 순서(이름 순), 숫자는 `BlockCatalog`의 순서다.
+- 쓰는 형식을 고르는 곳은 하나(`SearchReportWriter.RuleToWrite`)이고, 보고서, `search-ranking.json`의 `chosen`, 레시피가 모두 그것을 읽는다. [holding-period.md](holding-period.md)의 형식 3은 여기에 "당일이고 형식 2로 쓸 수 있으면 형식 2, 아니면 형식 3"으로 더한다. 형식 2의 칸은 바꾸지 않았다.
+- 시험: 지어낸 시세에서 `search --blocks on`이 쓴 형식 2 레시피를 워커와 연구용 도구의 `recipe verify`가 같은 한 줄로 받고, `run --recipe`가 남겨 둔 기간의 결과를 다시 내며, 같은 레시피를 실전 루프의 가상 체결(DryRun)로 돌리면 검증 도구와 주문·체결이 같고 그날의 가상 결과에 같은 `sha256`이 남는다 (단계 4의 시험과 같은 꼴). 기준을 못 넘으면 형식 1의 `no-trade`다. 형식 1의 시험은 그대로 통과한다 ([rule-search.md](rule-search.md#시험)).
+
 ## 5. 계산량
 
 ### 5.1 어림의 바탕
@@ -379,7 +389,7 @@ PR #46의 세 가지(일찍 멈추기, 이어 하기, CPU 몫에 맞춘 스레�
 | 6 | 연구용 | 구조 탐색: 후보의 모양, 돌연변이, 교차, 구조별 `--keep`, 일찍 멈추기, 이어 하기 확인값 | 같은 씨앗이면 스레드 수와 상관없이 같은 순위, 끊었다 이어 하면 바이트까지 같고, 옛 두 종류만 쓰게 하면 지금 탐색과 같은 순위가 나온다 |
 | 7 | 연구용 | **시간 한도(5.4)**, 과적합 대책: 시도 장부, deflated Sharpe, 최소 거래 수·거래한 날·종목 기준, 내보내는 기준, 보고서 | 한도에 닿으면 그때까지의 최선 후보에 같은 기준이 적용되고 끊었다 이어 돌린 시간이 실제 탐색 시간만 세어지며, 잡음뿐인 시세에서는 언제나 `no-trade`이고, 심은 무늬에서는 그 무늬가 기준을 통과하고, 보고서가 못 미친 기준을 적는다 |
 | 8 | 연구용 | 계산 줄이기(진입 신호 먼저 세기와 나눠 쓰기)와 연구용 PC에서의 실측 | 연구용 PC에서 잰 시간이 5절의 표를 대신하고 `rule-search.md`에 실려 있으며, 줄인 탐색이 줄이기 전과 같은 순위를 낸다 |
-| 9 | 연구용 + 서버 | `search`가 형식 2 레시피를 쓰고 `recipe verify`를 통과, `rule-search.md`와 `recipes.md`를 새 방식으로 정리. **서버가 4단계의 판으로 올라간 것을 확인한 뒤** | 연구용 PC에서 쓴 형식 2 레시피를 서버가 받아 가상 체결에서 쓰고, 그날의 가상 결과(`recipes`)에 같은 `sha256`이 남는다 |
+| 9 | 연구용 + 서버 | `search`가 형식 2 레시피를 쓰고 `recipe verify`를 통과, `rule-search.md`와 `recipes.md`를 새 방식으로 정리. **서버가 4단계의 판으로 올라간 것을 확인한 뒤** | 연구용 PC에서 쓴 형식 2 레시피를 서버가 받아 가상 체결에서 쓰고, 그날의 가상 결과(`recipes`)에 같은 `sha256`이 남는다 (코드와 시험은 병합됨. 진짜 서버에서 보는 일은 운영이 한다) |
 
 단계 1~4가 서버 저장소 쪽(`Stonk.Core`, 워커)이고 5~8이 연구용 도구(`Stonk.Backtest`, `Stonk.Backtest.Cli`)다. 단계 1~3의 블록과 해석기는 `Stonk.Core`에 있으므로 연구용 쪽도 같은 코드를 쓴다. 이슈 #19가 못박은 "찾는 쪽과 실행하는 쪽이 같은 규칙 코드"의 결정 그대로다. 단계 1~8까지는 어느 것도 실제 주문이나 서버의 동작을 바꾸지 않는다 (단계 4도 형식 2 레시피가 도착하기 전까지는 아무 일도 하지 않는다).
 

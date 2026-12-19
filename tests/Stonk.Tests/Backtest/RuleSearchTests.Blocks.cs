@@ -166,7 +166,7 @@ public sealed partial class RuleSearchTests
     }
 
     [Fact]
-    public async Task Blocks_TheRecipe_StaysFormat1_AChosenCombinationItCannotCarryIsNoTrade()
+    public async Task Blocks_WithRecipeFormat1_TheRecipeIsFormat1_AChosenCombinationItCannotCarryIsNoTrade()
     {
         // A combination of one old rule type's block and no optional exit is that type.
         var orb = new BlockRuleSetting(
@@ -193,14 +193,14 @@ public sealed partial class RuleSearchTests
         Assert.Equal(RuleSearch.KeyOf(two), RuleSearch.KeyOf(swapped));
         Assert.NotEqual(RuleSearch.KeyOf(two), RuleSearch.KeyOf(two with { OptionalExits = [BlockCatalog.PreviousCloseTarget] }));
 
-        // A whole search: whatever it chose, the recipe is format 1 and the worker's reader takes it.
+        // A whole search told to write format 1 (--recipe-format 1): whatever it chose, the recipe is format 1 and the worker's reader takes it.
         // Seeds 3 and 5 choose a lone opening-range-breakout block, seed 4 a gap-down block.
         var data = Planted(28);
         var asOldType = 0;
         var notWritten = 0;
         foreach (var seed in new[] { 3, 4, 5 })
         {
-            var outcome = await Search(data, SmallBlocks(seed: seed));
+            var outcome = await Search(data, SmallBlocks(seed: seed) with { RecipeFormat = 1 });
             var read = RecipeFile.Parse(SearchReportWriter.FormatRecipe(outcome, Stamp()));
             Assert.Null(read.Problem);
             Assert.Equal(RecipeFile.FormatVersion, read.Recipe!.FormatVersion);

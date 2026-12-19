@@ -24,7 +24,10 @@ public sealed partial class RuleSearchTests
     /// <summary>
     /// The structure search gives, to the byte, the ranking and the recipe it gave before step 8.
     /// The hashes were taken from the search at the end of step 7 (main at 7d7a902), on these
-    /// settings and made-up bars, with line ends made <c>\n</c>.
+    /// settings and made-up bars, with line ends made <c>\n</c>. The recipe is kept to format 1,
+    /// as the search wrote it then (step 9 made format 2 the structure search's own). Step 9 also
+    /// reworded the no-trade reason of a choice format 1 cannot carry, which only "two-folds"
+    /// has: its hash was taken again then (with the old sentence it is still aea84e23…).
     /// </summary>
     [Fact]
     public async Task Blocks_GiveTheSameRankingAndRecipe_AsTheSearchBeforeItWasMadeFaster()
@@ -33,7 +36,7 @@ public sealed partial class RuleSearchTests
         {
             ("planted", () => Planted(28), SmallBlocks(), "52947bf4d8b9bc82df08fb82a9feab91a412402bf338ab63f61b71bc1836be9f"),
             ("noise", () => Noise(25, seed: 5), SmallBlocks(seed: 4), "548c66475f61e9fe260523cdec7c349255e60fb5ede6d39b0358e755657e3d49"),
-            ("two-folds", () => Planted(31), SmallBlocks(folds: 2, checkShare: 0.4m) with { Population = 12, Generations = 3 }, "aea84e2321bca674923b3dd164295bc8dff6a509cd1e89e5a131fd73e1cde132"),
+            ("two-folds", () => Planted(31), SmallBlocks(folds: 2, checkShare: 0.4m) with { Population = 12, Generations = 3 }, "84f8552cd489bf549511e20afeb3ad1cbf79736af099d474945dca61fb8c77b6"),
             ("three-blocks", () => Noise(28, seed: 9), SmallBlocks(seed: 7) with { MaxEntryBlocks = 3, MinTrades = 2 }, "d5413d535315fb197881cbe1230ffcc100d5229f123be20714682cb318c8cccf"),
             ("traps", () => Planted(30, trapDays: 6), SmallBlocks(seed: 21) with { Population = 20, Generations = 3 }, "c858d47385a9f43df90a722654e4f6eee087908cc422539320c49c81f7efc366")
         };
@@ -41,7 +44,7 @@ public sealed partial class RuleSearchTests
         var actual = new List<string>();
         foreach (var (name, data, settings, _) in cases)
         {
-            actual.Add(name + "=" + RankingAndRecipeHash(await Search(data(), settings)));
+            actual.Add(name + "=" + RankingAndRecipeHash(await Search(data(), settings with { RecipeFormat = 1 })));
         }
 
         TestContext.Current.TestOutputHelper?.WriteLine(string.Join(Environment.NewLine, actual));
