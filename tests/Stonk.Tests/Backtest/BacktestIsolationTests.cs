@@ -47,6 +47,11 @@ public sealed class BacktestIsolationTests
         Assert.Single(screens);
         strategies = strategies.Except(screens).ToList();
 
+        // Nor is the search's fast block interpreter: every signal it hands over is made by the
+        // Stonk.Core reference interpreter (FastBlockRuleTests compares the two to the byte).
+        Assert.Contains(typeof(Stonk.Backtest.Search.FastBlockRule), strategies);
+        strategies.Remove(typeof(Stonk.Backtest.Search.FastBlockRule));
+
         Assert.Equal(2, strategies.Count);
         Assert.All(strategies, t => Assert.StartsWith("FrameworkCheck", t.Name, StringComparison.Ordinal));
         Assert.StartsWith("framework-check-", new FrameworkCheckDoNothingStrategy().Name, StringComparison.Ordinal);
