@@ -80,9 +80,10 @@ public sealed class ExitBlockType(string name, string description, Func<RuleSett
 /// (docs/rule-blocks.md). A combination can only name these blocks and set their
 /// numbers.
 ///
-/// Steps 1 and 2 of the plan: the frame and the reference interpreter, the two old
-/// rule types as blocks, the gap and VWAP blocks and the two optional exits.
-/// Nothing reads a combination from a recipe yet (step 4).
+/// Steps 1 to 3 of the plan: the frame and the reference interpreter, the two old
+/// rule types as blocks, the gap and VWAP blocks and the two optional exits, and
+/// the RSI, volume surge and time window blocks. Nothing reads a combination from a
+/// recipe yet (step 4).
 /// </summary>
 public static class BlockCatalog
 {
@@ -95,6 +96,9 @@ public static class BlockCatalog
     public const string GapUp = "gap-up";
     public const string VwapBelow = "vwap-below";
     public const string VwapAbove = "vwap-above";
+    public const string RsiRebound = "rsi-rebound";
+    public const string VolumeSurge = "volume-surge";
+    public const string TimeWindow = "time-window";
 
     /// <summary>The optional exits' names.</summary>
     public const string PreviousCloseTarget = "previous-close-target";
@@ -175,7 +179,38 @@ public static class BlockCatalog
             VwapFamily,
             "VWAP 위: 방금 끝난 봉의 종가가 장 시작부터 그 봉까지의 VWAP보다 distancePercent% 이상 높을 때 참. 거래량이 0이면 거짓.",
             [DistancePercent],
-            (n, _) => new VwapDistanceBlock(below: false, n["distancePercent"]))
+            (n, _) => new VwapDistanceBlock(below: false, n["distancePercent"])),
+        new EntryBlockType(
+            RsiRebound,
+            RsiRebound,
+            "과매도 탈출 (RSI): 그날 종가들의 RSI(와일더 방식, period봉)가 바로 앞 봉에서 level 아래였다가 방금 끝난 봉에서 level 이상이 될 때만 참. 그날 봉이 period+2개 쌓이기 전에는 거짓.",
+            [
+                new RuleNumber("period", 5m, 30m, true, "number of bars of the RSI (Wilder's smoothing), counted within the day"),
+                new RuleNumber("level", 15m, 45m, false, "RSI level the day's RSI must rise through, from under it on the bar before to at or above it")
+            ],
+            (n, _) => new RsiReboundBlock((int)n["period"], n["level"])),
+        new EntryBlockType(
+            VolumeSurge,
+            VolumeSurge,
+            "거래량 급증: 방금 끝난 봉의 거래량이 그 앞 lookbackMinutes봉의 평균 거래량의 surgeMultiple배 이상이고, 그 봉이 올랐을 때(종가 > 시가) 참. 앞 봉이 lookbackMinutes개 쌓이기 전이나 그 봉들의 거래량이 0이면 거짓.",
+            [
+                new RuleNumber("surgeMultiple", 2m, 20m, false, "how many times the average volume of the bars before the last bar must trade"),
+                new RuleNumber("lookbackMinutes", 5m, 60m, true, "number of the day's bars right before the last bar that make the average volume")
+            ],
+            (n, _) => new VolumeSurgeBlock(n["surgeMultiple"], (int)n["lookbackMinutes"])),
+        new EntryBlockType(
+            TimeWindow,
+            TimeWindow,
+            "시간대: 방금 끝난 봉이 장 시작 뒤 startMinute분부터 startMinute + lengthMinutes분 전까지에 시작한 봉일 때 참. 다른 블록을 좁히기만 하므로 혼자 쓸 수 없다.",
+            [
+                new RuleNumber("startMinute", 0m, 360m, true, "minutes after the market open the window starts"),
+                new RuleNumber("lengthMinutes", 15m, 240m, true, "length of the window in minutes")
+            ],
+            (n, s) => new TimeWindowBlock((int)n["startMinute"], (int)n["lengthMinutes"], s.MarketOpen),
+            standsAlone: false,
+            checkWithExit: (n, exitBy) => exitBy <= n["startMinute"] + 1
+                ? "exitByMinute must be later than startMinute + 1 (the window's first bar must close before it, otherwise the rule can never buy)"
+                : null)
     ];
 
     private static readonly IReadOnlyList<ExitBlockType> ExitTypes =
