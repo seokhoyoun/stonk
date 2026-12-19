@@ -9,7 +9,14 @@ namespace Stonk.Backtest;
 
 /// <summary>The symbols watched on one trading day and where the list came from.</summary>
 /// <param name="Origin">Short text for the reports, e.g. <c>fixed</c> or <c>feed 2026-12-16</c>.</param>
-public sealed record WatchlistSelection(IReadOnlyList<string> Symbols, string Origin);
+public sealed record WatchlistSelection(IReadOnlyList<string> Symbols, string Origin)
+{
+    /// <summary>
+    /// The rank of every symbol in the day's feed (not only the watched ones), or <c>null</c> when the list did not
+    /// come from a feed. A rule sees it as <see cref="Core.Models.StrategyContext.Rank"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, int>? Ranks { get; init; }
+}
 
 /// <summary>
 /// How many of a day's watched symbols had bars. A watched symbol without bars is
@@ -134,6 +141,7 @@ public sealed class DatedFeedWatchlist : IWatchlistSource
     private readonly TimeZoneInfo _marketTimeZone;
     private readonly TimeOnly _marketOpen;
     private readonly string _directory;
+    private readonly Dictionary<MagicFormulaFeed, IReadOnlyDictionary<string, int>> _ranks = new(ReferenceEqualityComparer.Instance);
 
     private DatedFeedWatchlist(
         string directory,
@@ -219,7 +227,30 @@ public sealed class DatedFeedWatchlist : IWatchlistSource
         // The producer says whose list it is: a rebuilt past list (stonk-pit) or the live feed's maker.
         return new WatchlistSelection(
             symbols,
-            "feed " + chosen.AsOfDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " (" + chosen.Producer + ")");
+            "feed " + chosen.AsOfDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " (" + chosen.Producer + ")")
+        {
+            Ranks = RanksOf(chosen)
+        };
+    }
+
+    private IReadOnlyDictionary<string, int> RanksOf(MagicFormulaFeed feed)
+    {
+        lock (_ranks)
+        {
+            if (!_ranks.TryGetValue(feed, out var ranks))
+            {
+                var map = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (var item in feed.Items)
+                {
+                    map.TryAdd(item.Symbol, item.Rank);
+                }
+
+                ranks = map;
+                _ranks[feed] = ranks;
+            }
+
+            return ranks;
+        }
     }
 
     public string Describe()

@@ -51,11 +51,15 @@ public sealed class TradingHostedService : BackgroundService
     private readonly IPreviousCloseProvider _previousClose;
     private readonly BarTimingStats _barTiming = new();
     private readonly VirtualAccount? _virtual;
+    private readonly LiveDailyBarHistory? _dailyHistory;
     private readonly IMorningBasePriceGate _basePriceGate;
     private DateOnly? _loggedBasePriceBlockDay;
     private readonly HashSet<string> _loggedBasePriceBlocked = new(StringComparer.Ordinal);
 
     private IReadOnlyList<string>? _cachedFeedSymbols;
+    private IReadOnlyDictionary<string, int>? _cachedFeedRanks;
+    private StrategyDayData? _dayData;
+    private IReadOnlyDictionary<string, int>? _dayDataRanks;
     private DateOnly? _cachedFeedAsOfDate;
     private DateTime? _cachedFeedLastWriteUtc;
     private DateOnly? _cachedCheckDateUtc;
@@ -90,6 +94,7 @@ public sealed class TradingHostedService : BackgroundService
         IMinuteBarSink? barSink = null,
         IPreviousCloseProvider? previousClose = null,
         VirtualAccount? virtualAccount = null,
+        LiveDailyBarHistory? dailyHistory = null,
         IMorningBasePriceGate? basePriceGate = null)
     {
         _brokerClient = brokerClient ?? throw new ArgumentNullException(nameof(brokerClient));
@@ -118,6 +123,7 @@ public sealed class TradingHostedService : BackgroundService
         _barSink = barSink ?? NullMinuteBarSink.Instance;
         _previousClose = previousClose ?? NoPreviousCloseProvider.Instance;
         _virtual = virtualAccount;
+        _dailyHistory = dailyHistory;
         _basePriceGate = basePriceGate ?? NoMorningBasePriceGate.Instance;
     }
 
@@ -187,6 +193,7 @@ public sealed class TradingHostedService : BackgroundService
                 || !_cachedFeedSymbols.SequenceEqual(selectedSymbols, StringComparer.Ordinal);
 
             _cachedFeedSymbols = selectedSymbols;
+            _cachedFeedRanks = RanksOf(feed);
             _cachedFeedAsOfDate = feed.AsOfDate;
             _cachedFeedLastWriteUtc = currentLastWriteUtc;
             _cachedCheckDateUtc = todayUtc;
@@ -469,7 +476,8 @@ public sealed class TradingHostedService : BackgroundService
                 update.ToEvaluate.Bars,
                 update.ToEvaluate.Session,
                 balance,
-                _marketTimeZone);
+                _marketTimeZone,
+                DayData(update.ToEvaluate.Bars[^1].Date));
             var signal = await _strategy.EvaluateAsync(context, cancellationToken).ConfigureAwait(false);
 
             if (signal is null)
@@ -713,12 +721,49 @@ public sealed class TradingHostedService : BackgroundService
         }
     }
 
+    /// <summary>
+    /// What the day adds to the rule's context besides the minute bars (docs/holding-period.md H5): the server's daily
+    /// bars, the feed's ranks, and, for the real account (whose balance does not say), the buy date and holding style
+    /// from the order records. No rule reads them yet.
+    /// </summary>
+    private StrategyDayData DayData(DateOnly marketDate)
+    {
+        var ranks = _cachedFeedRanks;
+        if (_dayData is { } known && known.Day == marketDate && ReferenceEquals(_dayDataRanks, ranks))
+        {
+            return known;
+        }
+
+        var history = _dailyHistory?.For(marketDate);
+        var ledger = _ledger;
+        _dayDataRanks = ranks;
+        _dayData = new StrategyDayData(
+            marketDate,
+            history?.Dates,
+            history is null ? null : symbol => history.Before(symbol, marketDate),
+            ranks,
+            symbol => ledger.Holdings.FirstOrDefault(h => string.Equals(h.Symbol, symbol, StringComparison.Ordinal)));
+        return _dayData;
+    }
+
+    private static Dictionary<string, int> RanksOf(MagicFormulaFeed feed)
+    {
+        var ranks = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var item in feed.Items)
+        {
+            ranks.TryAdd(item.Symbol, item.Rank);
+        }
+
+        return ranks;
+    }
+
     private DateOnly MarketDate(DateTimeOffset instant) =>
         DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant, _marketTimeZone).DateTime);
 
     private void ClearFeedCache()
     {
         _cachedFeedSymbols = null;
+        _cachedFeedRanks = null;
         _cachedFeedAsOfDate = null;
         _cachedFeedLastWriteUtc = null;
         _cachedCheckDateUtc = null;

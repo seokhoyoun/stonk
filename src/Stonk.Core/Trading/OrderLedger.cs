@@ -1,7 +1,9 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
+using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 
 namespace Stonk.Core.Trading;
@@ -91,6 +93,9 @@ public sealed record LedgerOrder(
     /// an order of the ledger's own day.
     /// </summary>
     public DateOnly? CarriedFrom { get; init; }
+
+    /// <summary>The holding style a buy opens its holding with (<see cref="HoldingStyle.SameDay"/> for every rule today).</summary>
+    public HoldingStyle Holding { get; init; }
 }
 
 /// <summary>Thrown when an order could not be written down. An order that is not on record is not sent.</summary>
@@ -122,6 +127,15 @@ public sealed class OrderLedgerException : IOException
 /// <see cref="Problem"/>; the caller decides what that means (real orders are
 /// not sent without a record).
 ///
+/// Each position also keeps the trading day it was bought and its holding style
+/// (docs/holding-period.md H5); files written before that have neither, and
+/// their positions read back with an unknown buy date and the same-day style.
+/// On a new day, a position carried over a factor day (분할·병합·권리락) is
+/// adjusted before the day starts, with the table of the
+/// <see cref="IPriceAdjustmentSource"/> (quantity ÷ r, average price × r, the
+/// fractions paid out in cash at the base price); the day's opening record
+/// holds the adjusted positions and says what changed.
+///
 /// The files hold symbols, quantities, prices and the broker's order ids. They
 /// hold no key, no token and no account number.
 /// </summary>
@@ -143,6 +157,7 @@ public sealed class OrderLedger
     private readonly string? _directory;
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<OrderLedger> _logger;
+    private readonly IPriceAdjustmentSource _adjustments;
 
     private readonly Dictionary<string, Entry> _orders = new(StringComparer.Ordinal);
     private readonly List<Entry> _ordered = [];
@@ -154,11 +169,13 @@ public sealed class OrderLedger
     private string? _problem;
 
     /// <param name="directory">Where the files go. Its parent must exist; the ledger creates this folder only.</param>
-    public OrderLedger(string? directory, TimeProvider timeProvider, ILogger<OrderLedger> logger)
+    /// <param name="adjustments">The price adjustment table for factor days; none means no position is ever adjusted.</param>
+    public OrderLedger(string? directory, TimeProvider timeProvider, ILogger<OrderLedger> logger, IPriceAdjustmentSource? adjustments = null)
     {
         _directory = string.IsNullOrWhiteSpace(directory) ? null : directory;
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _adjustments = adjustments ?? FixedPriceAdjustmentSource.None;
         _problem = _directory is null ? "no folder is configured for order records." : null;
     }
 
@@ -209,6 +226,18 @@ public sealed class OrderLedger
             lock (_gate)
             {
                 return _book.Positions;
+            }
+        }
+    }
+
+    /// <summary>When and how each position the program bought was bought, ordered by symbol.</summary>
+    public IReadOnlyList<HoldingInfo> Holdings
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _book.Holdings;
             }
         }
     }
@@ -282,6 +311,8 @@ public sealed class OrderLedger
             }
 
             var carried = _day is null ? null : _book.Positions;
+            var carriedHoldings = _day is null ? null : _book.Holdings;
+            var carriedSince = _day;
             var carriedOrders = _day is null ? null : UnfinishedOrders(_ordered, _day.Value);
             var fromDisk = carriedOrders is null;
             _orders.Clear();
@@ -292,7 +323,9 @@ public sealed class OrderLedger
 
             if (!PrepareFolder())
             {
-                _book = new PositionBook(carried ?? []);
+                _book = new PositionBook(carried ?? [], carriedHoldings);
+                _realizedToday += AdjustCarriedPositions(marketDate, carriedSince).Sum(a => a.Net);
+
                 foreach (var order in carriedOrders ?? [])
                 {
                     Apply(order);
@@ -316,16 +349,22 @@ public sealed class OrderLedger
                 // A new day: start from what the last recorded day ended with.
                 if (carried is null || carriedOrders is null)
                 {
-                    (carried, carriedOrders) = ClosingStateOfTheLastRecordedDay(marketDate);
+                    (carried, carriedHoldings, carriedOrders, carriedSince) = ClosingStateOfTheLastRecordedDay(marketDate);
                 }
 
-                _book = new PositionBook(carried);
-                Append(new Event
+                // A factor day since the last recorded day: the positions are adjusted before the day is opened.
+                _book = new PositionBook(carried, carriedHoldings);
+                var adjusted = AdjustCarriedPositions(marketDate, carriedSince);
+                var opening = new Event
                 {
                     Type = EventType.Opening,
                     At = _timeProvider.GetUtcNow(),
-                    Positions = carried.Select(p => new PositionDto(p.Symbol, p.Quantity, p.Cost, p.BuyCommission)).ToList()
-                });
+                    Positions = ToDtos(_book),
+                    Adjustments = adjusted.Count == 0 ? null : adjusted
+                };
+                Append(opening);
+                Apply(opening);
+
                 foreach (var order in carriedOrders)
                 {
                     Append(order);
@@ -357,7 +396,8 @@ public sealed class OrderLedger
         OrderPurpose purpose,
         DateTimeOffset decidedAt,
         bool isDryRun,
-        decimal? costBasisPrice = null)
+        decimal? costBasisPrice = null,
+        HoldingStyle holding = HoldingStyle.SameDay)
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.ClientOrderId);
@@ -384,7 +424,8 @@ public sealed class OrderLedger
                 Reason = request.Reason,
                 DryRun = isDryRun,
                 CostBasisPrice = costBasisPrice,
-                DecidedAt = decidedAt
+                DecidedAt = decidedAt,
+                Holding = HoldingField(holding)
             };
 
             if (_problem is null)
@@ -505,7 +546,12 @@ public sealed class OrderLedger
         switch (e.Type)
         {
             case EventType.Opening:
-                _book = new PositionBook((e.Positions ?? []).Select(p => new BookPosition(p.Symbol, p.Quantity, p.Cost, p.BuyCommission)));
+                _book = new PositionBook(
+                    (e.Positions ?? []).Select(p => new BookPosition(p.Symbol, p.Quantity, p.Cost, p.BuyCommission)),
+                    (e.Positions ?? []).Select(p => new HoldingInfo(p.Symbol, p.BoughtOn, p.Holding ?? HoldingStyle.SameDay)));
+
+                // The positions above are already adjusted for the factor days; the fractions paid out are realized today.
+                _realizedToday = (e.Adjustments ?? []).Sum(a => a.Net);
                 return;
 
             case EventType.Intent:
@@ -526,7 +572,8 @@ public sealed class OrderLedger
                     Reason = e.Reason,
                     DecidedAt = e.DecidedAt ?? e.At,
                     IsDryRun = e.DryRun ?? false,
-                    CostBasisPrice = e.CostBasisPrice
+                    CostBasisPrice = e.CostBasisPrice,
+                    Holding = e.Holding ?? HoldingStyle.SameDay
                 };
                 _orders[e.Id] = created;
                 _ordered.Add(created);
@@ -564,7 +611,8 @@ public sealed class OrderLedger
                     FilledAt = e.FilledAt,
                     CancelRequestedAt = e.CancelRequestedAt,
                     WasEverUnknown = e.State == LedgerOrderState.Unknown,
-                    CarriedFrom = e.FromDay
+                    CarriedFrom = e.FromDay,
+                    Holding = e.Holding ?? HoldingStyle.SameDay
                 };
                 _orders[e.Id] = carried;
                 _ordered.Add(carried);
@@ -635,7 +683,8 @@ public sealed class OrderLedger
     {
         if (entry.Side == OrderSide.Buy)
         {
-            _book.ApplyBuy(entry.Symbol, quantity, amount, commission);
+            // The day of the ledger is the day the shares filled (a carried order fills on the day it is carried to).
+            _book.ApplyBuy(entry.Symbol, quantity, amount, commission, _day, entry.Holding);
             return;
         }
 
@@ -719,9 +768,79 @@ public sealed class OrderLedger
                 Commission = e.Commission,
                 Tax = e.Tax,
                 FilledAt = e.FilledAt,
-                CancelRequestedAt = e.CancelRequestedAt
+                CancelRequestedAt = e.CancelRequestedAt,
+                Holding = HoldingField(e.Holding)
             })
             .ToList();
+
+    /// <summary>
+    /// Adjusts the book's positions for the factor days after <paramref name="since"/> up to the morning of
+    /// <paramref name="marketDate"/>, and returns what changed (kept in the day's opening record). A table that cannot be
+    /// read leaves the positions as they are, and says so.
+    /// </summary>
+    private List<AdjustmentDto> AdjustCarriedPositions(DateOnly marketDate, DateOnly? since)
+    {
+        if (since is null || since >= marketDate || _book.Positions.Count == 0)
+        {
+            return [];
+        }
+
+        IReadOnlyList<PositionAdjustment> changed;
+        try
+        {
+            changed = _book.ApplyAdjustments(_adjustments.Current.AsOf(marketDate), since.Value);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _logger.LogError(
+                ex,
+                "POSITIONS NOT ADJUSTED for {Date:yyyy-MM-dd}: the price adjustment table could not be used. A position carried over a split or rights day keeps its old quantity and average price.",
+                marketDate);
+            return [];
+        }
+
+        var records = new List<AdjustmentDto>();
+        foreach (var adjustment in changed)
+        {
+            _logger.LogWarning(
+                "POSITION ADJUSTED for a factor day: {Symbol} {Days}: {Before} shares at {AverageBefore:0.##} became {After} shares at {AverageAfter:0.##}, " +
+                "cash for fractions of a share {Cash:0.##} (realized {Net:0.##}). Check the broker's balance shows the same quantity.",
+                adjustment.Symbol,
+                string.Join(", ", adjustment.Applied.Select(a => $"{a.Date:yyyy-MM-dd} r={a.Factor.ToString(CultureInfo.InvariantCulture)}")),
+                adjustment.QuantityBefore,
+                adjustment.AveragePriceBefore,
+                adjustment.QuantityAfter,
+                adjustment.AveragePriceAfter,
+                adjustment.CashInLieu,
+                adjustment.Net);
+            records.Add(new AdjustmentDto(
+                adjustment.Symbol,
+                adjustment.QuantityBefore,
+                adjustment.QuantityAfter,
+                adjustment.AveragePriceBefore,
+                adjustment.AveragePriceAfter,
+                adjustment.CashInLieu,
+                adjustment.Net,
+                adjustment.Applied.Select(a => new AdjustmentDayDto(a.Date, a.Factor, a.PreviousClose, a.BasePrice)).ToList()));
+        }
+
+        return records;
+    }
+
+    private static List<PositionDto> ToDtos(PositionBook book)
+    {
+        var holdings = book.Holdings.ToDictionary(h => h.Symbol, StringComparer.Ordinal);
+        return book.Positions
+            .Select(p =>
+            {
+                holdings.TryGetValue(p.Symbol, out var holding);
+                return new PositionDto(p.Symbol, p.Quantity, p.Cost, p.BuyCommission, holding?.BoughtOn, HoldingField(holding?.Style ?? HoldingStyle.SameDay));
+            })
+            .ToList();
+    }
+
+    /// <summary>The same-day style is left out of the files: it is what a missing field means.</summary>
+    private static HoldingStyle? HoldingField(HoldingStyle? style) => style is null or HoldingStyle.SameDay ? null : style;
 
     private void ReportCarriedOrders(DateOnly marketDate)
     {
@@ -792,7 +911,7 @@ public sealed class OrderLedger
 
     private string PathFor(DateOnly date) => Path.Combine(_directory!, $"{FilePrefix}{date:yyyy-MM-dd}{FileSuffix}");
 
-    private (IReadOnlyList<BookPosition> Positions, List<Event> Orders) ClosingStateOfTheLastRecordedDay(DateOnly before)
+    private (IReadOnlyList<BookPosition> Positions, IReadOnlyList<HoldingInfo> Holdings, List<Event> Orders, DateOnly? Day) ClosingStateOfTheLastRecordedDay(DateOnly before)
     {
         var last = Directory
             .EnumerateFiles(_directory!, FilePrefix + "*" + FileSuffix)
@@ -804,13 +923,13 @@ public sealed class OrderLedger
             .LastOrDefault();
         if (last.Path is null)
         {
-            return ([], []);
+            return ([], [], [], null);
         }
 
         // Read that day into a scratch ledger: its closing positions and its orders that had not ended are wanted.
         var scratch = new OrderLedger(_directory, _timeProvider, _logger) { _day = last.Date, _folderReady = true, _problem = null };
         scratch.Replay(last.Path, apply: true);
-        return (scratch._book.Positions, UnfinishedOrders(scratch._ordered, last.Date!.Value));
+        return (scratch._book.Positions, scratch._book.Holdings, UnfinishedOrders(scratch._ordered, last.Date!.Value), last.Date);
     }
 
     /// <summary>Reads a day's file from the top. A half-written last line is cut off the file.</summary>
@@ -901,7 +1020,27 @@ public sealed class OrderLedger
         Carried
     }
 
-    private sealed record PositionDto(string Symbol, int Quantity, decimal Cost, decimal BuyCommission);
+    /// <param name="BoughtOn">Missing in files written before buy dates were kept: unknown.</param>
+    /// <param name="Holding">Missing for the same-day style, and in files written before it was kept.</param>
+    private sealed record PositionDto(
+        string Symbol,
+        int Quantity,
+        decimal Cost,
+        decimal BuyCommission,
+        DateOnly? BoughtOn = null,
+        HoldingStyle? Holding = null);
+
+    private sealed record AdjustmentDto(
+        string Symbol,
+        int QuantityBefore,
+        int QuantityAfter,
+        decimal AveragePriceBefore,
+        decimal AveragePriceAfter,
+        decimal CashInLieu,
+        decimal Net,
+        List<AdjustmentDayDto> Days);
+
+    private sealed record AdjustmentDayDto(DateOnly Date, decimal Factor, decimal PreviousClose, decimal BasePrice);
 
     private sealed class Event
     {
@@ -958,6 +1097,15 @@ public sealed class OrderLedger
 
         /// <summary>A carried order: when a cancel was asked for, if it was.</summary>
         public DateTimeOffset? CancelRequestedAt { get; set; }
+
+        /// <summary>A buy's holding style; missing means same-day.</summary>
+        public HoldingStyle? Holding { get; set; }
+
+        /// <summary>
+        /// An opening record: what the factor days since the last recorded day did to the positions (missing when
+        /// nothing changed, and in files written before H5). A reader that does not know it still reads the positions.
+        /// </summary>
+        public List<AdjustmentDto>? Adjustments { get; set; }
     }
 
     private sealed class Entry
@@ -986,13 +1134,15 @@ public sealed class OrderLedger
         public DateTimeOffset? CancelRequestedAt;
         public bool WasEverUnknown;
         public DateOnly? CarriedFrom;
+        public HoldingStyle Holding;
 
         public LedgerOrder Snapshot() => new(
             ClientOrderId, Symbol, Side, Type, Quantity, Price, Purpose, Reason, DecidedAt, IsDryRun, CostBasisPrice,
             State, OrderId, Code, Message, BrokerStatus, FilledQuantity, FilledAmount, Commission, Tax, FilledAt,
             CancelRequestedAt, WasEverUnknown)
         {
-            CarriedFrom = CarriedFrom
+            CarriedFrom = CarriedFrom,
+            Holding = Holding
         };
     }
 }

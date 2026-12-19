@@ -182,6 +182,7 @@ journalctl -u stonk-adjustments-fetch -n 20 --no-pager
 
 - **대상과 한도**: 감시 종목(`MalphiteFeed:TopN` 또는 `Worker:WatchSymbols`) ∪ 들고 있는 종목. 기존 토스 클라이언트·단일 토큰·`MARKET_DATA` 속도 제한을 그대로 쓰고, 실패는 로그만 남기고 건너뜁니다.
 - **조회 실패 시**: `BasePriceEstimateEnabled=true`일 때 아침 조회가 실패했거나 가격제한폭이 없는 종목은 그날 기준가를 모르는 것으로 보고, 매매 루프가 그 종목의 **새 매수 신호만 막습니다**. 이미 들고 있는 보유의 청산(손절·목표 수익 등 매도 신호), 분봉 기록, 장 마감 전 정리는 그대로 돕니다.
+- **보유 조정 시점 (`IPriceAdjustmentSource`)**: 워커는 `FilePriceAdjustmentSource`를 `IPriceAdjustmentSource`로 등록해 H5의 주문 기록(`OrderLedger`), 가상 계좌(`VirtualAccount`), 일봉 보기(`LiveDailyBarHistory`)에 받아 둔 `factors.csv`를 연결합니다. 기능이 꺼져 있거나 파일이 없거나 검사를 통과하지 못하면 빈 표(`PriceAdjustments.Empty`)를 돌려주어 아무것도 고치지 않습니다. 주문 기록과 가상 계좌는 자정 직후 새 날을 열 때(`OpenDay`) 받아 둔 `factors.csv`만 쓰며, 08:30~08:59에 도착하는 아침 기준가 추정에 의존하거나 장전에 보유를 다시 고치지 않습니다(아침 추정은 장전 확인·새 매수 차단·하루 묶음 기록 역할).
 - **저장 및 하루 묶음**: 서버는 `/var/lib/stonk-worker/market-data/base-prices/YYYY-MM-DD.csv`에 쓰고, `DataOutbox__Enabled=true`이면 하루 묶음(형식 버전 3)의 `bars/YYYY-MM-DD/base-prices.csv`로 싣습니다. `import-days`는 그날 폴더의 분봉 옆에 그대로 풉니다.
 
 ```text

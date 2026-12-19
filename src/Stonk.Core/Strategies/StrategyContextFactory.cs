@@ -14,11 +14,16 @@ public static class StrategyContextFactory
     /// must pass only bars that are already complete; the context is stamped with
     /// the close of the last one.
     /// </param>
+    /// <param name="day">
+    /// The day's daily bars, feed rank, trading-day count and buy dates (docs/holding-period.md H5), or <c>null</c> for
+    /// none: the context then has no daily bars and no rank, and the buy date only when the balance carries it.
+    /// </param>
     public static StrategyContext Create(
         IReadOnlyList<MinuteBar> bars,
         SessionSummary session,
         AccountBalance balance,
-        TimeZoneInfo marketTimeZone)
+        TimeZoneInfo marketTimeZone,
+        IStrategyDayData? day = null)
     {
         ArgumentNullException.ThrowIfNull(bars);
         ArgumentNullException.ThrowIfNull(session);
@@ -34,7 +39,32 @@ public static class StrategyContextFactory
         var position = balance.Positions.FirstOrDefault(
             p => p.Quantity > 0 && string.Equals(p.Symbol, last.Symbol, StringComparison.Ordinal));
 
-        return new StrategyContext(last.Symbol, asOf, bars, session, balance, position);
+        var context = new StrategyContext(last.Symbol, asOf, bars, session, balance, position);
+        if (day is null && position?.BoughtOn is null)
+        {
+            return context;
+        }
+
+        if (day is not null && day.Day != last.Date)
+        {
+            throw new ArgumentException($"The day data is for {day.Day:yyyy-MM-dd} but the bars are of {last.Date:yyyy-MM-dd}.", nameof(day));
+        }
+
+        // The balance says when it was bought (the simulated account); a broker's does not, the order records do.
+        var holding = position is null
+            ? null
+            : position.BoughtOn is not null || position.Holding is not null
+                ? new HoldingInfo(last.Symbol, position.BoughtOn, position.Holding ?? HoldingStyle.SameDay)
+                : day?.Holding(last.Symbol);
+        var boughtOn = holding?.BoughtOn;
+        return context with
+        {
+            DailyBars = day is null ? [] : new LazyDailyBars(day, last.Symbol),
+            Rank = day?.Rank(last.Symbol),
+            BoughtOn = boughtOn,
+            DaysHeld = boughtOn is { } bought && day is not null ? day.TradingDaysSince(bought) : null,
+            Holding = holding?.Style
+        };
     }
 
     /// <summary>The day so far, worked out from the day's completed bars.</summary>
@@ -58,4 +88,20 @@ public static class StrategyContextFactory
 
         return new SessionSummary(bars[0].Open, high, low, volume, previousClose);
     }
+}
+
+/// <summary>A symbol's daily bars, read from the day data only when a rule first looks at them.</summary>
+internal sealed class LazyDailyBars(IStrategyDayData day, string symbol) : IReadOnlyList<DailyBar>
+{
+    private IReadOnlyList<DailyBar>? _bars;
+
+    private IReadOnlyList<DailyBar> Bars => _bars ??= day.DailyBars(symbol);
+
+    public DailyBar this[int index] => Bars[index];
+
+    public int Count => Bars.Count;
+
+    public IEnumerator<DailyBar> GetEnumerator() => Bars.GetEnumerator();
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using Stonk.Backtest.Data;
 using Stonk.Core.Interfaces;
@@ -25,19 +26,34 @@ public sealed class BacktestEngine
     private readonly IMinuteBarSource _source;
     private readonly IWatchlistSource _watchlist;
     private readonly BacktestSettings _settings;
+    private readonly DailyBarHistory? _dailyBars;
+    private readonly PriceAdjustments? _adjustments;
 
-    public BacktestEngine(IMinuteBarSource source, IWatchlistSource watchlist, BacktestSettings settings)
+    /// <param name="dailyBars">Daily bars a rule sees in its context (docs/holding-period.md H5), or <c>null</c> for none.</param>
+    /// <param name="adjustments">
+    /// The price adjustment table: a position carried over a factor day is adjusted before the day starts (quantity ÷ r,
+    /// average price × r, fractions of a share paid out in cash), and daily bars are adjusted to each morning.
+    /// <c>null</c> for none: nothing is adjusted, as before.
+    /// </param>
+    public BacktestEngine(
+        IMinuteBarSource source,
+        IWatchlistSource watchlist,
+        BacktestSettings settings,
+        DailyBarHistory? dailyBars = null,
+        PriceAdjustments? adjustments = null)
     {
         _source = source ?? throw new ArgumentNullException(nameof(source));
         _watchlist = watchlist ?? throw new ArgumentNullException(nameof(watchlist));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _settings.Validate();
+        _dailyBars = dailyBars;
+        _adjustments = adjustments;
     }
 
     public Task<BacktestResult> RunAsync(ITradingStrategy strategy, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(strategy);
-        return new Run(_source, _watchlist, _settings, strategy).ExecuteAsync(cancellationToken);
+        return new Run(_source, _watchlist, _settings, strategy, _dailyBars, _adjustments).ExecuteAsync(cancellationToken);
     }
 
     // Bars and timelines that only depend on the data, made once and shared by every run
@@ -157,6 +173,9 @@ public sealed class BacktestEngine
         private readonly RiskGuard _riskGuard;
         private readonly TimeZoneInfo _zone;
         private readonly MarketSessionConfig _session;
+        private readonly DailyBarHistory? _dailyBars;
+        private readonly PriceAdjustments? _adjustments;
+        private DateOnly? _lastRunDate;
 
         // Cash, positions, waiting orders, fills and costs: the same class the live
         // worker's virtual fills use (DryRun), so an order fills the same way in both.
@@ -177,8 +196,16 @@ public sealed class BacktestEngine
         // Whether anything is held; null after a fill until asked again. Holdings change only by fills.
         private bool? _holding;
 
-        public Run(IMinuteBarSource source, IWatchlistSource watchlist, BacktestSettings settings, ITradingStrategy strategy)
+        public Run(
+            IMinuteBarSource source,
+            IWatchlistSource watchlist,
+            BacktestSettings settings,
+            ITradingStrategy strategy,
+            DailyBarHistory? dailyBars,
+            PriceAdjustments? adjustments)
         {
+            _dailyBars = dailyBars;
+            _adjustments = adjustments;
             _source = source;
             _watchlist = watchlist;
             _settings = settings;
@@ -209,7 +236,8 @@ public sealed class BacktestEngine
                 cancellationToken.ThrowIfCancellationRequested();
                 var index = IndexOf(allDates, date);
                 DateOnly? previousDate = index > 0 ? allDates[index - 1] : null;
-                await RunDayAsync(date, previousDate, cancellationToken).ConfigureAwait(false);
+                await RunDayAsync(date, previousDate, allDates, cancellationToken).ConfigureAwait(false);
+                _lastRunDate = date;
             }
 
             return new BacktestResult(
@@ -226,10 +254,11 @@ public sealed class BacktestEngine
                 _account.MinimumCash);
         }
 
-        private async Task RunDayAsync(DateOnly date, DateOnly? previousDate, CancellationToken cancellationToken)
+        private async Task RunDayAsync(DateOnly date, DateOnly? previousDate, IReadOnlyList<DateOnly> allDates, CancellationToken cancellationToken)
         {
             // Money from yesterday's sales is usable today under either proceeds rule.
             _account.StartDay();
+            AdjustCarriedPositions(date);
 
             var startEquity = _account.Equity;
             var fillsBefore = _fills.Count;
@@ -256,6 +285,12 @@ public sealed class BacktestEngine
             }
 
             var watched = selection.Symbols.Where(dayBars.ContainsKey).ToList();
+            var dailyBars = _dailyBars;
+            var dayData = new StrategyDayData(
+                date,
+                allDates,
+                dailyBars is null ? null : symbol => dailyBars.Before(symbol, date),
+                selection.Ranks);
             var cursors = dayBars.Keys.ToDictionary(s => s, _ => 0, StringComparer.Ordinal);
             var timeline = Timeline(dayBars.Values.ToArray());
             var current = new Dictionary<string, MinuteBar>(StringComparer.Ordinal);
@@ -343,7 +378,7 @@ public sealed class BacktestEngine
                         session.PreviousClose);
                     // A frozen view: the bars closed so far and, even if the rule keeps it, never more.
                     var visibleBars = new BarPrefixView(session.Bars, session.Bars.Count);
-                    var context = StrategyContextFactory.Create(visibleBars, summary, currentBalance, _zone);
+                    var context = StrategyContextFactory.Create(visibleBars, summary, currentBalance, _zone, dayData);
 
                     var signal = await _strategy.EvaluateAsync(context, cancellationToken).ConfigureAwait(false);
                     if (signal is null)
@@ -395,6 +430,25 @@ public sealed class BacktestEngine
                 WatchedSymbols: selection.Symbols.Count,
                 WatchedSymbolsWithData: watched.Count,
                 WatchlistOrigin: selection.Origin));
+        }
+
+        /// <summary>A position carried over a factor day is adjusted before the day starts (docs/holding-period.md 5.3, 2).</summary>
+        private void AdjustCarriedPositions(DateOnly date)
+        {
+            if (_adjustments is null || _lastRunDate is not { } since || _account.Positions.Count == 0)
+            {
+                return;
+            }
+
+            foreach (var adjustment in _account.ApplyPriceAdjustments(_adjustments.AsOf(date), since))
+            {
+                _holding = null;
+                _notes.Add(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"{date:yyyy-MM-dd} {adjustment.Symbol}: 가격 조정 계수 날 ({string.Join(", ", adjustment.Applied.Select(a => $"{a.Date:yyyy-MM-dd} r={a.Factor}"))}). " +
+                    $"보유 {adjustment.QuantityBefore}주 → {adjustment.QuantityAfter}주, 평균 매수가 {adjustment.AveragePriceBefore:0.##} → {adjustment.AveragePriceAfter:0.##}, " +
+                    $"단주 현금 {adjustment.CashInLieu:0.##}원."));
+            }
         }
 
         private IReadOnlyList<MinuteBar> LoadSessionBars(DateOnly date, string symbol)

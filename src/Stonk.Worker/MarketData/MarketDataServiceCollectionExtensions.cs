@@ -45,6 +45,7 @@ public static class MarketDataServiceCollectionExtensions
             () => HeldSymbols(sp)));
 
         // Off unless MarketData:BasePriceEstimateEnabled (docs/holding-period.md 5.4, H3).
+        services.AddSingleton<Stonk.Core.MarketData.IPriceAdjustmentSource, FilePriceAdjustmentSource>();
         services.AddSingleton(sp => new MorningBasePrices(
             sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<MarketDataOptions>>(),
             sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<Stonk.Core.Models.RiskConfig>>(),

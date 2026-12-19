@@ -447,6 +447,86 @@ public sealed class MorningBasePricesTests
         await Task.CompletedTask;
     }
 
+    [Fact]
+    public void FilePriceAdjustmentSource_IsNoOpWhenOffOrMissingOrInvalid_AndFeedsOrderLedgerWhenEnabled()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"stonk-adj-source-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            var tablePath = Path.Combine(root, "factors.csv");
+            File.WriteAllText(tablePath,
+                PriceAdjustmentFile.Header + "\n" +
+                $"{A},2026-12-16,2026-12-15,100000,50000,0.5,2,,split-merge,\n",
+                new UTF8Encoding(false));
+
+            // 1. Off by default: returns Empty even when a valid table is on disk.
+            var offSource = new FilePriceAdjustmentSource(
+                Options.Create(new MarketDataOptions { BasePriceEstimateEnabled = false, AdjustmentsFile = tablePath }),
+                new CapturingLogger<FilePriceAdjustmentSource>());
+            Assert.Same(PriceAdjustments.Empty, offSource.Current);
+
+            // 2. Enabled with missing file: returns Empty without error.
+            var missingLog = new CapturingLogger<FilePriceAdjustmentSource>();
+            var missingSource = new FilePriceAdjustmentSource(
+                Options.Create(new MarketDataOptions { BasePriceEstimateEnabled = true, AdjustmentsFile = Path.Combine(root, "nope.csv") }),
+                missingLog);
+            Assert.Same(PriceAdjustments.Empty, missingSource.Current);
+            Assert.Empty(missingLog.Entries);
+
+            // 3. Enabled with invalid file: logs once and returns Empty.
+            var badPath = Path.Combine(root, "bad.csv");
+            File.WriteAllText(badPath, "not-a-header\n", new UTF8Encoding(false));
+            var badLog = new CapturingLogger<FilePriceAdjustmentSource>();
+            var badSource = new FilePriceAdjustmentSource(
+                Options.Create(new MarketDataOptions { BasePriceEstimateEnabled = true, AdjustmentsFile = badPath }),
+                badLog);
+            Assert.Same(PriceAdjustments.Empty, badSource.Current);
+            Assert.Same(PriceAdjustments.Empty, badSource.Current);
+            Assert.Single(badLog.Entries);
+
+            // 4. Enabled with valid file: OrderLedger adjusts a carried position on day-open (H5 integration).
+            var onSource = new FilePriceAdjustmentSource(
+                Options.Create(new MarketDataOptions { BasePriceEstimateEnabled = true, AdjustmentsFile = tablePath }),
+                new CapturingLogger<FilePriceAdjustmentSource>());
+            Assert.Equal(0.5m, onSource.Current.AsOf(Wednesday).Factor(A, Wednesday));
+
+            var time = FakeTimeProvider.FromKst(2026, 12, 15, 10, 0);
+            var ordersDir = Path.Combine(root, "orders");
+            var ledger = new Stonk.Core.Trading.OrderLedger(ordersDir, time, new CapturingLogger<Stonk.Core.Trading.OrderLedger>(), onSource);
+            ledger.OpenDay(Tuesday);
+            var buy = new OrderRequest(A, OrderSide.Buy, OrderType.Market, 10, 0m, "buy-1", "test buy");
+            ledger.RecordIntent(buy, Stonk.Core.Trading.OrderPurpose.Signal, time.GetUtcNow(), isDryRun: false, holding: HoldingStyle.Days);
+            ledger.RecordResult("buy-1", Stonk.Core.Trading.LedgerOrderState.Open, "BRK-1", "accepted", null);
+            ledger.RecordStatus("buy-1", new OrderStatusReport(
+                "BRK-1", A, OrderSide.Buy, OrderType.Market, BrokerOrderStatus.Filled, "FILLED",
+                10, 0m, 10, 1_000_000m, 0m, 0m, time.GetUtcNow(), time.GetUtcNow()));
+            Assert.Equal(10, Assert.Single(ledger.Positions).Quantity);
+
+            // Next day opens after midnight: 2:1 split (factor 0.5) doubles quantity 10 -> 20 and halves avg price 100,000 -> 50,000.
+            time.SetKst(2026, 12, 16, 0, 1);
+            ledger.OpenDay(Wednesday);
+            var adjusted = Assert.Single(ledger.Positions);
+            Assert.Equal(20, adjusted.Quantity);
+            Assert.Equal(50_000m, adjusted.AveragePrice);
+
+            // 5. Replacing the table on disk reloads automatically without restart.
+            File.WriteAllText(tablePath,
+                PriceAdjustmentFile.Header + "\n" +
+                $"{A},2026-12-16,2026-12-15,100000,50000,0.5,2,,split-merge,\n" +
+                $"{B},2026-12-17,2026-12-16,200000,100000,0.5,2,,split-merge,\n",
+                new UTF8Encoding(false));
+            Assert.Equal(0.5m, onSource.Current.AsOf(Thursday).Factor(B, Thursday));
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+        }
+    }
+
     private sealed class AlwaysBuyStrategy : ITradingStrategy
     {
         public string Name => "always-buy-test";
