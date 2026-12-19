@@ -463,24 +463,6 @@ public sealed class TradingHostedService : BackgroundService
                 continue; // not visible yet (the next pass looks again), too late to decide on, or the rule's day is over
             }
 
-            if (_basePriceGate.IsDecisionBlocked(symbol, marketDate))
-            {
-                if (_loggedBasePriceBlockDay != marketDate)
-                {
-                    _loggedBasePriceBlocked.Clear();
-                    _loggedBasePriceBlockDay = marketDate;
-                }
-
-                if (_loggedBasePriceBlocked.Add(symbol))
-                {
-                    _logger.LogWarning(
-                        "Skipping trading decisions for {Symbol} on {Date:yyyy-MM-dd}: morning base-price query failed or was not completed before the open.",
-                        symbol, marketDate);
-                }
-
-                continue;
-            }
-
             _barTiming.AddEvaluated(marketDate, update.Lateness ?? TimeSpan.Zero);
 
             var context = StrategyContextFactory.Create(
@@ -492,6 +474,24 @@ public sealed class TradingHostedService : BackgroundService
 
             if (signal is null)
             {
+                continue;
+            }
+
+            if (signal.Side == OrderSide.Buy && _basePriceGate.IsDecisionBlocked(symbol, marketDate))
+            {
+                if (_loggedBasePriceBlockDay != marketDate)
+                {
+                    _loggedBasePriceBlocked.Clear();
+                    _loggedBasePriceBlockDay = marketDate;
+                }
+
+                if (_loggedBasePriceBlocked.Add(symbol))
+                {
+                    _logger.LogWarning(
+                        "Blocking new buy for {Symbol} on {Date:yyyy-MM-dd}: morning base-price query failed or was not completed before the open (exits for held positions still run).",
+                        symbol, marketDate);
+                }
+
                 continue;
             }
 

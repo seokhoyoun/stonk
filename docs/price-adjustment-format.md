@@ -181,7 +181,7 @@ journalctl -u stonk-adjustments-fetch -n 20 --no-pager
 | `MarketData__BasePriceKeepDays` | `90` | 이보다 오래된 추정 파일은 지움 |
 
 - **대상과 한도**: 감시 종목(`MalphiteFeed:TopN` 또는 `Worker:WatchSymbols`) ∪ 들고 있는 종목. 기존 토스 클라이언트·단일 토큰·`MARKET_DATA` 속도 제한을 그대로 쓰고, 실패는 로그만 남기고 건너뜁니다.
-- **조회 실패 시**: `BasePriceEstimateEnabled=true`일 때 아침 조회가 실패했거나 가격제한폭이 없는 종목은 그날 기준가를 모르는 것으로 보고, 매매 루프가 그 종목의 그날 판단을 건너뜁니다 (분봉 기록과 장 마감 전 정리는 그대로).
+- **조회 실패 시**: `BasePriceEstimateEnabled=true`일 때 아침 조회가 실패했거나 가격제한폭이 없는 종목은 그날 기준가를 모르는 것으로 보고, 매매 루프가 그 종목의 **새 매수 신호만 막습니다**. 이미 들고 있는 보유의 청산(손절·목표 수익 등 매도 신호), 분봉 기록, 장 마감 전 정리는 그대로 돕니다.
 - **저장 및 하루 묶음**: 서버는 `/var/lib/stonk-worker/market-data/base-prices/YYYY-MM-DD.csv`에 쓰고, `DataOutbox__Enabled=true`이면 하루 묶음(형식 버전 3)의 `bars/YYYY-MM-DD/base-prices.csv`로 싣습니다. `import-days`는 그날 폴더의 분봉 옆에 그대로 풉니다.
 
 ```text

@@ -22,7 +22,7 @@ namespace Stonk.Worker.MarketData;
 /// - Writes <c>base-prices/YYYY-MM-DD.csv</c> atomically so restarts keep the morning's results and
 ///   <see cref="DataOutbox"/> packs it into the day's version 3 archive.
 /// - Implements <see cref="IMorningBasePriceGate"/>: when enabled, a symbol whose morning query did not succeed
-///   is blocked from trading decisions for that day.
+///   is blocked from new buys for that day while exits for already-held positions still run.
 /// </summary>
 public sealed class MorningBasePrices : IMorningBasePriceGate
 {
@@ -402,7 +402,7 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
                 previousClose, null, queriedAt, [BasePriceEstimateFlags.NotFound]);
             RecordAndSave(today, estimate);
             _logger.LogWarning(
-                "Morning base prices: broker returned 404 ({Code}) for {Symbol} on {Date:yyyy-MM-dd}; decisions for {Symbol} will be skipped today.",
+                "Morning base prices: broker returned 404 ({Code}) for {Symbol} on {Date:yyyy-MM-dd}; new buys for {Symbol} will be blocked today (exits still run).",
                 ex.Code, symbol, today, symbol);
             CheckPlanComplete(today);
             return true;
@@ -426,7 +426,7 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
                 previousClose, null, queriedAt, [BasePriceEstimateFlags.QueryFailed]);
             RecordAndSave(today, estimate);
             _logger.LogWarning(
-                "Morning base prices: querying {Symbol} failed ({Attempt} of {Max}): {Error} Skipping {Symbol}; decisions for {Symbol} will be skipped today.",
+                "Morning base prices: querying {Symbol} failed ({Attempt} of {Max}): {Error} Skipping {Symbol}; new buys for {Symbol} will be blocked today (exits still run).",
                 symbol, failures, AttemptsPerDay, ex.Message, symbol, symbol);
             CheckPlanComplete(today);
             return true;
@@ -439,7 +439,7 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
         if (row.Status != BasePriceEstimateStatus.Ok)
         {
             _logger.LogWarning(
-                "Morning base prices: {Symbol} on {Date:yyyy-MM-dd} has no standard ±30% price limits (upper={Upper}, lower={Lower}, flags={Flags}); decisions for {Symbol} will be skipped today.",
+                "Morning base prices: {Symbol} on {Date:yyyy-MM-dd} has no standard ±30% price limits (upper={Upper}, lower={Lower}, flags={Flags}); new buys for {Symbol} will be blocked today (exits still run).",
                 symbol, today, row.UpperLimit, row.LowerLimit, string.Join(';', row.Flags), symbol);
         }
         else if (row.HasFlag(BasePriceEstimateFlags.Changed))

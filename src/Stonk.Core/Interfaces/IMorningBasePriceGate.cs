@@ -1,10 +1,10 @@
 namespace Stonk.Core.Interfaces;
 
 /// <summary>
-/// Tells the trading loop whether a symbol's trading decisions must be skipped today because its
-/// morning base-price query did not succeed (docs/holding-period.md 5.4, H3: "조회가 실패한 종목은
-/// 기준가를 모르는 것으로 보고 ... 판단하지 않는다"). When morning base-price estimation is off
-/// (the default), <see cref="IsDecisionBlocked"/> always returns <c>false</c>.
+/// Tells the trading loop whether new buy signals for a symbol must be blocked today because its
+/// morning base-price query did not succeed (docs/holding-period.md 5.4, H3). Exits (sells) for
+/// already-held positions are never blocked so stop-loss and target exits still run.
+/// When morning base-price estimation is off (the default), <see cref="IsDecisionBlocked"/> always returns <c>false</c>.
 /// </summary>
 public interface IMorningBasePriceGate
 {

@@ -224,19 +224,124 @@ public sealed class MorningBasePricesTests
         h.Time.SetKst(2026, 12, 16, 9, 2, 5);
         await loop.RunMarketCycleAsync(Ct);
 
-        // Stock A: ZERO strategy evaluations, ZERO signals, ZERO orders — yet its minute bars ARE still recorded.
-        Assert.DoesNotContain(A, strategy.EvaluatedSymbols);
+        // Stock A: ZERO buy signals, ZERO orders — yet its minute bars ARE still recorded.
         Assert.DoesNotContain(kit.Journal.Signals, s => s.Symbol == A);
         Assert.DoesNotContain(kit.Ledger.Orders, o => o.Symbol == A);
         Assert.Contains(sink.Bars, b => b.Symbol == A);
 
-        // Stock B: evaluated normally and signalled.
-        Assert.Contains(B, strategy.EvaluatedSymbols);
-        Assert.Contains(kit.Journal.Signals, s => s.Symbol == B);
+        // Stock B: bought normally and bars recorded.
+        Assert.Contains(kit.Journal.Signals, s => s.Symbol == B && s.Side == OrderSide.Buy);
+        Assert.Contains(kit.Ledger.Orders, o => o.Symbol == B && o.Side == OrderSide.Buy);
         Assert.Contains(sink.Bars, b => b.Symbol == B);
 
         // Warning logged once per (symbol, day).
-        Assert.Single(loopLog.Entries, e => e.Message.Contains("Skipping trading decisions for 005930", StringComparison.Ordinal));
+        Assert.Single(loopLog.Entries, e => e.Message.Contains("Blocking new buy for 005930", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task WhenMorningQueryFailsForAHeldStock_ItsExitSellStillRuns_WhileNoBuyIsPlacedForBlockedSymbols()
+    {
+        using var h = Server(enabled: true, symbols: [A, B, HeldOnly]);
+        h.PriceLimitClient.Limits[B] = KrxPriceLimits.ComputeLimits(70_000m);
+        // Both A (held) and HeldOnly (not held) fail their morning base-price queries.
+        h.PriceLimitClient.ThrowFor = s => s is A or HeldOnly
+            ? new TossApiException(HttpStatusCode.NotFound, "stock-not-found", "missing", null, "price limit query")
+            : null;
+
+        h.Time.SetKst(2026, 12, 16, 8, 35);
+        await h.TickUntilIdleAsync();
+        Assert.True(h.MorningBasePrices.IsDecisionBlocked(A, Wednesday));
+        Assert.True(h.MorningBasePrices.IsDecisionBlocked(HeldOnly, Wednesday));
+        Assert.False(h.MorningBasePrices.IsDecisionBlocked(B, Wednesday));
+
+        using var kit = new OrderPathKit(h.Time, calendar: h.Calendar);
+        // A is already held (e.g. carried overnight); strategy exits held positions and buys unheld ones.
+        kit.Broker.Positions.Add(new Position(A, "삼성전자", 5, 70_000m, 68_000m, 340_000m, -10_000m, -2.86m));
+        var strategy = new SellHeldBuyUnheldStrategy();
+        var workerOptions = Options.Create(new WorkerOptions
+        {
+            WatchSymbols = [A, B, HeldOnly],
+            BarSettleSeconds = 0,
+            MaxBarEvaluationDelaySeconds = 30
+        });
+        var feedOptions = Options.Create(new MagicFormulaFeedOptions { Enabled = false });
+        var loopLog = new CapturingLogger<TradingHostedService>();
+        var loop = new TradingHostedService(
+            kit.GatedBroker,
+            h.Client,
+            h.Calendar,
+            h.Broker,
+            kit.Gate,
+            strategy,
+            kit.RiskGuard,
+            kit.Journal,
+            kit.Executor,
+            kit.Monitor,
+            kit.Flattener,
+            kit.Ledger,
+            new JsonMagicFormulaFeedProvider(feedOptions, new CapturingLogger<JsonMagicFormulaFeedProvider>(), h.Time),
+            Options.Create(kit.RiskConfig),
+            workerOptions,
+            feedOptions,
+            h.Time,
+            loopLog,
+            basePriceGate: h.MorningBasePrices);
+
+        h.Time.SetKst(2026, 12, 16, 9, 1, 5);
+        await loop.RunMarketCycleAsync(Ct);
+
+        // Held stock A (blocked): exit sell IS NOT blocked — both signal and sell order go through.
+        Assert.Contains(kit.Journal.Signals, s => s.Symbol == A && s.Side == OrderSide.Sell);
+        Assert.Contains(kit.Ledger.Orders, o => o.Symbol == A && o.Side == OrderSide.Sell);
+
+        // Unheld blocked stock HeldOnly: buy IS blocked — no signal, no order.
+        Assert.DoesNotContain(kit.Journal.Signals, s => s.Symbol == HeldOnly);
+        Assert.DoesNotContain(kit.Ledger.Orders, o => o.Symbol == HeldOnly);
+
+        // Unheld unblocked stock B: buy proceeds normally.
+        Assert.Contains(kit.Journal.Signals, s => s.Symbol == B && s.Side == OrderSide.Buy);
+        Assert.Contains(kit.Ledger.Orders, o => o.Symbol == B && o.Side == OrderSide.Buy);
+    }
+
+    [Fact]
+    public async Task WhenOffByDefault_TheGateNeverBlocksBuysEvenWithoutMorningEstimates()
+    {
+        using var h = Server(enabled: false, symbols: [A]);
+        using var kit = new OrderPathKit(h.Time, calendar: h.Calendar);
+        var strategy = new AlwaysBuyStrategy();
+        var workerOptions = Options.Create(new WorkerOptions
+        {
+            WatchSymbols = [A],
+            BarSettleSeconds = 0,
+            MaxBarEvaluationDelaySeconds = 30
+        });
+        var feedOptions = Options.Create(new MagicFormulaFeedOptions { Enabled = false });
+        var loop = new TradingHostedService(
+            kit.GatedBroker,
+            h.Client,
+            h.Calendar,
+            h.Broker,
+            kit.Gate,
+            strategy,
+            kit.RiskGuard,
+            kit.Journal,
+            kit.Executor,
+            kit.Monitor,
+            kit.Flattener,
+            kit.Ledger,
+            new JsonMagicFormulaFeedProvider(feedOptions, new CapturingLogger<JsonMagicFormulaFeedProvider>(), h.Time),
+            Options.Create(kit.RiskConfig),
+            workerOptions,
+            feedOptions,
+            h.Time,
+            new CapturingLogger<TradingHostedService>(),
+            basePriceGate: h.MorningBasePrices);
+
+        h.Time.SetKst(2026, 12, 16, 9, 1, 5);
+        await loop.RunMarketCycleAsync(Ct);
+
+        Assert.Contains(kit.Journal.Signals, s => s.Symbol == A && s.Side == OrderSide.Buy);
+        Assert.Contains(kit.Ledger.Orders, o => o.Symbol == A && o.Side == OrderSide.Buy);
     }
 
     [Fact]
@@ -353,6 +458,23 @@ public sealed class MorningBasePricesTests
             EvaluatedSymbols.Add(context.Symbol);
             return Task.FromResult<TradeSignal?>(new TradeSignal(
                 context.Symbol, OrderSide.Buy, OrderType.Market, 1, null, "test signal", context.AsOf));
+        }
+    }
+
+    private sealed class SellHeldBuyUnheldStrategy : ITradingStrategy
+    {
+        public string Name => "sell-held-buy-unheld-test";
+
+        public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default)
+        {
+            if (context.Position is { Quantity: > 0 } held)
+            {
+                return Task.FromResult<TradeSignal?>(new TradeSignal(
+                    context.Symbol, OrderSide.Sell, OrderType.Market, held.Quantity, null, "stop-loss exit", context.AsOf));
+            }
+
+            return Task.FromResult<TradeSignal?>(new TradeSignal(
+                context.Symbol, OrderSide.Buy, OrderType.Market, 1, null, "new entry", context.AsOf));
         }
     }
 }

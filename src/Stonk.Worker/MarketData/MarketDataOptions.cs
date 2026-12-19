@@ -153,8 +153,9 @@ public sealed class MarketDataOptions
     /// Off by default. When on, every trading morning before the open the worker queries Toss
     /// <c>GET /api/v1/price-limits</c> for <c>trading watchlist ∪ held symbols</c>, estimates today's base price
     /// by inverting the KRX ±30% tick-size rule into <c>base-prices/YYYY-MM-DD.csv</c> (packed into the day's
-    /// version 3 archive), and skips trading decisions for any symbol whose morning query did not succeed
-    /// (docs/holding-period.md 5.4, H3). Never runs during the session; failures only log and skip.
+    /// version 3 archive), and blocks new buys for any symbol whose morning query did not succeed while still
+    /// allowing exits for already-held positions (docs/holding-period.md 5.4, H3). Never runs during the session;
+    /// failures only log and skip.
     /// </summary>
     public bool BasePriceEstimateEnabled { get; set; }
 
