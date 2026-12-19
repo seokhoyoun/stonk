@@ -278,11 +278,12 @@ public sealed class GapVwapBlockTests
         Assert.Contains("of one family", Check([E(BlockCatalog.VwapBelow, "distancePercent", 1m), E(BlockCatalog.VwapAbove, "distancePercent", 1m)]));
         Assert.Contains("exit block vwap-target is named twice", Check([E(BlockCatalog.GapDown, "gapPercent", 1m)], [BlockCatalog.VwapTarget, BlockCatalog.VwapTarget]));
 
+        // Step 3 added blocks after these (RsiVolumeTimeBlockTests); the step 2 blocks keep their places.
         Assert.Equal(
             ["opening-range-breakout", "oversold-rebound", "gap-down", "gap-up", "vwap-below", "vwap-above"],
-            BlockCatalog.Entries.Select(e => e.Name));
+            BlockCatalog.Entries.Take(6).Select(e => e.Name));
         Assert.Equal(["previous-close-target", "vwap-target"], BlockCatalog.OptionalExits.Select(e => e.Name));
-        Assert.All(BlockCatalog.Entries, e => Assert.True(e.StandsAlone));
+        Assert.All(BlockCatalog.Entries.Take(6), e => Assert.True(e.StandsAlone));
     }
 
     // ---- a gap-fill + VWAP-reversion combination through the backtest ----
