@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Stonk.Broker.Toss;
 using Stonk.Core.Feeds;
 using Stonk.Core.Interfaces;
+using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Core.Trading;
@@ -11,6 +12,7 @@ using Microsoft.Extensions.Logging;
 using Stonk.Worker.MarketData;
 using Stonk.Worker.Orders;
 using Stonk.Worker.Recipes;
+using Stonk.Worker.Services;
 using Stonk.Worker.Status;
 using Stonk.Worker.Virtual;
 
@@ -61,10 +63,17 @@ public static class WorkerServiceCollectionExtensions
         services.AddSingleton(sp => new OrderLedger(
             sp.GetRequiredService<IOptions<WorkerOptions>>().Value.OrderRecordsDirectory,
             sp.GetRequiredService<TimeProvider>(),
-            sp.GetRequiredService<ILogger<OrderLedger>>()));
+            sp.GetRequiredService<ILogger<OrderLedger>>(),
+            sp.GetService<IPriceAdjustmentSource>()));
         services.AddSingleton<VirtualAccount>();
         // The day's virtual result names the recipe it was traded by (docs/recipes.md).
         services.AddSingleton<IRecipeUseLog>(sp => sp.GetRequiredService<VirtualAccount>());
+        // The server's daily bars as the rule's context shows them (docs/holding-period.md H5). Reads only, and only
+        // with MarketData:DailyBarsEnabled; without the market-data services it has nothing to read.
+        services.AddSingleton(sp => new LiveDailyBarHistory(
+            sp.GetService<IOptions<MarketDataOptions>>(),
+            sp.GetService<MarketDataStorage>(),
+            sp.GetService<IPriceAdjustmentSource>()));
         services.AddSingleton<OrderExecutor>();
         services.AddSingleton<OrderMonitor>();
         services.AddSingleton<EndOfDayFlattener>();
