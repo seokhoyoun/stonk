@@ -8,6 +8,10 @@
     <!-- The name of the published research tool (docs/release.md). -->
     <AssemblyName>stonk-research</AssemblyName>
     <RootNamespace>Stonk.Backtest.Cli</RootNamespace>
+    <!-- Server GC for the research tool only (docs/rule-blocks.md 5.2, step 8): with workstation GC
+         the search's threads spent about a quarter of the time stopped for collections. It changes
+         no result. DOTNET_gcServer=0 turns it off for one run. The worker keeps its own setting. -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
 
   <!-- Stonk.Backtest, Stonk.Screener (its formula and its polite Naver client, for mf-history) and Stonk.Core only:

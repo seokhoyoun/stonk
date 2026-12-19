@@ -52,6 +52,12 @@ public sealed class BacktestIsolationTests
         Assert.Contains(typeof(Stonk.Backtest.Search.FastBlockRule), strategies);
         strategies.Remove(typeof(Stonk.Backtest.Search.FastBlockRule));
 
+        // Nor is the search's rule that never trades: it stands for a candidate with no bar to
+        // buy on (EntrySignals), whose backtest has no signal (FastBlockRuleTests compares them).
+        var never = strategies.Where(t => t.DeclaringType == typeof(Stonk.Backtest.Search.RuleSearch)).ToList();
+        Assert.Single(never);
+        strategies = strategies.Except(never).ToList();
+
         Assert.Equal(2, strategies.Count);
         Assert.All(strategies, t => Assert.StartsWith("FrameworkCheck", t.Name, StringComparison.Ordinal));
         Assert.StartsWith("framework-check-", new FrameworkCheckDoNothingStrategy().Name, StringComparison.Ordinal);

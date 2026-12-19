@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Stonk.Backtest.Data;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
@@ -39,9 +40,103 @@ public sealed class BacktestEngine
         return new Run(_source, _watchlist, _settings, strategy).ExecuteAsync(cancellationToken);
     }
 
-    private sealed class SessionAccumulator
+    // Bars and timelines that only depend on the data, made once and shared by every run
+    // (and thread) that reads the same files: a search runs thousands of backtests on them.
+    // Keyed by the file content the source hands out, so they go when the source goes.
+    private static readonly ConditionalWeakTable<MinuteBarFileContent, RegularBars> RegularSessionCache = new();
+    private static readonly ConditionalWeakTable<IReadOnlyList<MinuteBar>, DayTimeline> TimelineCache = new();
+    private static readonly IReadOnlyList<Position> NoPositions = new List<Position>().AsReadOnly();
+
+    private sealed record RegularBars(TimeOnly Open, TimeOnly Close, IReadOnlyList<MinuteBar> Bars);
+
+    private sealed record DayTimeline(IReadOnlyList<MinuteBar>[] Days, IReadOnlyList<TimeOnly> Minutes);
+
+    /// <summary>
+    /// The file's bars in the regular session (a bar stamped at the close time is kept: the
+    /// closing auction print). Not to be changed: the list is shared.
+    /// </summary>
+    internal static IReadOnlyList<MinuteBar> RegularSession(MinuteBarFileContent content, MarketSessionConfig session)
     {
-        public List<MinuteBar> Bars { get; } = [];
+        var open = session.MarketOpenTime;
+        var close = session.MarketCloseTime;
+        if (RegularSessionCache.TryGetValue(content, out var known) && known.Open == open && known.Close == close)
+        {
+            return known.Bars;
+        }
+
+        var all = content.Bars;
+        var kept = 0;
+        foreach (var bar in all)
+        {
+            if (bar.Time >= open && bar.Time <= close)
+            {
+                kept++;
+            }
+        }
+
+        IReadOnlyList<MinuteBar> bars;
+        if (kept == all.Count)
+        {
+            bars = all;
+        }
+        else
+        {
+            var list = new List<MinuteBar>(kept);
+            foreach (var bar in all)
+            {
+                if (bar.Time >= open && bar.Time <= close)
+                {
+                    list.Add(bar);
+                }
+            }
+
+            bars = list.AsReadOnly();
+        }
+
+        RegularSessionCache.AddOrUpdate(content, new RegularBars(open, close, bars));
+        return bars;
+    }
+
+    /// <summary>Every minute that has a bar in one of <paramref name="days"/>, in order, once each. Not to be changed: the list is shared.</summary>
+    private static IReadOnlyList<TimeOnly> Timeline(IReadOnlyList<MinuteBar>[] days)
+    {
+        if (days.Length == 0)
+        {
+            return [];
+        }
+
+        if (TimelineCache.TryGetValue(days[0], out var known) && known.Days.AsSpan().SequenceEqual(days))
+        {
+            return known.Minutes;
+        }
+
+        var minutes = days.SelectMany(b => b).Select(b => b.Time).Distinct().Order().ToList().AsReadOnly();
+        TimelineCache.AddOrUpdate(days[0], new DayTimeline(days, minutes));
+        return minutes;
+    }
+
+    /// <summary>
+    /// <see cref="SimulatedAccount.BuildBalance"/> of an account that holds nothing, worked out
+    /// the same way to the last decimal place, without listing and sorting the empty holdings.
+    /// Only for an account with no holdings (tests compare the two).
+    /// </summary>
+    public static AccountBalance BalanceWithoutHoldings(SimulatedAccount account, DateTimeOffset retrievedAt)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        var cash = account.Cash + account.UnsettledProceeds;
+        return new AccountBalance(
+            TotalCash: cash,
+            OrderableCash: account.OrderableCash,
+            TotalEvaluationAmount: cash + 0m, // Equity: the cash plus the sum over no holdings, which is 0m
+            RealizedPnL: account.RealizedToday,
+            UnrealizedPnL: 0m,
+            Positions: NoPositions,
+            RetrievedAt: retrievedAt);
+    }
+
+    private sealed class SessionAccumulator(int capacity)
+    {
+        public List<MinuteBar> Bars { get; } = new(capacity);
 
         public decimal High { get; set; }
 
@@ -76,6 +171,11 @@ public sealed class BacktestEngine
         private readonly List<string> _notes = [];
         private readonly SortedSet<string> _dataSources = new(StringComparer.Ordinal);
 
+        // A rule that can say "no signal" for a symbol not held without a context (the search's).
+        private readonly IFlatScreen? _screen;
+
+        // Whether anything is held; null after a fill until asked again. Holdings change only by fills.
+        private bool? _holding;
 
         public Run(IMinuteBarSource source, IWatchlistSource watchlist, BacktestSettings settings, ITradingStrategy strategy)
         {
@@ -83,6 +183,7 @@ public sealed class BacktestEngine
             _watchlist = watchlist;
             _settings = settings;
             _strategy = strategy;
+            _screen = strategy as IFlatScreen;
             _session = settings.Risk.MarketSession;
             _zone = MarketTimeZone.Resolve(_session.TimeZoneId);
 
@@ -151,12 +252,12 @@ public sealed class BacktestEngine
                 }
 
                 dayBars[symbol] = bars;
-                sessions[symbol] = new SessionAccumulator { PreviousClose = previousClose };
+                sessions[symbol] = new SessionAccumulator(bars.Count) { PreviousClose = previousClose };
             }
 
             var watched = selection.Symbols.Where(dayBars.ContainsKey).ToList();
             var cursors = dayBars.Keys.ToDictionary(s => s, _ => 0, StringComparer.Ordinal);
-            var timeline = dayBars.Values.SelectMany(b => b).Select(b => b.Time).Distinct().Order().ToList();
+            var timeline = Timeline(dayBars.Values.ToArray());
             var current = new Dictionary<string, MinuteBar>(StringComparer.Ordinal);
             var flattened = false;
 
@@ -212,8 +313,10 @@ public sealed class BacktestEngine
                 }
 
                 // 4. The rule, once per watched symbol that has this bar. One balance
-                // snapshot for the whole minute, like the live loop's one per cycle.
-                var balance = _account.BuildBalance(_clock.GetUtcNow());
+                // snapshot for the whole minute, like the live loop's one per cycle. It is
+                // made when first needed: a symbol the screen skips changes nothing in the
+                // account, so the snapshot is the same as one made at the start of the minute.
+                AccountBalance? balance = null;
                 foreach (var symbol in watched)
                 {
                     if (!current.ContainsKey(symbol))
@@ -222,6 +325,16 @@ public sealed class BacktestEngine
                     }
 
                     var session = sessions[symbol];
+
+                    // Not held and the rule surely says nothing on this bar: skip the context.
+                    if (_screen is not null
+                        && _account.QuantityOf(session.Bars[^1].Symbol) == 0
+                        && _screen.CannotEnter(session.Bars, session.PreviousClose))
+                    {
+                        continue;
+                    }
+
+                    balance ??= Balance();
                     var summary = new SessionSummary(
                         session.Bars[0].Open,
                         session.High,
@@ -301,9 +414,7 @@ public sealed class BacktestEngine
 
             // Only the regular session. A bar stamped at the close time is kept
             // (the closing auction print); RiskGuard refuses any order decided on it.
-            var bars = content.Bars
-                .Where(b => b.Time >= _session.MarketOpenTime && b.Time <= _session.MarketCloseTime)
-                .ToList();
+            var bars = RegularSession(content, _session);
             if (bars.Count != content.Bars.Count)
             {
                 _notes.Add(
@@ -324,6 +435,22 @@ public sealed class BacktestEngine
 
             var content = _source.TryRead(date, symbol);
             return content is { Bars.Count: > 0 } ? content.Bars[^1].Close : null;
+        }
+
+        /// <summary>
+        /// <see cref="SimulatedAccount.BuildBalance"/>, without sorting an empty list of holdings
+        /// twice when nothing is held: the same numbers, worked out the same way.
+        /// </summary>
+        private AccountBalance Balance()
+        {
+            var now = _clock.GetUtcNow();
+            _holding ??= _account.Positions.Count > 0;
+            if (_holding.Value)
+            {
+                return _account.BuildBalance(now);
+            }
+
+            return BalanceWithoutHoldings(_account, now);
         }
 
         private void SubmitSignalOrder(
@@ -376,6 +503,7 @@ public sealed class BacktestEngine
                 }
 
                 var fill = (SimulatedFill)outcome;
+                _holding = null;
                 var kind = fill.Kind switch
                 {
                     SimulatedFillKind.Flatten => FillKind.Flatten,

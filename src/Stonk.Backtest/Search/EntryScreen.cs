@@ -1,3 +1,4 @@
+using System.Globalization;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
@@ -33,10 +34,16 @@ public static class EntryScreen
     public static ITradingStrategy Wrap(ITradingStrategy rule) => rule switch
     {
         BlockRule blocks => FastBlockRule.TryCreate(blocks) ?? rule,
-        OpeningRangeBreakoutRule breakout => new Screened(breakout, () => new BreakoutDay(breakout.RangeEnd)),
-        OversoldReboundRule rebound => new Screened(rebound, () => new ReboundDay(rebound.DropPercent, rebound.ReboundPercent)),
+        OpeningRangeBreakoutRule breakout => new Screened(
+            breakout, () => new BreakoutDay(breakout.RangeEnd), Key("orb", breakout.Settings.MarketOpen.Ticks, breakout.RangeEnd.Ticks)),
+        OversoldReboundRule rebound => new Screened(
+            rebound, () => new ReboundDay(rebound.DropPercent, rebound.ReboundPercent),
+            Key("rebound", rebound.Settings.MarketOpen.Ticks, rebound.DropPercent, rebound.ReboundPercent)),
         _ => rule
     };
+
+    private static string Key(string type, params object[] numbers) =>
+        type + "(" + string.Join(",", numbers.Select(n => Convert.ToString(n, CultureInfo.InvariantCulture))) + ")";
 
     private static readonly Task<TradeSignal?> NoSignal = Task.FromResult<TradeSignal?>(null);
 
@@ -47,11 +54,23 @@ public static class EntryScreen
         bool Add(MinuteBar bar);
     }
 
-    private sealed class Screened(IntradayRule rule, Func<IDayFigures> newDay) : ITradingStrategy
+    private sealed class Screened(IntradayRule rule, Func<IDayFigures> newDay, string entryKey) : ITradingStrategy, IFlatScreen
     {
         private readonly Dictionary<string, SymbolDay> _days = new(StringComparer.Ordinal);
 
         public string Name => rule.Name;
+
+        /// <summary>The rule type and the numbers its figures read.</summary>
+        public string EntryKey => entryKey;
+
+        /// <summary>The screen does not know the rule's latest entry time; the rule checks it itself.</summary>
+        public TimeOnly? LatestEntryClose => null;
+
+        public bool MayEnter(IReadOnlyList<MinuteBar> bars, decimal? previousClose)
+        {
+            ArgumentNullException.ThrowIfNull(bars);
+            return MayEnter(bars[^1].Symbol, bars);
+        }
 
         public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default)
         {
@@ -66,22 +85,24 @@ public static class EntryScreen
             return MayEnter(context) ? rule.EvaluateAsync(context, cancellationToken) : NoSignal;
         }
 
-        private bool MayEnter(StrategyContext context)
+        private bool MayEnter(StrategyContext context) => MayEnter(context.Symbol, context.Bars);
+
+        private bool MayEnter(string symbol, IReadOnlyList<MinuteBar> bars)
         {
-            var bars = context.Bars;
-            if (!_days.TryGetValue(context.Symbol, out var day))
+            if (!_days.TryGetValue(symbol, out var day))
             {
                 day = new SymbolDay();
-                _days[context.Symbol] = day;
+                _days[symbol] = day;
             }
 
             // A new day, or bars that are not the ones already read followed by more: start the day over.
+            var date = bars[^1].Date;
             if (day.Read == 0
                 || day.Read > bars.Count
                 || !ReferenceEquals(bars[day.Read - 1], day.LastRead)
-                || day.Date != context.LastBar.Date)
+                || day.Date != date)
             {
-                day.Date = context.LastBar.Date;
+                day.Date = date;
                 day.Read = 0;
                 day.LastRead = null;
                 day.Figures = newDay();

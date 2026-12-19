@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -6,6 +7,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Stonk.Backtest.Data;
+using Stonk.Core.Interfaces;
+using Stonk.Core.Models;
 using Stonk.Core.Rules;
 using Stonk.Core.Rules.Blocks;
 
@@ -83,7 +86,8 @@ public sealed record SearchSettings
 
     /// <summary>
     /// Skips calling a rule on a bar where its entry condition cannot hold
-    /// (<see cref="EntryScreen"/>). It changes no result, only the time; off is for checking that.
+    /// (<see cref="EntryScreen"/>), and a backtest whose rule has no bar to buy on at all
+    /// (<see cref="EntrySignals"/>). It changes no result, only the time; off is for checking that.
     /// </summary>
     public bool ScreenEntries { get; init; } = true;
 
@@ -430,6 +434,12 @@ public sealed class RuleSearch
     // Search time after each generation run so far, in order over every fold and rule type
     // (docs/rule-blocks.md 5.4); taken from the checkpoint for the generations it already holds.
     private readonly List<TimeSpan> _searchTimes = [];
+
+    // Counted entry bars (EntrySignals), shared by the candidates with the same entry on the same
+    // stretch, and the result of a backtest without a signal on each stretch (docs/rule-blocks.md 5.2).
+    private readonly ConcurrentDictionary<(IMinuteBarSource Source, DateOnly From, DateOnly To, string Entry), Lazy<TimeOnly?>> _entryCloses = new();
+    private readonly ConcurrentDictionary<(IMinuteBarSource Source, DateOnly From, DateOnly To), Lazy<Task<BacktestResult>>> _noSignalResults = new();
+    private int _skippedWithoutSignal;
     private int _backtestsRun;
     private int _reused;
     private bool _synthetic;
@@ -471,6 +481,12 @@ public sealed class RuleSearch
 
     /// <summary>Backtests whose result came from the checkpoint instead of being run (they still count in <see cref="SearchOutcome.BacktestsRun"/>).</summary>
     public int BacktestsReused => Volatile.Read(ref _reused);
+
+    /// <summary>
+    /// Backtests not run because the rule had no bar to buy on (<see cref="EntrySignals"/>): their
+    /// result is the stretch's backtest without a signal. They count in <see cref="SearchOutcome.BacktestsRun"/>.
+    /// </summary>
+    public int BacktestsWithoutSignal => Volatile.Read(ref _skippedWithoutSignal);
 
     /// <summary>
     /// What a saved state must match to be used (<see cref="SearchCheckpoint"/>): every
@@ -1110,7 +1126,20 @@ public sealed class RuleSearch
         var engine = new BacktestEngine(source, _watchlist, settings);
         var rule = genome.CreateRule(_ruleSettings);
         var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
-        var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
+        BacktestResult result;
+        if (strategy is IFlatScreen screen && !MaySignal(genome, screen, source, settings))
+        {
+            // No bar to buy on: the same backtest as a rule that never trades (EntrySignals).
+            result = await _noSignalResults.GetOrAdd(
+                (source, from, to),
+                _ => new Lazy<Task<BacktestResult>>(() => engine.RunAsync(NeverSignal.Instance, CancellationToken.None))).Value.ConfigureAwait(false);
+            Interlocked.Increment(ref _skippedWithoutSignal);
+        }
+        else
+        {
+            result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
+        }
+
         Interlocked.Increment(ref _backtestsRun);
         if (result.UsesSyntheticData)
         {
@@ -1118,6 +1147,37 @@ public sealed class RuleSearch
         }
 
         return (PartResult.Of(result, from, to), result.UsesSyntheticData);
+    }
+
+    /// <summary>Whether the candidate's rule may make any signal on the stretch, from its entry bars counted once per entry.</summary>
+    private bool MaySignal(Genome genome, IFlatScreen screen, IMinuteBarSource source, BacktestSettings settings)
+    {
+        var earliest = _entryCloses.GetOrAdd(
+            (source, settings.From!.Value, settings.To!.Value, screen.EntryKey),
+            _ => new Lazy<TimeOnly?>(() =>
+            {
+                // A screen of its own: the counting moves its figures over every day.
+                var fresh = (IFlatScreen)EntryScreen.Wrap(genome.CreateRule(_ruleSettings));
+                return EntrySignals.EarliestEntryClose(fresh, source, _watchlist, settings, CancellationToken.None);
+            })).Value;
+        return EntrySignals.MaySignal(earliest, screen.LatestEntryClose);
+    }
+
+    /// <summary>A rule that never makes a signal, for the backtest of a stretch without one.</summary>
+    private sealed class NeverSignal : ITradingStrategy, IFlatScreen
+    {
+        public static readonly NeverSignal Instance = new();
+
+        public string Name => "no-signal";
+
+        public string EntryKey => Name;
+
+        public TimeOnly? LatestEntryClose => null;
+
+        public bool MayEnter(IReadOnlyList<MinuteBar> bars, decimal? previousClose) => false;
+
+        public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default) =>
+            Task.FromResult<TradeSignal?>(null);
     }
 
     private static string Day(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
