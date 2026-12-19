@@ -144,10 +144,13 @@ public static class ResearchCommandLine
     public const string ExtraHelp = """
 
         stonk-research 만의 명령 (위의 명령은 그대로 쓸 수 있습니다):
-          sync                rclone으로 서버가 올린 하루 묶음을 받고, 이어서 import-days 를 한 번에 합니다.
+          sync                rclone으로 서버가 올린 하루 묶음(daily/)과 빠진 분봉의 더하는 묶음·상태 파일(extra/)을
+                              받고, 이어서 import-days 를 한 번에 합니다. 더하는 묶음은 그날 그 종목의 파일이 없을
+                              때만, data.go.kr 종가(설정 파일의 "mfHistory" 또는 --mf-history 의 받아 둔 시세)와 1% 안일
+                              때만 종목 파일 단위로 더합니다 (docs/magic-formula-history.md 7).
                               --archives <받은 묶음 폴더> --data <시세 폴더> --remote <rclone 원격 이름>
                               [--folder <원격 안의 폴더, 기본 stonk-data>] [--config <설정 파일>]
-                              [--rclone <rclone 경로>] [--no-download (받기는 건너뛰고 가져오기만)]
+                              [--rclone <rclone 경로>] [--mf-history <폴더>] [--no-download (받기는 건너뛰고 가져오기만)]
                               옵션을 주지 않으면 설정 파일(JSON: remote, folder, archives, data, rclone,
                               checkForUpdates)에서 읽습니다. 기본 위치는 윈도우 %APPDATA%\stonk-research\config.json,
                               리눅스 ~/.config/stonk-research/config.json (STONK_RESEARCH_CONFIG 로 바꿈).
@@ -207,12 +210,19 @@ public static class ResearchCommandLine
                               회사와 까닭, 실적 시즌, 성적표의 외국 회사 수. 기준: 실적 시즌 밖의 날마다 25/30 이상.
                               못 미친 날은 reports/mf-history-compare.md 맨 위에. 못 미치면 끝 코드 1.
                               --no-download: 받지 않고 받아 둔 성적표만 견줌.
-          mf-history bars-request [--top-n N] [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+          mf-history bars-request [--top-n N] [--data <시세 폴더>] [--archives <묶음 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+                             [--dir <폴더>] [--config <설정 파일>]
                               --feed-history feeds/ 가 거래일마다 고를 상위 N(기본 30) 종목 가운데 시세 폴더에 분봉이 없는
                               (종목, 날)을 모아 request.json 에 씁니다 (같은 것을 state/bar-requests/ 에도). 시세가 그날
-                              거래량 0이라 한 것은 뺍니다. 종목코드와 날짜만 들고, 서버와 같은 검사를 통과해야 씁니다.
+                              거래량 0이라 한 것과 서버의 상태 파일(<묶음 폴더>/extra/stonk-extra-status.json)이 토스에
+                              없다고 한 것은 뺍니다. 종목코드와 날짜만 들고, 서버와 같은 검사를 통과해야 씁니다.
                               종목 수와 쌍 수를 찍고, 올리는 rclone 명령을 보여 줍니다 (docs/bar-request-format.md).
-                              시세 폴더는 --data 나 설정 파일의 "data" (sync 가 넣는 곳).
+                              시세 폴더는 --data 나 설정 파일의 "data", 묶음 폴더는 --archives 나 "archives" (sync 가 쓰는 곳).
+          mf-history bars-coverage [--top-n N] [--data <시세 폴더>] [--archives <묶음 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+                             [--dir <폴더>] [--config <설정 파일>]
+                              bars-request 와 같은 (종목, 날)을 하루 묶음에 있음, 받아서 더함, 거래정지, 토스에 없음(봉 없음,
+                              없는 종목), 남음(받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 받지 못함, 아직)으로 나눠
+                              수와 비율을 reports/bars-coverage.md 에 씁니다. 서버의 상태 파일은 sync 가 받아 둔 것을 읽습니다.
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

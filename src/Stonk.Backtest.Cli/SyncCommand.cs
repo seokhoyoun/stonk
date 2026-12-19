@@ -5,7 +5,9 @@ namespace Stonk.Backtest.Cli;
 
 /// <summary>
 /// <c>sync</c>: <c>rclone copy &lt;remote&gt;:&lt;folder&gt;/daily &lt;archives&gt; --include "stonk-day-*.tar.gz"</c>,
-/// then <c>import-days</c>, in one step (docs/data-sync.md). The remote name, folder and paths
+/// <c>rclone copy &lt;remote&gt;:&lt;folder&gt;/extra &lt;archives&gt;/extra --include "stonk-extra-*"</c> (the server's extra
+/// minute bars and its status file, docs/magic-formula-history.md section 7), then <c>import-days</c>, in one step
+/// (docs/data-sync.md). The extra archives are checked against the data.go.kr closes of the <c>mfHistory</c> folder. The remote name, folder and paths
 /// come from options or the config file; none is built in. rclone is started directly, with its
 /// arguments as a list (no shell), so the same code runs on Windows and Linux.
 /// </summary>
@@ -14,6 +16,12 @@ public static class SyncCommand
     public const int ExitRcloneMissing = 3;
 
     public const string DayArchivePattern = "stonk-day-*.tar.gz";
+
+    /// <summary>The extra archives and the server's status file (<c>stonk-extra-status.json</c>).</summary>
+    public const string ExtraPattern = "stonk-extra-*";
+
+    /// <summary>rclone's exit code for "directory not found": the server has not uploaded any extra archive yet.</summary>
+    private const int RcloneDirectoryNotFound = 3;
 
     public static async Task<int> RunAsync(
         string[] args,
@@ -83,6 +91,26 @@ public static class SyncCommand
                 error.WriteLine($"실패: rclone이 끝 코드 {download}로 끝났습니다. 위 메시지를 보십시오. 받기가 끝나지 않아 가져오기는 하지 않았습니다.");
                 return BacktestCommandLine.ExitFailed;
             }
+
+            var extraSource = $"{remote}:{folder}/extra";
+            var extraDestination = Path.Combine(archives!, Stonk.Backtest.Data.DailyArchiveImporter.ExtraFolder);
+            Directory.CreateDirectory(extraDestination);
+            output.WriteLine($"받기: rclone copy {extraSource} {extraDestination} ({ExtraPattern})");
+            var extra = await RunRcloneAsync(
+                rclone,
+                ["copy", extraSource, extraDestination, "--include", ExtraPattern],
+                output,
+                error,
+                cancellationToken).ConfigureAwait(false);
+            if (extra == RcloneDirectoryNotFound)
+            {
+                output.WriteLine("  원격에 extra/ 가 아직 없습니다 (서버가 빠진 분봉을 받아 올린 적이 없음). 하루 묶음만 가져옵니다.");
+            }
+            else if (extra != 0)
+            {
+                error.WriteLine($"실패: rclone이 extra/ 를 받다가 끝 코드 {extra}로 끝났습니다. 위 메시지를 보십시오. 가져오기는 하지 않았습니다.");
+                return BacktestCommandLine.ExitFailed;
+            }
         }
 
         if (!Directory.Exists(archives))
@@ -90,12 +118,24 @@ public static class SyncCommand
             throw new ResearchUsageException($"묶음 폴더 '{archives}'가 없습니다.");
         }
 
+        // The extra archives are added only after their closes match data.go.kr's (mf-history step 2).
+        Stonk.Backtest.Data.ExtraCloseLookup? closes = null;
+        var mfHistory = Pick(options.MfHistory, config.MfHistory);
+        if (mfHistory is not null && Directory.Exists(mfHistory))
+        {
+            closes = new MfHistory.DataGoCloses(new MfHistory.MfHistoryStore(mfHistory, new MfHistory.SecretRedactor([]))).Lookup;
+        }
+
         output.WriteLine("가져오기: import-days");
-        return await BacktestCommandLine.RunAsync(
-            ["import-days", "--archives", archives!, "--data", data!],
-            output,
-            error,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return BacktestCommandLine.ImportDays(archives!, data!, closes, output);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Stonk.Core.MarketData.MinuteBarFormatException)
+        {
+            error.WriteLine("실패: " + ex.Message);
+            return BacktestCommandLine.ExitFailed;
+        }
     }
 
     private static string? Pick(string? option, string? config)
@@ -184,6 +224,7 @@ public static class SyncCommand
         public string? Data { get; private init; }
         public string? Config { get; private init; }
         public string? Rclone { get; private init; }
+        public string? MfHistory { get; private init; }
         public bool NoDownload { get; private init; }
 
         public static SyncOptions Parse(string[] args)
@@ -210,7 +251,7 @@ public static class SyncCommand
                 }
 
                 var key = name[2..];
-                if (key is not ("remote" or "folder" or "archives" or "data" or "config" or "rclone"))
+                if (key is not ("remote" or "folder" or "archives" or "data" or "config" or "rclone" or "mf-history"))
                 {
                     throw new ResearchUsageException($"모르는 옵션: {name}");
                 }
@@ -229,6 +270,7 @@ public static class SyncCommand
                 Data = values.GetValueOrDefault("data"),
                 Config = values.GetValueOrDefault("config"),
                 Rclone = values.GetValueOrDefault("rclone"),
+                MfHistory = values.GetValueOrDefault("mf-history"),
                 NoDownload = noDownload
             };
         }

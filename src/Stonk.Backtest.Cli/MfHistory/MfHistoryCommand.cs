@@ -34,7 +34,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage");
             }
 
             return args[0] switch
@@ -49,9 +49,9 @@ public static class MfHistoryCommand
                     .ConfigureAwait(false),
                 "bars-request" => await BarsRequestAsync(Options.Parse(args[1..], BarsRequestOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                "bars-coverage" =>
-                    throw new ResearchUsageException($"mf-history {args[0]} 은(는) 아직 없습니다 (docs/magic-formula-history.md 9의 다음 단계)."),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request")
+                "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
+                    .ConfigureAwait(false),
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage")
             };
         }
         catch (ResearchUsageException ex)
@@ -371,7 +371,8 @@ public static class MfHistoryCommand
 
     /// <summary>
     /// <c>bars-request</c>: the price folder from <c>--data</c> or the config file's <c>"data"</c> (the one <c>sync</c>
-    /// imports into), the feeds from <c>feeds/</c>; <see cref="BarsRequest"/> writes <c>request.json</c>.
+    /// imports into), the feeds from <c>feeds/</c>, the server's status file from <c>&lt;archives&gt;/extra/</c> (<c>--archives</c>
+    /// or the config file's <c>"archives"</c>, where <c>sync</c> puts it); <see cref="BarsRequest"/> writes <c>request.json</c>.
     /// </summary>
     private static async Task<int> BarsRequestAsync(
         Options options,
@@ -379,6 +380,27 @@ public static class MfHistoryCommand
         ResearchEnvironment environment,
         SecretRedactor redactor,
         CancellationToken cancellationToken)
+    {
+        var (topN, from, to, store, data, status, _) = BarsInputs(options, environment, redactor, output);
+        return await new BarsRequest(store, data, output, status)
+            .RunAsync(topN, from, to, environment.Time, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary><c>bars-coverage</c>: the same inputs as <c>bars-request</c>; <see cref="BarsCoverage"/> writes <c>reports/bars-coverage.md</c>.</summary>
+    private static async Task<int> BarsCoverageAsync(
+        Options options,
+        TextWriter output,
+        ResearchEnvironment environment,
+        SecretRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        var (topN, from, to, store, data, status, statusPath) = BarsInputs(options, environment, redactor, output);
+        return await new BarsCoverage(store, data, status, statusPath ?? "(--archives 없음)", output)
+            .RunAsync(topN, from, to, environment.Time, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static (int TopN, DateOnly? From, DateOnly? To, MfHistoryStore Store, Stonk.Core.MarketData.MinuteBarStore Data, ExtraStatus? Status, string? StatusPath)
+        BarsInputs(Options options, ResearchEnvironment environment, SecretRedactor redactor, TextWriter output)
     {
         var topN = BarsRequest.DefaultTopN;
         if (options.Value("top-n") is { } text
@@ -408,8 +430,24 @@ public static class MfHistoryCommand
             throw new ResearchUsageException($"시세 폴더 '{data}'가 없습니다. 먼저 'stonk-research sync'로 하루 묶음을 받으십시오.");
         }
 
-        return await new BarsRequest(store, new Stonk.Core.MarketData.MinuteBarStore(data), output)
-            .RunAsync(topN, from, to, environment.Time, cancellationToken).ConfigureAwait(false);
+        // The server's answers, brought by sync next to the extra archives. Optional: without them nothing is left out.
+        var archives = !string.IsNullOrWhiteSpace(options.Value("archives")) ? options.Value("archives") : config.Archives;
+        string? statusPath = null;
+        ExtraStatus? status = null;
+        if (!string.IsNullOrWhiteSpace(archives))
+        {
+            statusPath = ExtraStatus.PathIn(ResearchConfig.ExpandHome(archives));
+            if (File.Exists(statusPath))
+            {
+                status = ExtraStatus.TryRead(statusPath, out var problem);
+                if (status is null)
+                {
+                    output.WriteLine($"서버의 상태 파일 '{statusPath}'을(를) 쓰지 않습니다: {problem}.");
+                }
+            }
+        }
+
+        return (topN, from, to, store, new Stonk.Core.MarketData.MinuteBarStore(data), status, statusPath);
     }
 
     private static int Probe(MfHistoryStore store, DateOnly day, int lag, SecretRedactor redactor, TextWriter output)
@@ -514,7 +552,8 @@ public static class MfHistoryCommand
     private static readonly string[] BuildOptions = ["dir", "config", "from", "to", "filing-lag-days", "probe"];
     private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "no-naver"];
     private static readonly string[] CompareOptions = ["dir", "config", "from", "to", "filing-lag-days", "no-download", "remote", "folder", "rclone"];
-    private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "top-n", "from", "to"];
+    private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "archives", "top-n", "from", "to"];
+    private static readonly string[] BarsCoverageOptions = BarsRequestOptions;
     private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver", "no-download" };
 
     private sealed class Options

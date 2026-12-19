@@ -35,11 +35,16 @@ public sealed record DailyArchiveResult(string FileName, DateOnly Date, DailyArc
 /// Weekdays between the first and last day of the folder that it does not hold and
 /// whose status no record tells (a holiday, or a day the server did not record).
 /// </param>
+/// <param name="Extras">
+/// What happened to the extra archives in <c>&lt;archives&gt;/extra/</c> (<see cref="ExtraArchiveImporter"/>);
+/// null when that folder does not exist.
+/// </param>
 public sealed record DailyArchiveImport(
     IReadOnlyList<DailyArchiveResult> Results,
     IReadOnlyList<DateOnly> LocalDays,
     IReadOnlyList<DateOnly> MissingTradingDays,
-    IReadOnlyList<DateOnly> UnknownWeekdays)
+    IReadOnlyList<DateOnly> UnknownWeekdays,
+    ExtraArchiveImport? Extras = null)
 {
     public int Count(DailyArchiveOutcome outcome) => Results.Count(r => r.Outcome == outcome);
 }
@@ -54,21 +59,33 @@ public sealed record DailyArchiveImport(
 /// The data folder is a plain minute-bar folder (<c>&lt;data&gt;/YYYY-MM-DD/&lt;symbol&gt;.csv</c>,
 /// docs/minute-bar-format.md) that <c>backtest run --data</c> reads as it is. Each day
 /// folder also holds the day's record (<c>day.json</c>, the watchlist the worker watched)
-/// and <c>import.json</c> (which archive it came from).
+/// and <c>import.json</c> (which archive it came from, and which extra archives added symbols to it).
+///
+/// After the daily archives, the extra archives in <c>&lt;archives&gt;/extra/</c> are added symbol file by
+/// symbol file (<see cref="ExtraArchiveImporter"/>, docs/magic-formula-history.md section 7). Because they run
+/// after every daily archive on every import, a day a daily archive replaced gets its extra symbols back.
 /// </summary>
 public static class DailyArchiveImporter
 {
     public const string ImportFileName = "import.json";
-    private const string TemporaryPrefix = ".import-";
+    internal const string TemporaryPrefix = ".import-";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
 
-    public static DailyArchiveImport Import(string archivesDirectory, string dataDirectory)
+    /// <summary>The folder inside the archive folder that <c>sync</c> puts the extra archives into.</summary>
+    public const string ExtraFolder = "extra";
+
+    /// <param name="closes">
+    /// The day's official close of a symbol (data.go.kr), to check an extra file against before it is added;
+    /// null when there is none. Without it no extra file is added (they wait for the next import).
+    /// </param>
+    public static DailyArchiveImport Import(string archivesDirectory, string dataDirectory, ExtraCloseLookup? closes = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(archivesDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
@@ -93,10 +110,13 @@ public static class DailyArchiveImporter
             results.Add(ImportOne(path, date, data));
         }
 
+        var extraDirectory = Path.Combine(archivesDirectory, ExtraFolder);
+        var extras = Directory.Exists(extraDirectory) ? ExtraArchiveImporter.Import(extraDirectory, data, closes) : null;
+
         var store = new MinuteBarStore(data);
         var localDays = store.ListDates().Where(d => store.ListSymbols(d).Count > 0).ToList();
         var (missing, unknown) = FindGaps(data, localDays);
-        return new DailyArchiveImport(results, localDays, missing, unknown);
+        return new DailyArchiveImport(results, localDays, missing, unknown, extras);
     }
 
     private static DailyArchiveResult ImportOne(string archivePath, DateOnly date, string data)
@@ -135,7 +155,7 @@ public static class DailyArchiveImporter
 
             var unpackedDay = Path.Combine(temporary, MinuteBarBundle.BarsFolder, Format(date));
             var info = new ImportInfo(name, archiveSha, manifest.CreatedAt);
-            File.WriteAllText(Path.Combine(unpackedDay, ImportFileName), JsonSerializer.Serialize(info, JsonOptions) + "\n");
+            WriteImportInfo(unpackedDay, info);
             var summary = $"종목 {manifest.SymbolCount}개, 봉 {manifest.BarCount}개" +
                           (HasWatchlist(unpackedDay, date) ? ", 그날의 감시 종목 있음" : ", 그날의 감시 종목 기록 없음");
 
@@ -151,13 +171,16 @@ public static class DailyArchiveImporter
                     "이 날의 폴더가 묶음에서 온 것이 아니라 건드리지 않았습니다");
             }
 
-            if (manifest.CreatedAt <= local.CreatedAt)
+            var onlyExtras = local.ArchiveSha256 is null;
+            if (!onlyExtras && manifest.CreatedAt <= local.CreatedAt)
             {
                 return new DailyArchiveResult(name, date, DailyArchiveOutcome.Kept, "있는 것이 같거나 더 새 묶음에서 왔습니다");
             }
 
             // A newer archive of a day already here (the server re-wrote it after the backfill
-            // added a symbol or final bars). Swap whole folders so the day is never half old, half new.
+            // added a symbol or final bars), or the first daily archive of a day that so far held only
+            // extra symbols. Swap whole folders so the day is never half old, half new. The extra
+            // archives are added again right after (ExtraArchiveImporter), so their symbols stay.
             var old = Path.Combine(data, $"{TemporaryPrefix}old-{Guid.NewGuid():N}");
             Directory.Move(dayDirectory, old);
             try
@@ -171,7 +194,9 @@ public static class DailyArchiveImporter
             }
 
             DeleteQuietly(old);
-            return new DailyArchiveResult(name, date, DailyArchiveOutcome.Updated, summary + " (더 새 묶음으로 바꿈)");
+            return onlyExtras
+                ? new DailyArchiveResult(name, date, DailyArchiveOutcome.Added, summary + " (더하는 묶음만 있던 날)")
+                : new DailyArchiveResult(name, date, DailyArchiveOutcome.Updated, summary + " (더 새 묶음으로 바꿈)");
         }
         finally
         {
@@ -260,7 +285,11 @@ public static class DailyArchiveImporter
         return (missing, unknown);
     }
 
-    private static ImportInfo? ReadImportInfo(string dayDirectory)
+    /// <summary>The symbols extra archives added to the day folder (its <c>import.json</c>'s <c>extras</c>).</summary>
+    public static IReadOnlySet<string> ExtraSymbols(string dayDirectory) =>
+        (ReadImportInfo(dayDirectory)?.Extras ?? []).SelectMany(e => e.Symbols).ToHashSet(StringComparer.Ordinal);
+
+    internal static ImportInfo? ReadImportInfo(string dayDirectory)
     {
         var path = Path.Combine(dayDirectory, ImportFileName);
         if (!File.Exists(path))
@@ -278,6 +307,25 @@ public static class DailyArchiveImporter
         }
     }
 
+    /// <summary>Writes <c>import.json</c> under a temporary name first, so it is never half written.</summary>
+    internal static void WriteImportInfo(string dayDirectory, ImportInfo info)
+    {
+        var path = Path.Combine(dayDirectory, ImportFileName);
+        var temporary = Path.Combine(dayDirectory, $".{ImportFileName}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(temporary, JsonSerializer.Serialize(info, JsonOptions) + "\n");
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary))
+            {
+                File.Delete(temporary);
+            }
+        }
+    }
+
     /// <summary>Temporary folders of a run that was interrupted.</summary>
     private static void RemoveLeftovers(string data)
     {
@@ -287,13 +335,13 @@ public static class DailyArchiveImporter
         }
     }
 
-    private static string Sha256OfFile(string path)
+    internal static string Sha256OfFile(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         return Convert.ToHexStringLower(SHA256.HashData(stream));
     }
 
-    private static void DeleteQuietly(string directory)
+    internal static void DeleteQuietly(string directory)
     {
         try
         {
@@ -308,8 +356,18 @@ public static class DailyArchiveImporter
         }
     }
 
-    private static string Format(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    internal static string Format(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-    /// <summary>Which archive a day folder came from.</summary>
-    private sealed record ImportInfo(string ArchiveFile, string ArchiveSha256, DateTimeOffset CreatedAt);
+    /// <summary>
+    /// Which archive a day folder came from (all three null when only extra archives made it), and which
+    /// extra archives added which symbols to it.
+    /// </summary>
+    internal sealed record ImportInfo(
+        string? ArchiveFile,
+        string? ArchiveSha256,
+        DateTimeOffset? CreatedAt,
+        IReadOnlyList<ExtraImportInfo>? Extras = null);
+
+    /// <summary>One extra archive that added symbols to a day: its name, SHA-256 and the symbols it added.</summary>
+    internal sealed record ExtraImportInfo(string Archive, string Sha256, IReadOnlyList<string> Symbols);
 }

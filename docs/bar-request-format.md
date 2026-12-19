@@ -49,15 +49,23 @@ stonk-research bar-request verify <목록 파일>
 ## 만들기 (`mf-history bars-request`)
 
 ```text
-stonk-research mf-history bars-request [--top-n N] [--data <시세 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+stonk-research mf-history bars-request [--top-n N] [--data <시세 폴더>] [--archives <묶음 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
 ```
 
 1. 받아 둔 data.go.kr 시세의 거래일 T마다(`--from`/`--to`로 좁힘, 오늘 앞의 날만) `--feed-history <mf-history>/feeds`가 그날 고를 감시 종목을 구합니다. 검증과 같은 코드(`DatedFeedWatchlist`)이므로 고르는 규칙도 같습니다: 그날 장 시작 전에 만들어진 가장 새 피드의 앞 `--top-n`(기본 30, 검증의 `--top-n`과 같게) 종목. 그날 아침까지 피드가 없는 날은 건너뜁니다.
-2. 시세 폴더(`--data`나 설정 파일의 `"data"`, `sync`가 하루 묶음을 넣는 곳)에 `T/<종목>.csv`가 있으면 뺍니다. data.go.kr가 그날 그 종목의 거래량(`trqu`)을 0으로 준 것(거래정지 등, 봉이 없는 것이 맞음)도 뺍니다.
+2. 시세 폴더(`--data`나 설정 파일의 `"data"`, `sync`가 하루 묶음을 넣는 곳)에 `T/<종목>.csv`가 있으면 뺍니다. data.go.kr가 그날 그 종목의 거래량(`trqu`)을 0으로 준 것(거래정지 등, 봉이 없는 것이 맞음)도 뺍니다. 서버의 상태 파일이 토스에 없다고 한 것도 뺍니다 (아래).
 3. 남은 것을 종목마다 날짜로 묶어 위 형식으로 만들고, **같은 검사를 그 바이트에 돌려** 통과해야 `<mf-history>/request.json`과 `<mf-history>/state/bar-requests/request-<requestId>.json`에 씁니다. 통과하지 못하면(예: 쌍이 50,000개를 넘음) 아무것도 쓰지 않고 끝 코드 1.
 4. 화면에 거래일 수, 감시한 종목·날 수, 그 가운데 분봉이 있는 것·거래량 0·빠진 것, **목록의 종목 수와 쌍 수**, 검사 줄, 올리는 rclone 명령을 찍습니다. 같은 자료로 같은 때에 두 번 돌리면 같은 바이트입니다.
 
-키를 쓰지 않고 아무것도 부르지 않습니다. 서버가 "토스에 없음"이라고 알려 온 쌍을 빼는 것은 서버가 쓰는 상태 파일(`stonk-extra-status.json`, 아래 "서버가 받기")을 연구용 PC가 받게 되는 12단계에서 더합니다. 그때까지는 다시 돌리면 그런 쌍도 다시 목록에 들지만, 서버는 받은 결과를 적어 두므로 다시 묻지 않습니다.
+키를 쓰지 않고 아무것도 부르지 않습니다. 서버가 "토스에 없음"이라고 알려 온 쌍(`no-bars`, `unknown-symbol`)은 뺍니다. 서버의 상태 파일(`stonk-extra-status.json`, 아래 "서버가 받기")은 `sync`가 `<묶음 폴더>/extra/`로 받아 두고, 이 명령은 `--archives`나 설정 파일의 `"archives"`로 그 폴더를 찾습니다. 상태 파일이 없거나 읽을 수 없으면 그렇다고 한 줄 찍고 빼지 않습니다 (서버는 받은 결과를 적어 두므로 다시 묻지 않습니다).
+
+## 무엇이 남았는지 (`mf-history bars-coverage`)
+
+```text
+stonk-research mf-history bars-coverage [--top-n N] [--data <시세 폴더>] [--archives <묶음 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+```
+
+`bars-request`와 같은 (종목, 날)을 같은 규칙으로 구해, 하나하나를 시세 폴더와 서버의 상태 파일로 나눕니다: 하루 묶음에 있음, 받아서 더함(그날 `import.json`의 `extras`), 거래정지(그날 거래량 0), 토스에 없음(봉 없음 / 없는 종목), 그리고 남은 것(서버가 받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 서버가 받지 못함, 아직). 수와 비율을 화면과 `<mf-history>/reports/bars-coverage.md`에 쓰고, 토스에 없는 것과 남은 것은 종목마다 날짜를 적습니다. 키를 쓰지 않고 아무것도 부르지 않습니다.
 
 ## 올리기 (사람이 돌림)
 

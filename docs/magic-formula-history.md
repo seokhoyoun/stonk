@@ -385,6 +385,17 @@ stonk-research bar-request verify <목록 파일>
 
 - `build`와 `sync`를 돌린 뒤에 돌립니다. 키를 쓰지 않고 아무것도 부르지 않습니다.
 - 목록의 형식, 검사, 만드는 규칙, 올리는 명령은 [bar-request-format.md](bar-request-format.md)에 있습니다. 화면에 목록의 종목 수와 쌍 수가 찍힙니다. [7의 어림](#얼마나-걸리는가-계산-어림)은 그 수로 고칩니다.
+- 12단계부터: `sync`가 받아 둔 서버의 상태 파일(`<묶음 폴더>/extra/stonk-extra-status.json`, `--archives`나 설정 파일의 `"archives"`)이 토스에 없다고 한 쌍(`no-bars`, `unknown-symbol`)을 뺍니다.
+
+### 분봉이 있는지 명령 (12단계부터 있음)
+
+```text
+stonk-research sync
+stonk-research mf-history bars-coverage [--top-n N] [--data <시세 폴더>] [--archives <묶음 폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+```
+
+- `sync`가 `daily/`에 더해 `<폴더>/extra/`의 더하는 묶음과 상태 파일을 `<묶음 폴더>/extra/`로 받고, `import-days`가 더하는 묶음을 종목 파일 단위로 더합니다 (설정 파일의 `"mfHistory"`에 받아 둔 data.go.kr 종가와 대조, [7의 "더하는 묶음"](#서버--연구용-pc-더하는-묶음)).
+- `bars-coverage`는 `bars-request`와 같은 (종목, 날)을 하루 묶음에 있음 / 받아서 더함 / 거래정지 / 토스에 없음(봉 없음, 없는 종목) / 남음(받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 받지 못함, 아직)으로 나눠 `reports/bars-coverage.md`에 씁니다. 키를 쓰지 않고 아무것도 부르지 않습니다 ([bar-request-format.md의 "무엇이 남았는지"](bar-request-format.md#무엇이-남았는지-mf-history-bars-coverage)).
 
 ### 날마다 이어 받기 (처음 받은 뒤)
 
@@ -500,7 +511,7 @@ stonk-research sync  <─────────────────── 
 `stonk-research mf-history bars-request --top-n 30`이 목록을 만듭니다 (9단계, 형식과 명령은 [bar-request-format.md](bar-request-format.md)).
 
 1. `feeds/`의 피드마다 그 피드가 감시 종목이 되는 거래일 T(`--feed-history`와 같은 고르는 규칙)와 앞 `--top-n` 종목을 구합니다. 그것이 검증이 그날 찾을 (종목, T)입니다.
-2. 시세 폴더에 `T/<종목>.csv`가 이미 있는 것, 시세(data.go.kr)가 그날 그 종목의 거래량을 0으로 준 것(거래정지 등, 봉이 없는 것이 맞음)을 뺍니다. 앞서 받은 `extra/`의 상태 파일이 "토스에 없음"이라고 한 것을 빼는 것은 그 파일이 생기는 12단계에서 더합니다.
+2. 시세 폴더에 `T/<종목>.csv`가 이미 있는 것, 시세(data.go.kr)가 그날 그 종목의 거래량을 0으로 준 것(거래정지 등, 봉이 없는 것이 맞음)을 뺍니다. 앞서 받은 `extra/`의 상태 파일이 "토스에 없음"(`no-bars`, `unknown-symbol`)이라고 한 것도 뺍니다 (12단계).
 3. 남은 것을 종목마다 날짜 목록으로 묶어 `request.json`에 씁니다. 같은 내용을 `state/bar-requests/`에도 남깁니다.
 4. 서버와 같은 검사(`stonk-research bar-request verify`, `Stonk.Core`의 `BarRequestFile`. 서버 워커의 `bar-request verify`도 같은 코드)를 통과해야 씁니다.
 
@@ -582,7 +593,7 @@ rclone copyto <연구 폴더>/mf-history/request.json "<remote>:stonk-data/bar-r
 
 - `sync`가 `daily/`에 더해 `<폴더>/extra/`를 `<묶음 폴더>/extra/`로 받습니다 (`rclone copy … --include "stonk-extra-*"`).
 - `import-days`가 하루 묶음을 다 넣은 뒤 `extra/`의 묶음을 하나씩 검사합니다 (`verify-bundle`과 같은 검사에 더해 "이름의 날짜 하나만 들었는지", `day.json`이 없는지). 깨진 묶음은 거절하고 시세 폴더를 바꾸지 않습니다.
-- 통과한 묶음은 **종목 파일 단위로 더하기만** 합니다: 그날 폴더에 그 종목의 파일이 없을 때만 넣고, 있으면(하루 묶음에서 온 것) 건드리지 않습니다. 위의 종가 대조를 통과한 파일만 넣습니다. 넣은 것은 그날의 `import.json`에 `extras`(묶음 이름, SHA-256, 넣은 종목)로 적습니다.
+- 통과한 묶음은 **종목 파일 단위로 더하기만** 합니다: 그날 폴더에 그 종목의 파일이 없을 때만 넣고, 있으면(하루 묶음에서 온 것) 건드리지 않습니다. 위의 종가 대조를 통과한 파일만 넣습니다. 종가 대조에는 `mfHistory` 폴더의 `raw/datago/stock-price/`(2단계)를 쓰고, 그날 종가가 없으면 넣지 않고 다음 실행을 기다립니다 (`stonk-backtest import-days`처럼 종가를 모르는 채로 돌리면 하나도 넣지 않음). 넣은 것은 그날의 `import.json`에 `extras`(묶음 이름, SHA-256, 넣은 종목)로 적습니다. 그날 폴더가 묶음에서 온 것이 아니면(`import.json`이 없으면) 건드리지 않습니다.
 - 그날의 폴더가 아직 없으면(서버가 그날의 하루 묶음을 아직 올리지 않음) 그 묶음만으로 폴더를 만들고 `import.json`에 그렇게 적습니다. 나중에 하루 묶음이 오면 지금의 "바꿈"과 같이 그날을 하루 묶음으로 바꾼 뒤 **받아 둔 `extra/` 묶음을 다시 더합니다.** 하루 묶음이 그날을 더 새 것으로 바꿀 때도 마찬가지입니다. 그래서 더한 종목이 사라지지 않습니다 (받은 묶음 폴더를 지웠으면 다음 `sync`가 다시 받습니다).
 - 같은 명령을 두 번 돌리면 아무것도 바뀌지 않습니다.
 - 끝의 요약에 한 줄을 더합니다: `더하는 묶음 N개: 종목·날 M개 더함, 이미 있음 K, 거절 0, 종가 어긋남 0.`
