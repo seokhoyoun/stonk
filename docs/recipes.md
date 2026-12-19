@@ -2,7 +2,7 @@
 
 매매 규칙은 사람이 하나씩 고르지 않는다. 연구용 PC가 과거 분봉으로 규칙의 숫자를 찾아 **레시피**로 만들고, 서버는 그 레시피대로 매매한다 (설계: 이슈 #19). 이 문서는 두 쪽이 함께 쓰는 부분을 다룬다: 규칙의 종류와 숫자, 레시피 파일의 형식, 서버가 레시피를 읽고 쓰는 방법, 검증 도구로 레시피를 돌리는 법, 레시피가 연구용 PC에서 서버로 오는 길.
 
-숫자를 찾는 탐색, 앞뒤 기간 확인, 순위는 [rule-search.md](rule-search.md)에 있다 (검증 도구의 `search` 명령). 연구용 PC의 데이터는 [data-sync.md](data-sync.md). 규칙의 종류를 블록 조합으로 바꾸고 레시피 형식을 2로 올리는 설계(아직 코드 없음)는 [rule-blocks.md](rule-blocks.md).
+숫자를 찾는 탐색, 앞뒤 기간 확인, 순위는 [rule-search.md](rule-search.md)에 있다 (검증 도구의 `search` 명령). 연구용 PC의 데이터는 [data-sync.md](data-sync.md). 규칙을 작은 블록의 조합으로 쓰는 설계는 [rule-blocks.md](rule-blocks.md)에 있다. 서버는 그 조합을 담은 **레시피 형식 2**를 읽고 돌린다 ([형식 2: 블록 조합](#형식-2-블록-조합)). 연구용 PC의 `search`는 아직 형식 1만 쓴다.
 
 이 문서가 다루지 않는 것 (이슈 #19의 뒤 단계): **실제 주문에 레시피를 쓰기 위한 승인**. 승인 절차가 없으므로 지금 레시피는 **가상 체결(DryRun)에서만** 쓴다. 서버가 레시피를 받아 오는 것도 이것을 바꾸지 않는다.
 
@@ -51,9 +51,13 @@
 
 범위는 `RuleCatalog`(`src/Stonk.Core/Rules/RuleCatalog.cs`)에 있고 시험이 이 표와 맞춘다. 범위를 바꾸면 이 문서도 함께 바꾼다.
 
+### `blocks` (블록 조합, 형식 2에서만)
+
+진입 블록 1~3개를 AND로 묶고 청산 묶음을 붙인 규칙이다. 블록의 목록, 숫자와 범위, 묶는 규칙(같은 계열 둘 금지, 시간대 혼자 금지, 묶음이 "참이 아니었다가 참이 되는 봉"에서만 산다), 청산의 순서는 [rule-blocks.md](rule-blocks.md)의 1절에 있고 코드는 `BlockCatalog`(`src/Stonk.Core/Rules/Blocks`)다. 위의 "모든 종류가 함께 지키는 것"은 그대로다. 레시피에 쓰는 법은 [형식 2: 블록 조합](#형식-2-블록-조합).
+
 ## 레시피 파일
 
-UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 예: [opening-range-breakout.json](recipe-examples/opening-range-breakout.json), [oversold-rebound.json](recipe-examples/oversold-rebound.json), [no-trade.json](recipe-examples/no-trade.json).
+UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 형식은 두 가지다: **형식 1**(규칙 종류와 숫자, 아래)과 **형식 2**(블록 조합, [아래](#형식-2-블록-조합)). 예: [opening-range-breakout.json](recipe-examples/opening-range-breakout.json), [oversold-rebound.json](recipe-examples/oversold-rebound.json), [no-trade.json](recipe-examples/no-trade.json), 형식 2는 [blocks/gap-down-vwap-below.json](recipe-examples/blocks/gap-down-vwap-below.json).
 
 ```json
 {
@@ -74,7 +78,7 @@ UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 예: [opening-rang
 | 칸 | 필수 | 뜻 |
 | --- | --- | --- |
 | `kind` | 예 | 언제나 `"stonk-recipe"` |
-| `formatVersion` | 예 | 형식 버전. 지금은 `1`뿐이다. 다른 값은 받지 않는다 |
+| `formatVersion` | 예 | 형식 버전. `1`(이 절) 또는 `2`([블록 조합](#형식-2-블록-조합)). 다른 값은 받지 않는다 |
 | `id` | 예 | 레시피의 이름. 영문자, 숫자, `.`, `_`, `-` 1~64자. 로그, 주문 기록(신호의 사유), 검증 보고서에 남는다 |
 | `createdAt` | 예 | 만든 시각, 시간대와 함께 (ISO 8601) |
 | `validFrom`, `validTo` | 예 | 쓸 수 있는 거래일 (한국 날짜, 양 끝 포함) |
@@ -85,9 +89,63 @@ UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 예: [opening-rang
 받지 않는 것 (그때 서버는 매매하지 않는다):
 
 - JSON이 아니거나, 같은 칸이 두 번 있거나, **위 표에 없는 칸**이 있는 파일. 그래서 레시피에 `dryRun`, `maxSingleOrderAmount`, `maxDailyLoss`, 킬 스위치, 정리 시각 같은 것을 넣으면 그 레시피 전체를 받지 않는다. 이런 값은 서버 설정에만 있다.
-- 모르는 `kind`, `formatVersion`, `rule.type`.
+- 모르는 `kind`, `formatVersion`, `rule.type`. 형식 1에 `"blocks"`를 쓴 것도 받지 않는다 (형식 2로 쓴다).
 - 빠진 숫자, 모르는 숫자, 범위 밖의 숫자, 정수 칸의 소수, 함께 둘 수 없는 숫자(`exitByMinute` ≤ `rangeMinutes`).
 - `validTo`가 `validFrom`보다 이른 것.
+
+### 형식 2: 블록 조합
+
+`formatVersion`이 `2`이면 `rule` 한 칸만 다르다. 나머지 칸(`kind`, `id`, `createdAt`, `validFrom`, `validTo`, `evidence`)과 그 검사는 형식 1과 같다 ([rule-blocks.md](rule-blocks.md#41-형식-버전-2)).
+
+```json
+{
+  "kind": "stonk-recipe",
+  "formatVersion": 2,
+  "id": "example-blocks-0001",
+  "createdAt": "2026-12-20T18:00:00+09:00",
+  "validFrom": "2026-12-21",
+  "validTo": "2026-12-31",
+  "rule": {
+    "type": "blocks",
+    "entry": [
+      { "block": "gap-down", "numbers": { "gapPercent": 3.0 } },
+      { "block": "vwap-below", "numbers": { "distancePercent": 1.0 } }
+    ],
+    "exit": {
+      "numbers": { "takeProfitPercent": 2.0, "stopLossPercent": 1.0, "exitByMinute": 300 },
+      "previousCloseTarget": true,
+      "vwapTarget": false
+    }
+  },
+  "evidence": { "note": "EXAMPLE ONLY. The numbers are made-up ..." }
+}
+```
+
+| 칸 | 필수 | 뜻 |
+| --- | --- | --- |
+| `rule.type` | 예 | 언제나 `"blocks"`. 형식 2에 다른 종류(`opening-range-breakout` 등)를 쓰면 받지 않는다. 그 종류는 형식 1로 쓰거나, 같은 이름의 블록 하나로 쓴다 |
+| `rule.entry` | 예 | 진입 블록 **1~3개**의 목록. 하나하나가 `block`(블록 이름)과 `numbers`(그 블록의 숫자 **전부**)만 갖는다. 모두 참일 때(AND) 산다 |
+| `rule.exit.numbers` | 예 | `takeProfitPercent`, `stopLossPercent`, `exitByMinute` 셋 전부 (범위는 위의 규칙 표와 같다) |
+| `rule.exit.previousCloseTarget` | 아니오 | `true`면 종가가 전일 종가에 닿을 때 판다. 빠지면 `false` |
+| `rule.exit.vwapTarget` | 아니오 | `true`면 종가가 그날 VWAP에 닿을 때 판다. 빠지면 `false` |
+
+진입 블록의 이름과 숫자:
+
+| 블록 | 숫자와 범위 |
+| --- | --- |
+| `opening-range-breakout` | `rangeMinutes` 5 ~ 120, 정수 |
+| `oversold-rebound` | `dropPercent` 0.5 ~ 15, `reboundPercent` 0.1 ~ 5 |
+| `gap-down`, `gap-up` | `gapPercent` 0.5 ~ 10 |
+| `vwap-below`, `vwap-above` | `distancePercent` 0.3 ~ 5 |
+| `rsi-rebound` | `period` 5 ~ 30, 정수. `level` 15 ~ 45 |
+| `volume-surge` | `surgeMultiple` 2 ~ 20, `lookbackMinutes` 5 ~ 60, 정수 |
+| `time-window` | `startMinute` 0 ~ 360, 정수. `lengthMinutes` 15 ~ 240, 정수. 혼자 쓸 수 없다 |
+
+받지 않는 것 (형식 1의 것에 더해): 모르는 블록 이름, 블록 0개나 4개 이상, 같은 계열의 두 블록(`gap-down`과 `gap-up`, `vwap-below`와 `vwap-above`, 같은 블록 두 번), 시간대 혼자, 블록이나 청산의 빠진·모르는·범위 밖의 숫자, 함께 둘 수 없는 숫자(`exitByMinute` ≤ `rangeMinutes`, `exitByMinute` ≤ `startMinute` + 1), `rule`, 블록, `exit` 안의 모르는 칸(그래서 `trailingStop`, `maxDailyLoss`, 식 같은 것), `true`/`false`가 아닌 `previousCloseTarget`·`vwapTarget`. 받지 못하면 형식 1과 똑같이 서버는 매매하지 않는다.
+
+서버는 형식 2를 블록 해석기(`BlockRule`)로 돌린다. 신호의 사유는 `recipe <id> (blocks): gap-down(gapPercent=3): ... & vwap-below(distancePercent=1): ...` 꼴로 어떤 블록으로 샀는지 남기고, 로그 줄은 `Recipe in use: id=..., rule=blocks, entry=[gap-down{gapPercent=3.0} & vwap-below{distancePercent=1.0}], exit=[...], optionalExits=[previous-close-target], valid=..., sha256=..., file=...`이다. 그날의 가상 결과와 상태 화면의 `numbers`에는 진입 블록의 숫자가 `<블록>.<숫자>`(예: `gap-down.gapPercent`)로, 청산의 숫자가 제 이름으로 한 목록에 든다.
+
+**배포 순서**: 형식 2를 모르는 옛 워커는 형식 2 레시피를 "모르는 `formatVersion`"으로 받지 않고 매매하지 않는다 (받는 유닛의 `recipe verify`도 받지 않으므로 지금 놓인 레시피가 그대로 남는다). 그래서 **서버의 워커를 형식 2를 아는 판으로 먼저 올리고**, 그 뒤에 형식 2 레시피를 올린다 ([rule-blocks.md](rule-blocks.md#44-옛-레시피와의-호환)).
 
 파일의 SHA-256은 로그와 `recipe check`에 앞 12자리가, 그날의 가상 결과 파일과 `recipe verify`에 64자리 전부가 찍힌다. 어느 파일로 매매했는지 가리기 위한 것이다. `search`도 쓴 `recipe.json`의 SHA-256을 찍으므로, 두 값이 같으면 연구용 PC에서 쓴 그 파일이 서버에 온 것이다. 레시피 안에 확인 값을 따로 넣지는 않는다 ([레시피와 가상 결과를 견주기](#레시피와-가상-결과를-견주기)).
 
@@ -99,8 +157,8 @@ UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 예: [opening-rang
 | --- | --- |
 | 어디서 읽나 | `Recipes:FilePath`(환경 파일에서는 `Recipes__FilePath`). 기본값은 비어 있다: 레시피가 없고 매매하지 않는다 |
 | **DryRun이 꺼져 있으면** | **레시피를 읽지도 않고 아무 신호도 내지 않는다.** 로그 한 줄: `Recipe: not applied because DryRun is off. ...`. 실제 주문에 레시피를 쓰려면 아직 없는 승인 절차가 있어야 한다 |
-| 쓸 수 없는 레시피 | 파일이 없음, 읽을 수 없음, 모르는 종류·버전, 범위 밖의 숫자, 오늘이 쓸 수 있는 날이 아님: 아무 신호도 내지 않고(지금까지의 "신호 없음"과 같다) 이유를 한 줄 남긴다. `Recipe: none in use: <이유>. The rule trades nothing.` 이유가 바뀔 때만 다시 남긴다 |
-| 쓰는 레시피 | `Recipe in use: id=..., rule=..., numbers=[...], valid=...., sha256=..., file=...` 한 줄. 신호의 사유는 `recipe <id> (<종류>): ...`로 시작하고 그대로 주문 기록(`orders-*.jsonl`의 `reason`)에 남는다 |
+| 쓸 수 없는 레시피 | 파일이 없음, 읽을 수 없음, 모르는 종류·버전·블록, 범위 밖의 숫자, 받지 않는 블록 조합, 오늘이 쓸 수 있는 날이 아님: 아무 신호도 내지 않고(지금까지의 "신호 없음"과 같다) 이유를 한 줄 남긴다. `Recipe: none in use: <이유>. The rule trades nothing.` 이유가 바뀔 때만 다시 남긴다 |
+| 쓰는 레시피 | `Recipe in use: id=..., rule=..., numbers=[...], valid=...., sha256=..., file=...` 한 줄 (형식 2는 `numbers` 대신 `entry=[...], exit=[...], optionalExits=[...]`). 신호의 사유는 `recipe <id> (<종류>): ...`로 시작하고(형식 2는 종류가 `blocks`) 그대로 주문 기록(`orders-*.jsonl`의 `reason`)에 남는다 |
 | 파일이 바뀌면 | 매분 한 번 파일의 수정 시각과 크기를 본다. 바뀌었으면 다시 읽는다. 재시작은 필요 없다 |
 | 보유 중에 바뀌면 | **지금 규칙이 산 것을 들고 있는 동안에는 규칙을 바꾸지 않는다.** 그동안 지금 규칙은 팔 수만 있고 새로 사지 않는다 (`Recipe: the file changed (...). It takes over once nothing the current rule (...) bought is held; ...`). 보유가 없어지면(팔렸거나, 체결되지 않고 사라졌거나, 장 마감 전 정리로 팔렸으면) 새 레시피로 바꾼다. 새 파일이 쓸 수 없는 것이면 그때부터 매매하지 않는다 |
 | 그날의 기록 | 레시피의 규칙으로 매매한 날은 그날의 가상 결과 파일(`virtual-result-YYYY-MM-DD.json`)의 `recipes`에 그 레시피의 id, 파일의 SHA-256, 규칙과 숫자, 쓸 수 있는 날, 처음 본 봉의 시각이 남는다 ([레시피와 가상 결과를 견주기](#레시피와-가상-결과를-견주기)). 로그: `[VIRTUAL] Virtual day … is traded by recipe <id> (sha256=…) …` |
@@ -118,13 +176,13 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
   --risk-settings src/Stonk.Worker/appsettings.json
 ```
 
-- `--strategy` 대신 `--recipe`를 준다 (둘 중 하나만). `--param`은 함께 쓸 수 없다: 숫자는 레시피에서만 온다.
+- `--strategy` 대신 `--recipe`를 준다 (둘 중 하나만). 형식 1과 2 모두 된다. `--param`은 함께 쓸 수 없다: 숫자는 레시피에서만 온다.
 - 워커와 같은 검사(`RecipeFile`)로 읽는다. 워커가 받지 않을 레시피는 검증 도구도 돌리지 않는다 (끝 코드 1).
 - 레시피의 유효 기간(`validFrom`~`validTo`)은 서버에서만 본다. 검증은 `--from`/`--to`의 기간을 돈다.
 - 매수의 크기는 `--risk-settings`의 `Risk:MaxSingleOrderAmount`(없으면 코드 기본값 1,000,000원)에서 온다. 서버와 같은 크기로 재려면 서버의 값을 담은 파일을 준다.
 - 보고서의 "규칙" 줄과 `summary.json`의 `strategy`에 `recipe <id> (<종류>)`가 찍힌다.
 
-같은 레시피를 같은 봉에서 검증 도구와 실전 루프의 가상 체결(DryRun, 중간에 재시작하는 경우 포함)로 돌리면 주문(종목, 방향, 수량, 판단한 분)과 체결 하나하나가 같다 (시험 `ARecipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`). 둘이 다를 수 있는 곳은 [architecture.md](architecture.md)의 "검증 도구와 다른 곳"과 [backtest.md](backtest.md#실전과-검증이-그래도-다른-곳)에 있다. 그중 하나: 같은 분에 여러 종목을 살 때 검증은 그 분에 한 번 찍은 잔고를, 실전은 종목마다 그때의 잔고를 본다. 현금이 넉넉하면 매수 크기가 같고, 모자라면 다를 수 있다.
+같은 레시피를 같은 봉에서 검증 도구와 실전 루프의 가상 체결(DryRun, 중간에 재시작하는 경우 포함)로 돌리면 주문(종목, 방향, 수량, 판단한 분)과 체결 하나하나가 같다 (시험 `ARecipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`, 형식 2는 전일 종가를 쓰는 갭 조합을 포함해 `AFormat2Recipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills`). 둘이 다를 수 있는 곳은 [architecture.md](architecture.md)의 "검증 도구와 다른 곳"과 [backtest.md](backtest.md#실전과-검증이-그래도-다른-곳)에 있다. 그중 하나: 같은 분에 여러 종목을 살 때 검증은 그 분에 한 번 찍은 잔고를, 실전은 종목마다 그때의 잔고를 본다. 현금이 넉넉하면 매수 크기가 같고, 모자라면 다를 수 있다.
 
 ## 레시피가 서버로 오는 길
 
@@ -195,7 +253,7 @@ rclone copyto ~/stonk-research/search/recipe.json "<remote>:stonk-data/recipes/c
 
 1. `rclone cat <remote>:<폴더>/recipes/current.json --count 65537`로 **65,537바이트까지만** 읽어 자기 캐시 폴더(`/var/cache/stonk-sync/recipe/`, 0700)에 둔다. 65,536바이트(워커의 한도)를 넘으면 받지 않는다.
 2. 받은 것이 지금 놓인 레시피와 같은 바이트면 아무것도 하지 않는다 (`unchanged`).
-3. 설치된 워커 프로그램으로 검사한다: `/opt/stonk/current/Stonk.Worker recipe verify <받은 파일>`. 워커가 레시피를 읽을 때와 같은 검사(`RecipeFile`: 형식, 모르는 칸, 규칙 종류, 숫자의 범위, 크기)에 더해 **쓸 수 있는 마지막 날이 이미 지났으면** 받지 않는다. 첫날이 앞으로인 레시피는 받는다 (워커는 그날까지 매매하지 않는다). 이 검사는 설정도 환경 변수도 읽지 않고, 매매 루프를 시작하지 않는다.
+3. 설치된 워커 프로그램으로 검사한다: `/opt/stonk/current/Stonk.Worker recipe verify <받은 파일>`. 워커가 레시피를 읽을 때와 같은 검사(`RecipeFile`: 형식 1과 2, 모르는 칸, 규칙 종류와 블록, 숫자의 범위, 블록 조합, 크기)에 더해 **쓸 수 있는 마지막 날이 이미 지났으면** 받지 않는다. 첫날이 앞으로인 레시피는 받는다 (워커는 그날까지 매매하지 않는다). 이 검사는 설정도 환경 변수도 읽지 않고, 매매 루프를 시작하지 않는다.
 4. 통과하면 같은 폴더에 임시 이름(`.current.json.tmp.<번호>`)으로 쓰고 0644로 한 뒤 `current.json`으로 이름을 바꾼다. 워커는 반쯤 쓴 파일을 읽지 않고, 1분 안에 바뀐 것을 보고 다시 읽는다.
 
 **서버가 지키는 것**: 검사를 통과하지 못한 것, 64KB를 넘는 것, 빈 것, 원격에 없는 것, 받다가 실패한 것은 **지금 놓인 레시피를 바꾸지 않는다.** 로그 한 줄로 끝난다. 받는 유닛은 워커를 시작하거나 멈추거나 재시작하지 않고, 워커는 그 유닛이 있는지도 모른다.
@@ -264,7 +322,7 @@ rclone copyto ~/stonk-research/search/recipe.json "<remote>:stonk-data/recipes/c
 ]
 ```
 
-(값은 지어낸 예다.) 하루 중에 레시피가 바뀌었으면 바뀐 순서대로 여럿이 들고, 레시피 없이 보낸 날은 빈 목록이다. 같은 날 워커가 재시작해도 한 번만 적힌다. 이 칸이 생기면서 결과 파일의 `schemaVersion`은 2가 되었다 (1인 예전 파일에는 이 칸이 없다).
+(값은 지어낸 예다. 형식 2 레시피는 `ruleType`이 `"blocks"`이고, `numbers`에 진입 블록의 숫자가 `"gap-down.gapPercent"`처럼 블록 이름을 붙여, 청산의 숫자가 제 이름으로 든다. 켠 선택 청산은 여기 적히지 않으므로 `sha256`으로 레시피 파일을 찾아 본다.) 하루 중에 레시피가 바뀌었으면 바뀐 순서대로 여럿이 들고, 레시피 없이 보낸 날은 빈 목록이다. 같은 날 워커가 재시작해도 한 번만 적힌다. 이 칸이 생기면서 결과 파일의 `schemaVersion`은 2가 되었다 (1인 예전 파일에는 이 칸이 없다).
 
 그래서 한 레시피의 **근거**(`evidence`, 특히 남겨 둔 기간의 결과)와 그 레시피로 **실제 장에서 가상 매매한 결과**를 견줄 수 있다: `sha256`이 같은 날들의 결과 파일을 모으면 된다. `search`가 끝에 찍는 `recipe.json sha256=…`, 서버의 `installed the recipe …`와 `Recipe in use: … sha256=<앞 12자리>` 로그, 결과 파일의 `sha256`이 모두 같은 파일을 가리킨다. 레시피 안에 따로 확인 값을 넣지는 않는다: 파일 자체의 해시가 그 일을 한다 (파일이 자기 해시를 담을 수는 없다).
 
@@ -308,8 +366,9 @@ journalctl -u stonk-worker --since today --no-pager | grep "Recipe"
 
 ## 아직 없는 것
 
-- **실제 주문용 레시피의 승인** (6단계). 그 전에는 DryRun을 끄면 레시피를 쓰지 않는다. 시험 `WithDryRunOff_ARecipeIsIgnored_NotEvenRead_AndNothingIsSignalled`와 `WithDryRunOff_TheLoopIgnoresARecipe_AndNoOrderIsMade`가 이것을 지킨다. 승인 절차를 만들 때 이 문을 바꾼다.
-- 규칙 종류는 둘(과 `no-trade`)뿐이다. 새 종류는 `RuleCatalog`에 숫자와 범위를 더하고, 같은 클래스가 검증과 실전에서 돌며 미래를 보지 않는다는 시험을 붙여 넣는다.
+- **실제 주문용 레시피의 승인** (6단계). 그 전에는 DryRun을 끄면 레시피를 쓰지 않는다 (형식 2도). 시험 `WithDryRunOff_ARecipeIsIgnored_NotEvenRead_AndNothingIsSignalled`, `WithDryRunOff_TheLoopIgnoresARecipe_AndNoOrderIsMade`와 형식 2의 `WithDryRunOff_AFormat2RecipeIsIgnored_NotEvenRead_AndNothingIsSignalled`, `WithDryRunOff_TheLoopIgnoresAFormat2Recipe_AndNoOrderIsMade`가 이것을 지킨다. 승인 절차를 만들 때 이 문을 바꾼다.
+- 형식 1의 규칙 종류는 둘(과 `no-trade`)뿐이다. 새 조건은 종류가 아니라 블록으로 더한다 ([rule-blocks.md](rule-blocks.md)).
+- 연구용 PC의 `search`가 형식 2 레시피를 쓰는 것 ([rule-blocks.md](rule-blocks.md#6-구현-단계)의 9단계). 지금 형식 2 레시피는 손으로 쓴다.
 - 가상 결과 파일을 연구용 PC로 보내는 길. 하루 가격 묶음의 형식을 바꾸지 않으려고 넣지 않았다 ([레시피와 가상 결과를 견주기](#레시피와-가상-결과를-견주기)).
 
 ## 레시피가 오는 길: 확인한 것과 확인하지 못한 것
