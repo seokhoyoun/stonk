@@ -53,7 +53,7 @@ public sealed class ResearchConfig
 
     /// <summary>
     /// How to connect to OpenDART when the defaults do not go through (issue #56; <c>mf-history diag dart</c> shows
-    /// which to change): <c>{"keepAlive": false, "tls": "1.2", "userAgent": "…", "ipv4Only": true, "compression": false}</c>.
+    /// which to change): <c>{"keepAlive": false, "tls": "1.2", "userAgent": "…", "ipv4Only": true, "compression": false, "client": "curl"}</c>.
     /// </summary>
     public Stonk.Backtest.Cli.MfHistory.DartConnectionSettings? MfHistoryDartConnection { get; init; }
 

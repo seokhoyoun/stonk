@@ -23,6 +23,14 @@ public sealed class ResearchEnvironment
     /// <summary>The HTTP handler for data.go.kr and DART (mf-history fetch). Null: a real one. Tests put a fake server here.</summary>
     public HttpMessageHandler? MfHistoryHttpHandler { get; init; }
 
+    /// <summary>
+    /// Makes the handler for DART calls through curl (<c>"client": "curl"</c>, the switch to curl, and the curl line of
+    /// <c>diag dart</c>). Null: a real <see cref="Stonk.Backtest.Cli.MfHistory.CurlHandler"/> when curl is on the PATH,
+    /// except that when <see cref="MfHistoryHttpHandler"/> is given (tests) there is no real curl: <c>"client": "curl"</c>
+    /// uses that handler and nothing switches.
+    /// </summary>
+    public Func<Stonk.Backtest.Cli.MfHistory.DartConnection, HttpMessageHandler>? MfHistoryCurlHandler { get; init; }
+
     /// <summary>Waits between and before retrying calls. Null: <see cref="Task.Delay(TimeSpan, CancellationToken)"/>. Tests advance a fake clock.</summary>
     public Func<TimeSpan, CancellationToken, Task>? Delay { get; init; }
 

@@ -224,10 +224,12 @@ public static class ResearchCommandLine
                               없는 종목), 남음(받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 받지 못함, 아직)으로 나눠
                               수와 비율을 reports/bars-coverage.md 에 씁니다. 서버의 상태 파일은 sync 가 받아 둔 것을 읽습니다.
           mf-history diag dart [--dir <폴더>] [--config <설정 파일>]
-                              DART company.json 을 연결 방식마다(HTTP/1.1, 연결 재사용 끔, TLS 1.2/1.3, IPv4, 프록시 안 씀 등)
-                              한 번씩 불러 한 줄씩 결과(HTTP·DART 상태 또는 예외, 걸린 시간)를 찍습니다. 키는 가리고, 호출은
-                              오늘 몫에서 뺍니다(약 12건). 기본이 안 되고 다른 방식이 되면 설정 "mfHistoryDartConnection" 에
-                              적을 값을 알려 줍니다. 기본 방식이 닿으면 끝 코드 0, 아니면 1.
+                              DART company.json 을 연결 방식마다(HTTP/1.1, 연결 재사용 끔, TLS 1.2/1.3, IPv4, curl, 프록시 안 씀
+                              등) 한 번씩 불러 한 줄씩 결과(HTTP·DART 상태 또는 예외, 걸린 시간)를 찍습니다. HTTP 프록시면 그
+                              프록시의 CONNECT 답(첫 줄)도 찍습니다. 키는 가리고, 호출은 오늘 몫에서 뺍니다(약 13건). 기본이
+                              안 되고 다른 방식이 되면 설정 "mfHistoryDartConnection" 에 적을 값(예: {"client": "curl"})을
+                              알려 줍니다. 기본 방식이 닿으면 끝 코드 0, 아니면 1. 리눅스에서는 fetch 의 .NET 호출이 2번
+                              잇달아 끊기면 curl 이 있을 때 curl 로 바꿔 계속합니다.
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

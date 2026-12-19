@@ -193,7 +193,12 @@ public static class MfHistoryCommand
         return await fetch.RunAsync(from, to, MarketFetch.KoreanToday(environment.Time), cancellationToken).ConfigureAwait(false);
     }
 
-    private static (DartClient Client, DailyBudget Budget) OpenDart(ResearchConfig config, MfHistoryStore store, ApiKey dart, ResearchEnvironment environment)
+    private static (DartClient Client, DailyBudget Budget) OpenDart(
+        ResearchConfig config,
+        MfHistoryStore store,
+        ApiKey dart,
+        ResearchEnvironment environment,
+        TextWriter output)
     {
         var baseUrl = config.MfHistoryDartUrl ?? DartClient.DefaultBaseUrl;
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
@@ -201,9 +206,55 @@ public static class MfHistoryCommand
             throw new InvalidOperationException($"설정의 \"mfHistoryDartUrl\" 이 주소가 아닙니다: {baseUrl}");
         }
 
+        var connection = DartConnection.From(config.MfHistoryDartConnection);
+        var curl = CurlFactory(environment);
+        HttpMessageHandler? handler = environment.MfHistoryHttpHandler;
+        if (connection.UsesCurl)
+        {
+            if (environment.MfHistoryCurlHandler is { } fake)
+            {
+                handler = fake(connection);
+            }
+            else if (handler is null)
+            {
+                if (curl is null)
+                {
+                    throw new CurlNotFoundException(CurlHandler.DefaultProgram);
+                }
+
+                handler = curl(connection);
+            }
+
+            output.WriteLine("DART: curl 로 부릅니다 (설정 \"mfHistoryDartConnection\": {\"client\": \"curl\"}).");
+        }
+
+        // On Linux, .NET's own connection moves to curl when it keeps breaking (issue #56); elsewhere only when asked.
+        Func<HttpMessageHandler>? fallback = curl is not null && (OperatingSystem.IsLinux() || environment.MfHistoryCurlHandler is not null)
+            ? () => curl(connection with { Client = DartConnection.Curl })
+            : null;
         var budget = LoadBudget(store, config, environment.Time);
-        return (new DartClient(baseUri, dart.Value!, budget, environment.Time, environment.Delay, environment.MfHistoryHttpHandler,
-            DartConnection.From(config.MfHistoryDartConnection)), budget);
+        // A CurlHandler holds nothing to let go of, so the client need not own it.
+        return (new DartClient(baseUri, dart.Value!, budget, environment.Time, environment.Delay, handler, connection, fallback, output.WriteLine), budget);
+    }
+
+    /// <summary>
+    /// Makes curl handlers: the tests' stand-in, else a real curl when it is on the PATH and no fake HTTP handler is
+    /// given (a test must never reach a real curl), else null.
+    /// </summary>
+    private static Func<DartConnection, HttpMessageHandler>? CurlFactory(ResearchEnvironment environment)
+    {
+        if (environment.MfHistoryCurlHandler is { } fake)
+        {
+            return fake;
+        }
+
+        if (environment.MfHistoryHttpHandler is not null || CurlHandler.Find() is not { } path)
+        {
+            return null;
+        }
+
+        var proxy = CurlHandler.ProxyFromEnvironment(environment.GetEnvironmentVariable);
+        return c => new CurlHandler(c, proxy, path);
     }
 
     /// <summary><c>diag dart</c>: one company.json call per way of connecting (issue #56), see <see cref="DartDiagnosis"/>.</summary>
@@ -244,7 +295,9 @@ public static class MfHistoryCommand
         }
 
         var budget = LoadBudget(store, config, environment.Time);
-        var diagnosis = new DartDiagnosis(baseUri, dart.Value!, budget, redactor, output, environment.MfHistoryHttpHandler);
+        var curl = CurlFactory(environment);
+        var diagnosis = new DartDiagnosis(baseUri, dart.Value!, budget, redactor, output, environment.MfHistoryHttpHandler, curl,
+            CurlHandler.ProxyFromEnvironment(environment.GetEnvironmentVariable));
         return await diagnosis.RunAsync(DartConnection.From(config.MfHistoryDartConnection), proxyInUse, cancellationToken).ConfigureAwait(false);
     }
 
@@ -264,7 +317,7 @@ public static class MfHistoryCommand
             return BacktestCommandLine.ExitFailed;
         }
 
-        var (client, budget) = OpenDart(config, store, dart, environment);
+        var (client, budget) = OpenDart(config, store, dart, environment, output);
         using (client)
         {
             var fetch = new DartFinancialStatements(store, client, budget, output);
@@ -288,7 +341,7 @@ public static class MfHistoryCommand
             return BacktestCommandLine.ExitFailed;
         }
 
-        var (dartClient, budget) = OpenDart(config, store, dart, environment);
+        var (dartClient, budget) = OpenDart(config, store, dart, environment, output);
         using var client = dartClient;
 
         // Naver's industries (today's), only to compare the industry codes with. The screener's own polite client.

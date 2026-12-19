@@ -54,6 +54,11 @@ public sealed record DartAnswer(DartOutcome Outcome, byte[]? Body = null, string
 /// Linux only: also offer the TLS 1.2 cipher suites without ECDHE that OpenDART needs (see
 /// <see cref="DartClient.LinuxCipherSuites"/>). False (only the diagnosis uses it) leaves .NET's own list.
 /// </param>
+/// <param name="Client">
+/// Null: .NET's own connection, and on Linux, when <see cref="DartClient.SwitchToCurlAfter"/> calls in a row break
+/// and curl is there, curl from then on. <c>"curl"</c>: curl from the first call (<see cref="CurlHandler"/>).
+/// <c>"dotnet"</c>: .NET only, never curl.
+/// </param>
 public sealed record DartConnection(
     bool KeepAlive = true,
     string? Tls = null,
@@ -61,8 +66,15 @@ public sealed record DartConnection(
     bool Ipv4Only = false,
     bool Compression = true,
     bool UseProxy = true,
-    bool WideCiphers = true)
+    bool WideCiphers = true,
+    string? Client = null)
 {
+    public const string Curl = "curl";
+    public const string DotNet = "dotnet";
+
+    /// <summary>True when calls go through curl.</summary>
+    public bool UsesCurl => Client == Curl;
+
     public static readonly DartConnection Default = new();
 
     /// <summary>From the config file's <c>"mfHistoryDartConnection"</c> (null: the defaults). Throws for a value it cannot use.</summary>
@@ -83,12 +95,18 @@ public sealed record DartConnection(
             throw new InvalidOperationException("설정의 \"mfHistoryDartConnection\".\"userAgent\" 가 비었거나 한 줄이 아닙니다.");
         }
 
+        if (settings.Client is not (null or Curl or DotNet))
+        {
+            throw new InvalidOperationException("설정의 \"mfHistoryDartConnection\".\"client\" 는 \"curl\" 이나 \"dotnet\" 입니다.");
+        }
+
         return new DartConnection(
             settings.KeepAlive ?? true,
             settings.Tls,
             settings.UserAgent?.Trim() ?? DartClient.UserAgent,
             settings.Ipv4Only ?? false,
-            settings.Compression ?? true);
+            settings.Compression ?? true,
+            Client: settings.Client);
     }
 
     /// <summary>What differs from the defaults, for the log (empty: nothing).</summary>
@@ -130,11 +148,20 @@ public sealed record DartConnection(
             parts.Add(".NET 기본 암호 묶음");
         }
 
+        if (Client == Curl)
+        {
+            parts.Add("curl로 부름");
+        }
+        else if (Client == DotNet)
+        {
+            parts.Add(".NET만 (curl로 바꾸지 않음)");
+        }
+
         return string.Join(", ", parts);
     }
 }
 
-/// <summary>The config file's <c>"mfHistoryDartConnection"</c>: <c>{"keepAlive": false, "tls": "1.2", "userAgent": "…", "ipv4Only": true, "compression": false}</c>, each optional.</summary>
+/// <summary>The config file's <c>"mfHistoryDartConnection"</c>: <c>{"keepAlive": false, "tls": "1.2", "userAgent": "…", "ipv4Only": true, "compression": false, "client": "curl"}</c>, each optional.</summary>
 public sealed class DartConnectionSettings
 {
     public bool? KeepAlive { get; init; }
@@ -146,6 +173,9 @@ public sealed class DartConnectionSettings
     public bool? Ipv4Only { get; init; }
 
     public bool? Compression { get; init; }
+
+    /// <summary><c>"curl"</c> or <c>"dotnet"</c>; see <see cref="DartConnection.Client"/>.</summary>
+    public string? Client { get; init; }
 }
 
 /// <summary>
@@ -174,6 +204,13 @@ public sealed class DartConnectionSettings
 /// handshake, while Windows (SChannel) and curl offer RSA and go through (issue #56). On Linux the handler offers
 /// <see cref="LinuxCipherSuites"/>: the usual ones first, then DHE, then plain RSA, all AEAD.
 /// </para>
+/// <para>
+/// With <see cref="DartConnection.Client"/> <c>"curl"</c> every call goes through a curl child process
+/// (<see cref="CurlHandler"/>), read the same way. With no client named, a client given a curl fallback (on Linux,
+/// when curl is on the PATH) moves to curl after <see cref="SwitchToCurlAfter"/> connection errors in a row on .NET's
+/// own connection, says so in one line, and stays on curl (issue #56: a Linux PC whose only way out is an HTTP proxy
+/// that ends every .NET call early, while curl gets through it).
+/// </para>
 /// </summary>
 public sealed partial class DartClient : IDisposable
 {
@@ -185,10 +222,16 @@ public sealed partial class DartClient : IDisposable
     public static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8)];
     public const int GiveUpAfter = 20;
 
+    /// <summary>Connection errors in a row on .NET's own connection after which a client with a curl fallback moves to curl.</summary>
+    public const int SwitchToCurlAfter = 2;
+
     /// <summary>Sent with every call. Any value will do for OpenDART; none at all is refused (see above).</summary>
     public const string UserAgent = "stonk-research/1";
 
-    private readonly HttpClient _client;
+    private HttpClient _client;
+    private Func<HttpMessageHandler>? _curlFallback;
+    private readonly Action<string>? _log;
+    private int _connectionErrorsInARow;
     private readonly Uri _baseUrl;
     private readonly string _key;
     private readonly SecretRedactor _redactor;
@@ -206,7 +249,9 @@ public sealed partial class DartClient : IDisposable
         TimeProvider time,
         Func<TimeSpan, CancellationToken, Task>? delay,
         HttpMessageHandler? handler,
-        DartConnection? connection = null)
+        DartConnection? connection = null,
+        Func<HttpMessageHandler>? curlFallback = null,
+        Action<string>? log = null)
     {
         if (baseUrl.Scheme != Uri.UriSchemeHttps)
         {
@@ -222,9 +267,17 @@ public sealed partial class DartClient : IDisposable
         _connection = connection ?? DartConnection.Default;
         FreshConnections = !_connection.KeepAlive;
         var ownHandler = handler is null;
-        handler ??= CreateHandler(_connection);
+        handler ??= _connection.UsesCurl
+            ? new CurlHandler(_connection, CurlHandler.ProxyFromEnvironment(Environment.GetEnvironmentVariable))
+            : CreateHandler(_connection);
         _client = new HttpClient(handler, disposeHandler: ownHandler) { Timeout = Timeout.InfiniteTimeSpan };
+        UsesCurl = _connection.UsesCurl;
+        _curlFallback = _connection.Client is null ? curlFallback : null;
+        _log = log;
     }
+
+    /// <summary>True when calls go through curl: from the start, or since the switch.</summary>
+    public bool UsesCurl { get; private set; }
 
     /// <summary>The handler used when none is given (tests take it and point it at a fake server).</summary>
     public static SocketsHttpHandler CreateHandler(DartConnection? connection = null)
@@ -350,7 +403,13 @@ public sealed partial class DartClient : IDisposable
                 return new DartAnswer(DartOutcome.NoShareLeft);
             }
 
-            var (answer, retry) = await SendOnceAsync(operation, query, ct).ConfigureAwait(false);
+            var (answer, retry, connectionError) = await SendOnceAsync(operation, query, ct).ConfigureAwait(false);
+            _connectionErrorsInARow = connectionError ? _connectionErrorsInARow + 1 : 0;
+            if (_connectionErrorsInARow >= SwitchToCurlAfter && _curlFallback is { } fallback)
+            {
+                SwitchToCurl(fallback);
+            }
+
             if (!retry)
             {
                 _failuresInARow = 0;
@@ -367,7 +426,19 @@ public sealed partial class DartClient : IDisposable
         return new DartAnswer(DartOutcome.Failed, Message: lastProblem);
     }
 
-    private async Task<(DartAnswer Answer, bool Retry)> SendOnceAsync(
+    private void SwitchToCurl(Func<HttpMessageHandler> fallback)
+    {
+        _curlFallback = null;
+        _connectionErrorsInARow = 0;
+        var old = _client;
+        _client = new HttpClient(fallback(), disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+        old.Dispose();
+        UsesCurl = true;
+        _log?.Invoke($"DART: .NET 연결이 {SwitchToCurlAfter}번 잇달아 끊겨 curl 로 바꿔 계속합니다 " +
+                     "(설정 \"mfHistoryDartConnection\": {\"client\": \"curl\"} 이면 처음부터 curl, \"dotnet\" 이면 바꾸지 않음).");
+    }
+
+    private async Task<(DartAnswer Answer, bool Retry, bool ConnectionError)> SendOnceAsync(
         string operation,
         IReadOnlyList<KeyValuePair<string, string>> query,
         CancellationToken ct)
@@ -401,29 +472,29 @@ public sealed partial class DartClient : IDisposable
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             FreshConnections = true;
-            return (new DartAnswer(DartOutcome.Failed, Message: "시간 초과"), true);
+            return (new DartAnswer(DartOutcome.Failed, Message: "시간 초과"), true, false);
         }
         catch (HttpRequestException ex) when (ex.HttpRequestError is HttpRequestError.InvalidResponse
                                                   or HttpRequestError.ConfigurationLimitExceeded)
         {
             // The server answered, with something .NET cannot read (a malformed header line, chunk, status line):
             // asking again gets the same. What .NET says names the line.
-            return (new DartAnswer(DartOutcome.Unexpected, Message: $"읽을 수 없는 HTTP 응답 ({ex.HttpRequestError}): {ErrorText(ex)}"), false);
+            return (new DartAnswer(DartOutcome.Unexpected, Message: $"읽을 수 없는 HTTP 응답 ({ex.HttpRequestError}): {ErrorText(ex)}"), false, false);
         }
         catch (HttpRequestException ex)
         {
             FreshConnections = true;
-            return (new DartAnswer(DartOutcome.Failed, Message: $"연결 오류 ({ex.HttpRequestError}): {ErrorText(ex)}"), true);
+            return (new DartAnswer(DartOutcome.Failed, Message: $"연결 오류 ({ex.HttpRequestError}): {ErrorText(ex)}"), true, true);
         }
         catch (InvalidDataException ex)
         {
             // The body did not decode (e.g. a Content-Encoding that does not match it): asking again gets the same.
-            return (new DartAnswer(DartOutcome.Unexpected, Message: $"본문을 풀 수 없음: {ErrorText(ex)}"), false);
+            return (new DartAnswer(DartOutcome.Unexpected, Message: $"본문을 풀 수 없음: {ErrorText(ex)}"), false, false);
         }
         catch (IOException ex)
         {
             FreshConnections = true;
-            return (new DartAnswer(DartOutcome.Failed, Message: $"연결 오류: {ErrorText(ex)}"), true);
+            return (new DartAnswer(DartOutcome.Failed, Message: $"연결 오류: {ErrorText(ex)}"), true, true);
         }
 
         using (response)
@@ -431,7 +502,7 @@ public sealed partial class DartClient : IDisposable
             var status = (int)response.StatusCode;
             if (status is 408 or 429 || status >= 500)
             {
-                return (new DartAnswer(DartOutcome.Failed, Message: $"HTTP {status} {Describe(body)}"), true);
+                return (new DartAnswer(DartOutcome.Failed, Message: $"HTTP {status} {Describe(body)}"), true, false);
             }
 
             if (status is >= 300 and < 400)
@@ -441,30 +512,30 @@ public sealed partial class DartClient : IDisposable
                     ? (location.IsAbsoluteUri ? location.AbsolutePath : location.OriginalString.Split('?')[0])
                     : "(Location 없음)";
                 return (new DartAnswer(DartOutcome.Unexpected,
-                    Message: $"HTTP {status}, {_redactor.Redact(to)}(으)로 보냄: OpenDART가 요청을 받지 않았습니다 (User-Agent가 없거나 막힌 주소일 때 이렇게 답합니다)"), false);
+                    Message: $"HTTP {status}, {_redactor.Redact(to)}(으)로 보냄: OpenDART가 요청을 받지 않았습니다 (User-Agent가 없거나 막힌 주소일 때 이렇게 답합니다)"), false, false);
             }
 
             if (status != 200)
             {
-                return (new DartAnswer(DartOutcome.Unexpected, Message: $"HTTP {status} {Describe(body)}"), false);
+                return (new DartAnswer(DartOutcome.Unexpected, Message: $"HTTP {status} {Describe(body)}"), false, false);
             }
 
             if (body.Length >= 2 && body[0] == (byte)'P' && body[1] == (byte)'K')
             {
-                return (new DartAnswer(DartOutcome.Ok, body), false); // corpCode.xml: a zip file
+                return (new DartAnswer(DartOutcome.Ok, body), false, false); // corpCode.xml: a zip file
             }
 
             var (code, _) = StatusOf(body);
             return code switch
             {
-                "000" => (new DartAnswer(DartOutcome.Ok, body), false),
-                "013" => (new DartAnswer(DartOutcome.NoData, body), false),
-                "010" or "011" or "012" or "901" => (new DartAnswer(DartOutcome.KeyRefused, Message: Describe(body)), false),
-                "020" => (new DartAnswer(DartOutcome.LimitReached, Message: Describe(body)), false),
-                "800" or "900" => (new DartAnswer(DartOutcome.Failed, Message: Describe(body)), true),
+                "000" => (new DartAnswer(DartOutcome.Ok, body), false, false),
+                "013" => (new DartAnswer(DartOutcome.NoData, body), false, false),
+                "010" or "011" or "012" or "901" => (new DartAnswer(DartOutcome.KeyRefused, Message: Describe(body)), false, false),
+                "020" => (new DartAnswer(DartOutcome.LimitReached, Message: Describe(body)), false, false),
+                "800" or "900" => (new DartAnswer(DartOutcome.Failed, Message: Describe(body)), true, false),
                 null => (new DartAnswer(DartOutcome.Failed,
-                    Message: $"zip도 JSON도 XML 상태도 아닌 답 (점검 중일 수 있음; Content-Type {ContentTypeOf(response)}, {body.Length}바이트): {Describe(body)}"), true),
-                _ => (new DartAnswer(DartOutcome.Unexpected, Message: Describe(body)), false)
+                    Message: $"zip도 JSON도 XML 상태도 아닌 답 (점검 중일 수 있음; Content-Type {ContentTypeOf(response)}, {body.Length}바이트): {Describe(body)}"), true, false),
+                _ => (new DartAnswer(DartOutcome.Unexpected, Message: Describe(body)), false, false)
             };
         }
     }

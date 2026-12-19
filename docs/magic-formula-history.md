@@ -517,6 +517,8 @@ stonk-research mf-history fetch --dart-companies
 
 리눅스는 `HTTPS_PROXY=socks5://127.0.0.1:1080 stonk-research mf-history fetch --dart-companies`처럼 씁니다.
 
+DART를 curl로 부를 때(아래 "DART 연결 진단")도 이 도구가 고른 프록시를 curl에 그대로 넘깁니다 (`socks5`는 curl에 `socks5h`로, 프록시가 이름을 찾음). curl이 변수를 따로 읽지 않으므로 맨 위의 `프록시:` 줄과 curl이 가는 길이 같습니다.
+
 ### DART 연결 진단과 연결 설정 (리눅스에서 DART만 끊길 때)
 
 #56의 리눅스 PC에서는 User-Agent를 넣은 뒤에도 `company.json`이 잇달아 `Connection reset by peer`/`ResponseEnded`로 끊겼습니다 (curl은 같은 길로 됨). 개발 쪽에서 본 것 (2026-12-19, `openssl s_client`): **OpenDART는 TLS 1.2만, 키 교환은 RSA나 DHE만 받고 ECDHE는 받지 않습니다** (DHE-RSA-AES256-GCM-SHA384, AES128-GCM-SHA256, 그 밖의 옛 CBC 것). 리눅스의 .NET은 시스템 OpenSSL 설정이 따로 정하지 않으면 ECDHE 묶음만 내놓으므로 맞는 묶음이 없고, 윈도우(SChannel)와 curl은 RSA도 내놓아 됩니다. 그래서 리눅스에서는 `DartClient`가 TLS 1.3, ECDHE 다음에 DHE, RSA의 AES-GCM 묶음도 내놓습니다. 리눅스에서 이것으로 풀리는지는 운영 PC의 진단으로 확인합니다 (개발 PC는 윈도우라 CI의 리눅스 시험만 거쳤습니다).
@@ -527,7 +529,7 @@ stonk-research mf-history fetch --dart-companies
 stonk-research mf-history diag dart
 ```
 
-`company.json`(삼성전자, 답은 두지 않음)을 방식마다 한 번씩 불러 한 줄씩 찍습니다: 지금 설정 그대로, HTTP/1.1 고정, HTTP/2 시도, 연결 재사용 끔, 같은 연결로 두 번, TLS 1.2만, TLS 1.3만(DART는 1.3을 받지 않으므로 실패가 맞음), IPv4만, 압축 요청 안 함, User-Agent curl 꼴, (리눅스) .NET 기본 암호 묶음, (프록시 변수가 있으면) 프록시 안 씀. 줄마다 `HTTP 200, status=…`(DART에 닿음) 또는 예외 종류(`HttpRequestException(SecureConnectionError) ← SocketException(ConnectionReset)` 등)와 .NET이 한 말, 걸린 시간입니다. 약 12건을 오늘 몫에서 빼고, 키는 가립니다. 맨 위에 운영체제, .NET, OpenSSL 판이 찍힙니다. 지금 설정이 닿으면 끝 코드 0, 아니면 1이고, 다른 방식만 닿으면 설정 파일에 적을 값을 알려 줍니다:
+`company.json`(삼성전자, 답은 두지 않음)을 방식마다 한 번씩 불러 한 줄씩 찍습니다: 지금 설정 그대로, HTTP/1.1 고정, HTTP/2 시도, 연결 재사용 끔, 같은 연결로 두 번, TLS 1.2만, TLS 1.3만(DART는 1.3을 받지 않으므로 실패가 맞음), IPv4만, 압축 요청 안 함, User-Agent curl 꼴, (curl이 있으면) curl로 부름, (리눅스) .NET 기본 암호 묶음, (프록시 변수가 있으면) 프록시 안 씀. 줄마다 `HTTP 200, status=…`(DART에 닿음) 또는 예외 종류(`HttpRequestException(SecureConnectionError) ← SocketException(ConnectionReset)` 등)와 .NET이 한 말, 걸린 시간입니다. 약 13건을 오늘 몫에서 빼고, 키는 가립니다. 맨 위에 운영체제, .NET, OpenSSL, curl 판이 찍힙니다. 지금 설정이 닿으면 끝 코드 0, 아니면 1이고, 다른 방식만 닿으면 설정 파일에 적을 값을 알려 줍니다:
 
 | `"mfHistoryDartConnection"` 안 | 뜻 |
 | --- | --- |
@@ -536,6 +538,9 @@ stonk-research mf-history diag dart
 | `"userAgent": "…"` | 보낼 User-Agent (기본 `stonk-research/1`) |
 | `"ipv4Only": true` | IPv4로만 연결 |
 | `"compression": false` | `Accept-Encoding`을 보내지 않음 (curl 기본과 같음) |
+| `"client": "curl"` | DART를 `curl` 하위 프로세스로 부름 (처음부터). `"dotnet"`이면 .NET만 쓰고 curl로 바꾸지 않음 |
+
+**curl로 부르기** (#56의 Muse 리눅스 VM: .NET 호출은 프록시 뒤에서 모두 2.5~4초 뒤 `ResponseEnded`로 끊기고 curl은 됨): `"client": "curl"`이면 `corpCode.xml`, `company.json`, 재무제표를 모두 `curl`로 부릅니다. 키가 든 주소는 `curl -K -`의 표준 입력으로만 넘겨 명령줄(`ps`)과 로그에 나오지 않고, 상태 코드, 본문, 시간 초과, 재시도, 하루 몫은 .NET 길과 같이 다룹니다. curl이 없으면 `curl 을 실행하지 못했습니다`로 멈춥니다. **설정이 없어도 리눅스에서 curl이 있으면, .NET 호출이 2번 잇달아 연결 오류로 끊길 때 curl로 바꿔 계속하고 한 줄을 남깁니다** (시간 초과와 DART의 5xx는 세지 않음). `diag dart`는 curl 방식 한 줄(맨 위에 curl 판)과, HTTP 프록시를 쓸 때 프록시에 `CONNECT`를 직접 보내 받은 첫 줄(없으면 "응답 없이 닫힘"과 걸린 시간), 그 뒤 TLS와 키 없는 GET의 결과를 한 줄로 더 찍습니다 (프록시 주소는 찍지 않고 몫을 쓰지 않음). curl만 닿으면 `결과:` 줄이 `"client": "curl"`을 적으라고 알려 줍니다.
 
 ## 7. 빠진 분봉 받기 (서버)
 
