@@ -184,6 +184,17 @@ public static class ResearchCommandLine
                               식에 드는 계정, 분기 3개월 영업이익(4분기 = 사업보고서 − 3분기 누적). 부르는 것은 없습니다.
                               회사마다 찾지 못한 줄의 수, 계정 표 빈칸 비율, 맞추지 못한 줄은 reports/filings.md 에.
                               --filing-lag-days: 접수일 ≤ 그날 − N일인 보고서만 그날 피드에 (기본 1).
+          mf-history build [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--filing-lag-days N] [--dir <폴더>] [--config <설정 파일>]
+                              거래일 D마다 D의 종가·시가총액과 접수일 ≤ D − N일인 공시(정정은 P3)만으로 지금 스크리너의
+                              식·뺌·순위(MagicFormula, Exclusions, Ranking)를 돌려 feeds/D.json 을 씁니다(generatedAt =
+                              D 23:59, --feed-history 가 D 다음 거래일에 씀). 금융은 DART 업종코드로 뺍니다. 나쁜 날(대상
+                              100개 미만, 4분기를 다 찾은 회사 90% 미만, 순위 50개 미만, 앞 피드의 70% 미만, 시세 종목 수가
+                              5% 넘게 바뀜)은 피드를 쓰지 않습니다. 날마다 reports/mf-history-D.md, 끝에 feeds/ 를
+                              --feed-history 와 같은 로더로 읽어 봅니다. 기본: 2022-11-23부터 받아 둔 마지막 거래일까지.
+          mf-history build --probe YYYY-MM-DD [--filing-lag-days N] [--dir <폴더>] [--config <설정 파일>]
+                              미리 보기 검사: 그날의 피드를 모든 자료로 한 번, 그날 − N일 뒤에 접수된 공시와 그날 뒤의
+                              시세를 지우거나 엉뚱하게 바꾼 사본으로 한 번 만들어 바이트까지 같은지 봅니다. 아무것도
+                              쓰지 않습니다. 다르면 끝 코드 1.
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

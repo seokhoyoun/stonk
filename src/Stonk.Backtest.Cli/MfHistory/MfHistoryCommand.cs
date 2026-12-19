@@ -9,7 +9,8 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// <c>status</c>, <c>fetch --datago</c> (prices and listed items of every day) and <c>fetch --dart-companies</c>
 /// (DART's company list, the share code ↔ 고유번호 links, company overviews and periodic-report lists) and
 /// <c>fetch --dart-fs</c> (the full financial statements of each period those reports cover); step 5, <c>filings</c>
-/// (the account table read over those statements into <c>derived/filings/</c>).
+/// (the account table read over those statements into <c>derived/filings/</c>); step 6, <c>build</c> (a feed for
+/// <c>--feed-history</c> per trading day, and <c>--probe</c>, the look-ahead check of one day).
 /// Everything the command prints passes through a <see cref="SecretRedactor"/> holding the keys.
 /// </summary>
 public static class MfHistoryCommand
@@ -32,18 +33,20 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build");
             }
 
             return args[0] switch
             {
                 "status" => Status(Options.Parse(args[1..], StatusOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor),
                 "filings" => Filings(Options.Parse(args[1..], FilingsOptions), safeOutput, environment, redactor),
+                "build" => await BuildAsync(Options.Parse(args[1..], BuildOptions), safeOutput, environment, redactor, cancellationToken)
+                    .ConfigureAwait(false),
                 "fetch" => await FetchAsync(Options.Parse(args[1..], FetchOptions), safeOutput, environment, keyDirectory, dart, dataGo, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                "build" or "compare" or "bars-request" or "bars-coverage" =>
+                "compare" or "bars-request" or "bars-coverage" =>
                     throw new ResearchUsageException($"mf-history {args[0]} 은(는) 아직 없습니다 (docs/magic-formula-history.md 9의 다음 단계)."),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build")
             };
         }
         catch (ResearchUsageException ex)
@@ -57,7 +60,8 @@ public static class MfHistoryCommand
             safeError.WriteLine("멈췄습니다. 받은 것은 그대로 두었고, 다음 실행이 남은 것부터 합니다.");
             return BacktestCommandLine.ExitFailed;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException
+                                       or Stonk.Screener.Publishing.FeedPublishException or Stonk.Core.Feeds.MagicFormulaFeedValidationException)
         {
             safeError.WriteLine("실패: " + ex.Message);
             return BacktestCommandLine.ExitFailed;
@@ -243,7 +247,7 @@ public static class MfHistoryCommand
         }
     }
 
-    private static int Filings(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    private static int FilingLag(Options options)
     {
         var lag = PointInTime.DefaultFilingLagDays;
         if (options.Value("filing-lag-days") is { } text
@@ -251,6 +255,81 @@ public static class MfHistoryCommand
         {
             throw new ResearchUsageException("--filing-lag-days 는 0부터 30까지의 정수입니다 (기본 1: 접수일 ≤ 그날 − 1일).");
         }
+
+        return lag;
+    }
+
+    private static async Task<int> BuildAsync(
+        Options options,
+        TextWriter output,
+        ResearchEnvironment environment,
+        SecretRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        var lag = FilingLag(options);
+        var (_, store) = Open(options, environment, redactor);
+        if (options.Date("probe") is { } day)
+        {
+            if (options.Date("from") is not null || options.Date("to") is not null)
+            {
+                throw new ResearchUsageException("--probe 는 --from/--to 와 함께 쓰지 않습니다 (그날 하나를 두 번 만들어 견줌).");
+            }
+
+            return Probe(store, day, lag, redactor, output);
+        }
+
+        var summaries = MarketFetch.ReadSummaries(store) ?? [];
+        var lastDay = summaries.Where(kv => !kv.Value.Closed).Select(kv => kv.Key).Order(StringComparer.Ordinal).LastOrDefault();
+        if (lastDay is null)
+        {
+            throw new ResearchUsageException("받아 둔 시세가 없습니다. 먼저 'stonk-research mf-history fetch --datago'를 돌리십시오.");
+        }
+
+        var from = options.Date("from") ?? MarketFetch.DefaultFrom;
+        var to = options.Date("to") ?? DateOnly.ParseExact(lastDay, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        if (from > to)
+        {
+            throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        return await new HistoryBuild(store, lag, output).RunAsync(from, to, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static int Probe(MfHistoryStore store, DateOnly day, int lag, SecretRedactor redactor, TextWriter output)
+    {
+        var scratchRoot = Path.Combine(Path.GetTempPath(), $"stonk-mf-probe-{Guid.NewGuid():N}");
+        try
+        {
+            var result = FeedLookAheadProbe.Run(store, new MfHistoryStore(scratchRoot, redactor), day, lag);
+            output.WriteLine($"미리 보기 검사 {day:yyyy-MM-dd} (--filing-lag-days {lag}): 모든 자료로 {result.Full.Status}, 접수일이 그날 − {lag}일 뒤인 공시와 그날 뒤의 시세를 지우거나 바꾼 자료로 {result.Cut.Status}");
+            if (result.Full.Status is not HistoryBuild.DayStatus.Written and not HistoryBuild.DayStatus.BadDay)
+            {
+                output.WriteLine("  그날은 피드를 만들 날이 아닙니다 (휴장이나 시세 없음). 거래일을 주십시오.");
+                return BacktestCommandLine.ExitFailed;
+            }
+
+            if (result.Same)
+            {
+                output.WriteLine("  같음: 피드와 보고서가 바이트까지 같습니다.");
+                return BacktestCommandLine.ExitOk;
+            }
+
+            output.WriteLine("  다름: " + result.Difference);
+            output.WriteLine("  그날 알 수 없던 것을 읽었습니다. 이 피드는 쓰면 안 됩니다.");
+            return BacktestCommandLine.ExitFailed;
+        }
+        finally
+        {
+            if (Directory.Exists(scratchRoot))
+            {
+                Directory.Delete(scratchRoot, recursive: true);
+            }
+        }
+    }
+
+    private static int Filings(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var lag = FilingLag(options);
 
         var (_, store) = Open(options, environment, redactor);
         var table = options.Value("accounts") is { } path ? AccountTable.Load(path) : AccountTable.BuiltIn();
@@ -315,6 +394,7 @@ public static class MfHistoryCommand
 
     private static readonly string[] StatusOptions = ["dir", "config"];
     private static readonly string[] FilingsOptions = ["dir", "config", "accounts", "filing-lag-days"];
+    private static readonly string[] BuildOptions = ["dir", "config", "from", "to", "filing-lag-days", "probe"];
     private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "no-naver"];
     private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver" };
 
