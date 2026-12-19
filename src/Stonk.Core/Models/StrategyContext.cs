@@ -38,8 +38,8 @@ public sealed record StrategyContext(
 
     /// <summary>
     /// Finished daily bars of <see cref="Symbol"/> before today, oldest first, in prices adjusted to this morning
-    /// (docs/holding-period.md 4.2, 5.3: a bar of day u is multiplied by the factors after u up to today, never by a
-    /// later one). Empty when no daily bars are known. Nothing of today is in it.
+    /// (docs/holding-period.md 4.2, 5.3, 5.6: a bar of day u is multiplied by price factors and known cash-dividend
+    /// factors after u up to today, never by a later one). Empty when no daily bars are known. Nothing of today is in it.
     /// </summary>
     public IReadOnlyList<DailyBar> DailyBars { get; init; } = [];
 
@@ -57,4 +57,11 @@ public sealed record StrategyContext(
 
     /// <summary>The holding style of the holding in <see cref="Symbol"/>, or <c>null</c> when nothing is held or it is not known.</summary>
     public HoldingStyle? Holding { get; init; }
+
+    /// <summary>
+    /// The holding's average purchase price additionally adjusted by known cash-dividend factors since <see cref="BoughtOn"/>
+    /// (docs/holding-period.md 5.6), for multi-day stop-loss and take-profit checks so ex-dividend drops are not treated
+    /// as losses. <c>null</c> when nothing is held.
+    /// </summary>
+    public decimal? DividendAdjustedAveragePrice { get; init; }
 }

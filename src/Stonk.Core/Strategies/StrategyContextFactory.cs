@@ -42,7 +42,7 @@ public static class StrategyContextFactory
         var context = new StrategyContext(last.Symbol, asOf, bars, session, balance, position);
         if (day is null && position?.BoughtOn is null)
         {
-            return context;
+            return position is null ? context : context with { DividendAdjustedAveragePrice = position.AveragePurchasePrice };
         }
 
         if (day is not null && day.Day != last.Date)
@@ -57,13 +57,19 @@ public static class StrategyContextFactory
                 ? new HoldingInfo(last.Symbol, position.BoughtOn, position.Holding ?? HoldingStyle.SameDay)
                 : day?.Holding(last.Symbol);
         var boughtOn = holding?.BoughtOn;
+        decimal? dividendAdjustedAverage = position is null
+            ? null
+            : boughtOn is { } bought && day is not null
+                ? position.AveragePurchasePrice * day.CumulativeDividendFactor(last.Symbol, bought)
+                : position.AveragePurchasePrice;
         return context with
         {
             DailyBars = day is null ? [] : new LazyDailyBars(day, last.Symbol),
             Rank = day?.Rank(last.Symbol),
             BoughtOn = boughtOn,
-            DaysHeld = boughtOn is { } bought && day is not null ? day.TradingDaysSince(bought) : null,
-            Holding = holding?.Style
+            DaysHeld = boughtOn is { } b && day is not null ? day.TradingDaysSince(b) : null,
+            Holding = holding?.Style,
+            DividendAdjustedAveragePrice = dividendAdjustedAverage
         };
     }
 

@@ -112,7 +112,11 @@ public sealed class AdjustmentsCompare(MfHistoryStore store, TextWriter output)
             result.TableRowCount = verify.Rows.Count;
             foreach (var row in verify.Rows)
             {
-                tableByKey[(row.Date, row.Symbol)] = row;
+                // Cash-dividend-only rows (factor == 1) do not change the exchange base price.
+                if (row.HasPriceFactor)
+                {
+                    tableByKey[(row.Date, row.Symbol)] = row;
+                }
             }
         }
 

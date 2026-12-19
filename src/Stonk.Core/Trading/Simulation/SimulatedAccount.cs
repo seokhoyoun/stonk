@@ -82,6 +82,38 @@ public sealed record SimulatedLapse(
     SimulatedLapseKind Kind,
     string Reason) : SimulatedOutcome(Order, Date, Time);
 
+/// <summary>A cash dividend earned by holding shares into an ex-dividend day, waiting for its pay date (docs/holding-period.md 5.6).</summary>
+/// <param name="Symbol">6-character KRX stock code.</param>
+/// <param name="ExDate">The ex-dividend trading day.</param>
+/// <param name="PayDate">The calendar date the net cash becomes usable (stated pay date, or <c>ExDate + 30 days</c>; never before <paramref name="RecognizedOn"/>).</param>
+/// <param name="RecognizedOn">First morning the dividend is known without look-ahead (<c>ExDate</c>, or <c>DisclosedDate + 1 day</c> when disclosed after ex-date).</param>
+/// <param name="Quantity">Eligible shares held into the ex-dividend day.</param>
+/// <param name="DividendPerShare">Gross cash dividend per share in won.</param>
+/// <param name="GrossAmount"><c>Quantity × DividendPerShare</c>.</param>
+/// <param name="Tax">Withholding tax (default 15.4%).</param>
+/// <param name="NetAmount"><c>GrossAmount − Tax</c>: added to equity from <paramref name="RecognizedOn"/> and to cash from <paramref name="PayDate"/>.</param>
+/// <param name="DisclosedAfterExDate">True when the dividend was first disclosed after <paramref name="ExDate"/> (깜깜이 배당).</param>
+public sealed record PendingDividend(
+    string Symbol,
+    DateOnly ExDate,
+    DateOnly PayDate,
+    DateOnly RecognizedOn,
+    int Quantity,
+    decimal DividendPerShare,
+    decimal GrossAmount,
+    decimal Tax,
+    decimal NetAmount,
+    bool DisclosedAfterExDate);
+
+/// <summary>What <see cref="SimulatedAccount.ApplyCashDividends"/> recorded on one trading morning.</summary>
+/// <param name="Accrued">Dividends whose ex-dividend date fell in the interval (some may not be recognized yet if disclosed after ex-date).</param>
+/// <param name="Recognized">Dividends that became visible in equity on this morning.</param>
+/// <param name="Paid">Dividends whose payment date arrived on or before this morning and moved into spendable cash.</param>
+public sealed record CashDividendDayResult(
+    IReadOnlyList<PendingDividend> Accrued,
+    IReadOnlyList<PendingDividend> Recognized,
+    IReadOnlyList<PendingDividend> Paid);
+
 /// <summary>Everything a <see cref="SimulatedAccount"/> holds, to save it and load it back.</summary>
 public sealed record SimulatedAccountState
 {
@@ -107,6 +139,12 @@ public sealed record SimulatedAccountState
     public Dictionary<string, decimal> LastPrices { get; init; } = [];
 
     public Dictionary<string, TimeOnly> LastBarTimesToday { get; init; } = [];
+
+    /// <summary>The last trading day cash dividends were evaluated on (H6). Missing in files written before H6.</summary>
+    public DateOnly? DividendDay { get; init; }
+
+    /// <summary>Cash dividends earned on ex-dividend days and not yet paid into cash (H6). Missing in files written before H6.</summary>
+    public List<PendingDividend> PendingDividends { get; init; } = [];
 }
 
 /// <summary>
@@ -132,6 +170,7 @@ public sealed class SimulatedAccount
     private readonly SaleProceedsUse _proceedsUse;
     private readonly PositionBook _book;
     private readonly List<SimulatedOrder> _pending;
+    private readonly List<PendingDividend> _pendingDividends;
     private readonly Dictionary<string, decimal> _lastPrice;
     private readonly Dictionary<string, TimeOnly> _lastBarTimeToday;
 
@@ -140,6 +179,7 @@ public sealed class SimulatedAccount
     private decimal _realizedToday;
     private decimal _minimumCash;
     private long _sequence;
+    private DateOnly? _dividendDay;
 
     public SimulatedAccount(decimal initialCash, CostSettings costs, FillSettings fills, SaleProceedsUse proceedsUse)
         : this(new SimulatedAccountState { InitialCash = initialCash, Cash = initialCash, MinimumCash = initialCash }, costs, fills, proceedsUse)
@@ -160,8 +200,10 @@ public sealed class SimulatedAccount
         _realizedToday = state.RealizedToday;
         _minimumCash = state.MinimumCash;
         _sequence = state.Sequence;
+        _dividendDay = state.DividendDay;
         _book = new PositionBook(state.Positions ?? [], state.Holdings);
         _pending = [.. state.Pending ?? []];
+        _pendingDividends = [.. state.PendingDividends ?? []];
         _lastPrice = new Dictionary<string, decimal>(state.LastPrices ?? [], StringComparer.Ordinal);
         _lastBarTimeToday = new Dictionary<string, TimeOnly>(state.LastBarTimesToday ?? [], StringComparer.Ordinal);
     }
@@ -189,6 +231,18 @@ public sealed class SimulatedAccount
 
     public IReadOnlyList<SimulatedOrder> Pending => _pending.ToList();
 
+    /// <summary>Recognized cash dividends earned on ex-dividend days and waiting for their payment date.</summary>
+    public IReadOnlyList<PendingDividend> PendingDividends =>
+        _dividendDay is { } day
+            ? _pendingDividends.Where(d => d.RecognizedOn <= day).ToList()
+            : [];
+
+    /// <summary>Total net cash dividends recognized in equity but not yet paid into spendable cash.</summary>
+    public decimal ReceivableDividends =>
+        _dividendDay is { } day
+            ? _pendingDividends.Where(d => d.RecognizedOn <= day).Sum(d => d.NetAmount)
+            : 0m;
+
     public int QuantityOf(string symbol) => _book.QuantityOf(symbol);
 
     public decimal? LastPriceOf(string symbol) => _lastPrice.TryGetValue(symbol, out var price) ? price : null;
@@ -196,9 +250,10 @@ public sealed class SimulatedAccount
     /// <summary>Cash not already set aside for buy orders that have not filled yet.</summary>
     public decimal OrderableCash => Math.Max(0m, _cash - _pending.Sum(p => p.ReservedCash));
 
-    /// <summary>Cash plus the holdings at their last known price.</summary>
+    /// <summary>Cash plus recognized dividend receivables plus the holdings at their last known price.</summary>
     public decimal Equity =>
-        _cash + _unsettledProceeds + _book.Positions.Sum(p => p.Quantity * _lastPrice.GetValueOrDefault(p.Symbol, p.AveragePrice));
+        _cash + _unsettledProceeds + ReceivableDividends
+        + _book.Positions.Sum(p => p.Quantity * _lastPrice.GetValueOrDefault(p.Symbol, p.AveragePrice));
 
     public SimulatedAccountState ToState() => new()
     {
@@ -212,7 +267,9 @@ public sealed class SimulatedAccount
         Holdings = [.. _book.Holdings],
         Pending = [.. _pending],
         LastPrices = new Dictionary<string, decimal>(_lastPrice, StringComparer.Ordinal),
-        LastBarTimesToday = new Dictionary<string, TimeOnly>(_lastBarTimeToday, StringComparer.Ordinal)
+        LastBarTimesToday = new Dictionary<string, TimeOnly>(_lastBarTimeToday, StringComparer.Ordinal),
+        DividendDay = _dividendDay,
+        PendingDividends = [.. _pendingDividends]
     };
 
     /// <summary>A new trading day: yesterday's sale proceeds become usable, today's realized profit and loss starts at zero.</summary>
@@ -222,6 +279,91 @@ public sealed class SimulatedAccount
         _unsettledProceeds = 0m;
         _realizedToday = 0m;
         _lastBarTimeToday.Clear();
+    }
+
+    /// <summary>
+    /// Accrues cash dividends for positions carried over ex-dividend days in (<paramref name="since"/>, <see cref="PriceAdjustmentView.Day"/>]
+    /// and settles any recognized dividends whose payment date has arrived into spendable cash (docs/holding-period.md 5.6):
+    /// net amount = <c>quantity × cash_dividend − withholding_tax(15.4%)</c>, added to equity from <c>RecognizedOn</c>
+    /// (<c>ex_date</c>, or <c>disclosed_date + 1 day</c> when disclosed after ex-date) and to spendable cash from
+    /// <c>pay_date</c> (or <c>ex_date + 30 days</c> when unknown, never before <c>RecognizedOn</c>).
+    /// Call on each new trading day BEFORE <see cref="ApplyPriceAdjustments"/> so simultaneous split + cash-dividend days
+    /// use the pre-split eligible share count, and even when no positions are currently held so previously earned dividends settle.
+    /// </summary>
+    public CashDividendDayResult ApplyCashDividends(PriceAdjustmentView view, DateOnly? since)
+    {
+        ArgumentNullException.ThrowIfNull(view);
+        var today = view.Day;
+        var previousDividendDay = _dividendDay;
+        _dividendDay = today;
+
+        var accrued = new List<PendingDividend>();
+        var recognized = new List<PendingDividend>();
+        var paid = new List<PendingDividend>();
+
+        if (since is { } from && from < today && _book.Positions.Count > 0)
+        {
+            foreach (var position in _book.Positions)
+            {
+                var eligibleShares = position.Quantity;
+                foreach (var row in view.Since(position.Symbol, from))
+                {
+                    if (row.HasCashDividend && eligibleShares > 0
+                        && !_pendingDividends.Any(d => d.Symbol == position.Symbol && d.ExDate == row.Date))
+                    {
+                        var recognizedOn = row.RecognizedOn;
+                        var payDate = row.EffectivePayDate < recognizedOn ? recognizedOn : row.EffectivePayDate;
+                        var gross = eligibleShares * row.CashDividend!.Value;
+                        var tax = _costs.DividendTax(gross);
+                        var net = Math.Max(0m, gross - tax);
+                        var entry = new PendingDividend(
+                            position.Symbol,
+                            row.Date,
+                            payDate,
+                            recognizedOn,
+                            eligibleShares,
+                            row.CashDividend.Value,
+                            gross,
+                            tax,
+                            net,
+                            row.IsDisclosedAfterExDate);
+                        _pendingDividends.Add(entry);
+                        accrued.Add(entry);
+                        if (entry.RecognizedOn <= today)
+                        {
+                            recognized.Add(entry);
+                        }
+                    }
+
+                    if (row.HasPriceFactor)
+                    {
+                        eligibleShares = (int)Math.Floor(eligibleShares * row.SharesPerShare);
+                    }
+                }
+            }
+        }
+
+        // Check previously accrued late-disclosed dividends that become recognized today, and settle any due for payment.
+        for (var i = _pendingDividends.Count - 1; i >= 0; i--)
+        {
+            var entry = _pendingDividends[i];
+            if (entry.RecognizedOn <= today
+                && !accrued.Contains(entry)
+                && (previousDividendDay is null || entry.RecognizedOn > previousDividendDay.Value))
+            {
+                recognized.Add(entry);
+            }
+
+            if (entry.RecognizedOn <= today && entry.PayDate <= today)
+            {
+                _pendingDividends.RemoveAt(i);
+                _cash += entry.NetAmount;
+                paid.Add(entry);
+            }
+        }
+
+        paid.Reverse();
+        return new CashDividendDayResult(accrued, recognized, paid);
     }
 
     /// <summary>

@@ -742,7 +742,8 @@ public sealed class TradingHostedService : BackgroundService
             history?.Dates,
             history is null ? null : symbol => history.Before(symbol, marketDate),
             ranks,
-            symbol => ledger.Holdings.FirstOrDefault(h => string.Equals(h.Symbol, symbol, StringComparison.Ordinal)));
+            symbol => ledger.Holdings.FirstOrDefault(h => string.Equals(h.Symbol, symbol, StringComparison.Ordinal)),
+            history?.Adjustments);
         return _dayData;
     }
 

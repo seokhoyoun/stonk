@@ -115,6 +115,22 @@ public sealed record DayResult(
     int WatchedSymbolsWithData,
     string WatchlistOrigin);
 
+/// <summary>One cash dividend recognized or paid during a backtest run (docs/holding-period.md 5.6).</summary>
+/// <param name="EventKind"><c>"accrued"</c>, <c>"recognized"</c>, or <c>"paid"</c>.</param>
+public sealed record CashDividendEvent(
+    DateOnly Date,
+    string EventKind,
+    string Symbol,
+    DateOnly ExDate,
+    DateOnly PayDate,
+    DateOnly RecognizedOn,
+    int Quantity,
+    decimal DividendPerShare,
+    decimal GrossAmount,
+    decimal Tax,
+    decimal NetAmount,
+    bool DisclosedAfterExDate);
+
 public sealed record BacktestResult(
     string StrategyName,
     BacktestSettings Settings,
@@ -133,6 +149,12 @@ public sealed record BacktestResult(
 
     /// <summary>True when any bar that was read came from the synthetic generator.</summary>
     public bool UsesSyntheticData => DataSources.Contains(Stonk.Core.MarketData.MinuteBarFile.SourceSynthetic);
+
+    /// <summary>Cash dividend events (recognized and paid) recorded during the run (H6).</summary>
+    public IReadOnlyList<CashDividendEvent> Dividends { get; init; } = [];
+
+    /// <summary>Recognized net cash dividends still awaiting their payment date at the end of the run (included in final equity).</summary>
+    public decimal EndingReceivableDividends { get; init; }
 }
 
 /// <summary>

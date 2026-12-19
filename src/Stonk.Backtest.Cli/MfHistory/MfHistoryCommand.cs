@@ -48,7 +48,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart");
             }
 
             return args[0] switch
@@ -65,13 +65,14 @@ public static class MfHistoryCommand
                     .ConfigureAwait(false),
                 "diag" => await DiagAsync(args[1..], safeOutput, environment, keyDirectory, dart, redactor, proxyLine, proxy?.InUse ?? false, cancellationToken)
                     .ConfigureAwait(false),
+                "dividends" => Dividends(Options.Parse(args[1..], DividendsOptions), safeOutput, environment, redactor),
                 "adjustments" => Adjustments(Options.Parse(args[1..], AdjustmentsOptions), safeOutput, environment, redactor),
                 "adjustments-compare" => AdjustmentsCompareCommand(Options.Parse(args[1..], AdjustmentsCompareOptions), safeOutput, environment, redactor),
                 "daily-bars" => DailyBars(Options.Parse(args[1..], DailyBarsOptions), safeOutput, environment, redactor),
                 "daily-compare" => DailyCompare(Options.Parse(args[1..], DailyCompareOptions), safeOutput, environment, redactor),
                 "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, filings, build, compare, bars-request, bars-coverage, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart")
             };
         }
         catch (ResearchUsageException ex)
@@ -130,16 +131,23 @@ public static class MfHistoryCommand
         var datago = options.Flags.Contains("datago");
         var dartCompanies = options.Flags.Contains("dart-companies");
         var dartFs = options.Flags.Contains("dart-fs");
-        if ((datago ? 1 : 0) + (dartCompanies ? 1 : 0) + (dartFs ? 1 : 0) != 1)
+        var dartDividends = options.Flags.Contains("dart-dividends");
+        if ((datago ? 1 : 0) + (dartCompanies ? 1 : 0) + (dartFs ? 1 : 0) + (dartDividends ? 1 : 0) != 1)
         {
             throw new ResearchUsageException(
-                "mf-history fetch 에는 받을 것 하나가 필요합니다: --datago (시세), --dart-companies (DART 회사 쪽, 시세를 받은 뒤) " +
-                "또는 --dart-fs (DART 재무제표, 회사 쪽을 받은 뒤).");
+                "mf-history fetch 에는 받을 것 하나가 필요합니다: --datago (시세), --dart-companies (DART 회사 쪽, 시세를 받은 뒤), " +
+                "--dart-fs (DART 재무제표, 회사 쪽을 받은 뒤) 또는 --dart-dividends (DART 현금배당 결정 공시).");
         }
 
         if (options.Flags.Contains("no-naver") && !dartCompanies)
         {
             throw new ResearchUsageException("--no-naver 는 --dart-companies 와 함께만 씁니다.");
+        }
+
+        if (dartDividends)
+        {
+            return await FetchDartDividendsAsync(options, output, environment, keyDirectory, dart, redactor, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         if (dartFs)
@@ -303,6 +311,38 @@ public static class MfHistoryCommand
         var diagnosis = new DartDiagnosis(baseUri, dart.Value!, budget, redactor, output, environment.MfHistoryHttpHandler, curl,
             CurlHandler.ProxyFromEnvironment(environment.GetEnvironmentVariable));
         return await diagnosis.RunAsync(DartConnection.From(config.MfHistoryDartConnection), proxyInUse, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<int> FetchDartDividendsAsync(
+        Options options,
+        TextWriter output,
+        ResearchEnvironment environment,
+        string keyDirectory,
+        ApiKey dart,
+        SecretRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        var today = MarketFetch.KoreanToday(environment.Time);
+        var from = options.Date("from") ?? DartDividends.DefaultFrom;
+        var to = options.Date("to") ?? today;
+        if (from > to)
+        {
+            throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        var (config, store) = Open(options, environment, redactor);
+        if (!dart.IsUsable)
+        {
+            output.WriteLine("DART 키: " + Describe(dart, keyDirectory));
+            return BacktestCommandLine.ExitFailed;
+        }
+
+        var (client, budget) = OpenDart(config, store, dart, environment, output);
+        using (client)
+        {
+            var fetch = new DartDividends(store, client, budget, output);
+            return await fetch.RunAsync(from, to, today, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private static async Task<int> FetchDartFsAsync(
@@ -518,9 +558,27 @@ public static class MfHistoryCommand
     }
 
     /// <summary>
+    /// <c>dividends</c>: builds the cash-dividend ledger (<c>derived/adjustments/dividends.csv</c>) and report
+    /// (<c>reports/dividends.md</c>) from fetched OpenDART <c>현금ㆍ현물배당결정</c> disclosures (docs/holding-period.md 5.6, H6).
+    /// </summary>
+    private static int Dividends(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var (from, to) = Range(options);
+        var topN = DividendBuild.DefaultTopN;
+        if (options.Value("top-n") is { } text
+            && (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out topN) || topN < 1 || topN > BarsRequest.MaxTopN))
+        {
+            throw new ResearchUsageException($"--top-n 은 1부터 {BarsRequest.MaxTopN}까지의 정수입니다 (기본 {DividendBuild.DefaultTopN}).");
+        }
+
+        var (_, store) = Open(options, environment, redactor);
+        return new DividendBuild(store, output).Run(from, to, topN);
+    }
+
+    /// <summary>
     /// <c>adjustments</c>: the price adjustment table from the data.go.kr prices already fetched (docs/holding-period.md H1),
-    /// see <see cref="AdjustmentBuild"/>. With a price folder (<c>--data</c> or the config's <c>"data"</c>) the minute bars are
-    /// checked against it too.
+    /// merged with <c>derived/adjustments/dividends.csv</c> when present (H6), see <see cref="AdjustmentBuild"/>.
+    /// With a price folder (<c>--data</c> or the config's <c>"data"</c>) the minute bars are checked against it too.
     /// </summary>
     private static int Adjustments(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
     {
@@ -529,6 +587,13 @@ public static class MfHistoryCommand
         if (from is not null && to is not null && from > to)
         {
             throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        var topN = DividendBuild.DefaultTopN;
+        if (options.Value("top-n") is { } text
+            && (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out topN) || topN < 1 || topN > BarsRequest.MaxTopN))
+        {
+            throw new ResearchUsageException($"--top-n 은 1부터 {BarsRequest.MaxTopN}까지의 정수입니다 (기본 {DividendBuild.DefaultTopN}).");
         }
 
         var (config, store) = Open(options, environment, redactor);
@@ -547,7 +612,7 @@ public static class MfHistoryCommand
             }
         }
 
-        return new AdjustmentBuild(store, bars, output).Run(from, to);
+        return new AdjustmentBuild(store, bars, output).Run(from, to, topN);
     }
 
     /// <summary>
@@ -769,15 +834,16 @@ public static class MfHistoryCommand
     private static readonly string[] DiagOptions = ["dir", "config"];
     private static readonly string[] FilingsOptions = ["dir", "config", "accounts", "filing-lag-days"];
     private static readonly string[] BuildOptions = ["dir", "config", "from", "to", "filing-lag-days", "probe"];
-    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "no-naver"];
+    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "dart-dividends", "no-naver"];
     private static readonly string[] CompareOptions = ["dir", "config", "from", "to", "filing-lag-days", "no-download", "remote", "folder", "rclone"];
     private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "archives", "top-n", "from", "to"];
     private static readonly string[] BarsCoverageOptions = BarsRequestOptions;
-    private static readonly string[] AdjustmentsOptions = ["dir", "config", "data", "from", "to"];
+    private static readonly string[] DividendsOptions = ["dir", "config", "top-n", "from", "to"];
+    private static readonly string[] AdjustmentsOptions = ["dir", "config", "data", "top-n", "from", "to"];
     private static readonly string[] AdjustmentsCompareOptions = ["dir", "config", "data", "from", "to"];
     private static readonly string[] DailyBarsOptions = ["dir", "config", "from", "to", "force"];
     private static readonly string[] DailyCompareOptions = ["dir", "config", "data", "from", "to"];
-    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "no-naver", "no-download", "force" };
+    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "dart-dividends", "no-naver", "no-download", "force" };
 
     private sealed class Options
     {

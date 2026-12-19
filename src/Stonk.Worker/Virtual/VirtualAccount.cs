@@ -73,6 +73,20 @@ public sealed record VirtualAdjustmentRecord(
 /// <summary>One factor day of a <see cref="VirtualAdjustmentRecord"/>.</summary>
 public sealed record VirtualAdjustmentDay(DateOnly Date, decimal Factor, decimal PreviousClose, decimal BasePrice);
 
+/// <summary>A cash dividend recognized or paid in the virtual account on a day (docs/holding-period.md 5.6, 6.5).</summary>
+public sealed record VirtualDividendRecord(
+    string EventKind,
+    string Symbol,
+    DateOnly ExDate,
+    DateOnly PayDate,
+    DateOnly RecognizedOn,
+    int Quantity,
+    decimal DividendPerShare,
+    decimal GrossAmount,
+    decimal Tax,
+    decimal NetAmount,
+    bool DisclosedAfterExDate);
+
 /// <summary>Order counts of a virtual day.</summary>
 public sealed record VirtualOrderCounts(int Submitted, int Refused, int Filled, int Lapsed);
 
@@ -338,12 +352,15 @@ public sealed class VirtualAccount : IRecipeUseLog
             }
 
             _account.StartDay();
+            var startEquity = _account.Equity;
+            var dividends = ApplyCashDividends(marketDate, _state?.Day);
             var adjusted = AdjustCarriedPositions(marketDate, _state?.Day);
             _state = new StateFile
             {
                 Day = marketDate,
-                StartEquity = _account.Equity,
-                Adjustments = adjusted.Count == 0 ? null : adjusted
+                StartEquity = startEquity,
+                Adjustments = adjusted.Count == 0 ? null : adjusted,
+                Dividends = dividends.Count == 0 ? null : dividends
             };
             Save();
 
@@ -384,6 +401,96 @@ public sealed class VirtualAccount : IRecipeUseLog
                 return _state?.Adjustments?.ToList() ?? [];
             }
         }
+    }
+
+    /// <summary>Cash dividend events (recognized or paid) on the current virtual day (empty when none).</summary>
+    public IReadOnlyList<VirtualDividendRecord> DividendsToday
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _state?.Dividends?.ToList() ?? [];
+            }
+        }
+    }
+
+    /// <summary>Recognized virtual cash dividends awaiting their payment date.</summary>
+    public IReadOnlyList<PendingDividend> PendingDividends
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _account?.PendingDividends ?? [];
+            }
+        }
+    }
+
+    /// <summary>Recognized virtual cash dividends included in equity and awaiting their payment date.</summary>
+    public decimal ReceivableDividends
+    {
+        get
+        {
+            lock (_lock)
+            {
+                EnsureLoaded();
+                return _account?.ReceivableDividends ?? 0m;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Accrues cash dividends on ex-dividend days since <paramref name="since"/> and settles any due payment dates
+    /// into virtual cash (docs/holding-period.md 5.6, 6.5). Off by default: when <c>BasePriceEstimateEnabled</c> is
+    /// false, <see cref="IPriceAdjustmentSource.Current"/> is empty so nothing accrues.
+    /// </summary>
+    private List<VirtualDividendRecord> ApplyCashDividends(DateOnly marketDate, DateOnly? since)
+    {
+        if (_account is null)
+        {
+            return [];
+        }
+
+        CashDividendDayResult result;
+        try
+        {
+            result = _account.ApplyCashDividends(_adjustments.Current.AsOf(marketDate), since);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            _logger.LogError(
+                ex,
+                "[VIRTUAL] Virtual cash dividends NOT applied for {Date:yyyy-MM-dd}: the price adjustment table could not be used.",
+                marketDate);
+            return [];
+        }
+
+        var records = new List<VirtualDividendRecord>();
+        foreach (var div in result.Recognized)
+        {
+            records.Add(new VirtualDividendRecord(
+                "recognized", div.Symbol, div.ExDate, div.PayDate, div.RecognizedOn,
+                div.Quantity, div.DividendPerShare, div.GrossAmount, div.Tax, div.NetAmount, div.DisclosedAfterExDate));
+            _logger.LogInformation(
+                "[VIRTUAL] Virtual cash dividend recognized: {Symbol} ex={ExDate:yyyy-MM-dd} pay={PayDate:yyyy-MM-dd}: {Quantity} shares x {PerShare} = gross {Gross}, tax {Tax}, net {Net}.",
+                div.Symbol, div.ExDate, div.PayDate, div.Quantity, Money(div.DividendPerShare),
+                Money(div.GrossAmount), Money(div.Tax), Money(div.NetAmount));
+        }
+
+        foreach (var div in result.Paid)
+        {
+            records.Add(new VirtualDividendRecord(
+                "paid", div.Symbol, div.ExDate, div.PayDate, div.RecognizedOn,
+                div.Quantity, div.DividendPerShare, div.GrossAmount, div.Tax, div.NetAmount, div.DisclosedAfterExDate));
+            _logger.LogInformation(
+                "[VIRTUAL] Virtual cash dividend paid into virtual cash: {Symbol} ex={ExDate:yyyy-MM-dd}: net {Net}.",
+                div.Symbol, div.ExDate, Money(div.NetAmount));
+        }
+
+        return records;
     }
 
     /// <summary>
@@ -950,5 +1057,8 @@ public sealed class VirtualAccount : IRecipeUseLog
 
         /// <summary>Factor days applied when the day was opened. Missing in files written before H5.</summary>
         public List<VirtualAdjustmentRecord>? Adjustments { get; set; }
+
+        /// <summary>Cash dividend events applied when the day was opened. Missing in files written before H6.</summary>
+        public List<VirtualDividendRecord>? Dividends { get; set; }
     }
 }

@@ -149,6 +149,18 @@ grep -q 'installed the adjustments table from the remote: rows=2 symbols=2 range
   && pass "a newer table replaces the old one, and the log names both" || bad "newer: $out"
 cmp -s "$REMOTE_FILE" "$TARGET" && no_leftovers && pass "the newer file is in place, nothing left over" || bad "newer file not in place"
 
+echo "== a v2 factor table with cash dividends (H6)"
+{
+  printf 'symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_dividend,dividend_factor,record_date,pay_date,disclosed_date,kind,flags\n'
+  printf '100110,2024-02-28,2024-02-27,20000,20000,1,,1000,0.95,2024-02-29,2024-04-19,2024-02-07,cash-dividend,\n'
+  printf '100010,2024-04-25,2024-04-08,517000,103400,0.2,5,,1,,,,split-merge,relist-open\n'
+} > "$REMOTE_FILE"
+out="$(run_fetch)"
+grep -q 'installed the adjustments table from the remote: rows=2 symbols=2 range=2024-02-28..2024-04-25' <<< "$out" \
+  && grep -q 'exit=0' <<< "$out" \
+  && pass "a v2 table with cash dividends is installed" || bad "v2 table: $out"
+cmp -s "$REMOTE_FILE" "$TARGET" && no_leftovers && pass "the v2 file is in place, nothing left over" || bad "v2 file not in place"
+
 echo
 if [ "$FAILED" -gt 0 ]; then
   echo "failed checks: $FAILED"

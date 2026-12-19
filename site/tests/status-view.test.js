@@ -517,10 +517,11 @@ test("figures: the holdings add up; the server's details fold out and stay folde
   const again = fakeRoot();
   render(sampleSnapshot({ now: NOW }), again, NOW, { state: root.viewState });
   assert.equal(again.findAll((e) => e.attributes.id === "server-more")[0].attributes.hidden, undefined);
-  // Real orders: no realized figure in the file, and it says so instead of 0.
+  // Real orders: no realized figure in the file, and it says so instead of 0, and notes dividends are not in realized P&L (docs/holding-period.md 5.6).
   const live = fakeRoot();
   render(sampleSnapshot({ now: NOW, live: true }), live, NOW);
   assert.ok(live.findAll((e) => has(e, "figure-value"))[0].textContent === "확인 불가");
+  assert.ok(live.findAll((e) => has(e, "figure"))[0].textContent.includes("배당은 실현손익에 없음"));
 });
 
 test("holdings: the columns sort, the choice is kept", () => {

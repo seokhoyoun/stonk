@@ -88,6 +88,24 @@ public sealed record BacktestSummary
     /// <summary>Of those, the days that opened more than 30% away from the last close, so no previous close was given.</summary>
     public int PreviousCloseWithheldDays { get; init; }
 
+    /// <summary>Total gross cash dividends recognized during the run (H6).</summary>
+    public decimal DividendGross { get; init; }
+
+    /// <summary>Total cash dividend withholding tax (15.4%) on recognized dividends (H6).</summary>
+    public decimal DividendTax { get; init; }
+
+    /// <summary>Total after-tax cash dividends recognized in equity during the run (H6).</summary>
+    public decimal DividendNet { get; init; }
+
+    /// <summary>After-tax cash dividends settled into spendable cash on their pay date during the run (H6).</summary>
+    public decimal DividendPaidCash { get; init; }
+
+    /// <summary>After-tax cash dividends recognized in equity and still awaiting payment at the end of the run (H6).</summary>
+    public decimal DividendReceivableEnd { get; init; }
+
+    /// <summary>Count of recognized cash dividends whose first disclosure was after the ex-dividend date (깜깜이 배당, H6).</summary>
+    public int DividendsDisclosedAfterExDate { get; init; }
+
     public static BacktestSummary From(BacktestResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
@@ -156,6 +174,9 @@ public sealed record BacktestSummary
             .ToList();
         var measurable = volumeShares.Where(s => s != decimal.MaxValue).ToList();
 
+        var recognizedDividends = result.Dividends.Where(d => d.EventKind == "recognized").ToList();
+        var paidDividends = result.Dividends.Where(d => d.EventKind == "paid").ToList();
+
         return new BacktestSummary
         {
             TradingDays = days.Count,
@@ -210,7 +231,13 @@ public sealed record BacktestSummary
             MinimumCash = result.MinimumCash,
             PreviousCloseBasePriceDays = result.PreviousCloses.BasePrice,
             PreviousCloseUnknownBaseDays = result.PreviousCloses.BasePriceUnknown,
-            PreviousCloseWithheldDays = result.PreviousCloses.Withheld
+            PreviousCloseWithheldDays = result.PreviousCloses.Withheld,
+            DividendGross = recognizedDividends.Sum(d => d.GrossAmount),
+            DividendTax = recognizedDividends.Sum(d => d.Tax),
+            DividendNet = recognizedDividends.Sum(d => d.NetAmount),
+            DividendPaidCash = paidDividends.Sum(d => d.NetAmount),
+            DividendReceivableEnd = result.EndingReceivableDividends,
+            DividendsDisclosedAfterExDate = recognizedDividends.Count(d => d.DisclosedAfterExDate)
         };
     }
 

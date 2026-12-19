@@ -27,6 +27,13 @@ public interface IStrategyDayData
     /// broker's), or <c>null</c>.
     /// </summary>
     HoldingInfo? Holding(string symbol);
+
+    /// <summary>
+    /// Cumulative known cash-dividend factor <c>∏ (1 − D / prevClose)</c> for <paramref name="symbol"/> after
+    /// <paramref name="since"/> up to <see cref="Day"/> (docs/holding-period.md 5.6). Used to adjust average buy
+    /// prices for multi-day exits; never used for <c>SessionSummary.PreviousClose</c>.
+    /// </summary>
+    decimal CumulativeDividendFactor(string symbol, DateOnly since) => 1m;
 }
 
 /// <summary>The usual <see cref="IStrategyDayData"/>: given lists and lookups, each daily-bar list read once per symbol.</summary>
@@ -37,6 +44,7 @@ public sealed class StrategyDayData : IStrategyDayData
     private readonly Func<string, IReadOnlyList<DailyBar>>? _dailyBars;
     private readonly IReadOnlyDictionary<string, int>? _ranks;
     private readonly Func<string, HoldingInfo?>? _holdings;
+    private readonly PriceAdjustments? _adjustments;
     private readonly Dictionary<string, IReadOnlyList<DailyBar>> _dailyCache = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
@@ -48,18 +56,21 @@ public sealed class StrategyDayData : IStrategyDayData
     /// <param name="dailyBars">The finished, adjusted daily bars of a symbol before <paramref name="day"/> (see <see cref="DailyBarHistory"/>).</param>
     /// <param name="ranks">Feed rank by symbol.</param>
     /// <param name="holdings">Buy date and style by symbol, for a balance that does not carry them.</param>
+    /// <param name="adjustments">Optional price &amp; dividend adjustment table for <see cref="CumulativeDividendFactor"/>.</param>
     public StrategyDayData(
         DateOnly day,
         IEnumerable<DateOnly>? tradingDays = null,
         Func<string, IReadOnlyList<DailyBar>>? dailyBars = null,
         IReadOnlyDictionary<string, int>? ranks = null,
-        Func<string, HoldingInfo?>? holdings = null)
+        Func<string, HoldingInfo?>? holdings = null,
+        PriceAdjustments? adjustments = null)
     {
         Day = day;
         _tradingDaysGiven = tradingDays ?? [];
         _dailyBars = dailyBars;
         _ranks = ranks;
         _holdings = holdings;
+        _adjustments = adjustments;
     }
 
     public DateOnly Day { get; }
@@ -118,6 +129,9 @@ public sealed class StrategyDayData : IStrategyDayData
     }
 
     public HoldingInfo? Holding(string symbol) => _holdings?.Invoke(symbol);
+
+    public decimal CumulativeDividendFactor(string symbol, DateOnly since) =>
+        _adjustments is null || since >= Day ? 1m : _adjustments.AsOf(Day).CumulativeDividend(symbol, since);
 }
 
 /// <summary>
@@ -173,6 +187,9 @@ public sealed class DailyBarHistory
     /// <summary>The days that have daily bars, oldest first.</summary>
     public IReadOnlyList<DateOnly> Dates => _dates;
 
+    /// <summary>The price and cash-dividend adjustment table backing this daily-bar history.</summary>
+    public PriceAdjustments Adjustments => _adjustments;
+
     /// <summary>
     /// The last <paramref name="maxDays"/> daily bars of <paramref name="symbol"/> dated before <paramref name="day"/>,
     /// oldest first, adjusted to the morning of <paramref name="day"/>.
@@ -197,22 +214,32 @@ public sealed class DailyBarHistory
         return found.AsReadOnly();
     }
 
-    /// <summary>A bar of an earlier day in the prices of the view's morning.</summary>
+    /// <summary>
+    /// A bar of an earlier day in the total-return prices of the view's morning (docs/holding-period.md 5.3, 5.6):
+    /// OHLC multiplied by price factors and known cash-dividend factors; volume divided by price factors only
+    /// (cash dividends do not change share count). Never used for <c>SessionSummary.PreviousClose</c>.
+    /// </summary>
     public static DailyBar Adjust(PriceAdjustmentView view, DailyBar bar)
     {
         ArgumentNullException.ThrowIfNull(view);
         ArgumentNullException.ThrowIfNull(bar);
-        var c = view.Cumulative(bar.Symbol, bar.Date);
-        return c == 1m
-            ? bar
-            : bar with
-            {
-                Open = bar.Open * c,
-                High = bar.High * c,
-                Low = bar.Low * c,
-                Close = bar.Close * c,
-                Volume = (long)Math.Round(bar.Volume / c, MidpointRounding.AwayFromZero)
-            };
+        var priceFactor = view.Cumulative(bar.Symbol, bar.Date);
+        var totalFactor = priceFactor * view.CumulativeDividend(bar.Symbol, bar.Date);
+        if (priceFactor == 1m && totalFactor == 1m)
+        {
+            return bar;
+        }
+
+        return bar with
+        {
+            Open = bar.Open * totalFactor,
+            High = bar.High * totalFactor,
+            Low = bar.Low * totalFactor,
+            Close = bar.Close * totalFactor,
+            Volume = priceFactor == 1m
+                ? bar.Volume
+                : (long)Math.Round(bar.Volume / priceFactor, MidpointRounding.AwayFromZero)
+        };
     }
 
     private IReadOnlyDictionary<string, DailyBar>? Day(DateOnly date)
