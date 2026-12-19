@@ -171,6 +171,12 @@ public static class ResearchCommandLine
                               정보의 법인등록번호로). 잇기는 state/symbol-map.json, 정정 수, 결산월이 12월이 아닌 회사,
                               잇지 못한 회사, 업종코드와 네이버 업종이 어긋나는 회사는 reports/dart-companies.md 에
                               씁니다. --no-naver: 네이버 업종을 받지 않고 견주지 않음.
+          mf-history fetch --dart-fs [--dir <폴더>] [--config <설정 파일>]
+                              --dart-companies 로 이은 회사마다 2021 회계연도부터 정기보고서가 있는 기간의 전체
+                              재무제표(fnlttSinglAcntAll)를 raw/dart/fs/ 로 받습니다. 연결을 먼저, 연결이 없으면(013)
+                              별도를. 자료 없음(013)은 state/none.json 에 적어 다시 묻지 않습니다. 오늘 몫(기본
+                              18000건)을 다 쓰면 멈추고 다음 실행이 이어 받습니다. 받지 못한 (회사, 기간) 수와 남은
+                              날 수를 reports/dart-fs.md 에 씁니다.
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.

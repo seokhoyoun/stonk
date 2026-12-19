@@ -305,7 +305,7 @@ public sealed class MfHistoryDataGoFetchTests : IDisposable
             ["mf-history", "fetch", "--datago", "--to", "2025-01-19"], output, error, Environment(), Ct));
 
         Assert.Equal(2, await ResearchCommandLine.RunAsync(["mf-history", "fetch"], output, error, Environment(), Ct));
-        Assert.Equal(2, await ResearchCommandLine.RunAsync(["mf-history", "fetch", "--dart-fs"], output, error, Environment(), Ct));
+        Assert.Equal(2, await ResearchCommandLine.RunAsync(["mf-history", "fetch", "--dart-fs", "--from", "2025-01-06"], output, error, Environment(), Ct));
         Assert.Equal(0, _handler.CallCount);
     }
 
