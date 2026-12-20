@@ -191,7 +191,7 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 - **기간**: 분봉과 일봉이 다 있는 공통 기간. 남겨 둔 기간은 마지막 `--holdout-months`달, 접기는 달의 첫 거래일에서 나눈다.
 - **이어 하기의 확인값**에 보유 정의의 판(방식, 숫자와 범위, 바꾸는 확률), 기준 후보의 정의, `--holdout-months`, 빠른 판의 틱, **일봉 전체의 지문**과 날마다의 순위가 더해진다. `--holding off`의 확인값은 바뀌지 않았다.
 - **보고서와 순위 파일**: 후보마다 연 환산 수익, 최대 낙폭, **목표**(비용·세금·배당 뺀 연 20% 이상, 최대 낙폭 30% 이내) 충족 여부, 보유 구간·보유한 날·종목, 손익의 밤 몫(갭)과 장중·비용 몫, 배당. `search-ranking.json`의 기간마다 `engine`, `holdingIntervals`, `heldDays`, `heldSymbols`, `gapPnL`, `intradayPnL`, `dividendNet`, `annualizedReturnRate`, `meetsGoal`, 후보마다 `holding`, `rebalance`, `baseline`, 그리고 `baselines`와 `longHistoryGate`. 목표는 보여 줄 뿐 레시피를 내는 기준이 아니다 (기준은 그대로 deflated Sharpe 0.95 등).
-- **긴 일봉 관문** ([long-history.md](long-history.md)): 고른 1등을 넘길 자리(`IChosenCandidateGate`)만 있다. 아직 붙이지 않아 보고서와 순위 파일에 "붙이지 않음"으로 적는다. 붙이면 남겨 둔 기간을 넘은 1등 하나에 한 번 돌고, 떨어지면 레시피는 `no-trade`다.
+- **긴 일봉 관문** ([long-history.md](long-history.md)): 고른 1등을 넘길 자리(`IChosenCandidateGate`)만 있다. 탐색이 관문을 부르는 것(L7)은 아직이라 보고서와 순위 파일에 그렇게 적고, 지금은 쓴 `recipe.json`으로 `stonk-research gate`(L6)를 따로 돌린다. 붙이면 남겨 둔 기간을 넘은 1등 하나에 한 번 돌고, 떨어지면 레시피는 `no-trade`다.
 
 ### 순위
 

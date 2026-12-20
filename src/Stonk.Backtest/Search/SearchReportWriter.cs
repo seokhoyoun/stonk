@@ -424,7 +424,7 @@ public static class SearchReportWriter
         else
         {
             json.WriteNull("passed");
-            json.WriteString("summary", outcome.PassedHoldout is null ? "not run: nothing passed the held-back stretch" : "not run: no gate attached yet (docs/long-history.md L6, L7)");
+            json.WriteString("summary", outcome.PassedHoldout is null ? "not run: nothing passed the held-back stretch" : "not run: the search does not call the gate yet (docs/long-history.md L7); run stonk-research gate on recipe.json (L6)");
         }
 
         json.WriteEndObject();
@@ -730,7 +730,7 @@ public static class SearchReportWriter
                 ? $"긴 과거 관문 ({gate.Name}): {(gate.Passed ? "통과" : "불합격, no-trade")}. {gate.Summary}"
                 : outcome.PassedHoldout is null
                     ? "긴 과거 관문 (docs/long-history.md): 남겨 둔 기간을 넘은 후보가 없어 걸지 않았습니다."
-                    : "긴 과거 관문 (docs/long-history.md): 아직 붙이지 않았습니다 (L6·L7). 이 1등을 관문에 넘길 자리만 있습니다.");
+                    : "긴 과거 관문 (docs/long-history.md): 탐색이 아직 부르지 않습니다 (L7). 이 1등을 관문에 넘길 자리만 있고, 지금은 recipe.json으로 `stonk-research gate`를 따로 돌립니다 (L6).");
         }
 
         b.AppendLine();
