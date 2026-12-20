@@ -1,5 +1,6 @@
 using Stonk.Backtest.Data;
 using Stonk.Core.MarketData;
+using Stonk.Core.Models;
 
 namespace Stonk.Backtest.Search;
 
@@ -7,28 +8,44 @@ namespace Stonk.Backtest.Search;
 /// Bars read once into memory, so the many backtests of a search do not read the
 /// files again. The contents are never changed after loading, so any number of
 /// engine runs may read them at the same time.
+///
+/// <para>Each file is held as an array of small structs (<see cref="PackedBar"/>, 22 bytes a bar: the minute, the four
+/// prices and the volume as whole numbers) instead of one <see cref="MinuteBar"/> object a bar (about 120 bytes with its
+/// place in the list; issue #129: the research PC could not hold the whole period). A file is packed only when that
+/// loses nothing (whole minutes, prices that are whole numbers written without decimals, and volumes that fit), so the
+/// bars read back are equal to the ones read, to the decimal's scale; any other file is kept as it was read.
+/// <see cref="TryRead"/> makes the bar objects of a file when they are asked for and keeps the
+/// <see cref="CachedFiles"/> most recently read files made, so the backtests running at the same time on the same days
+/// share them (and the engine's per-file caches keep working).</para>
 /// </summary>
 public sealed class PreloadedMinuteBarSource : IMinuteBarSource
 {
+    /// <summary>Files whose bar objects are kept made (about 50 KB each): the days the running backtests read.</summary>
+    public const int CachedFiles = 4_096;
+
     private readonly IReadOnlyList<DateOnly> _dates;
     private readonly Dictionary<DateOnly, IReadOnlyList<string>> _symbols;
-    private readonly Dictionary<(DateOnly Date, string Symbol), MinuteBarFileContent> _content;
+    private readonly Dictionary<(DateOnly Date, string Symbol), StoredFile> _files;
+    private readonly MadeFiles _made = new(CachedFiles);
 
     private PreloadedMinuteBarSource(
         IReadOnlyList<DateOnly> dates,
         Dictionary<DateOnly, IReadOnlyList<string>> symbols,
-        Dictionary<(DateOnly, string), MinuteBarFileContent> content)
+        Dictionary<(DateOnly, string), StoredFile> files)
     {
         _dates = dates;
         _symbols = symbols;
-        _content = content;
+        _files = files;
     }
 
     /// <summary>Number of symbol-day files held.</summary>
-    public int FileCount => _content.Count;
+    public int FileCount => _files.Count;
 
     /// <summary>Number of bars held.</summary>
-    public long BarCount => _content.Values.Sum(c => (long)c.Bars.Count);
+    public long BarCount => _files.Values.Sum(f => (long)f.Count);
+
+    /// <summary>Files held as struct arrays (the rest are held as they were read).</summary>
+    public int PackedFileCount => _files.Values.Count(f => f.Packed is not null);
 
     /// <summary>
     /// Reads every file of <paramref name="source"/> from <paramref name="from"/> to
@@ -48,7 +65,8 @@ public sealed class PreloadedMinuteBarSource : IMinuteBarSource
         first = Math.Max(0, first - 1);
         var dates = new List<DateOnly>();
         var symbols = new Dictionary<DateOnly, IReadOnlyList<string>>();
-        var content = new Dictionary<(DateOnly, string), MinuteBarFileContent>();
+        var files = new Dictionary<(DateOnly, string), StoredFile>();
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = first; i < all.Count && (to is null || all[i] <= to); i++)
         {
             var date = all[i];
@@ -58,7 +76,7 @@ public sealed class PreloadedMinuteBarSource : IMinuteBarSource
             {
                 if (source.TryRead(date, symbol) is { } file)
                 {
-                    content[(date, symbol)] = file;
+                    files[(date, symbol)] = StoredFile.Of(file, names);
                     present.Add(symbol);
                 }
             }
@@ -67,15 +85,193 @@ public sealed class PreloadedMinuteBarSource : IMinuteBarSource
             symbols[date] = present.AsReadOnly();
         }
 
-        return new PreloadedMinuteBarSource(dates.AsReadOnly(), symbols, content);
+        return new PreloadedMinuteBarSource(dates.AsReadOnly(), symbols, files);
     }
 
     public IReadOnlyList<DateOnly> ListDates() => _dates;
 
     public IReadOnlyList<string> ListSymbols(DateOnly date) => _symbols.TryGetValue(date, out var list) ? list : [];
 
-    public MinuteBarFileContent? TryRead(DateOnly date, string symbol) =>
-        _content.TryGetValue((date, symbol), out var file) ? file : null;
+    public MinuteBarFileContent? TryRead(DateOnly date, string symbol)
+    {
+        if (!_files.TryGetValue((date, symbol), out var file))
+        {
+            return null;
+        }
+
+        return file.Kept ?? _made.GetOrMake((date, symbol), file);
+    }
+
+    /// <summary>One file as held: its bars packed, or the content as it was read.</summary>
+    private sealed class StoredFile
+    {
+        public required string Symbol { get; init; }
+
+        public required DateOnly Date { get; init; }
+
+        public required string Source { get; init; }
+
+        public required bool HadIncompleteLastLine { get; init; }
+
+        public PackedBar[]? Packed { get; init; }
+
+        public MinuteBarFileContent? Kept { get; init; }
+
+        public int Count => Packed?.Length ?? Kept!.Bars.Count;
+
+        public static StoredFile Of(MinuteBarFileContent content, Dictionary<string, string> names)
+        {
+            // One string per symbol and source name for every file, as most files share them.
+            string Name(string text) => names.TryGetValue(text, out var known) ? known : names[text] = text;
+
+            var packed = new PackedBar[content.Bars.Count];
+            for (var i = 0; i < packed.Length; i++)
+            {
+                var bar = content.Bars[i];
+                if (!string.Equals(bar.Symbol, content.Symbol, StringComparison.Ordinal) || bar.Date != content.Date || !PackedBar.TryPack(bar, out packed[i]))
+                {
+                    return new StoredFile
+                    {
+                        Symbol = content.Symbol,
+                        Date = content.Date,
+                        Source = content.Source,
+                        HadIncompleteLastLine = content.HadIncompleteLastLine,
+                        Kept = content
+                    };
+                }
+            }
+
+            return new StoredFile
+            {
+                Symbol = Name(content.Symbol),
+                Date = content.Date,
+                Source = Name(content.Source),
+                HadIncompleteLastLine = content.HadIncompleteLastLine,
+                Packed = packed
+            };
+        }
+
+        public MinuteBarFileContent Make()
+        {
+            var bars = new MinuteBar[Packed!.Length];
+            for (var i = 0; i < bars.Length; i++)
+            {
+                bars[i] = Packed[i].Unpack(Symbol, Date);
+            }
+
+            return new MinuteBarFileContent(Symbol, Date, Source, Array.AsReadOnly(bars), HadIncompleteLastLine);
+        }
+    }
+
+    /// <summary>
+    /// The most recently read files' bar objects, least recently read out first. A file read again after it went out is
+    /// made again: equal bars, new objects.
+    /// </summary>
+    private sealed class MadeFiles(int capacity)
+    {
+        private readonly Lock _gate = new();
+        private readonly Dictionary<(DateOnly, string), LinkedListNode<((DateOnly, string) Key, MinuteBarFileContent Content)>> _index = [];
+        private readonly LinkedList<((DateOnly, string) Key, MinuteBarFileContent Content)> _order = new();
+
+        public MinuteBarFileContent GetOrMake((DateOnly, string) key, StoredFile file)
+        {
+            lock (_gate)
+            {
+                if (_index.TryGetValue(key, out var node))
+                {
+                    _order.Remove(node);
+                    _order.AddFirst(node);
+                    return node.Value.Content;
+                }
+            }
+
+            // Made outside the lock; two threads making the same file at once keep the first one put back.
+            var made = file.Make();
+            lock (_gate)
+            {
+                if (_index.TryGetValue(key, out var node))
+                {
+                    return node.Value.Content;
+                }
+
+                _index[key] = _order.AddFirst((key, made));
+                if (_index.Count > capacity)
+                {
+                    var last = _order.Last!;
+                    _order.RemoveLast();
+                    _index.Remove(last.Value.Key);
+                }
+
+                return made;
+            }
+        }
+    }
+}
+
+/// <summary>
+/// One minute bar in 22 bytes: the minute of the day, the prices as whole numbers, the volume. Only bars that come back
+/// exactly are packed (<see cref="TryPack"/>): a price with decimals or a scale (<c>100.0</c>) is not.
+/// </summary>
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 2)]
+internal readonly struct PackedBar
+{
+    private readonly ushort _minute;
+    private readonly int _open;
+    private readonly int _high;
+    private readonly int _low;
+    private readonly int _close;
+    private readonly int _volume;
+
+    private PackedBar(ushort minute, int open, int high, int low, int close, int volume)
+    {
+        _minute = minute;
+        _open = open;
+        _high = high;
+        _low = low;
+        _close = close;
+        _volume = volume;
+    }
+
+    public static bool TryPack(MinuteBar bar, out PackedBar packed)
+    {
+        packed = default;
+        var ticks = bar.Time.Ticks;
+        if (ticks % TimeSpan.TicksPerMinute != 0
+            || bar.Volume is < 0 or > int.MaxValue
+            || !TryWhole(bar.Open, out var open)
+            || !TryWhole(bar.High, out var high)
+            || !TryWhole(bar.Low, out var low)
+            || !TryWhole(bar.Close, out var close))
+        {
+            return false;
+        }
+
+        packed = new PackedBar((ushort)(ticks / TimeSpan.TicksPerMinute), open, high, low, close, (int)bar.Volume);
+        return true;
+    }
+
+    public MinuteBar Unpack(string symbol, DateOnly date) => new(
+        symbol,
+        date,
+        new TimeOnly(_minute * TimeSpan.TicksPerMinute),
+        _open,
+        _high,
+        _low,
+        _close,
+        _volume);
+
+    /// <summary>A whole number from 0 up with no scale and no sign bit, which <c>new decimal(int)</c> gives back bit for bit.</summary>
+    private static bool TryWhole(decimal value, out int whole)
+    {
+        whole = 0;
+        if (value.Scale != 0 || decimal.IsNegative(value) || value > int.MaxValue)
+        {
+            return false;
+        }
+
+        whole = (int)value;
+        return true;
+    }
 }
 
 /// <summary>
