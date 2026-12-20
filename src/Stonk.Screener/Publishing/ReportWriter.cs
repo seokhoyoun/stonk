@@ -113,6 +113,7 @@ public static class ReportWriter
             sb.AppendLine(inv, $"| 영업이익 TTM, 같은 분기의 소스 수 | {string.Join(", ", screened.GroupBy(s => s.OperatingIncome.Used.Count).OrderByDescending(g => g.Key).Select(g => $"{g.Key}개 {g.Count()}"))} |");
             sb.AppendLine(inv, $"| 영업이익 TTM, 소스 간 차이 10% 넘음 | {screened.Count(s => s.OperatingIncome.Spread > 0.10m)} |");
             sb.AppendLine(inv, $"| 지주사 조정이 들어간 회사 | {screened.Count(s => s.HoldingAdjustmentKrw != 0)} |");
+            sb.AppendLine(inv, $"| 매출액 안의 금융수익을 지주사가 아니라 빼지 않은 회사 | {screened.Count(s => s.IgnoredFinancialIncomeKrw != 0)} |");
             sb.AppendLine(inv, $"| 순운전자본 | {Count(screened, s => s.NetWorkingCapitalResolution)} |");
             sb.AppendLine(inv, $"| 유형자산 | {Count(screened, s => s.PropertyPlantAndEquipmentResolution)} |");
             sb.AppendLine(inv, $"| 순이자부담부채 | {Count(screened, s => s.NetDebtResolution)} |");

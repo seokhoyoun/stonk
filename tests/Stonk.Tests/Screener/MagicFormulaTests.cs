@@ -152,6 +152,70 @@ public sealed class MagicFormulaTests
     }
 
     [Theory]
+    [InlineData("가상중공업", false, false)]
+    [InlineData("가상중공업", true, true)]
+    [InlineData("가상홀딩스", false, true)]
+    [InlineData("가상지주", false, true)]
+    public void IsHoldingCompany_ByEquityMethodLinesOrName(string name, bool booksEquityMethod, bool expected)
+        => Assert.Equal(expected, MagicFormula.IsHoldingCompany(name, booksEquityMethod));
+
+    private static CompanySources WithIncome(Company c, params WiseRow[] rows)
+    {
+        var sources = c.Sources(new DateOnly(2026, 12, 18));
+        var income = WiseReportParser.Parse(WiseReport(WiseLabels,
+            [new WiseRow(WiseReportAccounts.OperatingIncome, "영업이익", 100, 100, 100, 100, 100, 500), .. rows]));
+        return sources with { WiseReport = sources.WiseReport! with { IncomeStatement = income } };
+    }
+
+    [Fact]
+    public void CompanyScreen_LeavesFinancialIncomeInRevenue_OfACompanyThatIsNotAHoldingCompany()
+    {
+        // A shipbuilder-like operating company (stonk#56): WiseReport files financial income
+        // under revenue for a few quarters, with no equity-method line anywhere. It stays in EBIT.
+        var sources = WithIncome(new Company("900021", "가상중공업"),
+            new WiseRow(WiseReportAccounts.FinancialIncomeInRevenue, "....금융수익", -30, 70, null, null, 9, null));
+
+        var s = CompanyScreen.Evaluate(sources, "조선", 0).Screened!;
+
+        Assert.Equal(0m, s.HoldingAdjustmentKrw);
+        Assert.Equal(400m * Eok, s.AdjustedEbitKrw);
+        Assert.Equal((70m + 9m) * Eok, s.IgnoredFinancialIncomeKrw);
+    }
+
+    [Fact]
+    public void CompanyScreen_AnEquityMethodLineOutsideTheFourQuarters_DoesNotMakeAHoldingCompany()
+    {
+        var sources = WithIncome(new Company("900022", "가상중공업"),
+            new WiseRow(WiseReportAccounts.EquityMethodIncomeInRevenue, "....지분법이익", 50, null, 0, null, null, null),
+            new WiseRow(WiseReportAccounts.FinancialIncomeInRevenue, "....금융수익", 0, 70, 0, 0, 9, null));
+
+        var s = CompanyScreen.Evaluate(sources, "조선", 0).Screened!;
+
+        Assert.Equal(0m, s.HoldingAdjustmentKrw);
+        Assert.Equal((70m + 9m) * Eok, s.IgnoredFinancialIncomeKrw);
+    }
+
+    [Fact]
+    public void CompanyScreen_TakesOffFinancialIncomeInRevenue_OfAHoldingCompany()
+    {
+        // By an equity-method loss inside cost of sales alone.
+        var byLoss = WithIncome(new Company("900023", "가상산업"),
+            new WiseRow(WiseReportAccounts.FinancialIncomeInRevenue, "....금융수익", 0, 10, 10, 10, 10, null),
+            new WiseRow(WiseReportAccounts.EquityMethodLossInCost, "....지분법손실", 0, 0, 0, 5, 0, null));
+        var s = CompanyScreen.Evaluate(byLoss, "복합기업", 0).Screened!;
+        Assert.Equal((-40m + 5m) * Eok, s.HoldingAdjustmentKrw);
+        Assert.Equal(0m, s.IgnoredFinancialIncomeKrw);
+
+        // By name, with no equity-method line.
+        var byName = WithIncome(new Company("900024", "가상홀딩스"),
+            new WiseRow(WiseReportAccounts.FinancialIncomeInRevenue, "....금융수익", 0, 10, 10, 10, 10, null));
+        s = CompanyScreen.Evaluate(byName, "복합기업", 0).Screened!;
+        Assert.Equal(-40m * Eok, s.HoldingAdjustmentKrw);
+        Assert.Equal(360m * Eok, s.AdjustedEbitKrw);
+        Assert.Equal(0m, s.IgnoredFinancialIncomeKrw);
+    }
+
+    [Theory]
     [InlineData("은행")]
     [InlineData("증권")]
     [InlineData("손해보험")]

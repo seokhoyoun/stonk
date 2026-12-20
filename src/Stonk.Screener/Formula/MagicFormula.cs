@@ -47,13 +47,27 @@ public static class MagicFormula
     /// <summary>
     /// The holding-company adjustment over the same four quarters: equity-method income
     /// and financial income booked inside revenue come off, an equity-method loss booked
-    /// inside cost of sales goes back on.
+    /// inside cost of sales goes back on. The caller passes zero financial income for a
+    /// company that is not a holding company (<see cref="IsHoldingCompany"/>).
     /// </summary>
     public static decimal HoldingCompanyAdjustment(
         decimal equityMethodIncomeInRevenue,
         decimal financialIncomeInRevenue,
         decimal equityMethodLossInCost)
         => -equityMethodIncomeInRevenue - financialIncomeInRevenue + equityMethodLossInCost;
+
+    /// <summary>
+    /// Whether the company is a holding company for the adjustment: WiseReport books an
+    /// equity-method line inside revenue or cost of sales in the four quarters, or the name
+    /// says so (<c>홀딩스</c>, <c>지주</c>). Financial income inside revenue comes off only for
+    /// a holding company. WiseReport sometimes files a non-holding company's financial income
+    /// (non-operating in its statements) under revenue for a few quarters; taking that off
+    /// shrank the EBIT of an operating company (a shipbuilder, stonk#56).
+    /// </summary>
+    public static bool IsHoldingCompany(string name, bool booksEquityMethodInRevenueOrCost)
+        => booksEquityMethodInRevenueOrCost
+           || name.Contains("홀딩스", StringComparison.Ordinal)
+           || name.Contains("지주", StringComparison.Ordinal);
 }
 
 /// <summary>The balance-sheet figures from WiseReport at one quarter, in KRW.</summary>

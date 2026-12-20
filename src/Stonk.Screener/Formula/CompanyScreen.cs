@@ -1,6 +1,10 @@
 namespace Stonk.Screener.Formula;
 
-/// <summary>A company that passed every rule, with its figures (KRW) and how each was settled.</summary>
+/// <summary>
+/// A company that passed every rule, with its figures (KRW) and how each was settled.
+/// <see cref="IgnoredFinancialIncomeKrw"/> is the financial income WiseReport put inside revenue
+/// over the four quarters that was not taken off because the company is not a holding company.
+/// </summary>
 public sealed record ScreenedCompany(
     ListedStock Stock,
     string? Sector,
@@ -24,7 +28,8 @@ public sealed record ScreenedCompany(
     decimal InvestedTangibleCapitalKrw,
     decimal EnterpriseValueKrw,
     decimal RocPercent,
-    decimal EyPercent);
+    decimal EyPercent,
+    decimal IgnoredFinancialIncomeKrw = 0m);
 
 /// <summary>The outcome for one company: screened, or left out and why.</summary>
 public sealed record CompanyOutcome(ListedStock Stock, ScreenedCompany? Screened, ExclusionReason? Excluded, string? Detail = null);
@@ -71,10 +76,15 @@ public static class CompanyScreen
             (YahooSource, sources.YahooFundamentals?.Get("OperatingIncome"))
         ])!;
 
-        var adjustment = MagicFormula.HoldingCompanyAdjustment(
-            SumLastFour(income, WiseReportAccounts.EquityMethodIncomeInRevenue),
-            SumLastFour(income, WiseReportAccounts.FinancialIncomeInRevenue),
-            SumLastFour(income, WiseReportAccounts.EquityMethodLossInCost));
+        // Financial income inside revenue comes off only for a holding company (stonk#56).
+        var equityIncome = SumLastFour(income, WiseReportAccounts.EquityMethodIncomeInRevenue);
+        var equityLoss = SumLastFour(income, WiseReportAccounts.EquityMethodLossInCost);
+        var financialIncome = SumLastFour(income, WiseReportAccounts.FinancialIncomeInRevenue);
+        var holding = MagicFormula.IsHoldingCompany(stock.Name,
+            AnyLastFour(income, WiseReportAccounts.EquityMethodIncomeInRevenue)
+            || AnyLastFour(income, WiseReportAccounts.EquityMethodLossInCost));
+        var ignoredFinancialIncome = holding ? 0m : financialIncome;
+        var adjustment = MagicFormula.HoldingCompanyAdjustment(equityIncome, financialIncome - ignoredFinancialIncome, equityLoss);
         var ebit = ttm.MedianKrw + adjustment;
 
         // Price and market cap: Naver, Daum, and Yahoo as the tie-breaker.
@@ -148,7 +158,8 @@ public static class CompanyScreen
             capital,
             ev,
             MagicFormula.ReturnOnCapitalPercent(ebit, capital),
-            MagicFormula.EarningsYieldPercent(ebit, ev)), null);
+            MagicFormula.EarningsYieldPercent(ebit, ev),
+            ignoredFinancialIncome), null);
     }
 
     private static IReadOnlyList<QuarterValue> SeriesOf(WiseReportStatement statement, string account)
@@ -163,6 +174,20 @@ public static class CompanyScreen
         }
 
         return values;
+    }
+
+    /// <summary>Whether the account has a non-zero value in any of the last four quarters.</summary>
+    private static bool AnyLastFour(WiseReportStatement statement, string account)
+    {
+        for (var i = Math.Max(0, statement.Quarters.Count - 4); i < statement.Quarters.Count; i++)
+        {
+            if (statement.Get(account, i) is { } v && v != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static decimal SumLastFour(WiseReportStatement statement, string account)
