@@ -183,6 +183,16 @@ public sealed class MfHistoryDailyBarsTests : IDisposable
         Assert.Contains("토스 거래량이 더 많은 날이 있는 종목(NXT로 보임) 2/3, 그런 날이 없는 종목 1 (그 종목들의 종가 같음 2/2 (100.0%))", output, StringComparison.Ordinal);
         Assert.Contains("종목별 종가가 어긋난 날의 비율: 0% 2, 25%까지 0, 25~50% 0, 50~75% 0, 75% 넘음 1", output, StringComparison.Ordinal);
         Assert.Contains("공공데이터포털 ↔ 분봉 어긋남: 날 0, 종목 0, 한 날 가장 많이 0, 마지막 봉이 15:30이 아님 0", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("공공데이터포털 ↔ 분봉 어긋난 날", output, StringComparison.Ordinal);
+        // Which fields agree. NoMinute's four prices are one, so its close is also data.go.kr's open, high and low.
+        Assert.Contains("토스 종가가 공공데이터포털의 어느 값과 같은가: 시가(mkp) 2/6 (33.3%), 고가(hipr) 2/6 (33.3%), 저가(lopr) 2/6 (33.3%), 종가(clpr) 4/6 (66.7%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 종가가 공공데이터포털 저가~고가 밖: 고가보다 높음 0/6 (0.0%), 저가보다 낮음 0/6 (0.0%); 토스 고가가 더 높음 2/6 (33.3%), 토스 저가가 더 낮음 0/6 (0.0%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 ↔ 공공데이터포털 같은 칸 같음 (전체): 시가 6/6 (100.0%), 고가 4/6 (66.7%), 저가 6/6 (100.0%), 종가 4/6 (66.7%), 시가·고가·저가 모두 4/6 (66.7%), 시가·고가·저가는 같고 종가만 다름 0/6 (0.0%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 ↔ 공공데이터포털 같은 칸 같음 (거래량 같은 쌍): 시가 2/2 (100.0%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 ↔ 공공데이터포털 같은 칸 같음 (NXT로 안 보이는 종목): 시가 2/2 (100.0%)", output, StringComparison.Ordinal);
+        // Same's Toss close is its 15:30 close; Nxt's after-market close is in no minute bar and above its only one.
+        Assert.Contains("토스 종가 ↔ 그날 분봉: 어느 분봉 종가와 같음 2/4 (50.0%), 분봉 저가~고가 안 2/4 (50.0%), 15:30 봉 시가와 같음 2/4 (50.0%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 종가와 종가가 같은 분봉이 많은 시각: 15:30 2/4 (50.0%), 09:00 0/2 (0.0%)", output, StringComparison.Ordinal);
 
         var report = File.ReadAllText(Path.Combine(Folder, "reports", "daily-compare.md"));
         Assert.Contains("| 2024-04-08 | 100020 | 20250 | 20100 | +150 |", report, StringComparison.Ordinal);
@@ -218,6 +228,40 @@ public sealed class MfHistoryDailyBarsTests : IDisposable
         Assert.Contains("토스 거래량이 더 많은 날이 있는 종목(NXT로 보임) 0/2", output, StringComparison.Ordinal);
         // The last minute bars (made up at 1) all differ from data.go.kr on Monday, ending at 15:30.
         Assert.Contains("공공데이터포털 ↔ 분봉 어긋남: 날 1, 종목 1, 한 날 가장 많이 1, 마지막 봉이 15:30이 아님 0", output, StringComparison.Ordinal);
+        Assert.Contains("공공데이터포털 ↔ 분봉 어긋난 날(많은 순): 2024-04-08(월) 1", output, StringComparison.Ordinal);
+        Assert.Contains("그 어긋남 가운데 토스 종가가 공공데이터포털 종가와 같음 0/1 (0.0%)", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DailyCompare_TellsACloseFromAfterTheSession_FromAnOpenReadAsTheClose()
+    {
+        // Late: open, high, low and volume as on data.go.kr, only the close differs (a trade after the regular session).
+        // Swapped: the Toss close is data.go.kr's open (a field read into the wrong place).
+        const string Late = Same, Swapped = Nxt;
+        WriteDataGo(Monday, new P(Late, 10_000, 10_500, 9_900, 10_200, 5_000), new P(Swapped, 20_000, 20_400, 19_800, 20_100, 7_000));
+        var minutes = new MinuteBarStore(Data);
+        minutes.Write(Monday, Late, MinuteBarFile.SourceTossCandles,
+        [
+            new MinuteBar(Late, Monday, new TimeOnly(15, 19), 10_250, 10_250, 10_250, 10_250, 1),
+            new MinuteBar(Late, Monday, new TimeOnly(15, 30), 10_200, 10_200, 10_200, 10_200, 1)
+        ]);
+        DailyBarFile.Write(DailyBarSources.TossPath(Data, Monday), Monday, DailyBarFile.SourceTossDaily,
+        [
+            new DailyBar(Late, Monday, 10_000, 10_500, 9_900, 10_250, 5_000),
+            new DailyBar(Swapped, Monday, 20_100, 20_400, 19_800, 20_000, 7_000)
+        ]);
+
+        var (code, output, _) = await Run("mf-history", "daily-compare");
+
+        Assert.Equal(BacktestCommandLine.ExitOk, code);
+        Assert.Contains("토스 종가가 공공데이터포털의 어느 값과 같은가: 시가(mkp) 1/2 (50.0%), 고가(hipr) 0/2 (0.0%), 저가(lopr) 0/2 (0.0%), 종가(clpr) 0/2 (0.0%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 ↔ 공공데이터포털 같은 칸 같음 (거래량 같은 쌍): 시가 1/2 (50.0%), 고가 2/2 (100.0%), 저가 2/2 (100.0%), 종가 0/2 (0.0%), 시가·고가·저가 모두 1/2 (50.0%), 시가·고가·저가는 같고 종가만 다름 1/2 (50.0%)", output, StringComparison.Ordinal);
+        // Late's close is the 15:19 bar's: that minute matches best, 15:30 does not.
+        Assert.Contains("토스 종가 ↔ 그날 분봉: 어느 분봉 종가와 같음 1/1 (100.0%), 분봉 저가~고가 안 1/1 (100.0%), 15:30 봉 시가와 같음 0/1 (0.0%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 종가와 종가가 같은 분봉이 많은 시각: 15:19 1/1 (100.0%), 15:30 0/1 (0.0%)", output, StringComparison.Ordinal);
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "daily-compare.md"));
+        Assert.Contains("**칸이 뒤바뀜**", report, StringComparison.Ordinal);
+        Assert.Contains("**장 마감 뒤 체결**", report, StringComparison.Ordinal);
     }
 
     [Fact]

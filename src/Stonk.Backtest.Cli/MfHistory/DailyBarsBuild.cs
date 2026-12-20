@@ -173,8 +173,14 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
                     result.NoDataGoRow++;
                 }
 
-                var lastBar = LastMinuteBar(minutes, day, bar.Symbol, result);
+                var dayMinutes = MinuteBars(minutes, day, bar.Symbol, result);
+                var lastBar = dayMinutes?[^1];
                 var lastClose = lastBar?.Close;
+                if (dayMinutes is not null)
+                {
+                    result.Diagnosis.NoteMinutes(bar, dayMinutes);
+                }
+
                 if (official is not null)
                 {
                     Note(result.TossVsDataGo, day, bar.Symbol, bar.Close, official.Close);
@@ -296,7 +302,8 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
         return bars is null or { Count: 0 } ? null : bars.ToDictionary(b => b.Symbol, StringComparer.Ordinal);
     }
 
-    private static MinuteBar? LastMinuteBar(MinuteBarStore minutes, DateOnly day, string symbol, CompareResult result)
+    /// <summary>The symbol's minute bars of the day (at least one), or <c>null</c>.</summary>
+    private static IReadOnlyList<MinuteBar>? MinuteBars(MinuteBarStore minutes, DateOnly day, string symbol, CompareResult result)
     {
         try
         {
@@ -307,7 +314,7 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
                 return null;
             }
 
-            return content.Bars[^1];
+            return content.Bars;
         }
         catch (Exception ex) when (ex is MinuteBarFormatException or IOException)
         {
