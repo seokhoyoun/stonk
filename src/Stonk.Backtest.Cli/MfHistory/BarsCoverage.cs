@@ -37,6 +37,13 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
         /// <summary>The server fetched it, but it is not in the price folder (not synced yet, no close, or the close did not match).</summary>
         FetchedNotAdded,
 
+        /// <summary>
+        /// The server fetched it, on a day whose session ends after 15:30 (a CSAT day, <see cref="KrxSessionDays"/>), and
+        /// it is not in the price folder: the server keeps 09:00~15:30 only, so its file has no closing bar and sync
+        /// does not add it. It needs the server to fetch the day again to the close.
+        /// </summary>
+        FetchedNoClosingBar,
+
         /// <summary>The server's own recording has it: the daily archive brings it (not synced yet).</summary>
         OnServer,
 
@@ -55,15 +62,19 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
         Kind.NoBars => "토스에 없음: 봉 없음 (그날 정규장 봉이 하나도 없다는 답)",
         Kind.UnknownSymbol => "토스에 없음: 없는 종목 (상장폐지 등)",
         Kind.FetchedNotAdded => "남음: 서버가 받았지만 아직 더하지 않음 (sync 전, 종가 없음이나 어긋남)",
+        Kind.FetchedNoClosingBar => "남음: 서버가 받았지만 마감 봉이 없음 (16:30에 끝난 수능 날, 서버가 15:30까지만 받음)",
         Kind.OnServer => "남음: 서버의 하루 묶음에 있음 (sync 전)",
         Kind.Failed => "남음: 서버가 받지 못함 (다섯 번 실패, 새 목록에서 다시)",
         _ => "남음: 아직 (서버가 받는 중이거나 목록에 없었음)"
     };
 
-    public static bool Remaining(Kind kind) => kind is Kind.FetchedNotAdded or Kind.OnServer or Kind.Failed or Kind.Pending;
+    public static bool Remaining(Kind kind) => kind is Kind.FetchedNotAdded or Kind.FetchedNoClosingBar or Kind.OnServer or Kind.Failed or Kind.Pending;
 
     /// <summary>The counts of the last run (tests).</summary>
     public IReadOnlyDictionary<Kind, int>? LastCounts { get; private set; }
+
+    /// <summary>Of the pairs with bars on a day that closes after 15:30, those whose file stops before the closing bar (the last run, tests).</summary>
+    public (int Pairs, int NoClosingBar) LastLateClose { get; private set; }
 
     public async Task<int> RunAsync(int topN, DateOnly? from, DateOnly? to, TimeProvider time, CancellationToken cancellationToken)
     {
@@ -72,12 +83,31 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
         var pairs = await WatchedPairs.LoadAsync(store, topN, from, to, today, cancellationToken).ConfigureAwait(false);
 
         var byKind = Enum.GetValues<Kind>().ToDictionary(k => k, _ => new SortedDictionary<string, List<DateOnly>>(StringComparer.Ordinal));
+        var lateClosePairs = 0;
+        var lateCloseCut = new SortedDictionary<string, List<DateOnly>>(StringComparer.Ordinal);
         foreach (var (day, symbols) in pairs.Watched)
         {
             IReadOnlySet<string>? extras = null;
+            var hours = KrxSessionDays.For(day);
             foreach (var symbol in symbols)
             {
                 var kind = Classify(day, symbol, pairs, ref extras);
+                if (hours.ClosesLate && kind is Kind.InDaily or Kind.Extra)
+                {
+                    lateClosePairs++;
+                    var content = bars.TryRead(day, symbol);
+                    var closing = content is null ? null : ExtraArchiveImporter.ClosingBar(content.Bars, hours);
+                    if (closing is null || closing.Time < hours.Close.AddMinutes(-1))
+                    {
+                        if (!lateCloseCut.TryGetValue(symbol, out var cut))
+                        {
+                            lateCloseCut[symbol] = cut = [];
+                        }
+
+                        cut.Add(day);
+                    }
+                }
+
                 var list = byKind[kind];
                 if (!list.TryGetValue(symbol, out var dates))
                 {
@@ -116,10 +146,19 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
 
         report.AppendLine(string.Create(inv, $"| 합 | {total:N0} | {Share(total, total)} |"));
         report.AppendLine();
+        var cutCount = lateCloseCut.Values.Sum(d => d.Count);
+        var lateDays = KrxSessionDays.All.Where(d => d.Hours.ClosesLate && pairs.Watched.Any(w => w.Day == d.Date)).Select(d => d.Date.ToString("yyyy-MM-dd", inv)).ToList();
         report.AppendLine(string.Create(inv,
             $"분봉이 있는 것 {counts[Kind.InDaily] + counts[Kind.Extra]:N0}개 ({Share(counts[Kind.InDaily] + counts[Kind.Extra], total)}). " +
             $"토스에 없는 것 {counts[Kind.NoBars] + counts[Kind.UnknownSymbol]:N0}개는 받을 수 없고 다음 `bars-request` 가 빼며, 검증에 그만큼 생존 편향이 남습니다. " +
             $"남은 것 {remaining:N0}개."));
+        if (lateDays.Count > 0)
+        {
+            report.AppendLine();
+            report.AppendLine(string.Create(inv,
+                $"정규장이 15:30 뒤에 끝난 날(수능 날, 16:30 마감: {string.Join(", ", lateDays)})에 분봉이 있는 종목·날 {lateClosePairs:N0}개 가운데 " +
+                $"마감 봉이 없는 것(파일이 16:29 전에 끝남) {cutCount:N0}개. 서버가 15:30까지만 받으므로, 그날 마지막 한 시간과 종가 단일가가 없습니다 (docs/market-data.md \"장 시간이 다른 날\")."));
+        }
 
         foreach (var kind in Enum.GetValues<Kind>().Where(k => k is not (Kind.InDaily or Kind.Extra or Kind.Halted)))
         {
@@ -150,8 +189,14 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
             output.WriteLine(string.Create(inv, $"  {Label(kind)}: {counts[kind]:N0}"));
         }
 
+        if (lateDays.Count > 0)
+        {
+            output.WriteLine(string.Create(inv, $"  16:30에 끝난 수능 날의 분봉 {lateClosePairs:N0}개 가운데 마감 봉이 없는 것: {cutCount:N0}"));
+        }
+
         output.WriteLine(string.Create(inv, $"남은 것 {remaining:N0}개. 썼습니다: {store.PathOf(ReportPath)}"));
         LastCounts = counts;
+        LastLateClose = (lateClosePairs, cutCount);
         return BacktestCommandLine.ExitOk;
     }
 
@@ -172,7 +217,7 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
         {
             ExtraStatus.NoBars => Kind.NoBars,
             ExtraStatus.UnknownSymbol => Kind.UnknownSymbol,
-            ExtraStatus.Fetched => Kind.FetchedNotAdded,
+            ExtraStatus.Fetched => KrxSessionDays.For(day).ClosesLate ? Kind.FetchedNoClosingBar : Kind.FetchedNotAdded,
             ExtraStatus.OnServer => Kind.OnServer,
             ExtraStatus.Failed => Kind.Failed,
             _ => Kind.Pending

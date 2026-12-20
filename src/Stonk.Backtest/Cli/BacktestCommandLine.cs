@@ -796,7 +796,7 @@ public static partial class BacktestCommandLine
 
         if (result.Extras is { } extras)
         {
-            foreach (var item in extras.Results.Where(r => r.Refused || r.Added.Count > 0 || r.Mismatched.Count > 0 || r.LeftAlone > 0))
+            foreach (var item in extras.Results.Where(r => r.Refused || r.Added.Count > 0 || r.Mismatched.Count > 0 || r.NoClosingBar.Count > 0 || r.LeftAlone > 0))
             {
                 output.WriteLine($"  {(item.Refused ? "거절" : item.LeftAlone > 0 ? "둠" : "더함")}  {item.FileName}: {item.Detail}");
             }
@@ -804,6 +804,12 @@ public static partial class BacktestCommandLine
             output.WriteLine(
                 $"더하는 묶음 {extras.Archives}개: 종목·날 {extras.Added}개 더함, 이미 있음 {extras.AlreadyThere}, 거절 {extras.Refused}, 종가 어긋남 {extras.Mismatched}." +
                 (extras.LeftAlone > 0 ? $" 묶음에서 오지 않은 날이라 둔 것 {extras.LeftAlone}." : string.Empty));
+            if (extras.NoClosingBar > 0)
+            {
+                output.WriteLine(
+                    $"  마감 봉이 없어 더하지 않은 종목·날 {extras.NoClosingBar}개: 정규장이 15:30 뒤에 끝나는 날(수능 날 16:30, docs/market-data.md)인데 " +
+                    "파일이 그 전에 끝납니다 (서버가 15:30까지만 받음). 그날을 끝까지 담은 묶음이 오면 다음 가져오기에서 더합니다.");
+            }
             if (extras.NoClose > 0)
             {
                 output.WriteLine(closes is null

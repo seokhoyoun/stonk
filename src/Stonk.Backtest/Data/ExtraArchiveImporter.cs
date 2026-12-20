@@ -1,5 +1,6 @@
 using System.Globalization;
 using Stonk.Core.MarketData;
+using Stonk.Core.Models;
 
 namespace Stonk.Backtest.Data;
 
@@ -13,9 +14,14 @@ public delegate decimal? ExtraCloseLookup(DateOnly date, string symbol);
 /// <param name="Refused">The archive is damaged or not an extra archive of the day its name says; nothing was changed.</param>
 /// <param name="Added">The symbols whose files were added to the day.</param>
 /// <param name="AlreadyThere">Symbols the day already had (from the daily archive, or added by this archive before).</param>
-/// <param name="Mismatched">Symbols whose last bar's close is more than 1% off the day's official close; not added.</param>
+/// <param name="Mismatched">Symbols whose closing bar's close is more than 1% off the day's official close; not added.</param>
 /// <param name="NoClose">Symbols with no official close to check against; not added, tried again on the next import.</param>
 /// <param name="LeftAlone">Symbols of a day folder that did not come from an archive; nothing is added to such a folder.</param>
+/// <param name="NoClosingBar">
+/// Symbols of a day whose session ends after 15:30 (<see cref="KrxSessionDays"/>, a CSAT day) whose file stops before
+/// the day's closing bar: the bars of the session's last hour are missing, so the file is not added (and its close is not
+/// compared). Tried again on the next import, so a later archive with the whole day is added.
+/// </param>
 public sealed record ExtraArchiveResult(
     string FileName,
     DateOnly Date,
@@ -25,8 +31,11 @@ public sealed record ExtraArchiveResult(
     int AlreadyThere,
     IReadOnlyList<string> Mismatched,
     IReadOnlyList<string> NoClose,
-    int LeftAlone)
+    int LeftAlone,
+    IReadOnlyList<string>? NoClosingBar = null)
 {
+    public IReadOnlyList<string> NoClosingBar { get; init; } = NoClosingBar ?? [];
+
     public static ExtraArchiveResult Refuse(string fileName, DateOnly date, string detail) =>
         new(fileName, date, true, detail, [], 0, [], [], 0);
 }
@@ -47,6 +56,8 @@ public sealed record ExtraArchiveImport(IReadOnlyList<ExtraArchiveResult> Result
     public int NoClose => Results.Sum(r => r.NoClose.Count);
 
     public int LeftAlone => Results.Sum(r => r.LeftAlone);
+
+    public int NoClosingBar => Results.Sum(r => r.NoClosingBar.Count);
 }
 
 /// <summary>
@@ -57,13 +68,16 @@ public sealed record ExtraArchiveImport(IReadOnlyList<ExtraArchiveResult> Result
 /// hold only the day its name says and no day record. One that fails changes nothing.</item>
 /// <item>A symbol file goes in only when the day has no file for that symbol; a file that is there (from the daily
 /// archive) is never touched.</item>
-/// <item>Its last bar's close must be within 1% of the day's official close (<see cref="ExtraCloseLookup"/>): a code
-/// another company took over later could bring that company's bars. Without a close nothing is added yet.</item>
+/// <item>The close of its closing bar (the last bar at or before the day's close, <see cref="KrxSessionDays"/>: 15:30,
+/// on a CSAT day 16:30) must be within 1% of the day's official close (<see cref="ExtraCloseLookup"/>): a code another
+/// company took over later could bring that company's bars. Without a close nothing is added yet. On a day that closes
+/// after 15:30, a file that stops before the closing bar (the server kept 09:00~15:30 only) is not added either.</item>
 /// <item>What was added is written into the day's <c>import.json</c> under <c>extras</c> (archive, SHA-256, symbols).
 /// A day that has no folder yet gets one made of the extra files alone, swapped in in one rename.</item>
 /// </list>
 /// The daily archives are imported first on every run, so when one replaces a day, the extra symbols come back in the
-/// same run. Running it again changes nothing.
+/// same run. Running it again changes nothing. A symbol left out (no close, a close that did not match, no closing bar)
+/// is not written down anywhere, so every import checks it again.
 /// </summary>
 public static class ExtraArchiveImporter
 {
@@ -130,6 +144,8 @@ public static class ExtraArchiveImporter
             var noted = new List<string>(); // already in the day folder with this archive's very bytes, but not written down (an interrupted run)
             var mismatched = new List<string>();
             var noClose = new List<string>();
+            var noClosingBar = new List<string>();
+            var hours = KrxSessionDays.For(date);
             var already = 0;
             foreach (var file in manifest.Files.OrderBy(f => f.Symbol, StringComparer.Ordinal))
             {
@@ -156,7 +172,16 @@ public static class ExtraArchiveImporter
                 }
 
                 var bars = MinuteBarFile.Read(Path.Combine(unpackedDay, file.Symbol + MinuteBarFile.FileExtension)).Bars;
-                if (bars.Count == 0 || Math.Abs(bars.MaxBy(b => b.Time)!.Close - close.Value) > close.Value * CloseTolerance)
+                var closing = ClosingBar(bars, hours);
+                if (hours.ClosesLate && (closing is null || closing.Time < hours.Close.AddMinutes(-1)))
+                {
+                    // The closing auction of a non-NXT symbol is in the bar before the close (15:29 on an ordinary day),
+                    // so either of the last two minutes counts as the closing bar.
+                    noClosingBar.Add(file.Symbol);
+                    continue;
+                }
+
+                if (closing is null || Math.Abs(closing.Close - close.Value) > close.Value * CloseTolerance)
                 {
                     mismatched.Add(file.Symbol);
                     continue;
@@ -204,17 +229,43 @@ public static class ExtraArchiveImporter
 
             var detail = string.Create(CultureInfo.InvariantCulture,
                 $"종목 {manifest.FileCount}개: 더함 {added.Count}, 이미 있음 {already}, 종가 어긋남 {mismatched.Count}, 종가 없음 {noClose.Count}");
+            if (noClosingBar.Count > 0)
+            {
+                detail += string.Create(CultureInfo.InvariantCulture,
+                    $", 마감 봉 없음 {noClosingBar.Count} ({hours.Close:HH\\:mm} 마감인 날인데 파일이 그 전에 끝남)");
+            }
+
             if (mismatched.Count > 0)
             {
                 detail += " (종가 어긋남: " + string.Join(", ", mismatched) + ")";
             }
 
-            return new ExtraArchiveResult(name, date, false, detail, added, already, mismatched, noClose, 0);
+            if (noClosingBar.Count > 0)
+            {
+                detail += " (마감 봉 없음: " + string.Join(", ", noClosingBar) + ")";
+            }
+
+            return new ExtraArchiveResult(name, date, false, detail, added, already, mismatched, noClose, 0, noClosingBar);
         }
         finally
         {
             DailyArchiveImporter.DeleteQuietly(temporary);
         }
+    }
+
+    /// <summary>The day's closing bar: the last bar at or before the day's close, or <c>null</c> when there is none.</summary>
+    public static MinuteBar? ClosingBar(IReadOnlyList<MinuteBar> bars, KrxSessionHours hours)
+    {
+        MinuteBar? last = null;
+        foreach (var bar in bars)
+        {
+            if (bar.Time <= hours.Close && (last is null || bar.Time > last.Time))
+            {
+                last = bar;
+            }
+        }
+
+        return last;
     }
 
     /// <summary>An extra archive holds bars of exactly the day its name says, and no day record.</summary>

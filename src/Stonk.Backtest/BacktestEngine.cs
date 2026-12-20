@@ -68,13 +68,16 @@ public sealed class BacktestEngine
     private sealed record DayTimeline(IReadOnlyList<MinuteBar>[] Days, IReadOnlyList<TimeOnly> Minutes);
 
     /// <summary>
-    /// The file's bars in the regular session (a bar stamped at the close time is kept: the
-    /// closing auction print). Not to be changed: the list is shared.
+    /// The file's bars in the regular session of its day (a bar stamped at the close time is kept:
+    /// the closing auction print). With the ordinary 09:00~15:30 configured, a day of
+    /// <see cref="KrxSessionDays"/> that closes late keeps its bars to its own close (a CSAT day to
+    /// 16:30). A late open does not narrow it: a real file has no bar before it, and the daily
+    /// skeleton's bars stay where they were. Not to be changed: the list is shared.
     /// </summary>
     internal static IReadOnlyList<MinuteBar> RegularSession(MinuteBarFileContent content, MarketSessionConfig session)
     {
         var open = session.MarketOpenTime;
-        var close = session.MarketCloseTime;
+        var close = DayClose(content.Date, session);
         if (RegularSessionCache.TryGetValue(content, out var known) && known.Open == open && known.Close == close)
         {
             return known.Bars;
@@ -111,6 +114,13 @@ public sealed class BacktestEngine
 
         RegularSessionCache.AddOrUpdate(content, new RegularBars(open, close, bars));
         return bars;
+    }
+
+    /// <summary>The close of <paramref name="date"/>'s regular session: the configured one, or a later one of <see cref="KrxSessionDays"/> (a CSAT day's 16:30).</summary>
+    internal static TimeOnly DayClose(DateOnly date, MarketSessionConfig session)
+    {
+        var close = KrxSessionDays.ForConfigured(date, session.MarketOpenTime, session.MarketCloseTime).Close;
+        return close > session.MarketCloseTime ? close : session.MarketCloseTime;
     }
 
     /// <summary>Every minute that has a bar in one of <paramref name="days"/>, in order, once each. Not to be changed: the list is shared.</summary>
@@ -463,7 +473,7 @@ public sealed class BacktestEngine
             }
 
             // The flatten sells only same-day holdings: a multi-day one is carried over night (docs/holding-period.md 7.1).
-            Record(_account.CloseDay(date, _session.MarketCloseTime, _settings.FlattenAt is not null, sameDayOnly: true));
+            Record(_account.CloseDay(date, DayClose(date, _session), _settings.FlattenAt is not null, sameDayOnly: true));
 
             if (_account.Cash < 0m)
             {
