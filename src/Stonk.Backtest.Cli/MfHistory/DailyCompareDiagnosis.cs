@@ -86,9 +86,68 @@ public sealed class DailyCompareDiagnosis
             volume.CloseEqual++;
         }
 
+        _pairs.Add(new Pair(toss.Symbol, toss.Volume == official.Volume,
+            toss.Open == official.Open, toss.High == official.High, toss.Low == official.Low, equal,
+            toss.Close == official.Open, toss.Close == official.High, toss.Close == official.Low,
+            toss.Close > official.High, toss.Close < official.Low, toss.High > official.High, toss.Low < official.Low));
+
         var (pairs, differ, more) = Symbols.GetValueOrDefault(toss.Symbol);
         Symbols[toss.Symbol] = (pairs + 1, differ + (equal ? 0 : 1), more + (toss.Volume > official.Volume ? 1 : 0));
     }
+
+    /// <summary>One Toss ↔ data.go.kr pair of the same day, as which fields are equal (no price kept).</summary>
+    private sealed record Pair(
+        string Symbol, bool VolumeEqual,
+        bool Open, bool High, bool Low, bool Close,
+        bool CloseIsOpen, bool CloseIsHigh, bool CloseIsLow,
+        bool CloseAboveHigh, bool CloseBelowLow, bool HighAbove, bool LowBelow);
+
+    private readonly List<Pair> _pairs = [];
+
+    /// <summary>Per minute of the day (the bar's start): Toss ↔ minute pairs that had that bar, and of them equal closes.</summary>
+    private readonly Dictionary<TimeOnly, (int Pairs, int Equal)> _closeByMinute = [];
+
+    /// <summary>Toss ↔ minute pairs (a Toss bar with at least one minute bar that day).</summary>
+    public int MinutePairs { get; private set; }
+
+    /// <summary>Pairs whose Toss close equals the close of at least one minute bar of the day.</summary>
+    public int CloseOfAnyMinute { get; private set; }
+
+    /// <summary>Pairs whose Toss close lies within the day's minute bars' lowest low and highest high.</summary>
+    public int CloseWithinMinuteRange { get; private set; }
+
+    /// <summary>Pairs with a 15:30 minute bar, and of them those whose open equals the Toss close.</summary>
+    public (int Pairs, int Equal) OpenOfLastRegularMinute { get; private set; }
+
+    /// <summary>Notes the Toss close against every minute bar of the same day (the bars of one symbol).</summary>
+    public void NoteMinutes(DailyBar toss, IReadOnlyList<MinuteBar> bars)
+    {
+        MinutePairs++;
+        var any = false;
+        decimal low = decimal.MaxValue, high = decimal.MinValue;
+        foreach (var bar in bars)
+        {
+            var equal = bar.Close == toss.Close;
+            any |= equal;
+            low = Math.Min(low, bar.Low);
+            high = Math.Max(high, bar.High);
+            var (pairs, hits) = _closeByMinute.GetValueOrDefault(bar.Time);
+            _closeByMinute[bar.Time] = (pairs + 1, hits + (equal ? 1 : 0));
+            if (bar.Time == LastRegularMinute)
+            {
+                var (p, e) = OpenOfLastRegularMinute;
+                OpenOfLastRegularMinute = (p + 1, e + (bar.Open == toss.Close ? 1 : 0));
+            }
+        }
+
+        CloseOfAnyMinute += any ? 1 : 0;
+        CloseWithinMinuteRange += toss.Close >= low && toss.Close <= high ? 1 : 0;
+    }
+
+    /// <summary>The minutes whose close most often equals the Toss close, best first (ties by time).</summary>
+    public IReadOnlyList<(TimeOnly Time, int Pairs, int Equal)> BestMinutes(int count) =>
+        _closeByMinute.Select(m => (Time: m.Key, m.Value.Pairs, m.Value.Equal))
+            .OrderByDescending(m => m.Equal).ThenBy(m => m.Time).Take(count).ToList();
 
     /// <summary>Notes the Toss close against data.go.kr's close <paramref name="offset"/> trading days away.</summary>
     public void NoteShift(int offset, decimal tossClose, decimal officialClose)
@@ -175,11 +234,82 @@ public sealed class DailyCompareDiagnosis
         lines.Add(string.Create(CultureInfo.InvariantCulture,
             $"종목별 종가가 어긋난 날의 비율: 0% {share[0]:N0}, 25%까지 {share[1]:N0}, 25~50% {share[2]:N0}, 50~75% {share[3]:N0}, 75% 넘음 {share[4]:N0}"));
 
+        lines.AddRange(FieldLines(neverMore.Select(s => s.Key).ToHashSet(StringComparer.Ordinal)));
+        lines.AddRange(MinuteLines());
+
         var minute = SizesOf(result.DataGoVsMinute);
         lines.Add(string.Create(CultureInfo.InvariantCulture,
             $"공공데이터포털 ↔ 분봉 어긋남: 날 {minute.Days:N0}, 종목 {minute.SymbolCount:N0}, 한 날 가장 많이 {minute.MostOnOneDay:N0}, 마지막 봉이 15:30이 아님 {DataGoVsMinuteNotAtClose:N0}"));
         lines.Add($"공공데이터포털 ↔ 분봉 어긋남 크기(호가 단위): {TickLine(minute)}");
+        lines.AddRange(DataGoVsMinuteDayLines(result));
         return lines;
+    }
+
+    /// <summary>The most days listed one by one for data.go.kr ↔ the last minute bar.</summary>
+    public const int MaxDaysListed = 20;
+
+    /// <summary>How many minutes of the day are listed by how often their close equals the Toss close.</summary>
+    public const int BestMinutesListed = 5;
+
+    /// <summary>
+    /// Which field of data.go.kr the Toss close equals, and which Toss fields equal data.go.kr's same field, for all pairs,
+    /// for pairs with equal volumes, and for the symbols that never had a larger Toss volume.
+    /// </summary>
+    private IEnumerable<string> FieldLines(HashSet<string> neverMore)
+    {
+        var all = _pairs;
+        yield return "토스 종가가 공공데이터포털의 어느 값과 같은가: "
+                     + $"시가(mkp) {Rate(all.Count(p => p.CloseIsOpen), all.Count)}, 고가(hipr) {Rate(all.Count(p => p.CloseIsHigh), all.Count)}, "
+                     + $"저가(lopr) {Rate(all.Count(p => p.CloseIsLow), all.Count)}, 종가(clpr) {Rate(all.Count(p => p.Close), all.Count)}";
+        yield return "토스 종가가 공공데이터포털 저가~고가 밖: "
+                     + $"고가보다 높음 {Rate(all.Count(p => p.CloseAboveHigh), all.Count)}, 저가보다 낮음 {Rate(all.Count(p => p.CloseBelowLow), all.Count)}; "
+                     + $"토스 고가가 더 높음 {Rate(all.Count(p => p.HighAbove), all.Count)}, 토스 저가가 더 낮음 {Rate(all.Count(p => p.LowBelow), all.Count)}";
+        foreach (var (name, group) in new (string, List<Pair>)[]
+                 {
+                     ("전체", all),
+                     ("거래량 같은 쌍", all.Where(p => p.VolumeEqual).ToList()),
+                     ("NXT로 안 보이는 종목", all.Where(p => neverMore.Contains(p.Symbol)).ToList())
+                 })
+        {
+            yield return $"토스 ↔ 공공데이터포털 같은 칸 같음 ({name}): "
+                         + $"시가 {Rate(group.Count(p => p.Open), group.Count)}, 고가 {Rate(group.Count(p => p.High), group.Count)}, "
+                         + $"저가 {Rate(group.Count(p => p.Low), group.Count)}, 종가 {Rate(group.Count(p => p.Close), group.Count)}, "
+                         + $"시가·고가·저가 모두 {Rate(group.Count(p => p.Open && p.High && p.Low), group.Count)}, "
+                         + $"시가·고가·저가는 같고 종가만 다름 {Rate(group.Count(p => p.Open && p.High && p.Low && !p.Close), group.Count)}";
+        }
+    }
+
+    /// <summary>The Toss close against the minute bars of its day.</summary>
+    private IEnumerable<string> MinuteLines()
+    {
+        yield return "토스 종가 ↔ 그날 분봉: "
+                     + $"어느 분봉 종가와 같음 {Rate(CloseOfAnyMinute, MinutePairs)}, 분봉 저가~고가 안 {Rate(CloseWithinMinuteRange, MinutePairs)}, "
+                     + $"15:30 봉 시가와 같음 {Rate(OpenOfLastRegularMinute.Equal, OpenOfLastRegularMinute.Pairs)}";
+        var best = BestMinutes(BestMinutesListed);
+        yield return "토스 종가와 종가가 같은 분봉이 많은 시각: "
+                     + (best.Count == 0
+                         ? "-"
+                         : string.Join(", ", best.Select(m => $"{m.Time.ToString("HH:mm", CultureInfo.InvariantCulture)} {Rate(m.Equal, m.Pairs)}")));
+    }
+
+    /// <summary>The days data.go.kr ↔ the last minute bar differ on, most first, and whether Toss agrees with data.go.kr there.</summary>
+    private static IEnumerable<string> DataGoVsMinuteDayLines(DailyBarsBuild.CompareResult result)
+    {
+        var differences = result.DataGoVsMinute.Differences;
+        if (differences.Count == 0)
+        {
+            yield break;
+        }
+
+        var days = differences.GroupBy(d => d.Date).Select(g => (Day: g.Key, Count: g.Count()))
+            .OrderByDescending(d => d.Count).ThenBy(d => d.Day).ToList();
+        var listed = string.Join(", ", days.Take(MaxDaysListed).Select(d =>
+            string.Create(CultureInfo.InvariantCulture, $"{d.Day:yyyy-MM-dd}({"일월화수목금토"[(int)d.Day.DayOfWeek]}) {d.Count:N0}")));
+        yield return $"공공데이터포털 ↔ 분봉 어긋난 날(많은 순): {listed}{(days.Count > MaxDaysListed ? $" 외 {days.Count - MaxDaysListed}일" : string.Empty)}";
+
+        var tossDiffers = result.TossVsDataGo.Differences.Select(d => (d.Date, d.Symbol)).ToHashSet();
+        var tossEqual = differences.Count(d => !tossDiffers.Contains((d.Date, d.Symbol)));
+        yield return $"그 어긋남 가운데 토스 종가가 공공데이터포털 종가와 같음 {Rate(tossEqual, differences.Count)} (분봉 쪽만 다른 것)";
     }
 
     /// <summary>How to read <see cref="Lines"/>, for the report.</summary>
@@ -191,6 +321,9 @@ public sealed class DailyCompareDiagnosis
         text.AppendLine("- **NXT 애프터마켓**: 차이가 대부분 몇 틱(1% 안팎)이고 위아래가 비슷하며, 토스 거래량이 공공데이터포털(KRX만)보다 많은 쌍에서만 어긋나고 거래량이 같은 쌍은 종가도 같으면 통합 마지막 체결가 차이입니다. 형식이나 서버의 잘못이 아닙니다.");
         text.AppendLine("- **다른 필드나 단위**: 차이가 수십 틱 이상이거나 한쪽으로만 쏠리고, 거래량이 같은 쌍에서도 어긋나면 받는 코드를 의심합니다.");
         text.AppendLine("- 호가 단위는 주식 표(KRX)로 셉니다. ETF처럼 다른 호가 단위를 쓰는 종목은 대략의 수입니다.");
+        text.AppendLine("- **칸이 뒤바뀜**: 토스 종가가 공공데이터포털의 시가·고가·저가 중 하나와 거의 늘 같으면 받는 코드가 다른 칸을 종가로 읽은 것입니다.");
+        text.AppendLine("- **장 마감 뒤 체결**: 토스 시가·고가·저가는 공공데이터포털과 같은데 종가만 다르면, 토스 종가는 정규장 종가가 아니라 장 마감 뒤(KRX 시간외 단일가 16:00~18:00, NXT 애프터마켓 ~20:00)의 마지막 체결가입니다. 이때 토스 종가가 정규장 저가~고가 밖인 경우도 조금 나오고, 그날 어느 분봉 종가와도 맞지 않는 경우가 많습니다. 거래량이 같은 쌍과 NXT로 안 보이는 종목에서도 그렇다면 NXT가 아니라 KRX 시간외 단일가입니다.");
+        text.AppendLine("- **장중 스냅숏**: 토스 종가가 특정 시각(예: 15:19, 접속매매 마지막) 분봉 종가와 유독 잘 맞으면 그 시각의 가격을 종가로 받은 것입니다. 15:30 봉이 가장 잘 맞아야 정상입니다.");
         text.AppendLine("- **공공데이터포털 ↔ 분봉**: 어긋남이 몇 날에 몰려 있거나 마지막 봉이 15:30이 아니면 그날 분봉이 덜 받힌 것입니다. 여러 날에 고루 1~2틱이면 종가 단일가와 마지막 분봉의 차이입니다.");
     }
 }
