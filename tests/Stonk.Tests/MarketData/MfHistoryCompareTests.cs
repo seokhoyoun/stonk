@@ -155,7 +155,7 @@ public sealed class MfHistoryCompareTests : IDisposable
         // Why each side has what the other lacks, and the value differences.
         var day = DayReport(thursday);
         Assert.Contains("| 3 | 900110 | 가상외국회사 | 외국 회사 (다시 만든 목록에 넣지 않음) |", day);
-        Assert.Contains($"| 5 | {MfHistoryBuildTests.Code(1)} | 가상은행 | 다시 만든 쪽에서 뺌: 금융 (DART 업종코드, 이름의 금융지주) (업종코드 64121) |", day);
+        Assert.Contains($"| 5 | {MfHistoryBuildTests.Code(1)} | 가상은행 | 다시 만든 쪽에서 뺌: 금융 (네이버 업종, 네이버에 없으면 DART 업종코드; 이름의 금융지주) (업종코드 64121 (네이버에 없음)) |", day);
         Assert.Contains("서버 순위 31위", day); // our 29th and 30th fell to 31st and 32nd on the server
         Assert.Contains("| +25.00 |", day);  // market cap: ours / (ours × 0.8) − 1
         Assert.Contains("스피어만 순위 상관", day);

@@ -98,6 +98,16 @@ public static class FeedLookAheadProbe
             }
         }
 
+        // Naver's industries of the day they were fetched: also one value today (the financial exclusion).
+        var naver = store.PathOf(HistoryBuild.NaverFolder);
+        if (Directory.Exists(naver))
+        {
+            foreach (var file in Directory.EnumerateFiles(naver, "industries-*.json"))
+            {
+                Copy(store, scratch, Path.Combine(HistoryBuild.NaverFolder, Path.GetFileName(file)));
+            }
+        }
+
         var filings = store.PathOf(Path.Combine(MfHistoryStore.Derived, "filings"));
         if (Directory.Exists(filings))
         {

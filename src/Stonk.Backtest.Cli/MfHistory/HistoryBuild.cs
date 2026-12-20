@@ -18,7 +18,9 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// <see cref="PointInTime"/>), and the formula, the exclusions and the ranking are the screener's own code
 /// (<see cref="CompanyScreen.Evaluate"/>, <see cref="Ranking.Rank"/>, <see cref="FeedBuilder.Build"/>): the DART
 /// figures go in as WiseReport's would, with no Daum and no Yahoo, so the trailing operating income is the four
-/// quarters' sum and every balance figure is DART's. Financial companies go out by the DART industry code
+/// quarters' sum and every balance figure is DART's. Financial companies go out by the screener's own rule on Naver's
+/// industry names (<see cref="Exclusions.ByIndustryOrName"/>, the list <c>fetch --dart-companies</c> keeps in
+/// <c>raw/naver/</c>); a company Naver does not list (one gone since) by the DART industry code
 /// (<see cref="IndustryCodes"/>). A bad day (docs, 3 point 9) writes no feed, like the server keeping the old one.
 /// Nothing is called.
 /// </summary>
@@ -28,7 +30,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
     public const string Producer = "stonk-pit";
 
     /// <summary>Raise when what the build makes from the same inputs changes; it goes into every feed's sourceDocId.</summary>
-    public const int ToolVersion = 2;
+    public const int ToolVersion = 3;
 
     public const string ReportPath = "reports/mf-history-build.md";
 
@@ -95,6 +97,42 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
     private Dictionary<string, MarketDay>? _days;
     private readonly Dictionary<string, DartFilings.CompanyFilings?> _filings = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string?> _industry = new(StringComparer.Ordinal);
+    private IReadOnlyDictionary<string, string>? _naver;
+    private string? _naverFile;
+
+    /// <summary>Where <c>fetch --dart-companies</c> keeps Naver's industries: <c>industries-YYYYMMDD.json</c>, code → name.</summary>
+    public static string NaverFolder => Path.Combine(MfHistoryStore.Raw, "naver");
+
+    /// <summary>The newest Naver industry list on disk (relative path), or null.</summary>
+    internal static string? NewestNaverFile(MfHistoryStore store)
+    {
+        var folder = store.PathOf(NaverFolder);
+        return Directory.Exists(folder)
+            ? Directory.EnumerateFiles(folder, "industries-*.json")
+                .Select(Path.GetFileName)
+                .Order(StringComparer.Ordinal)
+                .Select(f => Path.Combine(NaverFolder, f!))
+                .LastOrDefault()
+            : null;
+    }
+
+    /// <summary>
+    /// Why a company goes out as financial, or null: the screener's rule on Naver's industry name when Naver lists the
+    /// company (the same list and names the server uses), else the DART industry code table; both with the name's 금융지주.
+    /// </summary>
+    public static string? FinancialDetail(string? naverIndustry, string? dartCode, string name)
+    {
+        if (naverIndustry is not null)
+        {
+            return Exclusions.ByIndustryOrName(naverIndustry, name) != ExclusionReason.FinancialIndustry
+                ? null
+                : Exclusions.IsFinancialIndustry(naverIndustry) ? $"네이버 업종 {naverIndustry.Trim()}" : "이름의 금융지주";
+        }
+
+        return !IndustryCodes.ExcludedAsFinancial(dartCode, name)
+            ? null
+            : IndustryCodes.Classify(dartCode) == IndustryClass.Financial ? $"업종코드 {dartCode} (네이버에 없음)" : "이름의 금융지주";
+    }
 
     private void Load()
     {
@@ -120,6 +158,11 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
                     e.GetProperty("corpCode").GetString()!))
                 .ToList();
         }
+
+        _naverFile = NewestNaverFile(store);
+        _naver = _naverFile is null
+            ? null
+            : JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllBytes(store.PathOf(_naverFile)));
 
         _days = MarketFetch.ReadSummaries(store)
             ?? throw new InvalidOperationException($"'{store.PathOf(MarketFetch.SummaryPath)}'를 읽을 수 없습니다. 'mf-history fetch --datago'를 다시 돌리면 원본에서 다시 만듭니다.");
@@ -371,9 +414,9 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             var industry = corp is null ? null : IndustryOf(corp);
             var sector = string.IsNullOrEmpty(industry) ? null : "KSIC " + industry;
 
-            if (IndustryCodes.ExcludedAsFinancial(industry, row.Name))
+            if (FinancialDetail(_naver?.GetValueOrDefault(code), industry, row.Name) is { } financial)
             {
-                outcomes.Add(new Outcome(new CompanyOutcome(stock, null, ExclusionReason.FinancialIndustry, $"업종코드 {industry}"), corp, industry, null, false, false, 0));
+                outcomes.Add(new Outcome(new CompanyOutcome(stock, null, ExclusionReason.FinancialIndustry, financial), corp, industry, null, false, false, 0));
                 continue;
             }
 
@@ -761,7 +804,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
     internal static string ReasonText(ExclusionReason reason) => reason switch
     {
-        ExclusionReason.FinancialIndustry => "금융 (DART 업종코드, 이름의 금융지주)",
+        ExclusionReason.FinancialIndustry => "금융 (네이버 업종, 네이버에 없으면 DART 업종코드; 이름의 금융지주)",
         ExclusionReason.SpecialVehicle => "스팩·리츠·인프라·신탁 (그날의 종목명)",
         ExclusionReason.NoStatements => "재무 없음",
         ExclusionReason.UnsplitBalanceSheet => "유동/비유동 미구분 재무상태표",
@@ -793,6 +836,9 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             ? $"- 피드: `feeds/{day:yyyy-MM-dd}.json` (generatedAt {day:yyyy-MM-dd}T23:59:00+09:00, 다음 거래일 장 시작 때 쓰임)"
             : $"- **나쁜 날: 피드를 쓰지 않음.** {badDay}";
         md.AppendLine(head);
+        md.AppendLine(_naverFile is null
+            ? "- 금융 업종: 네이버 업종 목록이 없어 DART 업종코드로만 뺌 (`fetch --dart-companies`가 `raw/naver/`에 둠)"
+            : $"- 금융 업종: 네이버 업종 `{_naverFile.Replace('\\', '/')}` (서버와 같은 규칙), 네이버에 없는 회사는 DART 업종코드");
         md.AppendLine(inv, $"- 규칙: 접수일 ≤ {day.AddDays(-filingLagDays):yyyy-MM-dd} (`--filing-lag-days {filingLagDays}`), 정정은 P3. 계정 표 `{accountTableVersion}`, 만들기 {ToolVersion}");
         md.AppendLine(inv, $"- 시세 종목 (코스피·코스닥): {market.Rows:N0}. 5,000억 원 이상 보통주 {market.BigCommons.Length:N0}, 외국 회사 {market.BigForeign.Length:N0}(넣지 않음), 종류 모름 {market.BigUnknown.Length:N0}(넣지 않음)");
         md.AppendLine(inv, $"- 계산 대상 (금융·스팩 등을 뺀 뒤): {candidates:N0}. DART에서 4분기를 다 찾은 회사: {outcomes.Count(o => o.FourQuarters):N0}");
@@ -893,8 +939,8 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         md.AppendLine();
         md.AppendLine("식의 조각마다의 값입니다. 서버 성적표와 ROC·EY가 다른 회사는 여기서 어느 조각이 다른지 봅니다 (NWC = max(0, 영업유동자산 − 영업유동부채), 투입자본 = NWC + 순고정자산, EV = 시가총액 + 우선주 + 비지배 + 순부채).");
         md.AppendLine();
-        md.AppendLine("| 순위 | 종목코드 | 이름 | 기준 분기 | 영업이익 4분기 | 지주사 조정 | 조정 EBIT | NWC | 순고정자산 | 투입자본 | 순부채 | 비지배 | 시가총액 | EV | ROC % | EY % | 까닭 |");
-        md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+        md.AppendLine("| 순위 | 종목코드 | 이름 | 기준 분기 | 연결·별도 | 영업이익 4분기 | 지주사 조정 | 조정 EBIT | NWC | 순고정자산 | 투입자본 | 순부채 | 비지배 | 시가총액 | EV | ROC % | EY % | 까닭 |");
+        md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
         var rankOf = ranked.ToDictionary(r => r.Company.Stock.Code, r => r.Rank, StringComparer.Ordinal);
         foreach (var o in outcomes.Where(o => o.Figures is not null)
                      .OrderBy(o => rankOf.TryGetValue(o.Company.Stock.Code, out var r) ? r : int.MaxValue)
@@ -903,7 +949,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             var f = o.Figures!;
             var code = o.Company.Stock.Code;
             md.AppendLine(inv,
-                $"| {(rankOf.TryGetValue(code, out var rank) ? rank.ToString(inv) : "-")} | {code} | {Cell(o.Company.Stock.Name)} | {o.Latest?.End:yyyy.MM} | {Eok(f.Ttm)} | {Eok(f.Adjustment)} | {Eok(f.Ebit)} | {Eok(f.NetWorkingCapital)} | {Eok(f.NetFixedAssets)} | {Eok(f.Capital)} | {Eok(f.NetDebt)} | {Eok(f.NonControllingInterest)} | {Eok(o.Company.Stock.MarketCapKrw)} | {Eok(f.EnterpriseValue)} | {f.Roc:0.00} | {f.Ey:0.00} | {(o.Company.Excluded is { } why ? ReasonText(why) : string.Empty)} |");
+                $"| {(rankOf.TryGetValue(code, out var rank) ? rank.ToString(inv) : "-")} | {code} | {Cell(o.Company.Stock.Name)} | {o.Latest?.End:yyyy.MM} | {o.Latest?.FsDiv} | {Eok(f.Ttm)} | {Eok(f.Adjustment)} | {Eok(f.Ebit)} | {Eok(f.NetWorkingCapital)} | {Eok(f.NetFixedAssets)} | {Eok(f.Capital)} | {Eok(f.NetDebt)} | {Eok(f.NonControllingInterest)} | {Eok(o.Company.Stock.MarketCapKrw)} | {Eok(f.EnterpriseValue)} | {f.Roc:0.00} | {f.Ey:0.00} | {(o.Company.Excluded is { } why ? ReasonText(why) : string.Empty)} |");
         }
 
         md.AppendLine();

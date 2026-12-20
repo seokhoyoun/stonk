@@ -1,6 +1,6 @@
 {
-  "version": "dart-accounts-2",
-  "note": "판 2 (stonk#56의 첫 실제 실행 뒤): 이자 붙는 부채·현금성 자산·기타비유동자산·지주사 조정의 줄을 WiseReport의 계정 나무(cF3002의 P_ACCODE: 유동금융부채 아래 파생상품부채·리스부채·기타유동금융부채, 단기금융자산 아래 단기대여금·기타단기금융자산, 기타비유동자산 아래 사용권자산·퇴직연금 등)에 맞춰 넓혔다. contains 계정은 ids의 표준계정도 받는다. DART 전체 재무제표(fnlttSinglAcntAll)의 줄을 지금 스크리너의 WiseReport 계정(src/Stonk.Screener/Formula/WiseReportAccounts.cs)에 맞추는 표 (docs/magic-formula-history.md, 3). 첫 판: 진짜 응답을 보기 전에 DART·IFRS 표준계정(account_id)을 먼저 적었고, 이름은 넓게 적었다. 'mf-history filings'의 reports/filings.md (계정마다 빈칸 비율, 맞추지 못한 줄)를 보고 고친다. 고치면 version을 올린다 (피드의 sourceDocId에 들어감). 이름은 빈칸, '-', '·', 앞의 번호(1., Ⅱ., 가.), 끝의 주석 표시((주5))를 뺀 뒤 견준다. 줄의 account_id가 ids에 있으면 그 계정, 없으면 이름으로 본다. where: CA 유동자산 아래, NCA 비유동자산 아래, CL 유동부채 아래, NCL 비유동부채 아래 (heads의 줄부터 다음 머리 줄 전까지), BS 재무상태표 어디서나, IS 손익계산서(없으면 포괄손익계산서) 어디서나, IS:revenue 매출액 아래, IS:cost 매출원가 아래. contains는 이름에 그 글자가 들어 있으면 맞음 (지주사 조정 줄).",
+  "version": "dart-accounts-3",
+  "note": "판 3 (stonk#56의 남은 차이 뒤): DART 표준 이름(사용권자산을 포함하는 유형자산, 유동성 금융기관 차입금(사채 제외), 장기차입금(사채 포함) 등)과 금융기관예치금을 넣고, 영업비용 아래의 지분법이익·지분법손익은 매출액 안의 지분법이익처럼 빼며 지분법손실만 되더한다 (equityMethod: income은 IS:operating에서 이익·손익 줄, loss는 IS:cost에서 손실 줄을 크기로; 이익·손실 줄이 따로 있으면 손익 줄은 그 합이라 뺀다). 판 2 (stonk#56의 첫 실제 실행 뒤): 이자 붙는 부채·현금성 자산·기타비유동자산·지주사 조정의 줄을 WiseReport의 계정 나무(cF3002의 P_ACCODE: 유동금융부채 아래 파생상품부채·리스부채·기타유동금융부채, 단기금융자산 아래 단기대여금·기타단기금융자산, 기타비유동자산 아래 사용권자산·퇴직연금 등)에 맞춰 넓혔다. contains 계정은 ids의 표준계정도 받는다. DART 전체 재무제표(fnlttSinglAcntAll)의 줄을 지금 스크리너의 WiseReport 계정(src/Stonk.Screener/Formula/WiseReportAccounts.cs)에 맞추는 표 (docs/magic-formula-history.md, 3). 첫 판: 진짜 응답을 보기 전에 DART·IFRS 표준계정(account_id)을 먼저 적었고, 이름은 넓게 적었다. 'mf-history filings'의 reports/filings.md (계정마다 빈칸 비율, 맞추지 못한 줄)를 보고 고친다. 고치면 version을 올린다 (피드의 sourceDocId에 들어감). 이름은 빈칸, '-', '·', 앞의 번호(1., Ⅱ., 가.), 끝의 주석 표시((주5))를 뺀 뒤 견준다. 줄의 account_id가 ids에 있으면 그 계정, 없으면 이름으로 본다. where: CA 유동자산 아래, NCA 비유동자산 아래, CL 유동부채 아래, NCL 비유동부채 아래 (heads의 줄부터 다음 머리 줄 전까지), BS 재무상태표 어디서나, IS 손익계산서(없으면 포괄손익계산서) 어디서나, IS:revenue 매출액 아래, IS:cost 매출원가 아래. contains는 이름에 그 글자가 들어 있으면 맞음 (지주사 조정 줄).",
   "heads": {
     "CA": { "ids": ["ifrs-full_CurrentAssets"], "names": ["유동자산"] },
     "NCA": { "ids": ["ifrs-full_NoncurrentAssets"], "names": ["비유동자산"] },
@@ -23,16 +23,16 @@
       "ids": ["dart_OperatingIncomeLoss"],
       "names": ["영업이익", "영업이익(손실)", "영업손실", "영업손익"]
     },
-    { "key": "EquityMethodIncomeInRevenue", "wise": "200220", "label": "매출액 > 지분법이익 (지주사)", "where": "IS:revenue", "ids": ["ifrs-full_ShareOfProfitLossOfAssociatesAndJointVenturesAccountedForUsingEquityMethod"], "contains": ["지분법", "관계기업", "공동기업"] },
+    { "key": "EquityMethodIncomeInRevenue", "wise": "200220", "label": "매출액 > 지분법이익 (지주사)", "where": "IS:operating", "equityMethod": "income", "ids": ["ifrs-full_ShareOfProfitLossOfAssociatesAndJointVenturesAccountedForUsingEquityMethod"], "contains": ["지분법", "관계기업", "공동기업"] },
     { "key": "FinancialIncomeInRevenue", "wise": "200230", "label": "매출액 > 금융수익 (지주사)", "where": "IS:revenue", "ids": ["ifrs-full_FinanceIncome"], "contains": ["금융수익", "금융업수익", "금융영업수익"] },
-    { "key": "EquityMethodLossInCost", "wise": "200700", "label": "매출원가 > 지분법손실 (지주사)", "where": "IS:cost", "contains": ["지분법", "관계기업", "공동기업"] },
+    { "key": "EquityMethodLossInCost", "wise": "200700", "label": "매출원가 > 지분법손실 (지주사)", "where": "IS:cost", "equityMethod": "loss", "contains": ["지분법", "관계기업", "공동기업"] },
 
     { "key": "CurrentAssets", "wise": "112830", "label": "유동자산", "where": "BS", "required": true, "ids": ["ifrs-full_CurrentAssets"], "names": ["유동자산"] },
     { "key": "CashAndEquivalents", "wise": "190650", "label": "현금및현금성자산", "where": "CA", "ids": ["ifrs-full_CashAndCashEquivalents"], "names": ["현금및현금성자산", "현금및현금등가물"] },
     {
       "key": "ShortTermFinancialAssets", "wise": "113090", "label": "단기금융자산", "where": "CA",
       "ids": ["dart_ShortTermDepositsNotClassifiedAsCashEquivalents", "ifrs-full_ShorttermDepositsNotClassifiedAsCashEquivalents", "ifrs-full_CurrentInvestments", "ifrs-full_OtherCurrentFinancialAssets", "dart_ShortTermLoans", "dart_CurrentDerivativeAsset", "ifrs-full_CurrentDerivativeFinancialAssets", "ifrs-full_CurrentFinanceLeaseReceivables"],
-      "names": ["단기금융자산", "단기금융상품", "단기투자자산", "단기예금", "단기투자증권", "단기대여금", "유동대여금", "기타유동금융자산", "기타단기금융자산", "기타금융자산", "유동금융자산", "유동파생상품자산", "단기파생상품자산", "파생상품자산", "유동금융리스채권", "금융리스채권", "단기매도가능금융자산", "매도가능금융자산", "단기만기보유금융자산", "만기보유금융자산"]
+      "names": ["단기금융자산", "단기금융상품", "금융기관예치금", "단기금융기관예치금", "유동금융기관예치금", "단기투자자산", "단기예금", "단기투자증권", "단기대여금", "유동대여금", "기타유동금융자산", "기타단기금융자산", "기타금융자산", "유동금융자산", "유동파생상품자산", "단기파생상품자산", "파생상품자산", "유동금융리스채권", "금융리스채권", "단기매도가능금융자산", "매도가능금융자산", "단기만기보유금융자산", "만기보유금융자산"]
     },
     {
       "key": "FvplAssetsCurrent", "wise": "114490", "label": "당기손익-공정가치측정금융자산 (유동)", "where": "CA",
@@ -58,11 +58,11 @@
 
     { "key": "CurrentLiabilities", "wise": "131580", "label": "유동부채", "where": "BS", "required": true, "ids": ["ifrs-full_CurrentLiabilities"], "names": ["유동부채"] },
     { "key": "ShortTermBonds", "wise": "190930", "label": "단기사채", "where": "CL", "names": ["단기사채"] },
-    { "key": "ShortTermBorrowings", "wise": "131650", "label": "단기차입금", "where": "CL", "ids": ["ifrs-full_ShorttermBorrowings", "ifrs-full_ShortTermBorrowings"], "names": ["단기차입금"] },
+    { "key": "ShortTermBorrowings", "wise": "131650", "label": "단기차입금", "where": "CL", "ids": ["ifrs-full_ShorttermBorrowings", "ifrs-full_ShortTermBorrowings", "ifrs-full_CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings", "ifrs-full_CurrentLoansReceivedAndCurrentPortionOfNoncurrentLoansReceived"], "names": ["단기차입금", "유동차입금", "유동차입금(사채포함)", "유동성금융기관차입금(사채제외)", "금융기관차입금(사채제외)", "단기차입금및유동성장기차입금", "단기차입금및유동성장기부채"] },
     {
       "key": "CurrentPortionOfLongTermDebt", "wise": "190940", "label": "유동성장기부채", "where": "CL",
       "ids": ["ifrs-full_CurrentPortionOfLongtermBorrowings", "ifrs-full_CurrentBondsIssuedAndCurrentPortionOfNoncurrentBondsIssued", "ifrs-full_CurrentPortionOfNoncurrentBondsIssued", "dart_CurrentPortionOfConvertibleBonds"],
-      "names": ["유동성장기부채", "유동성장기차입금", "유동성사채", "유동성장기차입금및사채", "유동성전환사채", "유동성신주인수권부사채", "유동성교환사채", "전환사채", "신주인수권부사채", "교환사채", "유동성외화장기차입금", "유동성유동화채무"]
+      "names": ["유동성장기부채", "유동성장기차입금", "비유동차입금의유동성대체부분", "비유동차입금(사채포함)의유동성대체부분", "장기차입금(사채포함)의유동성대체부분", "유동성사채", "유동성장기차입금및사채", "유동성전환사채", "유동성신주인수권부사채", "유동성교환사채", "전환사채", "신주인수권부사채", "교환사채", "유동성외화장기차입금", "유동성유동화채무"]
     },
     {
       "key": "FvplLiabilitiesCurrent", "wise": "115180", "label": "당기손익-공정가치측정금융부채 (유동)", "where": "CL",
@@ -81,11 +81,11 @@
       "names": ["매각예정부채", "매각예정비유동부채", "매각예정으로분류된처분자산집단에포함된부채", "매각예정처분자산집단에포함된부채", "매각예정부채집단"]
     },
 
-    { "key": "PropertyPlantAndEquipment", "wise": "110020", "label": "유형자산", "where": "NCA", "ids": ["ifrs-full_PropertyPlantAndEquipment"], "names": ["유형자산"] },
+    { "key": "PropertyPlantAndEquipment", "wise": "110020", "label": "유형자산", "where": "NCA", "ids": ["ifrs-full_PropertyPlantAndEquipment", "ifrs-full_PropertyPlantAndEquipmentIncludingRightofuseAssets"], "names": ["유형자산", "사용권자산을포함하는유형자산", "유형자산(사용권자산포함)", "유형자산및사용권자산"] },
     {
       "key": "LongTermReceivables", "wise": "111930", "label": "장기매출채권및기타채권", "where": "NCA",
       "ids": ["ifrs-full_NoncurrentReceivables", "ifrs-full_TradeAndOtherNoncurrentReceivables", "dart_LongTermTradeAndOtherNonCurrentReceivables"],
-      "names": ["장기매출채권및기타채권", "장기매출채권및기타비유동채권", "비유동매출채권및기타채권", "장기매출채권"]
+      "names": ["장기매출채권및기타채권", "장기매출채권및기타비유동채권", "비유동매출채권및기타채권", "장기매출채권", "비유동매출채권", "기타비유동수취채권", "비유동수취채권"]
     },
     {
       "key": "OtherNonCurrentAssets", "wise": "112360", "label": "기타비유동자산", "where": "NCA",
@@ -94,7 +94,7 @@
     },
 
     { "key": "Bonds", "wise": "190710", "label": "사채", "where": "NCL", "ids": ["dart_BondsIssued", "ifrs-full_NoncurrentPortionOfNoncurrentBondsIssued", "dart_ConvertibleBonds", "dart_BondsWithWarrant", "dart_ExchangeableBonds"], "names": ["사채", "장기사채", "전환사채", "비유동전환사채", "신주인수권부사채", "교환사채"] },
-    { "key": "LongTermBorrowings", "wise": "190760", "label": "장기차입금", "where": "NCL", "ids": ["ifrs-full_LongtermBorrowings", "dart_LongTermBorrowingsGross"], "names": ["장기차입금"] },
+    { "key": "LongTermBorrowings", "wise": "190760", "label": "장기차입금", "where": "NCL", "ids": ["ifrs-full_LongtermBorrowings", "dart_LongTermBorrowingsGross"], "names": ["장기차입금", "비유동차입금", "장기차입금(사채포함)", "장기차입금(사채포함),총액", "비유동차입금(사채포함)"] },
     {
       "key": "FvplLiabilitiesNonCurrent", "wise": "115330", "label": "당기손익-공정가치측정금융부채 (비유동)", "where": "NCL",
       "ids": ["ifrs-full_NoncurrentFinancialLiabilitiesAtFairValueThroughProfitOrLoss"],

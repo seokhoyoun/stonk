@@ -331,7 +331,7 @@ public sealed class MfHistoryBuildTests : IDisposable
         Assert.Equal("selffund-4196-classic-magic-formula", feed.GetProperty("methodology").GetString());
         Assert.Equal("2025-11-17", feed.GetProperty("asOfDate").GetString());
         Assert.Equal("2025-11-17T23:59:00+09:00", feed.GetProperty("generatedAt").GetString());
-        Assert.Equal("stonk-mf-history-20251117-build2-dart-accounts-1", feed.GetProperty("sourceDocId").GetString());
+        Assert.Equal("stonk-mf-history-20251117-build3-dart-accounts-1", feed.GetProperty("sourceDocId").GetString());
 
         // --feed-history: the same loader as the worker; on Tuesday the Monday feed, not Tuesday's own.
         var watchlist = await DatedFeedWatchlist.LoadAsync(Path.Combine(Folder, "feeds"), 30, null, MarketTimeZone.Seoul, new TimeOnly(9, 0), Ct);
@@ -416,7 +416,7 @@ public sealed class MfHistoryBuildTests : IDisposable
         var report = File.ReadAllText(Path.Combine(Folder, "reports", "mf-history-2025-11-17.md"));
 
         // Every company left out has a row with its reason, the industry and name rules too.
-        Assert.Contains($"| {Code(1)} | 가상회사1 | 금융 (DART 업종코드, 이름의 금융지주) | 업종코드 64121 |", report);
+        Assert.Contains($"| {Code(1)} | 가상회사1 | 금융 (네이버 업종, 네이버에 없으면 DART 업종코드; 이름의 금융지주) | 업종코드 64121 (네이버에 없음) |", report);
         Assert.Contains($"| {Code(4)} | 가상스팩1호 | 스팩·리츠·인프라·신탁 (그날의 종목명) |", report);
         var ttm = Ttm(8, After);
         var eok = (decimal x) => (x / 100_000_000m).ToString("#,0", System.Globalization.CultureInfo.InvariantCulture);
@@ -457,6 +457,42 @@ public sealed class MfHistoryBuildTests : IDisposable
         Assert.Contains("연결·별도가 섞임", report);
         Assert.Contains("지주사 조정이 들어간 회사: 1", report);
     }
+
+    [Fact]
+    public async Task Exclusions_FinanceByNaversIndustryLikeTheServer_DartCodeOnlyForCompaniesNaverDoesNotList()
+    {
+        PlaceFolder();
+        // Naver's list as fetch --dart-companies keeps it: the bank (DART 64121) is IT서비스 to Naver, the holding
+        // (DART 64992) is 기타금융; the others are not in it and keep the DART code rule.
+        var naver = Path.Combine(Folder, "raw", "naver");
+        Directory.CreateDirectory(naver);
+        File.WriteAllText(Path.Combine(naver, "industries-20251001.json"), $$"""{"{{Code(1)}}": "IT서비스", "{{Code(2)}}": "기타금융"}""");
+        File.WriteAllText(Path.Combine(naver, "industries-20251201.json"), $$"""{"{{Code(1)}}": "IT서비스", "{{Code(2)}}": "기타금융", "{{Code(0)}}": "반도체와반도체장비"}""");
+
+        var (code, output, error) = await Run("build", "--from", "2025-11-17", "--to", "2025-11-17");
+        Assert.True(code == 0, output + error);
+
+        var feed = Feed(D(2025, 11, 17));
+        Assert.NotNull(Item(feed, Code(1))); // Naver: not financial, as the server keeps it
+        Assert.Null(Item(feed, Code(2)));    // Naver: 기타금융, as the server leaves it out
+        Assert.Null(Item(feed, Code(3)));    // not in Naver's list: 금융지주 in the name still
+        Assert.NotNull(Item(feed, Code(0)));
+
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "mf-history-2025-11-17.md"));
+        Assert.Contains("- 금융 업종: 네이버 업종 `raw/naver/industries-20251201.json` (서버와 같은 규칙)", report);
+        Assert.Contains($"| {Code(2)} | 가상홀딩스 | 금융 (네이버 업종, 네이버에 없으면 DART 업종코드; 이름의 금융지주) | 네이버 업종 기타금융 |", report);
+    }
+
+    [Theory]
+    [InlineData("IT서비스", "64121", "가상회사", null)]
+    [InlineData("기타금융", "26110", "가상회사", "네이버 업종 기타금융")]
+    [InlineData("반도체와반도체장비", "64992", "가상스퀘어", null)]
+    [InlineData("반도체와반도체장비", "64992", "가상금융지주", "이름의 금융지주")]
+    [InlineData(null, "661", "가상결제", "업종코드 661 (네이버에 없음)")]
+    [InlineData(null, "64992", "가상홀딩스", null)]
+    [InlineData(null, null, "가상금융지주", "이름의 금융지주")]
+    public void FinancialDetail_NaverFirstLikeTheServer_ThenTheDartCode(string? naver, string? dart, string name, string? expected) =>
+        Assert.Equal(expected, HistoryBuild.FinancialDetail(naver, dart, name));
 
     [Fact]
     public async Task ABadDay_WritesNoFeed_AndRemovesAnOldOne()

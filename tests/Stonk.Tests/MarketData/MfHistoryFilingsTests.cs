@@ -304,6 +304,76 @@ public sealed class MfHistoryFilingsTests : IDisposable
     }
 
     [Fact]
+    public void EquityMethodResultInsideOperatingExpenses_IsTakenOffLikeRevenue_TheNetSubtotalNotTwice()
+    {
+        // A holding company that books the equity-method result under 영업비용, as 지분법손익 with its two lines
+        // (the loss shown negative): WiseReport takes the income as 매출액 > 지분법이익 and the loss as 지분법손실.
+        var reading = AccountTable.BuiltIn().Read(
+        [
+            L("IS", "ifrs-full_Revenue", "영업수익", 300),
+            L("IS", Custom, "매출액", 300),
+            L("IS", "dart_OperatingExpenses", "영업비용", 320),
+            L("IS", Custom, "종업원급여", 60),
+            L("IS", Custom, "지분법손익", 7_950),
+            L("IS", Custom, "지분법이익", 8_000),
+            L("IS", Custom, "지분법손실", -50),
+            L("IS", "dart_OperatingIncomeLoss", "영업이익(손실)", 7_930),
+            L("IS", Custom, "관계기업 및 공동기업투자 관련 이익(손실)", 6_500)
+        ]);
+
+        Assert.Equal(8_000m, reading.Amounts["EquityMethodIncomeInRevenue"]);
+        Assert.Equal(50m, reading.Amounts["EquityMethodLossInCost"]);
+        Assert.Equal(7_930m, reading.Amounts["OperatingIncome"]);
+
+        // Without the two lines, the net line under 영업비용 is the income itself.
+        var net = AccountTable.BuiltIn().Read(
+        [
+            L("IS", "dart_OperatingExpenses", "영업비용", 320),
+            L("IS", Custom, "지분법이익(손실)", 7_950),
+            L("IS", "dart_OperatingIncomeLoss", "영업이익", 7_630)
+        ]);
+        Assert.Equal(7_950m, net.Amounts["EquityMethodIncomeInRevenue"]);
+        Assert.False(net.Amounts.ContainsKey("EquityMethodLossInCost"));
+    }
+
+    [Fact]
+    public void DartStandardLabels_ForPpeWithRightOfUseAndBorrowings_AreTaken()
+    {
+        var reading = AccountTable.BuiltIn().Read(
+        [
+            L("BS", "ifrs-full_CurrentAssets", "유동 자산", 1_000),
+            L("BS", Custom, "금융기관예치금", 11),
+            L("BS", "ifrs-full_NoncurrentAssets", "비유동 자산", 2_000),
+            L("BS", "ifrs-full_PropertyPlantAndEquipmentIncludingRightofuseAssets", "사용권자산을 포함하는 유형자산", 21),
+            L("BS", Custom, "기타비유동수취채권 (주3,4)", 22),
+            L("BS", "ifrs-full_Assets", "자산총계", 3_000),
+            L("BS", "ifrs-full_CurrentLiabilities", "유동 부채", 600),
+            L("BS", Custom, "유동성 금융기관 차입금(사채 제외)", 31),
+            L("BS", Custom, "비유동차입금의 유동성 대체 부분", 32),
+            L("BS", "ifrs-full_NoncurrentLiabilities", "비유동 부채", 400),
+            L("BS", Custom, "장기차입금(사채 포함), 총액", 41),
+            L("BS", "ifrs-full_Liabilities", "부채총계", 1_000)
+        ]);
+
+        Assert.Equal(11m, reading.Amounts["ShortTermFinancialAssets"]);
+        Assert.Equal(21m, reading.Amounts["PropertyPlantAndEquipment"]);
+        Assert.Equal(22m, reading.Amounts["LongTermReceivables"]);
+        Assert.Equal(31m, reading.Amounts["ShortTermBorrowings"]);
+        Assert.Equal(32m, reading.Amounts["CurrentPortionOfLongTermDebt"]);
+        Assert.Equal(41m, reading.Amounts["LongTermBorrowings"]);
+        Assert.Empty(reading.Unmatched);
+
+        // The same names by name alone (no standard id).
+        var byName = AccountTable.BuiltIn().Read(
+        [
+            L("BS", "ifrs-full_NoncurrentAssets", "비유동자산", 2_000),
+            L("BS", Custom, "사용권자산을 포함하는 유형자산", 21),
+            L("BS", "ifrs-full_Assets", "자산총계", 3_000)
+        ]);
+        Assert.Equal(21m, byName.Amounts["PropertyPlantAndEquipment"]);
+    }
+
+    [Fact]
     public void AnEditedTableFile_IsCheckedWhenRead()
     {
         var bad = """{"version":"x","heads":{},"accounts":[]}""";
@@ -441,14 +511,14 @@ public sealed class MfHistoryFilingsTests : IDisposable
         var tablePath = Path.Combine(_root, "my-accounts.json");
         var builtIn = ReadBuiltIn();
         var edited = builtIn
-            .Replace("\"version\": \"dart-accounts-2\"", "\"version\": \"dart-accounts-2-test\"", StringComparison.Ordinal)
+            .Replace("\"version\": \"dart-accounts-3\"", "\"version\": \"dart-accounts-3-test\"", StringComparison.Ordinal)
             .Replace("\"단기투자증권\"", "\"단기투자증권\", \"특정금전신탁\"", StringComparison.Ordinal);
         File.WriteAllText(tablePath, edited);
 
         var (code, output, error) = await Run("filings", "--accounts", tablePath);
         Assert.True(code == 0, output + error);
         var derived = File.ReadAllText(Path.Combine(Folder, "derived", "filings", Corp + ".json"));
-        Assert.Contains("dart-accounts-2-test", derived);
+        Assert.Contains("dart-accounts-3-test", derived);
         Assert.Contains("\"ShortTermFinancialAssets\": 5000", derived);
         Assert.Contains("| 000010 | 가상전자 | 2 | 2 | 1 | 0 |", File.ReadAllText(Path.Combine(Folder, "reports", "filings.md")));
     }
