@@ -772,6 +772,7 @@ public static partial class BacktestCommandLine
                 DailyArchiveOutcome.Added => "더함",
                 DailyArchiveOutcome.Updated => "바꿈",
                 DailyArchiveOutcome.Kept => "둠",
+                DailyArchiveOutcome.SideFilesAdded => "일봉만 더함",
                 _ => "거절"
             };
             output.WriteLine($"  {label}  {item.FileName}: {item.Detail}");
@@ -779,7 +780,8 @@ public static partial class BacktestCommandLine
 
         output.WriteLine(
             $"묶음 {result.Results.Count}개: 더함 {result.Count(DailyArchiveOutcome.Added)}, 바꿈 {result.Count(DailyArchiveOutcome.Updated)}, " +
-            $"이미 있음 {result.Count(DailyArchiveOutcome.Unchanged)}, 둠 {result.Count(DailyArchiveOutcome.Kept)}, 거절 {result.Count(DailyArchiveOutcome.Refused)}.");
+            $"이미 있음 {result.Count(DailyArchiveOutcome.Unchanged)}, 둠 {result.Count(DailyArchiveOutcome.Kept)}, " +
+            $"일봉만 더함 {result.Count(DailyArchiveOutcome.SideFilesAdded)}, 거절 {result.Count(DailyArchiveOutcome.Refused)}.");
         output.WriteLine(result.LocalDays.Count == 0
             ? $"시세 폴더 '{dataDirectory}'에 거래일이 없습니다."
             : $"시세 폴더 '{dataDirectory}': 거래일 {result.LocalDays.Count}일 ({result.LocalDays[0].ToString("yyyy-MM-dd", Invariant)} ~ {result.LocalDays[^1].ToString("yyyy-MM-dd", Invariant)}).");
