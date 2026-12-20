@@ -630,19 +630,43 @@ public static partial class DartDividendParser
             if (!name.Equals("utf-8", StringComparison.OrdinalIgnoreCase)
                 && !name.Equals("utf8", StringComparison.OrdinalIgnoreCase))
             {
-                try
-                {
-                    return Encoding.GetEncoding(name).GetString(bytes);
-                }
-                catch (ArgumentException)
+                var encoding = EncodingNamed(name);
+                if (encoding is null)
                 {
                     error = $"지원하지 않는 인코딩 '{name}' 입니다.";
                     return null;
                 }
+
+                return encoding.GetString(bytes);
             }
         }
 
-        return Encoding.UTF8.GetString(bytes);
+        // No declaration or a utf-8 one: UTF-8 when the bytes are valid UTF-8, cp949 otherwise (DART's older
+        // documents declare utf-8 and are cp949, stonk#121).
+        return DartOldParser.DecodeText(bytes);
+    }
+
+    /// <summary>
+    /// The encoding a document declares. The Korean names are read as cp949 — the superset of EUC-KR that DART's
+    /// documents are written in — and every non-Unicode name is looked up in the code-page provider, which .NET
+    /// (Core/5+) does not consult by itself, so <c>Encoding.GetEncoding("euc-kr")</c> alone fails (stonk#89).
+    /// </summary>
+    internal static Encoding? EncodingNamed(string name)
+    {
+        var key = name.Trim().ToLowerInvariant();
+        if (key is "euc-kr" or "euckr" or "cp949" or "ms949" or "x-windows-949" or "windows-949" or "ks_c_5601-1987" or "ks_c_5601" or "ksc5601" or "korean")
+        {
+            return DartOldParser.Cp949;
+        }
+
+        try
+        {
+            return CodePagesEncodingProvider.Instance.GetEncoding(name) ?? Encoding.GetEncoding(name);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
     }
 
     private static string CleanCell(string raw)
