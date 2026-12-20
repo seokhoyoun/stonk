@@ -200,7 +200,7 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
                     if (official is not null)
                     {
                         Note(result.DataGoVsMinute, day, bar.Symbol, official.Close, lastClose.Value);
-                        if (official.Close != lastClose.Value && lastBar!.Time != DailyCompareDiagnosis.LastRegularMinute)
+                        if (official.Close != lastClose.Value && lastBar!.Time != DailyCompareDiagnosis.LastRegularMinute(day))
                         {
                             result.Diagnosis.DataGoVsMinuteNotAtClose++;
                         }
@@ -420,7 +420,7 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
         text.AppendLine();
         text.AppendLine("읽는 법:");
         text.AppendLine();
-        text.AppendLine("- 공공데이터포털의 종가(`clpr`)는 KRX 정규장 종가입니다. 분봉 파일은 정규장(09:00~15:30)만 담으므로 마지막 봉의 종가는 보통 이것과 같아야 합니다.");
+        text.AppendLine("- 공공데이터포털의 종가(`clpr`)는 KRX 정규장 종가입니다. 분봉 파일은 정규장(보통 09:00~15:30, 장 시간이 다른 날은 docs/market-data.md의 표)만 담으므로 마지막 봉의 종가는 보통 이것과 같아야 합니다. 단 서버는 15:30까지만 받으므로 수능 날(16:30 마감)의 분봉은 마감 봉이 없어 다를 수 있습니다.");
         text.AppendLine("- 결론(이슈 #85): 토스의 국내 일봉 \"종가\"는 정규장 종가가 아니라 정규장 뒤 체결(KRX 시간외 단일가, NXT 애프터마켓)까지 반영한 KRX·NXT 통합 마지막 체결가입니다. 서버의 받기 버그가 아닙니다. 그래서 연구용 도구의 일봉은 정규장 종가(공공데이터포털 일봉, 없는 날은 그날 정규장 분봉으로 만든 값)를 쓰고, 토스 일봉 종가는 정규장 종가 자리에 쓰지 않습니다. 이 보고서의 토스 종가는 \"통합 종가\"로 읽으십시오.");
         text.AppendLine("- 거래량은 견주지 않습니다 (토스 일봉은 모든 매매 구분의 합, 분봉 합과 다름).");
         text.AppendLine("- 위의 까닭으로 설명되지 않는 어긋남(특히 공공데이터포털 ↔ 분봉)은 그 종목·날을 살펴보십시오.");

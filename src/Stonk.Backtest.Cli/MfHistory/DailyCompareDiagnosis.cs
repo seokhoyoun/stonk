@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Stonk.Backtest.Data;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 
@@ -22,8 +23,11 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// </summary>
 public sealed class DailyCompareDiagnosis
 {
-    /// <summary>The regular session's last minute bar starts here (the closing auction's single price).</summary>
-    public static readonly TimeOnly LastRegularMinute = new(15, 30);
+    /// <summary>
+    /// The minute the regular session's last bar starts on <paramref name="date"/> (the closing auction's single price):
+    /// 15:30, on a CSAT day 16:30 (<see cref="KrxSessionDays"/>).
+    /// </summary>
+    public static TimeOnly LastRegularMinute(DateOnly date) => KrxSessionDays.For(date).Close;
 
     /// <summary>Upper bounds (inclusive) of the tick buckets; the last bucket is everything above.</summary>
     public static readonly int[] TickBounds = [1, 2, 5, 10, 30];
@@ -68,7 +72,7 @@ public sealed class DailyCompareDiagnosis
     /// <summary>Per symbol: Toss ↔ data.go.kr pairs, of them with a different close, and days Toss's volume was larger.</summary>
     public Dictionary<string, (int Pairs, int Differ, int MoreVolume)> Symbols { get; } = new(StringComparer.Ordinal);
 
-    /// <summary>data.go.kr ↔ last minute differences whose last minute bar did not start at 15:30.</summary>
+    /// <summary>data.go.kr ↔ last minute differences whose last minute bar did not start at the day's close (15:30, on a CSAT day 16:30).</summary>
     public int DataGoVsMinuteNotAtClose { get; set; }
 
     /// <summary>Notes one Toss ↔ data.go.kr pair of the same day.</summary>
@@ -116,13 +120,14 @@ public sealed class DailyCompareDiagnosis
     /// <summary>Pairs whose Toss close lies within the day's minute bars' lowest low and highest high.</summary>
     public int CloseWithinMinuteRange { get; private set; }
 
-    /// <summary>Pairs with a 15:30 minute bar, and of them those whose open equals the Toss close.</summary>
+    /// <summary>Pairs with a minute bar starting at the day's close (15:30, on a CSAT day 16:30), and of them those whose open equals the Toss close.</summary>
     public (int Pairs, int Equal) OpenOfLastRegularMinute { get; private set; }
 
     /// <summary>Notes the Toss close against every minute bar of the same day (the bars of one symbol).</summary>
     public void NoteMinutes(DailyBar toss, IReadOnlyList<MinuteBar> bars)
     {
         MinutePairs++;
+        var closeMinute = LastRegularMinute(toss.Date);
         var any = false;
         decimal low = decimal.MaxValue, high = decimal.MinValue;
         foreach (var bar in bars)
@@ -133,7 +138,7 @@ public sealed class DailyCompareDiagnosis
             high = Math.Max(high, bar.High);
             var (pairs, hits) = _closeByMinute.GetValueOrDefault(bar.Time);
             _closeByMinute[bar.Time] = (pairs + 1, hits + (equal ? 1 : 0));
-            if (bar.Time == LastRegularMinute)
+            if (bar.Time == closeMinute)
             {
                 var (p, e) = OpenOfLastRegularMinute;
                 OpenOfLastRegularMinute = (p + 1, e + (bar.Open == toss.Close ? 1 : 0));
@@ -239,7 +244,7 @@ public sealed class DailyCompareDiagnosis
 
         var minute = SizesOf(result.DataGoVsMinute);
         lines.Add(string.Create(CultureInfo.InvariantCulture,
-            $"공공데이터포털 ↔ 분봉 어긋남: 날 {minute.Days:N0}, 종목 {minute.SymbolCount:N0}, 한 날 가장 많이 {minute.MostOnOneDay:N0}, 마지막 봉이 15:30이 아님 {DataGoVsMinuteNotAtClose:N0}"));
+            $"공공데이터포털 ↔ 분봉 어긋남: 날 {minute.Days:N0}, 종목 {minute.SymbolCount:N0}, 한 날 가장 많이 {minute.MostOnOneDay:N0}, 마지막 봉이 마감 봉이 아님 {DataGoVsMinuteNotAtClose:N0}"));
         lines.Add($"공공데이터포털 ↔ 분봉 어긋남 크기(호가 단위): {TickLine(minute)}");
         lines.AddRange(DataGoVsMinuteDayLines(result));
         return lines;
@@ -284,7 +289,7 @@ public sealed class DailyCompareDiagnosis
     {
         yield return "토스 종가 ↔ 그날 분봉: "
                      + $"어느 분봉 종가와 같음 {Rate(CloseOfAnyMinute, MinutePairs)}, 분봉 저가~고가 안 {Rate(CloseWithinMinuteRange, MinutePairs)}, "
-                     + $"15:30 봉 시가와 같음 {Rate(OpenOfLastRegularMinute.Equal, OpenOfLastRegularMinute.Pairs)}";
+                     + $"마감 봉 시가와 같음 {Rate(OpenOfLastRegularMinute.Equal, OpenOfLastRegularMinute.Pairs)}";
         var best = BestMinutes(BestMinutesListed);
         yield return "토스 종가와 종가가 같은 분봉이 많은 시각: "
                      + (best.Count == 0
@@ -323,7 +328,7 @@ public sealed class DailyCompareDiagnosis
         text.AppendLine("- 호가 단위는 주식 표(KRX)로 셉니다. ETF처럼 다른 호가 단위를 쓰는 종목은 대략의 수입니다.");
         text.AppendLine("- **칸이 뒤바뀜**: 토스 종가가 공공데이터포털의 시가·고가·저가 중 하나와 거의 늘 같으면 받는 코드가 다른 칸을 종가로 읽은 것입니다.");
         text.AppendLine("- **장 마감 뒤 체결**: 토스 시가·고가·저가는 공공데이터포털과 같은데 종가만 다르면, 토스 종가는 정규장 종가가 아니라 장 마감 뒤(KRX 시간외 단일가 16:00~18:00, NXT 애프터마켓 ~20:00)의 마지막 체결가입니다. 이때 토스 종가가 정규장 저가~고가 밖인 경우도 조금 나오고, 그날 어느 분봉 종가와도 맞지 않는 경우가 많습니다. 거래량이 같은 쌍과 NXT로 안 보이는 종목에서도 그렇다면 NXT가 아니라 KRX 시간외 단일가입니다.");
-        text.AppendLine("- **장중 스냅숏**: 토스 종가가 특정 시각(예: 15:19, 접속매매 마지막) 분봉 종가와 유독 잘 맞으면 그 시각의 가격을 종가로 받은 것입니다. 15:30 봉이 가장 잘 맞아야 정상입니다.");
-        text.AppendLine("- **공공데이터포털 ↔ 분봉**: 어긋남이 몇 날에 몰려 있거나 마지막 봉이 15:30이 아니면 그날 분봉이 덜 받힌 것입니다. 여러 날에 고루 1~2틱이면 종가 단일가와 마지막 분봉의 차이입니다.");
+        text.AppendLine("- **장중 스냅숏**: 토스 종가가 특정 시각(예: 15:19, 접속매매 마지막) 분봉 종가와 유독 잘 맞으면 그 시각의 가격을 종가로 받은 것입니다. 마감 봉(15:30, 수능 날 16:30)이 가장 잘 맞아야 정상입니다.");
+        text.AppendLine("- **공공데이터포털 ↔ 분봉**: 어긋남이 몇 날에 몰려 있거나 마지막 봉이 마감 봉(15:30, 수능 날 16:30)이 아니면 그날 분봉이 덜 받힌 것입니다 (서버가 15:30까지만 받으므로 수능 날의 분봉은 16:30 마감 봉이 없습니다). 여러 날에 고루 1~2틱이면 종가 단일가와 마지막 분봉의 차이입니다.");
     }
 }
