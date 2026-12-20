@@ -243,8 +243,10 @@ public static class ResearchCommandLine
           mf-history dividends [--top-n N] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
                               raw/dart/dividends/ 의 공시 원문을 파싱하고, 받아 둔 KRX 거래일 달력으로 배당락일(기준일 전 거래일)을
                               계산하며 [기재정정]을 병합해(최초 공시일 유지) derived/adjustments/dividends.csv 에 씁니다.
-                              feeds/ 가 있으면 마법공식 상위 N(기본 30)의 연도별 배당락 종목·일 수와 깜깜이 배당 수를
-                              reports/dividends.md 에 적습니다. 부르는 것은 없습니다.
+                              달력이 모르는 날을 거친 배당락일은 평일·고정 공휴일로 추정하고 ex-date-estimated 를 붙입니다.
+                              reports/dividends.md 에 오류 문구별 건수, 공시 연도별 파싱 수, ex_date/disclosed_date 연도 분포,
+                              원문 인코딩별 수를 적고, feeds/ 가 있으면 마법공식 상위 N(기본 30)의 연도별 배당락 종목·일 수와
+                              깜깜이 배당 수도 적습니다. 부르는 것은 없습니다.
           mf-history adjustments [--data <시세 폴더>] [--top-n N] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
                               --datago 로 받아 둔 시세에서 가격 조정 계수 r = (clpr − vs) / 앞 거래일 clpr 가 1이 아닌 날만
                               derived/adjustments/factors.csv 에 씁니다 (docs/price-adjustment-format.md). derived/adjustments/dividends.csv
