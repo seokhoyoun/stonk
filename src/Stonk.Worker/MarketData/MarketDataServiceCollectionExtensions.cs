@@ -26,6 +26,11 @@ public static class MarketDataServiceCollectionExtensions
             sp.GetRequiredService<MarketDataStorage>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<MarketDataDiskGuard>>()));
         services.AddSingleton<TradingDayLog>();
+        // When each day's regular session ended (issue #85): the calendar's recorded close, else the configured one.
+        services.AddSingleton<Stonk.Core.MarketData.IRegularSessionCloses>(sp => new ServerRegularSessionCloses(
+            sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<Stonk.Core.Models.RiskConfig>>(),
+            sp.GetRequiredService<TradingDayLog>(),
+            sp.GetService<IMarketCalendar>()));
         services.AddSingleton<DataOutbox>();
         services.AddSingleton<MinuteBarRecorder>();
         services.AddSingleton<IMinuteBarSink>(sp => sp.GetRequiredService<MinuteBarRecorder>());
@@ -46,7 +51,8 @@ public static class MarketDataServiceCollectionExtensions
             sp.GetRequiredService<IDailyBarClient>(),
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<DailyBars>>(),
-            () => HeldSymbols(sp)));
+            () => HeldSymbols(sp),
+            sp.GetRequiredService<Stonk.Core.MarketData.IRegularSessionCloses>()));
 
         // Off unless MarketData:BasePriceEstimateEnabled (docs/holding-period.md 5.4, H3).
         services.AddSingleton<Stonk.Core.MarketData.IPriceAdjustmentSource, FilePriceAdjustmentSource>();
@@ -59,7 +65,8 @@ public static class MarketDataServiceCollectionExtensions
             sp.GetRequiredService<IRiskGuard>(),
             sp.GetRequiredService<TimeProvider>(),
             sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<MorningBasePrices>>(),
-            () => HeldSymbols(sp)));
+            () => HeldSymbols(sp),
+            sp.GetRequiredService<Stonk.Core.MarketData.IRegularSessionCloses>()));
         services.AddSingleton<IMorningBasePriceGate>(sp => sp.GetRequiredService<MorningBasePrices>());
 
         services.AddSingleton<MarketDataService>();

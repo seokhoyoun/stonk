@@ -6,8 +6,9 @@ using Stonk.Worker.MarketData;
 namespace Stonk.Worker.Services;
 
 /// <summary>
-/// The server's daily bars (<c>market-data/daily/</c>, <see cref="DailyBars"/>) as the trading rule sees them in its
-/// context (docs/holding-period.md H5): finished days only, adjusted to the morning of the trading day with the table of
+/// The server's daily bars (<see cref="DailyBars"/>) as the trading rule sees them in its context (docs/holding-period.md
+/// H5), with the regular-session close (<see cref="RegularDailyBars"/>: data.go.kr's, else the server's minute bars',
+/// else Toss's; issue #85): finished days only, adjusted to the morning of the trading day with the table of
 /// the <see cref="IPriceAdjustmentSource"/>. It only reads, and only when <c>MarketData:DailyBarsEnabled</c> is on;
 /// otherwise a rule sees no daily bars and a holding's trading-day count is known only on the day it was bought.
 /// </summary>
@@ -47,8 +48,10 @@ public sealed class LiveDailyBarHistory
             {
                 try
                 {
-                    var store = _storage.DailyStore;
-                    history = Directory.Exists(store.RootDirectory) ? DailyBarHistory.FromStore(store, _adjustments.Current) : null;
+                    // The regular-session close (issue #85): data.go.kr's, else the server's minute bars', else Toss's.
+                    history = Directory.Exists(_storage.DailyDirectory) || Directory.Exists(_storage.DailyDataGoDirectory)
+                        ? new RegularDailyBars(_storage).History(_adjustments.Current)
+                        : null;
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                 {

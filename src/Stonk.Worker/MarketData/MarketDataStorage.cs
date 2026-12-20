@@ -11,6 +11,9 @@ namespace Stonk.Worker.MarketData;
 /// research PC's list until their own archives are confirmed uploaded (<see cref="ExtraBars"/>).
 /// <c>daily/</c> (only with <c>MarketData:DailyBarsEnabled</c>) holds the daily bars, one file per day
 /// (<see cref="DailyBars"/>, docs/daily-bar-format.md); it has its own window, apart from <c>minute/</c>.
+/// Next to it, <c>daily-minute/</c> holds the same days' regular-session bars made from the server's own minute bars and
+/// <c>daily-datago/</c> the data.go.kr daily bars a person copies in; the trading side reads the three together
+/// (<see cref="RegularDailyBars"/>, issue #85).
 /// </summary>
 public sealed class MarketDataStorage
 {
@@ -18,6 +21,8 @@ public sealed class MarketDataStorage
     public const string StateFolder = "state";
     public const string ExtraFolder = "extra";
     public const string DailyFolder = "daily";
+    public const string DailyMinuteFolder = "daily-minute";
+    public const string DailyDataGoFolder = "daily-datago";
     public const string BasePricesFolder = "base-prices";
 
     private readonly MarketDataOptions _options;
@@ -40,6 +45,16 @@ public sealed class MarketDataStorage
     public string DailyDirectory => Path.Combine(_options.DataDirectory, DailyFolder);
 
     public DailyBarStore DailyStore => new(DailyDirectory, DailyBarFile.SourceTossDaily);
+
+    /// <summary>The regular-session bars made from the server's minute bars (<see cref="RegularDailyBars"/>).</summary>
+    public string DailyMinuteDirectory => Path.Combine(_options.DataDirectory, DailyMinuteFolder);
+
+    public DailyBarStore DailyMinuteStore => new(DailyMinuteDirectory, DailyBarFile.SourceMinuteBars);
+
+    /// <summary>data.go.kr daily bars (the research PC's <c>derived/daily/</c> files), copied in by a person.</summary>
+    public string DailyDataGoDirectory => Path.Combine(_options.DataDirectory, DailyDataGoFolder);
+
+    public DailyBarStore DailyDataGoStore => new(DailyDataGoDirectory, DailyBarFile.SourceDataGoKr);
 
     /// <summary>Morning base-price estimates (<see cref="MorningBasePrices"/>); made only when that is on.</summary>
     public string BasePricesDirectory => Path.Combine(_options.DataDirectory, BasePricesFolder);

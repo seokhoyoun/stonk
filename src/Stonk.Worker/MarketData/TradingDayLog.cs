@@ -130,6 +130,26 @@ public sealed class TradingDayLog
         return File.Exists(path) ? File.GetLastWriteTimeUtc(path) : null;
     }
 
+    /// <summary>
+    /// The end of the regular session the exchange calendar reported for <paramref name="date"/> when the worker saw
+    /// the day open, or <c>null</c> when it was not recorded (or the record cannot be read). Never throws.
+    /// </summary>
+    public TimeOnly? RecordedRegularClose(DateOnly date)
+    {
+        try
+        {
+            var record = _current is { } c && c.Date == date ? c : TryRead(date);
+            return record?.Session is { Status: TradingDaySession.StatusOpen, RegularClose: { } close }
+                   && TimeOnly.TryParseExact(close, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var time)
+                ? time
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
     private TradingDayRecord? TryRead(DateOnly date) => TradingDayRecordFile.TryRead(GetPath(date), date);
 
     private static TradingDaySession ToSession(TradingDay day, string timeZoneId) => day.Status switch

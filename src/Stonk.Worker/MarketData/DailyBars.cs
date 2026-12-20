@@ -29,6 +29,9 @@ namespace Stonk.Worker.MarketData;
 ///   <c>404</c> (delisted) is noted once. Nothing is thrown to the caller, so the minute bars' own back-off
 ///   never starts because of a daily bar.
 /// - What each symbol was last fetched up to is kept in <c>state/daily-bars.json</c>.
+/// - Toss's daily close is the last trade after the regular session (issue #85), so when a run is done, and once a day,
+///   the regular-session bars are made from the server's own minute bars into <c>daily-minute/</c>
+///   (<see cref="RegularDailyBars"/>); the trading side reads those, not Toss's close.
 /// </summary>
 public sealed class DailyBars
 {
@@ -52,6 +55,7 @@ public sealed class DailyBars
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<DailyBars> _logger;
     private readonly Func<IReadOnlyList<string>> _heldSymbols;
+    private readonly RegularDailyBars _regular;
 
     private readonly Queue<string> _queue = new();
     private readonly Dictionary<string, int> _failures = new(StringComparer.Ordinal);
@@ -67,6 +71,7 @@ public sealed class DailyBars
     /// <param name="heldSymbols">
     /// The symbols held right now (the order records' and the virtual account's positions); read once per plan.
     /// </param>
+    /// <param name="closes">When each day's regular session ended (the closing bar to fold to); 15:30 when not given.</param>
     public DailyBars(
         IOptions<MarketDataOptions> options,
         IOptions<RiskConfig> riskConfig,
@@ -74,7 +79,8 @@ public sealed class DailyBars
         IDailyBarClient client,
         TimeProvider timeProvider,
         ILogger<DailyBars> logger,
-        Func<IReadOnlyList<string>>? heldSymbols = null)
+        Func<IReadOnlyList<string>>? heldSymbols = null,
+        IRegularSessionCloses? closes = null)
     {
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _risk = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value;
@@ -83,6 +89,7 @@ public sealed class DailyBars
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _heldSymbols = heldSymbols ?? (() => []);
+        _regular = new RegularDailyBars(storage, closes);
     }
 
     public bool Enabled => _options.DailyBarsEnabled;
@@ -298,6 +305,7 @@ public sealed class DailyBars
         _fetchedInPlan++;
         if (_queue.Count == 0)
         {
+            FoldRegular();
             Generation++;
             _logger.LogInformation(
                 "Daily bars up to {Through:yyyy-MM-dd} are stored: {Fetched} symbol(s) fetched in this run.", through, _fetchedInPlan);
@@ -315,15 +323,47 @@ public sealed class DailyBars
         }
 
         _retentionDoneOn = today;
+        FoldRegular();
         if (_options.DailyBarsKeepDays <= 0)
         {
             return;
         }
 
-        var deleted = _storage.DailyStore.DeleteBefore(today.AddDays(-_options.DailyBarsKeepDays));
+        var oldestKept = today.AddDays(-_options.DailyBarsKeepDays);
+        var deleted = _storage.DailyStore.DeleteBefore(oldestKept) + _regular.DeleteBefore(oldestKept);
         if (deleted > 0)
         {
             _logger.LogInformation("Daily bars: deleted {Count} day file(s) older than {Days} days.", deleted, _options.DailyBarsKeepDays);
+        }
+    }
+
+    /// <summary>
+    /// The regular-session bars of the stored days from the server's minute bars (issue #85), for the symbols that do
+    /// not have one yet; then one line on how many symbol-days are still read with Toss's close.
+    /// </summary>
+    private void FoldRegular()
+    {
+        int added, rows, days;
+        try
+        {
+            added = _regular.FoldMissing();
+            (rows, days) = _regular.CountTossCloses();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            _logger.LogWarning(
+                "Daily bars: the regular-session bars could not be made ({Error}); tried again with the next run. The trading loop is not affected.",
+                ex.Message);
+            return;
+        }
+
+        if (added > 0 || rows > 0)
+        {
+            _logger.LogInformation(
+                "Daily bars: {Added} regular-session bar(s) made from the recorded minute bars into {Directory}. " +
+                "{Rows} symbol-day(s) on {Days} day(s) have no regular-session close on the server (no final minute bars) and are read " +
+                "with Toss's close until data.go.kr's daily files are copied into {DataGo} (docs/daily-bar-format.md).",
+                added, _storage.DailyMinuteDirectory, rows, days, _storage.DailyDataGoDirectory);
         }
     }
 

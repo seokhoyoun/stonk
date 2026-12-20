@@ -209,6 +209,8 @@
 │   │       └── 005930.csv
 │   ├── extra/                       # 연구용 PC의 목록으로 받은 빠진 분봉 (ExtraBarsEnabled를 켰을 때만, 올라간 것이 확인되면 지움)
 │   ├── daily/2026-12-16.csv         # 그날 기록 종목들의 토스 일봉 (DailyBarsEnabled를 켰을 때만, daily-bar-format.md)
+│   ├── daily-minute/2026-12-16.csv  # 같은 날 정규장 분봉을 접은 일봉 (매매 판단의 정규장 종가, 이슈 #85)
+│   ├── daily-datago/                # 공공데이터포털 일봉 (사람이 넣을 때만)
 │   └── state/
 │       ├── extra.json               # 빠진 분봉 목록의 종목·날마다 받은 결과와 쓴 묶음 (켰을 때만)
 │       ├── backfill.json            # 과거 분봉을 물었는데 봉이 없던 종목·날

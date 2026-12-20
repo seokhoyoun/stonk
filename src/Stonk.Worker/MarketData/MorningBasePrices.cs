@@ -41,6 +41,7 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
     private readonly TimeProvider _timeProvider;
     private readonly ILogger<MorningBasePrices> _logger;
     private readonly Func<IReadOnlyList<string>> _heldSymbols;
+    private readonly IRegularSessionCloses _closes;
 
     private readonly object _gateLock = new();
     private readonly Queue<string> _queue = new();
@@ -65,8 +66,10 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
         IRiskGuard riskGuard,
         TimeProvider timeProvider,
         ILogger<MorningBasePrices> logger,
-        Func<IReadOnlyList<string>>? heldSymbols = null)
+        Func<IReadOnlyList<string>>? heldSymbols = null,
+        IRegularSessionCloses? closes = null)
     {
+        _closes = closes ?? FixedRegularSessionCloses.Standard;
         _options = (options ?? throw new ArgumentNullException(nameof(options))).Value;
         _risk = (riskConfig ?? throw new ArgumentNullException(nameof(riskConfig))).Value;
         _storage = storage ?? throw new ArgumentNullException(nameof(storage));
@@ -582,11 +585,17 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
         }
     }
 
+    /// <summary>
+    /// The regular-session close of the symbol's last day before <paramref name="today"/> (issue #85): the last day the
+    /// server has the symbol in its minute bars or daily bars, and on it the closing bar of the final minute bars
+    /// (<see cref="RegularSessionBars.ClosingBar"/>), else the regular-session daily bar (data.go.kr's, else the one made
+    /// from the minute bars). <c>null</c> when that day's regular-session close is not known: Toss's daily close is the
+    /// last trade after the session and an older day's close is not yesterday's, so neither stands in for it.
+    /// </summary>
     private decimal? FindPreviousClose(string symbol, DateOnly today)
     {
-        DateOnly? bestDate = null;
-        decimal? bestClose = null;
-
+        DateOnly? minuteDate = null;
+        MinuteBarFileContent? minuteContent = null;
         try
         {
             if (Directory.Exists(_storage.MinuteDirectory))
@@ -602,8 +611,8 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
                     var content = store.TryRead(date, symbol);
                     if (content is { Bars.Count: > 0 })
                     {
-                        bestDate = date;
-                        bestClose = content.Bars[^1].Close;
+                        minuteDate = date;
+                        minuteContent = content;
                         break;
                     }
                 }
@@ -611,34 +620,31 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or MinuteBarFormatException)
         {
-            // Read-only lookup; ignore and try daily store below.
+            // Read-only lookup; ignore and try the daily bars below.
         }
 
+        RegularDailyBar? daily = null;
+        DateOnly? dailyDate = null;
         try
         {
-            if (Directory.Exists(_storage.DailyDirectory))
+            var regular = new RegularDailyBars(_storage);
+            foreach (var date in regular.Dates().Reverse())
             {
-                var daily = _storage.DailyStore;
-                foreach (var date in daily.ListDates().Reverse())
+                if (date >= today)
                 {
-                    if (date >= today)
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
-                    if (bestDate is not null && date <= bestDate.Value)
-                    {
-                        break;
-                    }
+                if (minuteDate is not null && date < minuteDate.Value)
+                {
+                    break;
+                }
 
-                    var content = daily.TryRead(date);
-                    var bar = content?.Bars.FirstOrDefault(b => b.Symbol == symbol);
-                    if (bar is not null)
-                    {
-                        bestDate = date;
-                        bestClose = bar.Close;
-                        break;
-                    }
+                if (regular.Day(date) is { } bars && bars.TryGetValue(symbol, out var bar))
+                {
+                    daily = bar;
+                    dailyDate = date;
+                    break;
                 }
             }
         }
@@ -647,7 +653,15 @@ public sealed class MorningBasePrices : IMorningBasePriceGate
             // Read-only lookup; ignore.
         }
 
-        return bestClose;
+        // The latest day the symbol is seen on decides; a later daily row means the minute file is not the last day.
+        if (minuteContent is not null && (dailyDate is null || dailyDate <= minuteDate)
+            && minuteContent.Source != MinuteBarFile.SourceTossCandlesLive
+            && RegularSessionBars.ClosingBar(minuteContent.Bars, _closes.CloseOf(minuteDate!.Value)) is { } closing)
+        {
+            return closing.Close;
+        }
+
+        return daily is { IsTossClose: false } && (minuteDate is null || dailyDate >= minuteDate) ? daily.Bar.Close : null;
     }
 
     private DateOnly? FindPreviousBarDate(string symbol, DateOnly date)
