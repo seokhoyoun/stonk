@@ -23,10 +23,12 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// UTF-8 is read as cp949. Consolidated or separate is the section a statement stands in ("연결재무제표",
 /// "재무제표", "별도재무제표", "(개별)재무제표"), not its title (a separate statement's title has no prefix); outside
 /// those sections a "연결" title is consolidated and any other separate. Summaries ("요약…") and notes ("…주석") are
-/// not read. The title (재무상태표, 대차대조표, 손익계산서, 포괄손익계산서; letter-spaced in 2010) stands in a small
-/// table or paragraph before the statement's table, with the unit (원, 천원, 백만원, 억원).</item>
+/// not read. The title (재무상태표, 대차대조표, 손익계산서, 포괄손익계산서; letter-spaced in 2010; 2010's template
+/// "재무상태표(대차대조표)") stands in a small table or paragraph before the statement's table, with the unit (원,
+/// 천원, 백만원, 억원); small tables without amounts between them (the periods and the unit) are passed over.</item>
 /// <item>Consolidated first, separate when the filing has no complete consolidated statements (the rule of the
-/// 2015-on statements).</item>
+/// 2015-on statements): every file of the ZIP is read until complete consolidated statements are found, since 2010's
+/// consolidated statements are only in the attached 연결감사보고서.</item>
 /// </list>
 /// </summary>
 public static partial class DartOldParser
@@ -46,8 +48,15 @@ public static partial class DartOldParser
         public bool Complete => HasBalance && HasIncome;
     }
 
-    /// <summary>What one file gave: the statements chosen (null when none complete), the common shares issued (document only), why not.</summary>
-    public sealed record Reading(Statements? Chosen, long? CommonShares, string? Problem);
+    /// <summary>
+    /// What one file gave: the statements chosen (null when none complete), the common shares issued (document only),
+    /// why no statements, and why no shares (document only; null when they were found).
+    /// </summary>
+    public sealed record Reading(Statements? Chosen, long? CommonShares, string? Problem, string? SharesProblem = null);
+
+    public const string SharesNoHeading = "원문에 \"주식의 총수\" 글이 없음";
+    public const string SharesNoColumn = "\"주식의 총수\" 뒤 표에 보통주 칸이 없음";
+    public const string SharesNoRow = "보통주 칸은 있으나 발행주식의 총수 줄(Ⅳ, 또는 Ⅱ·Ⅲ)이 없거나 0";
 
     // ---- text ----
 
@@ -255,23 +264,23 @@ public static partial class DartOldParser
         return Choose(consolidated, separate, null);
     }
 
-    private static Reading Choose(Statements? consolidated, Statements? separate, long? shares)
+    private static Reading Choose(Statements? consolidated, Statements? separate, long? shares, string? sharesProblem = null)
     {
         if (consolidated is { Complete: true })
         {
-            return new Reading(consolidated, shares, null);
+            return new Reading(consolidated, shares, null, sharesProblem);
         }
 
         if (separate is { Complete: true })
         {
-            return new Reading(separate, shares, null);
+            return new Reading(separate, shares, null, sharesProblem);
         }
 
         var partial = consolidated is { Lines.Count: > 0 } ? consolidated : separate;
         var problem = partial is null || partial.Lines.Count == 0
             ? "재무상태표·손익계산서를 찾지 못함"
             : !partial.HasBalance ? "재무상태표 금액이 없음" : "손익계산서 금액이 없음";
-        return new Reading(null, shares, problem);
+        return new Reading(null, shares, problem, sharesProblem);
     }
 
     private static XDocument? LoadXml(byte[] bytes)
@@ -502,16 +511,27 @@ public static partial class DartOldParser
 
         var found = new Dictionary<(string Fs, string Statement), List<Line>>();
         long? shares = null;
+        string? sharesProblem = null;
         foreach (var (_, bytes) in files)
         {
             var tokens = Tokens(DecodeText(bytes));
-            shares ??= CommonShares(tokens);
+            if (shares is null)
+            {
+                var (fileShares, why) = CommonShares(tokens);
+                shares = fileShares;
+                sharesProblem = fileShares is not null ? null
+                    : why == SharesNoHeading && sharesProblem is not null ? sharesProblem // an attachment without the table says less than the report
+                    : why;
+            }
+
             foreach (var (key, lines) in StatementsOf(tokens))
             {
                 found.TryAdd(key, lines);
             }
 
-            if (Complete("CFS") || (Complete("OFS") && !found.Keys.Any(k => k.Fs == "CFS")))
+            // Only complete consolidated statements end the search: 2010's reports carry the separate statements in
+            // the body ("XI. 재무제표 등") and the consolidated ones in the attached 연결감사보고서 only.
+            if (Complete("CFS"))
             {
                 break;
             }
@@ -525,7 +545,7 @@ public static partial class DartOldParser
             return lines.Count == 0 ? null : new Statements(fs, lines);
         }
 
-        return Choose(Of("CFS"), Of("OFS"), shares);
+        return Choose(Of("CFS"), Of("OFS"), shares, sharesProblem);
     }
 
     /// <summary>The headings (TITLE, short paragraphs) and tables of one document, in order; paragraphs inside tables are the table's.</summary>
@@ -683,8 +703,12 @@ public static partial class DartOldParser
         };
     }
 
-    /// <summary>The statement a title names (BS, IS, CIS) and its prefix (연결, 별도, 개별 or none); null when it names none.</summary>
-    private static (string Statement, string Prefix)? TitleOf(string text)
+    /// <summary>
+    /// The statement a title names (BS, IS, CIS) and its prefix (연결, 별도, 개별 or none); null when it names none.
+    /// The first name counts; a second in parentheses is the old name 2010's template carries
+    /// (<c>재무상태표(대차대조표)</c>).
+    /// </summary>
+    public static (string Statement, string Prefix)? TitleOf(string text)
     {
         var m = StatementTitle().Match(Plain(text));
         if (!m.Success)
@@ -701,7 +725,7 @@ public static partial class DartOldParser
         return (statement, m.Groups["p"].Value);
     }
 
-    [GeneratedRegex(@"^(?:\d{1,2}[\.\)]|[가-하][\.\)])?(?<p>연결|별도|개별)?(?<s>재무상태표|대차대조표|포괄손익계산서|손익계산서)(?:\(계속\)|\(요약\))?$")]
+    [GeneratedRegex(@"^(?:\d{1,2}[\.\)]|[가-하][\.\)])?(?<p>연결|별도|개별)?(?<s>재무상태표|대차대조표|포괄손익계산서|손익계산서)(?:\((?:연결|별도|개별)?(?:재무상태표|대차대조표|포괄손익계산서|손익계산서)\))?(?:\(계속\)|\(요약\))?$")]
     private static partial Regex StatementTitle();
 
     /// <summary>The multiplier of a unit note (<c>(단위 : 백만원)</c>), or null when the text has none.</summary>
@@ -776,7 +800,9 @@ public static partial class DartOldParser
                     lastUnit = unit;
                 }
 
-                if (title is not null || grid.Count <= 2)
+                // Without amounts it is a heading block (periods, the company, the unit: 2010's title stands alone
+                // before such a block), so the title waits for the statement's table after it.
+                if (title is not null || grid.Count <= 2 || !grid.Any(r => r.Skip(1).Any(c => ParseAmount(c) is not null)))
                 {
                     continue;
                 }
@@ -905,9 +931,11 @@ public static partial class DartOldParser
     /// The common shares issued at the period end, from "주식의 총수": the 보통주 column of "발행주식의 총수"
     /// (Ⅳ, issued less retired), else of "현재까지 발행한 주식의 총수" less "현재까지 감소한 주식의 총수". Null when not found.
     /// </summary>
-    private static long? CommonShares(List<Token> tokens)
+    private static (long? Shares, string? Problem) CommonShares(List<Token> tokens)
     {
         var after = false;
+        var heading = false;
+        var column = false;
         var tables = 0;
         foreach (var token in tokens)
         {
@@ -915,7 +943,7 @@ public static partial class DartOldParser
             {
                 if (Plain(token.Text).Contains("주식의총수", StringComparison.Ordinal))
                 {
-                    after = true;
+                    after = heading = true;
                     tables = 0;
                 }
 
@@ -928,11 +956,13 @@ public static partial class DartOldParser
             }
 
             var grid = token.Grid;
-            var column = grid.Take(4).SelectMany(r => r.Select((c, i) => (c, i))).Where(x => Plain(x.c) == "보통주").Select(x => (int?)x.i).FirstOrDefault();
-            if (column is not { } col)
+            var common = grid.Take(4).SelectMany(r => r.Select((c, i) => (c, i))).Where(x => IsCommonHeader(x.c)).Select(x => (int?)x.i).FirstOrDefault();
+            if (common is not { } col)
             {
                 continue;
             }
+
+            column = true;
 
             decimal? Row(Func<string, bool> name) =>
                 grid.FirstOrDefault(r => r.Count > col && r.Take(Math.Min(col, 2)).Any(c => name(HeadingText(c)))) is { } row ? ParseAmount(row[col]) : null;
@@ -945,11 +975,18 @@ public static partial class DartOldParser
 
             if (issued is { } shares && shares > 0)
             {
-                return (long)shares;
+                return ((long)shares, null);
             }
         }
 
-        return null;
+        return (null, !heading ? SharesNoHeading : !column ? SharesNoColumn : SharesNoRow);
+    }
+
+    /// <summary>The common shares' column head: 보통주, also 보통주식 and 보통주(주) (spaces dropped), not 우선주 or a total.</summary>
+    private static bool IsCommonHeader(string cell)
+    {
+        var p = Plain(cell);
+        return p == "보통주" || (p.StartsWith("보통주", StringComparison.Ordinal) && p.Length <= 7 && !p.Contains("우선", StringComparison.Ordinal) && !p.Contains("합계", StringComparison.Ordinal));
     }
 
     // ---- the answer kept ----

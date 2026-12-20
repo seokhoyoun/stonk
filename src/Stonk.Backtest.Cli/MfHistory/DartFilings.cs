@@ -316,6 +316,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         var fromCorrection = ok.Count(p => p.ValuesFromCorrection == true);
         var annual = ok.Where(p => p.ReprtCode == "11011").ToList();
         var noQuarter = annual.Where(p => p.QuarterProblem is not null).ToList();
+        var annualOnly = noQuarter.Count(p => p.End.Year <= HistoryBuild.LastAnnualOnlyFiscalYear);
         var notSplit = ok.Count(p => p.BalanceSheetSplit == false);
         var cis = ok.Count(p => p.IncomeStatement == "CIS");
         var outOfOrder = ok.Where(p => p.IncomeOutOfOrder == true).ToList();
@@ -326,7 +327,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         {
             string.Create(inv, $"계정 맞추기: 회사 {all.Count:N0}개, (회사, 기간) {periods.Count:N0}개 가운데 재무제표를 읽은 것 {ok.Count:N0}개 (계정 표 {table.Version}, {table.Source})"),
             string.Create(inv, $"  계정 표 빈칸 비율 {Pct(blankCells, cells)} ({blankCells:N0} / {cells:N0}칸), 필수 줄(영업이익·유동자산·유동부채)을 못 찾은 칸 {blankRequired:N0}"),
-            string.Create(inv, $"  값이 정정본의 것인 기간 {fromCorrection:N0}개 (P3: 정정 접수일부터 씀), 4분기 3개월 영업이익을 못 만든 사업보고서 {noQuarter.Count:N0} / {annual.Count:N0}"),
+            string.Create(inv, $"  값이 정정본의 것인 기간 {fromCorrection:N0}개 (P3: 정정 접수일부터 씀), 4분기 3개월 영업이익을 못 만든 사업보고서 {noQuarter.Count:N0} / {annual.Count:N0} (그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 {annualOnly:N0}: 분기보고서를 받지 않는 해라 예상된 것, build는 연간 영업이익을 TTM으로 씀)"),
             string.Create(inv, $"  필수 줄을 못 찾은 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.Blank!.Any(required.Contains))):N0}개 (회사마다의 수는 보고서에)")
         };
 
@@ -348,6 +349,8 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         {
             md.AppendLine(inv, $"  - {g.Key}: {g.Count():N0}");
         }
+
+        md.AppendLine(inv, $"  - 그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 (`fetch --dart-old`의 사업보고서, 분기보고서는 받지 않음: 예상된 것이고 `build`는 연간 영업이익을 TTM으로 씀): {annualOnly:N0}; 그 뒤: {noQuarter.Count - annualOnly:N0}");
 
         md.AppendLine(inv, $"- 오늘({today:yyyy-MM-dd})의 피드에 쓸 수 있는 최근 기간은 접수일 규칙 `--filing-lag-days {filingLagDays}`(접수일 ≤ 그날 − {filingLagDays}일)로 셉니다");
         md.AppendLine();

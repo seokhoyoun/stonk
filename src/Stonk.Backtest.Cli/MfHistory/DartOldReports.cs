@@ -26,6 +26,12 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
 {
     public const string ReportPath = "reports/dart-old.md";
     public const string MissingPath = "state/old-missing.json";
+
+    /// <summary>Every version not read, with its corp code and receipt number: for the private issue only, never the public one.</summary>
+    public const string UnreadablePath = "reports/dart-old-unreadable.tsv";
+
+    /// <summary>Why no common shares when there is no document to read them from.</summary>
+    public const string SharesNoDocument = "원문 파일 없음";
     public const int FirstYear = 2010;
     public const int LastYear = 2014;
     public static readonly DateOnly ListFrom = new(FirstYear, 1, 1);
@@ -73,7 +79,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         Pending
     }
 
-    private sealed record VersionResult(Period Period, DartCompanies.Filing Version, Outcome Outcome, string? FsDiv, long? Shares, string? Problem, bool XbrlMissing);
+    private sealed record VersionResult(Period Period, DartCompanies.Filing Version, Outcome Outcome, string? FsDiv, long? Shares, string? Problem, bool XbrlMissing, string? SharesProblem = null);
 
     public async Task<int> RunAsync(DateOnly today, CancellationToken ct)
     {
@@ -106,6 +112,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         SaveMissing();
         var report = Report(companies.Count, noList, results);
         store.WriteAtomic(ReportPath, Encoding.UTF8.GetBytes(report.Markdown));
+        store.WriteAtomic(UnreadablePath, Encoding.UTF8.GetBytes(UnreadableList(results)));
         foreach (var line in report.Console)
         {
             output.WriteLine(line);
@@ -274,7 +281,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         {
             store.WriteGzipAtomic(answerFile, DartOldParser.ToAnswer(corp, version.RceptNo, period.End.Year, read.Source!, statements, read.Shares));
             return new VersionResult(period, version, read.Source == DartOldParser.SourceXbrl ? Outcome.Xbrl : Outcome.Document,
-                statements.FsDiv, read.Shares, null, xbrl.Missing);
+                statements.FsDiv, read.Shares, null, xbrl.Missing, read.SharesProblem);
         }
 
         if (store.Exists(answerFile))
@@ -285,23 +292,24 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         var outcome = xbrl.Pending || document.Pending ? Outcome.Pending
             : xbrl.Missing && document.Missing ? Outcome.NoFile
             : Outcome.Unreadable;
-        return new VersionResult(period, version, outcome, null, read.Shares, read.Problem, xbrl.Missing);
+        return new VersionResult(period, version, outcome, null, read.Shares, read.Problem, xbrl.Missing, read.SharesProblem);
     }
 
     /// <summary>What one version's files say: XBRL when it gives complete statements, else the document's tables; the shares from the document.</summary>
-    public static (DartOldParser.Statements? Chosen, string? Source, long? Shares, string? Problem) Read(Period period, DartCompanies.Filing version, byte[]? xbrl, byte[]? document)
+    public static (DartOldParser.Statements? Chosen, string? Source, long? Shares, string? Problem, string? SharesProblem) Read(Period period, DartCompanies.Filing version, byte[]? xbrl, byte[]? document)
     {
         var fromDocument = document is null ? null : DartOldParser.ReadDocument(document);
         var fromXbrl = xbrl is null ? null : DartOldParser.ReadXbrl(xbrl, period.End);
         var shares = fromDocument?.CommonShares;
+        var sharesProblem = fromDocument is null ? SharesNoDocument : fromDocument.CommonShares is null ? fromDocument.SharesProblem ?? fromDocument.Problem : null;
         if (fromXbrl?.Chosen is { } x)
         {
-            return (x, DartOldParser.SourceXbrl, shares, null);
+            return (x, DartOldParser.SourceXbrl, shares, null, sharesProblem);
         }
 
         if (fromDocument?.Chosen is { } d)
         {
-            return (d, DartOldParser.SourceDocument, shares, null);
+            return (d, DartOldParser.SourceDocument, shares, null, sharesProblem);
         }
 
         var problems = new List<string>();
@@ -315,7 +323,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
             problems.Add("원문: " + pd);
         }
 
-        return (null, null, shares, problems.Count == 0 ? null : string.Join("; ", problems));
+        return (null, null, shares, problems.Count == 0 ? null : string.Join("; ", problems), sharesProblem);
     }
 
     private sealed record FileResult(byte[]? Body, bool Missing, bool Pending);
@@ -459,6 +467,24 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
 
         md.AppendLine();
         var unreadable = results.Where(r => r.Outcome == Outcome.Unreadable).ToList();
+        var years = Enumerable.Range(FirstYear, LastYear - FirstYear + 1).ToList();
+        if (unreadable.Count > 0)
+        {
+            md.AppendLine("## 못 읽은 판의 까닭별 수 (전체)");
+            md.AppendLine();
+            md.AppendLine(inv, $"못 읽은 판 {unreadable.Count:N0}개 모두. 고유번호·접수번호가 든 전체 목록은 `{UnreadablePath}`에 있습니다 (비공개 자료에만 붙임).");
+            md.AppendLine();
+            ReasonTable(md, "까닭", unreadable.GroupBy(r => r.Problem ?? "-"), years);
+        }
+
+        var noSharesList = results.Where(r => Read(r) && r.Shares is null).ToList();
+        if (noSharesList.Count > 0)
+        {
+            md.AppendLine("## 보통주 수를 못 찾은 판의 까닭별 수 (재무를 읽은 판)");
+            md.AppendLine();
+            ReasonTable(md, "까닭", noSharesList.GroupBy(r => (r.Version.Correction ? "정정·첨부추가본: " : "원래 보고서: ") + (r.SharesProblem ?? "-")), years);
+        }
+
         if (unreadable.Count > 0)
         {
             md.AppendLine("## 못 읽은 판 (앞 50개, 읽기 규칙을 고칠 곳)");
@@ -475,6 +501,36 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
 
         return new ReportText(md.ToString(), console);
     }
+
+    /// <summary>A table of counts by reason, all years and each year, most first.</summary>
+    private static void ReasonTable(StringBuilder md, string head, IEnumerable<IGrouping<string, VersionResult>> groups, List<int> years)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        md.AppendLine(inv, $"| {head} | 전체 | {string.Join(" | ", years)} |");
+        md.AppendLine("| --- | --- |" + string.Concat(years.Select(_ => " --- |")));
+        foreach (var g in groups.OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal))
+        {
+            md.AppendLine(inv, $"| {Cell(g.Key)} | {g.Count():N0} | {string.Join(" | ", years.Select(y => g.Count(r => r.Period.End.Year == y).ToString("N0", inv)))} |");
+        }
+
+        md.AppendLine();
+    }
+
+    /// <summary>Every version not read: corp code, year, receipt number, report, filed, reason (tab separated, UTF-8).</summary>
+    private static string UnreadableList(List<VersionResult> results)
+    {
+        var sb = new StringBuilder();
+        sb.Append("corp_code\tyear\trcept_no\treport\tfiled\treason\n");
+        foreach (var r in results.Where(r => r.Outcome == Outcome.Unreadable))
+        {
+            sb.Append(CultureInfo.InvariantCulture,
+                $"{r.Period.CorpCode}\t{r.Period.End:yyyy.MM}\t{r.Version.RceptNo}\t{Tsv(r.Version.ReportName)}\t{r.Version.Filed:yyyy-MM-dd}\t{Tsv(r.Problem ?? "-")}\n");
+        }
+
+        return sb.ToString();
+    }
+
+    private static string Tsv(string text) => text.Replace('\t', ' ').ReplaceLineEndings(" ");
 
     private (int Files, long Bytes) Size()
     {
