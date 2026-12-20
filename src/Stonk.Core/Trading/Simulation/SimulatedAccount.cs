@@ -516,11 +516,20 @@ public sealed class SimulatedAccount
     }
 
     /// <summary>A market sell of everything held, waiting for the bar after <paramref name="signalTime"/>.</summary>
-    public IReadOnlyList<SimulatedOrder> AddFlattenOrders(DateOnly date, TimeOnly signalTime)
+    /// <param name="sameDayOnly">
+    /// Sell only the holdings bought same-day (docs/holding-period.md 6.1, 7.1): a holding of a multi-day style is carried
+    /// over night. Off by default: everything is sold, as before.
+    /// </param>
+    public IReadOnlyList<SimulatedOrder> AddFlattenOrders(DateOnly date, TimeOnly signalTime, bool sameDayOnly = false)
     {
         var added = new List<SimulatedOrder>();
         foreach (var position in _book.Positions)
         {
+            if (sameDayOnly && !IsSameDay(position.Symbol))
+            {
+                continue;
+            }
+
             var order = new SimulatedOrder(
                 ++_sequence,
                 new OrderRequest(position.Symbol, OrderSide.Sell, OrderType.Market, position.Quantity, Reason: "End-of-day flatten"),
@@ -541,7 +550,8 @@ public sealed class SimulatedAccount
     /// day's last close moved against the sale (the symbol had no bar after the
     /// flatten time).
     /// </summary>
-    public IReadOnlyList<SimulatedOutcome> CloseDay(DateOnly date, TimeOnly marketClose, bool flatten)
+    /// <param name="sameDayOnly">With <paramref name="flatten"/>, sell only the same-day holdings (see <see cref="AddFlattenOrders"/>).</param>
+    public IReadOnlyList<SimulatedOutcome> CloseDay(DateOnly date, TimeOnly marketClose, bool flatten, bool sameDayOnly = false)
     {
         var outcomes = new List<SimulatedOutcome>();
         foreach (var order in _pending.Where(o => !o.IsFlatten))
@@ -556,9 +566,14 @@ public sealed class SimulatedAccount
             return outcomes;
         }
 
-        foreach (var holding in _book.Positions)
+        foreach (var holding in _book.Positions.ToList())
         {
             var symbol = holding.Symbol;
+            if (sameDayOnly && !IsSameDay(symbol))
+            {
+                continue;
+            }
+
             var reference = _lastPrice.TryGetValue(symbol, out var last) ? last : holding.AveragePrice;
             var price = KrxTickSize.StepDown(reference, _fills.AdverseTicks);
             var time = _lastBarTimeToday.TryGetValue(symbol, out var lastBarTime) ? lastBarTime : marketClose;
@@ -574,6 +589,30 @@ public sealed class SimulatedAccount
 
         return outcomes;
     }
+
+    /// <summary>
+    /// What the holdings would bring if all were sold now (docs/holding-period.md 8.2, 청산 가치): cash, unsettled
+    /// proceeds and recognized dividends, plus each holding at its last price moved <paramref name="adverseTicks"/> ticks
+    /// down the KRX grid, less the sell commission and tax. With nothing held it is the equity.
+    /// </summary>
+    public decimal LiquidationValue(int adverseTicks)
+    {
+        var value = _cash + _unsettledProceeds + ReceivableDividends;
+        foreach (var position in _book.Positions)
+        {
+            var reference = _lastPrice.GetValueOrDefault(position.Symbol, position.AveragePrice);
+            var price = KrxTickSize.StepDown(reference, adverseTicks);
+            var amount = price * position.Quantity;
+            value += amount - _costs.Commission(amount) - _costs.SellTax(amount);
+        }
+
+        return value;
+    }
+
+    /// <summary>The holding style of the holding in <paramref name="symbol"/>, or <c>null</c> when nothing is held.</summary>
+    public HoldingStyle? HoldingStyleOf(string symbol) => _book.QuantityOf(symbol) > 0 ? _book.HoldingOf(symbol)?.Style ?? HoldingStyle.SameDay : null;
+
+    private bool IsSameDay(string symbol) => (_book.HoldingOf(symbol)?.Style ?? HoldingStyle.SameDay) == HoldingStyle.SameDay;
 
     /// <summary>The account as a rule sees it: cash, holdings at their last price, today's realized profit and loss.</summary>
     public AccountBalance BuildBalance(DateTimeOffset retrievedAt)

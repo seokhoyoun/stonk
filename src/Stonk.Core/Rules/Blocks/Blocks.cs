@@ -15,6 +15,15 @@ public sealed record BlockDay(IReadOnlyList<MinuteBar> Bars, decimal? PreviousCl
 {
     /// <summary>The bar being judged.</summary>
     public MinuteBar Last => Bars[^1];
+
+    /// <summary>
+    /// Finished daily bars up to yesterday, adjusted to this morning (docs/holding-period.md 4.2), for daily blocks.
+    /// Empty when none are known. Minute blocks do not read it.
+    /// </summary>
+    public IReadOnlyList<DailyBar> DailyBars { get; init; } = [];
+
+    /// <summary>The symbol's rank in today's feed, or <c>null</c>, for <c>mf-rank</c>.</summary>
+    public int? Rank { get; init; }
 }
 
 /// <summary>

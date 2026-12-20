@@ -64,4 +64,16 @@ public sealed record StrategyContext(
     /// as losses. <c>null</c> when nothing is held.
     /// </summary>
     public decimal? DividendAdjustedAveragePrice { get; init; }
+
+    /// <summary>
+    /// True when a feed was used today, so <see cref="Rank"/> <c>null</c> means "not in the feed" rather than "not known"
+    /// (docs/holding-period.md 4.3: a rank exit sells nothing when the feed is missing or stale).
+    /// </summary>
+    public bool RanksKnown { get; init; }
+
+    /// <summary>
+    /// The trading day before today, or <c>null</c> when it is not known. A rebalance day is the first trading day of a
+    /// month or week (docs/holding-period.md 4.3), told by comparing today with this day.
+    /// </summary>
+    public DateOnly? PreviousTradingDay { get; init; }
 }

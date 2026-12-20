@@ -69,7 +69,9 @@ public static class StrategyContextFactory
             BoughtOn = boughtOn,
             DaysHeld = boughtOn is { } b && day is not null ? day.TradingDaysSince(b) : null,
             Holding = holding?.Style,
-            DividendAdjustedAveragePrice = dividendAdjustedAverage
+            DividendAdjustedAveragePrice = dividendAdjustedAverage,
+            RanksKnown = day?.RanksKnown ?? false,
+            PreviousTradingDay = day?.PreviousTradingDay
         };
     }
 

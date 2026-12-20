@@ -98,7 +98,8 @@ dotnet run --project src/Stonk.Backtest.Cli -- run \
 | `--cost-rounding <방식>` | `ceiling` | 원 미만 처리: `ceiling`(올림) 또는 `floor`(버림) |
 | `--spread-ticks <N>` | `1` | 호가 차이로 잃는 틱 수 |
 | `--slippage-ticks <N>` | `0` | 미끄러짐으로 더 잃는 틱 수 |
-| `--flatten-at <HH:mm\|off>` | `15:15` | 이 시각부터 규칙을 부르지 않고 전량 매도. `off`면 다음 날로 넘깁니다 |
+| `--flatten-at <HH:mm\|off>` | `15:15` | 이 시각부터 규칙을 부르지 않고 **당일 보유**를 전량 매도. `off`면 다음 날로 넘깁니다. 형식 3 레시피의 여러 날 보유(`days`, `rebalance`, `open`)는 팔지 않고 넘깁니다 ([holding-period.md](holding-period.md) 7.1) |
+| `--daily <폴더>` | (없음) | `run`. 일봉 폴더(`mf-history daily-bars`의 `derived/daily`). 시세 폴더에 서버 일봉(`YYYY-MM-DD/daily.csv`)이 있으면 그 종목은 그것을 씁니다. 규칙은 날마다 어제까지의 끝난 일봉을 그날 아침 기준으로 고쳐 봅니다 (`--adjustments`의 분할·배당 계수, [holding-period.md](holding-period.md) 4.2·5.3·5.6) |
 | `--proceeds <방식>` | `same-day` | 판 돈을 다시 쓰는 때: `same-day` 또는 `next-day` |
 | `--adjustments <파일>` | (없음) | `run`과 `search`. 가격 조정 계수 표([price-adjustment-format.md](price-adjustment-format.md)). 표가 덮는 날(마지막 줄의 날까지)은 전일 종가가 그날 **기준가**입니다 ([holding-period.md](holding-period.md)의 5.5, H4). 날을 넘긴 보유를 계수 날에 고칩니다: 수량 ÷ r, 평균 매수가 × r, 단주는 기준가로 현금 정산 (12.1). 없거나 표 밖의 날은 앞 기록일의 종가를 쓰고, 그날 시가가 거기서 ±30% 밖이면 그날은 전일 종가를 주지 않습니다 |
 | `--target-daily-return <비율>` | `0.01` | 견줄 하루 수익률 잣대 (1%) |
@@ -263,7 +264,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 
 ### 장 마감 전 정리
 
-기본으로 켜져 있습니다 (`--flatten-at 15:15`). 끝난 시각이 15:15 이상인 첫 봉에서(보통 15:14 봉이 끝날 때) 엔진이 걸려 있는 주문을 모두 취소하고 보유 전량의 시장가 매도를 냅니다. 그 매도는 다음 봉(15:15 봉)의 시가에서 불리한 쪽으로 체결됩니다. 그 뒤로 그날은 규칙을 부르지 않습니다.
+기본으로 켜져 있습니다 (`--flatten-at 15:15`). 끝난 시각이 15:15 이상인 첫 봉에서(보통 15:14 봉이 끝날 때) 엔진이 걸려 있는 주문을 모두 취소하고 보유 전량의 시장가 매도를 냅니다. 형식 3 레시피가 여러 날 보유 방식(`days`, `rebalance`, `open`)으로 산 보유는 팔지 않고 넘기며, 그 보유는 다음 날 감시 종목에 없어도 규칙에 묻습니다 ([holding-period.md](holding-period.md) 6.4, 7.1). 그 매도는 다음 봉(15:15 봉)의 시가에서 불리한 쪽으로 체결됩니다. 그 뒤로 그날은 규칙을 부르지 않습니다.
 
 - 그 종목의 뒤 봉이 없으면 그날 마지막 종가에서 불리한 쪽으로 옮긴 값에 판 것으로 칩니다. 보고서가 이런 체결을 따로 셉니다 (`FlattenAtLastClose`).
 - 정리가 켜져 있으면 보유는 다음 날로 넘어가지 않습니다. `off`면 넘기고, 날마다 마지막 종가로 평가합니다.

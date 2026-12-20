@@ -8,6 +8,7 @@ using Stonk.Core.Feeds;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
+using Stonk.Core.Strategies;
 
 namespace Stonk.Backtest.Cli;
 
@@ -103,6 +104,7 @@ public static partial class BacktestCommandLine
         var from = options.Date("from");
         var to = options.Date("to");
         var adjustmentsPath = options.Value("adjustments");
+        var dailyPath = options.Value("daily");
         var common = CommonOptions.Read(options);
 
         var parameters = options.Parameters();
@@ -137,7 +139,8 @@ public static partial class BacktestCommandLine
                 throw new UsageException("--param 은 --recipe 와 함께 쓸 수 없습니다. 규칙의 숫자는 레시피에서만 옵니다.");
             }
 
-            var read = RecipeFile.Read(recipePath);
+            // Format 3 (a holding, docs/holding-period.md 4.1) is read here before the worker learns it (H8).
+            var read = RecipeFile.Read(recipePath, acceptHoldingFormat: true);
             recipe = read.Recipe ?? throw new InvalidOperationException($"레시피를 쓸 수 없습니다: {read.Problem}");
         }
 
@@ -158,9 +161,25 @@ public static partial class BacktestCommandLine
         var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
 
         // A bundle (or an unpacked bundle) is checked against its manifest before anything runs.
+        if (dailyPath is not null && !Directory.Exists(dailyPath))
+        {
+            throw new UsageException($"--daily 폴더 '{dailyPath}'가 없습니다.");
+        }
+
         if (recipe is not null)
         {
             output.WriteLine($"레시피: {recipe.Describe()}");
+            if (recipe.Blocks?.Holding is { IsMultiDay: true } holding)
+            {
+                output.WriteLine(
+                    $"  보유 방식 {Core.Rules.Blocks.HoldingCatalog.NameOf(holding.Kind)}: 정리(--flatten-at)는 당일 보유만 팝니다. 이 레시피의 보유는 날을 넘깁니다. " +
+                    $"매수 한 번은 평가 금액 ÷ targetPositions({holding.TargetPositions})도 넘지 않습니다.");
+                if (dailyPath is null)
+                {
+                    output.WriteLine("  --daily 가 없어 일봉이 없습니다: 일봉 블록은 거짓이고, 손절·추적 손절·목표 수익은 판단하지 않습니다.");
+                }
+            }
+
             output.WriteLine(
                 $"  매수 한 번의 크기는 Risk:MaxSingleOrderAmount ({risk.MaxSingleOrderAmount.ToString("N0", Invariant)}원)와 주문 가능 현금 가운데 작은 쪽입니다. " +
                 "레시피의 유효 기간은 서버에서만 봅니다. 여기서는 --from/--to 의 기간을 돌립니다.");
@@ -173,8 +192,9 @@ public static partial class BacktestCommandLine
 
         // The factor table (docs/price-adjustment-format.md): a position carried over a split or rights day is adjusted.
         var adjustments = LoadAdjustments(adjustmentsPath, output);
+        var dailyBars = dailyPath is null ? null : LoadDailyBars(data.BarsDirectory, dailyPath, adjustments, output);
         var engine = new BacktestEngine(
-            new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings, adjustments: adjustments);
+            new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings, dailyBars, adjustments);
         var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
 
         var summaryText = ReportWriter.WriteAll(outDirectory, result, registration?.IsFrameworkCheck ?? false);
@@ -338,6 +358,36 @@ public static partial class BacktestCommandLine
             $"가격 조정 계수 표: {path} ({adjustments.Count:N0}행, {adjustments.LastDate:yyyy-MM-dd}까지). 전일 종가는 그 날까지 기준가이고, " +
             "날을 넘긴 보유는 계수 날에 수량·평균 매수가를 고칩니다 (단주는 기준가로 현금 정산).");
         return adjustments;
+    }
+
+    /// <summary>
+    /// The daily bars of <c>--daily</c> (docs/holding-period.md 5.7, 7.1): the data.go.kr files of the folder
+    /// (<c>mf-history daily-bars</c>), and the server's Toss daily bars where <c>import-days</c> brought them (they win
+    /// per symbol). Read when a rule first looks, adjusted to each morning by the factor table.
+    /// </summary>
+    private static DailyBarHistory LoadDailyBars(string minuteData, string dailyFolder, PriceAdjustments? adjustments, TextWriter output)
+    {
+        var sources = new DailyBarSources(minuteData, dailyFolder);
+        var dates = new DailyBarStore(dailyFolder, DailyBarFile.SourceDataGoKr).ListDates().ToHashSet();
+        if (Directory.Exists(minuteData))
+        {
+            foreach (var folder in Directory.EnumerateDirectories(minuteData))
+            {
+                if (DateOnly.TryParseExact(Path.GetFileName(folder), "yyyy-MM-dd", Invariant, DateTimeStyles.None, out var date)
+                    && File.Exists(DailyBarSources.TossPath(minuteData, date)))
+                {
+                    dates.Add(date);
+                }
+            }
+        }
+
+        output.WriteLine(
+            $"일봉: {dailyFolder} 와 시세 폴더의 서버 일봉, {dates.Count:N0}일. 규칙은 그날 아침 기준으로 고친 어제까지의 일봉을 봅니다" +
+            (adjustments is null ? " (--adjustments 가 없어 분할·배당을 고치지 않습니다)." : "."));
+        return new DailyBarHistory(
+            dates,
+            date => sources.Read(date).ToDictionary(p => p.Key, p => p.Value.Bar, StringComparer.Ordinal),
+            adjustments);
     }
 
     /// <summary>
@@ -987,7 +1037,8 @@ public static partial class BacktestCommandLine
           --out <폴더>               보고서를 쓸 폴더. 필수.
           --strategy <이름>          규칙 이름 (strategies 명령으로 확인). --recipe 와 둘 중 하나.
           --recipe <파일>            레시피 파일 (docs/recipes.md). 워커와 같은 검사로 읽고 같은 규칙
-                                     클래스를 돌립니다. 레시피의 유효 기간은 보지 않습니다.
+                                     클래스를 돌립니다. 레시피의 유효 기간은 보지 않습니다. 형식 3(보유 방식,
+                                     docs/holding-period.md 4.1)도 읽습니다 (서버는 아직 읽지 않음, H8).
           --cash <원>                시작 금액. 필수.
           --from, --to <YYYY-MM-DD>  돌릴 기간 (없으면 시세가 있는 모든 날).
           --symbols <a,b,c>          고정 감시 종목.
@@ -1003,9 +1054,14 @@ public static partial class BacktestCommandLine
           --cost-rounding <방식>     원 미만 처리: ceiling(올림, 기본) | floor(버림).
           --spread-ticks <N>         호가 차이로 잃는 틱 수 (기본 1).
           --slippage-ticks <N>       미끄러짐으로 더 잃는 틱 수 (기본 0).
-          --flatten-at <HH:mm|off>   이 시각부터 규칙을 부르지 않고 전량 매도. off 면 넘깁니다.
+          --flatten-at <HH:mm|off>   이 시각부터 규칙을 부르지 않고 당일 보유를 전량 매도. off 면 넘깁니다.
+                                     형식 3 레시피의 여러 날 보유(days, rebalance, open)는 팔지 않고 넘깁니다.
                                      없으면 --risk-settings 의 Risk:MarketSession:FlattenTime (기본 15:15) 을 씁니다.
           --proceeds <방식>          판 돈을 다시 쓰는 때: same-day(기본) | next-day.
+          --daily <폴더>             일봉 폴더(mf-history daily-bars 의 derived/daily). 시세 폴더에 서버 일봉
+                                     (YYYY-MM-DD/daily.csv)이 있으면 그 종목은 그것을 씁니다. 규칙은 날마다
+                                     어제까지의 끝난 일봉을 그날 아침 기준으로 고쳐 봅니다 (일봉 블록, 날을 넘기는
+                                     청산, docs/holding-period.md 4.2·4.3). 없으면 일봉이 없습니다.
           --adjustments <파일>       가격 조정 계수 표(factors.csv, mf-history adjustments). 표가 덮는 날
                                      (마지막 줄의 날까지)은 전일 종가가 그날 기준가입니다. 날을 넘긴
                                      보유를 계수 날(분할·권리락)에 고칩니다: 수량 ÷ r, 평균 매수가 × r,

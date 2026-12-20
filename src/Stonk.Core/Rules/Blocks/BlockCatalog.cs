@@ -17,7 +17,15 @@ public sealed record EntryBlockSetting(string Block, IReadOnlyDictionary<string,
 public sealed record BlockRuleSetting(
     IReadOnlyList<EntryBlockSetting> Entry,
     IReadOnlyDictionary<string, decimal> ExitNumbers,
-    IReadOnlyList<string> OptionalExits);
+    IReadOnlyList<string> OptionalExits)
+{
+    /// <summary>
+    /// The holding of recipe format 3 (docs/holding-period.md 4.1), or <c>null</c> for format 2: same-day, the three
+    /// exit numbers required, no daily blocks. With a holding the exit numbers are the ones its style takes, all
+    /// optional but <c>exitByMinute</c> for same-day.
+    /// </summary>
+    public HoldingSetting? Holding { get; init; }
+}
 
 /// <summary>An entry block type: its name, family, numbers and how to make it.</summary>
 public sealed class EntryBlockType
@@ -35,8 +43,10 @@ public sealed class EntryBlockType
         IReadOnlyList<RuleNumber> numbers,
         Func<IReadOnlyDictionary<string, decimal>, RuleSettings, EntryBlock> create,
         bool standsAlone = true,
-        Func<IReadOnlyDictionary<string, decimal>, int, string?>? checkWithExit = null)
+        Func<IReadOnlyDictionary<string, decimal>, int, string?>? checkWithExit = null,
+        bool isDaily = false)
     {
+        IsDaily = isDaily;
         Name = name;
         Family = family;
         Description = description;
@@ -55,6 +65,12 @@ public sealed class EntryBlockType
     public IReadOnlyList<RuleNumber> Numbers { get; }
 
     public bool StandsAlone { get; }
+
+    /// <summary>
+    /// True for a daily block (docs/holding-period.md 4.2): it reads the finished daily bars and the feed rank, never
+    /// today's minute bars. Only recipe format 3 (a combination with a holding) may use one.
+    /// </summary>
+    public bool IsDaily { get; }
 
     /// <summary>Why the numbers are not a valid setting of this block, or <c>null</c>.</summary>
     public string? Check(IReadOnlyDictionary<string, decimal> numbers) => BlockCatalog.CheckNumbers($"block {Name}", Numbers, numbers);
@@ -99,6 +115,14 @@ public static class BlockCatalog
     public const string RsiRebound = "rsi-rebound";
     public const string VolumeSurge = "volume-surge";
     public const string TimeWindow = "time-window";
+
+    /// <summary>The daily blocks' names (docs/holding-period.md 4.2).</summary>
+    public const string MfRank = "mf-rank";
+    public const string DailyBreakout = "daily-breakout";
+    public const string AboveMovingAverage = "above-ma";
+    public const string Momentum = "momentum";
+    public const string DailyRsiRebound = "daily-rsi-rebound";
+    public const string Pullback = "pullback";
 
     /// <summary>The optional exits' names.</summary>
     public const string PreviousCloseTarget = "previous-close-target";
@@ -213,6 +237,63 @@ public static class BlockCatalog
                 : null)
     ];
 
+    // Daily blocks (docs/holding-period.md 4.2, ranges 초안). Kept apart from EntryTypes: the search and recipe format 2
+    // know only minute blocks, and the search's block-definition fingerprint is made of EntryTypes.
+    private static readonly IReadOnlyList<EntryBlockType> DailyEntryTypes =
+    [
+        new EntryBlockType(
+            MfRank,
+            MfRank,
+            "마법공식 순위: 오늘 쓰는 피드(그날 장 시작 전에 만들어진 것)에서 순위가 topN 이내일 때 참. 피드에 없거나 피드가 없으면 거짓.",
+            [new RuleNumber("topN", 5m, 50m, true, "best feed rank that is still true")],
+            (n, _) => new MfRankBlock((int)n["topN"]),
+            isDaily: true),
+        new EntryBlockType(
+            DailyBreakout,
+            DailyBreakout,
+            "신고가 돌파: 어제 종가가 그 앞 lookbackDays일의 종가 가운데 가장 높은 값보다 높을 때 참. 일봉이 lookbackDays+1개 없으면 거짓.",
+            [new RuleNumber("lookbackDays", 20m, 250m, true, "number of daily closes before yesterday that yesterday's close must top")],
+            (n, _) => new DailyBreakoutBlock((int)n["lookbackDays"]),
+            isDaily: true),
+        new EntryBlockType(
+            AboveMovingAverage,
+            AboveMovingAverage,
+            "이동평균 위로: 어제 종가가 period일 단순 이동평균 위로 올라섰을 때(그저께는 위가 아니었음) 참. 일봉이 period+1개 없으면 거짓.",
+            [new RuleNumber("period", 10m, 200m, true, "number of daily closes in the simple moving average")],
+            (n, _) => new AboveMovingAverageBlock((int)n["period"]),
+            isDaily: true),
+        new EntryBlockType(
+            Momentum,
+            Momentum,
+            "모멘텀: 어제 종가가 lookbackDays일 전 종가보다 minReturnPercent% 이상 높을 때 참. 일봉이 lookbackDays+1개 없으면 거짓.",
+            [
+                new RuleNumber("lookbackDays", 20m, 250m, true, "how many daily bars back the return is measured from"),
+                new RuleNumber("minReturnPercent", 0m, 100m, false, "least rise of yesterday's close over that close, in percent")
+            ],
+            (n, _) => new MomentumBlock((int)n["lookbackDays"], n["minReturnPercent"]),
+            isDaily: true),
+        new EntryBlockType(
+            DailyRsiRebound,
+            DailyRsiRebound,
+            "일봉 과매도 탈출: 일봉 종가의 RSI(와일더, period일)가 그저께 level 아래였다가 어제 level 이상일 때 참. 일봉이 period+2개 없으면 거짓.",
+            [
+                new RuleNumber("period", 5m, 30m, true, "number of daily bars of the RSI (Wilder's smoothing)"),
+                new RuleNumber("level", 15m, 45m, false, "RSI level the daily RSI must rise through")
+            ],
+            (n, _) => new DailyRsiReboundBlock((int)n["period"], n["level"]),
+            isDaily: true),
+        new EntryBlockType(
+            Pullback,
+            Pullback,
+            "고점에서 빠짐: 어제 종가가 lookbackDays일 최고 종가보다 dropPercent% 이상 낮을 때 참. 일봉이 lookbackDays+1개 없으면 거짓.",
+            [
+                new RuleNumber("lookbackDays", 20m, 250m, true, "number of daily closes (yesterday's included) whose highest is the reference"),
+                new RuleNumber("dropPercent", 5m, 50m, false, "least fall of yesterday's close under that high, in percent")
+            ],
+            (n, _) => new PullbackBlock((int)n["lookbackDays"], n["dropPercent"]),
+            isDaily: true)
+    ];
+
     private static readonly IReadOnlyList<ExitBlockType> ExitTypes =
     [
         new ExitBlockType(
@@ -225,13 +306,29 @@ public static class BlockCatalog
             _ => new VwapTargetExit())
     ];
 
+    /// <summary>The minute entry blocks (format 2, the search).</summary>
     public static IReadOnlyList<EntryBlockType> Entries => EntryTypes;
+
+    /// <summary>The daily entry blocks (docs/holding-period.md 4.2): only with a holding (recipe format 3).</summary>
+    public static IReadOnlyList<EntryBlockType> DailyEntries => DailyEntryTypes;
 
     public static IReadOnlyList<ExitBlockType> OptionalExits => ExitTypes;
 
     public static bool TryGetEntry(string name, out EntryBlockType type)
     {
         type = EntryTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.Ordinal))!;
+        return type is not null;
+    }
+
+    /// <summary>A minute or a daily entry block by name (recipe format 3).</summary>
+    public static bool TryGetAnyEntry(string name, out EntryBlockType type)
+    {
+        if (TryGetEntry(name, out type))
+        {
+            return true;
+        }
+
+        type = DailyEntryTypes.FirstOrDefault(t => string.Equals(t.Name, name, StringComparison.Ordinal))!;
         return type is not null;
     }
 
@@ -258,6 +355,7 @@ public static class BlockCatalog
             return $"a block combination needs 1 to {MaxEntryBlocks} entry blocks (got {setting.Entry.Count})";
         }
 
+        var holding = setting.Holding;
         var types = new List<EntryBlockType>();
         foreach (var entry in setting.Entry)
         {
@@ -266,9 +364,13 @@ public static class BlockCatalog
                 return "an entry block needs a name and numbers";
             }
 
-            if (!TryGetEntry(entry.Block, out var type))
+            EntryBlockType type;
+            var known = holding is null ? TryGetEntry(entry.Block, out type) : TryGetAnyEntry(entry.Block, out type);
+            if (!known)
             {
-                return $"unknown entry block {entry.Block}";
+                return holding is null && TryGetAnyEntry(entry.Block, out _)
+                    ? $"entry block {entry.Block} is a daily block; it needs a holding (recipe format 3)"
+                    : $"unknown entry block {entry.Block}";
             }
 
             if (type.Check(entry.Numbers) is { } problem)
@@ -289,17 +391,27 @@ public static class BlockCatalog
             return $"entry block(s) {string.Join(", ", types.Select(t => t.Name))} cannot be used alone";
         }
 
-        if (CheckNumbers("the exit", ExitNumbers, setting.ExitNumbers) is { } exitProblem)
+        if (holding is not null)
         {
-            return exitProblem;
-        }
-
-        var exitBy = (int)setting.ExitNumbers[ExitBy.Name];
-        for (var i = 0; i < types.Count; i++)
-        {
-            if (types[i].CheckWithExit(setting.Entry[i].Numbers, exitBy) is { } problem)
+            if (HoldingCatalog.Check(holding, types, setting.Entry, setting.ExitNumbers, setting.OptionalExits) is { } holdingProblem)
             {
-                return problem;
+                return holdingProblem;
+            }
+        }
+        else
+        {
+            if (CheckNumbers("the exit", ExitNumbers, setting.ExitNumbers) is { } exitProblem)
+            {
+                return exitProblem;
+            }
+
+            var exitBy = (int)setting.ExitNumbers[ExitBy.Name];
+            for (var i = 0; i < types.Count; i++)
+            {
+                if (types[i].CheckWithExit(setting.Entry[i].Numbers, exitBy) is { } problem)
+                {
+                    return problem;
+                }
             }
         }
 
@@ -331,7 +443,7 @@ public static class BlockCatalog
 
         var entries = setting.Entry.Select(e =>
         {
-            TryGetEntry(e.Block, out var type);
+            TryGetAnyEntry(e.Block, out var type);
             return type.Create(e.Numbers, settings);
         }).ToList();
         var exits = setting.OptionalExits.Select(name =>
@@ -339,6 +451,11 @@ public static class BlockCatalog
             TryGetExit(name, out var type);
             return type.Create(settings);
         }).ToList();
+
+        if (setting.Holding is { } holding)
+        {
+            return new BlockRule(entries, holding, setting.ExitNumbers, exits, settings);
+        }
 
         return new BlockRule(
             entries,

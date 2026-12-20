@@ -16,6 +16,19 @@ public sealed record WatchlistSelection(IReadOnlyList<string> Symbols, string Or
     /// come from a feed. A rule sees it as <see cref="Core.Models.StrategyContext.Rank"/>.
     /// </summary>
     public IReadOnlyDictionary<string, int>? Ranks { get; init; }
+
+    /// <summary>The as-of date of the feed the list came from, or <c>null</c> when it did not come from a feed.</summary>
+    public DateOnly? FeedAsOf { get; init; }
+
+    /// <summary>A feed older than this many calendar days is stale: its ranks are not used (docs/holding-period.md 4.3, 9).</summary>
+    public const int MaxFeedAgeDays = 5;
+
+    /// <summary>
+    /// The ranks a rule may use on <paramref name="tradingDate"/>: <see cref="Ranks"/>, or <c>null</c> when the feed is
+    /// more than <see cref="MaxFeedAgeDays"/> days old (nothing is bought by rank, nothing sold by rank).
+    /// </summary>
+    public IReadOnlyDictionary<string, int>? RanksOn(DateOnly tradingDate) =>
+        FeedAsOf is { } asOf && tradingDate.DayNumber - asOf.DayNumber > MaxFeedAgeDays ? null : Ranks;
 }
 
 /// <summary>
@@ -129,6 +142,26 @@ public sealed class AllDataSymbolsWatchlist : IWatchlistSource
 }
 
 /// <summary>
+/// Feed ranks given per trading day (a made-up feed for tests and probes): the watched symbols are the ranked ones of
+/// rank <c>topN</c> or better, best first, and a rule sees every rank of the day. A day without ranks watches nothing.
+/// </summary>
+public sealed class RankedWatchlist(IReadOnlyDictionary<DateOnly, IReadOnlyDictionary<string, int>> ranks, int topN) : IWatchlistSource
+{
+    public WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData)
+    {
+        if (!ranks.TryGetValue(tradingDate, out var day))
+        {
+            return new WatchlistSelection([], "no-feed");
+        }
+
+        var symbols = day.Where(r => r.Value <= topN).OrderBy(r => r.Value).ThenBy(r => r.Key, StringComparer.Ordinal).Select(r => r.Key).ToList();
+        return new WatchlistSelection(symbols.AsReadOnly(), "ranks") { Ranks = day, FeedAsOf = tradingDate };
+    }
+
+    public string Describe() => $"날짜별 순위 {ranks.Count}일의 상위 {topN}종목.";
+}
+
+/// <summary>
 /// The Malphite feed as it stood on the morning of each trading day: of the feed
 /// files in a folder, the newest one generated before that day's market open.
 /// A feed generated later is never used for an earlier day.
@@ -229,7 +262,8 @@ public sealed class DatedFeedWatchlist : IWatchlistSource
             symbols,
             "feed " + chosen.AsOfDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + " (" + chosen.Producer + ")")
         {
-            Ranks = RanksOf(chosen)
+            Ranks = RanksOf(chosen),
+            FeedAsOf = chosen.AsOfDate
         };
     }
 
