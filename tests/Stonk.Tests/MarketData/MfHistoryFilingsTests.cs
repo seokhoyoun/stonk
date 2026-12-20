@@ -245,6 +245,62 @@ public sealed class MfHistoryFilingsTests : IDisposable
     }
 
     [Fact]
+    public void IncomeLinesOutOfStatementOrder_YieldNoHoldingAdjustment()
+    {
+        // stonk#56 (케이씨): OpenDART's ord grouped the standard ids, operating income first and 수익 just before the
+        // equity-method line below operating income. Read by place, that line stood under revenue.
+        var reading = AccountTable.BuiltIn().Read(
+        [
+            L("CIS", "dart_OperatingIncomeLoss", "영업이익(손실)", 100),
+            L("CIS", "dart_OtherGains", "기타이익", 5),
+            L("CIS", "dart_TotalSellingGeneralAdministrativeExpenses", "판매비와관리비", 60),
+            L("CIS", "ifrs-full_CostOfSales", "매출원가", 640),
+            L("CIS", "ifrs-full_FinanceIncome", "금융수익", 7),
+            L("CIS", "ifrs-full_GrossProfit", "매출총이익", 160),
+            L("CIS", "ifrs-full_Revenue", "수익", 800),
+            L("CIS", "ifrs-full_ShareOfProfitLossOfAssociatesAndJointVenturesAccountedForUsingEquityMethod", "지분법 적용대상인 관계기업과 공동기업의 당기순손익에 대한 지분", 50)
+        ]);
+
+        Assert.True(reading.IncomeOutOfOrder);
+        Assert.Equal(100m, reading.Amounts["OperatingIncome"]);
+        Assert.False(reading.Amounts.ContainsKey("EquityMethodIncomeInRevenue"));
+        Assert.False(reading.Amounts.ContainsKey("FinancialIncomeInRevenue"));
+        Assert.False(reading.Amounts.ContainsKey("EquityMethodLossInCost"));
+
+        // The same lines in the statement's order: the equity-method line is below operating income, not taken.
+        var ordered = AccountTable.BuiltIn().Read(
+        [
+            L("CIS", "ifrs-full_Revenue", "수익", 800),
+            L("CIS", "ifrs-full_CostOfSales", "매출원가", 640),
+            L("CIS", "ifrs-full_GrossProfit", "매출총이익", 160),
+            L("CIS", "dart_TotalSellingGeneralAdministrativeExpenses", "판매비와관리비", 60),
+            L("CIS", "dart_OperatingIncomeLoss", "영업이익(손실)", 100),
+            L("CIS", "dart_OtherGains", "기타이익", 5),
+            L("CIS", "ifrs-full_FinanceIncome", "금융수익", 7),
+            L("CIS", "ifrs-full_ShareOfProfitLossOfAssociatesAndJointVenturesAccountedForUsingEquityMethod", "지분법 적용대상인 관계기업과 공동기업의 당기순손익에 대한 지분", 50)
+        ]);
+        Assert.False(ordered.IncomeOutOfOrder);
+        Assert.Equal(100m, ordered.Amounts["OperatingIncome"]);
+        Assert.False(ordered.Amounts.ContainsKey("EquityMethodIncomeInRevenue"));
+    }
+
+    [Fact]
+    public void HoldingCompanyInStatementOrder_StillHasItsAdjustment()
+    {
+        var reading = AccountTable.BuiltIn().Read(
+        [
+            L("IS", "ifrs-full_Revenue", "영업수익", 900),
+            L("IS", Custom, "지분법이익", 300),
+            L("IS", "dart_OperatingExpenses", "영업비용", 500),
+            L("IS", "dart_OperatingIncomeLoss", "영업이익", 400),
+            L("IS", Custom, "금융수익", 11)
+        ]);
+
+        Assert.False(reading.IncomeOutOfOrder);
+        Assert.Equal(300m, reading.Amounts["EquityMethodIncomeInRevenue"]);
+    }
+
+    [Fact]
     public void LeasesDerivativesAndOtherFinancialLines_GoWhereWiseReportPutsThem()
     {
         // WiseReport's tree (cF3002, P_ACCODE): 유동금융부채 holds 파생상품부채, (금융)리스부채, 기타유동금융부채;
@@ -511,14 +567,14 @@ public sealed class MfHistoryFilingsTests : IDisposable
         var tablePath = Path.Combine(_root, "my-accounts.json");
         var builtIn = ReadBuiltIn();
         var edited = builtIn
-            .Replace("\"version\": \"dart-accounts-3\"", "\"version\": \"dart-accounts-3-test\"", StringComparison.Ordinal)
+            .Replace("\"version\": \"dart-accounts-4\"", "\"version\": \"dart-accounts-4-test\"", StringComparison.Ordinal)
             .Replace("\"단기투자증권\"", "\"단기투자증권\", \"특정금전신탁\"", StringComparison.Ordinal);
         File.WriteAllText(tablePath, edited);
 
         var (code, output, error) = await Run("filings", "--accounts", tablePath);
         Assert.True(code == 0, output + error);
         var derived = File.ReadAllText(Path.Combine(Folder, "derived", "filings", Corp + ".json"));
-        Assert.Contains("dart-accounts-3-test", derived);
+        Assert.Contains("dart-accounts-4-test", derived);
         Assert.Contains("\"ShortTermFinancialAssets\": 5000", derived);
         Assert.Contains("| 000010 | 가상전자 | 2 | 2 | 1 | 0 |", File.ReadAllText(Path.Combine(Folder, "reports", "filings.md")));
     }

@@ -63,7 +63,8 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         DateOnly? QuarterKnownFrom = null,
         string? QuarterProblem = null,
         IReadOnlyList<string>? Blank = null,
-        SortedDictionary<string, List<string>>? Lines = null)
+        SortedDictionary<string, List<string>>? Lines = null,
+        bool? IncomeOutOfOrder = null)
     {
         [JsonIgnore]
         public IReadOnlyList<(string Part, string AccountId, string Name)> Unmatched { get; init; } = [];
@@ -159,6 +160,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             {
                 Status = Status.Ok,
                 IncomeStatement = reading.IncomeStatement,
+                IncomeOutOfOrder = reading.IncomeOutOfOrder ? true : null,
                 BalanceSheetSplit = reading.BalanceSheetSplit,
                 Balance = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => !income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
                 Income = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
@@ -242,6 +244,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         var noQuarter = annual.Where(p => p.QuarterProblem is not null).ToList();
         var notSplit = ok.Count(p => p.BalanceSheetSplit == false);
         var cis = ok.Count(p => p.IncomeStatement == "CIS");
+        var outOfOrder = ok.Where(p => p.IncomeOutOfOrder == true).ToList();
 
         static string Pct(int part, int whole) => whole == 0 ? "-" : (100.0 * part / whole).ToString("0.0", CultureInfo.InvariantCulture) + "%";
 
@@ -264,6 +267,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         md.AppendLine(inv, $"- **계정 표 빈칸 비율: {Pct(blankCells, cells)}** ({blankCells:N0} / {cells:N0}칸 = 읽은 기간 × 계정). 매각예정·배출부채·지주사 조정처럼 대개 없는 계정도 셈에 들어 있으므로 아래 계정마다의 비율과 함께 봅니다");
         md.AppendLine(inv, $"- 필수 줄을 못 찾은 칸: {blankRequired:N0}. 유동자산이나 유동부채가 없는 기간 {notSplit:N0}개 (지금 스크리너처럼 \"미구분 재무제표\"로 빠짐)");
         md.AppendLine(inv, $"- 손익을 포괄손익계산서(CIS)에서 읽은 기간: {cis:N0}");
+        md.AppendLine(inv, $"- 손익 줄이 본문 순서가 아닌 기간 (영업이익 줄 뒤에 매출액·매출원가 머리 줄; OpenDART `ord`가 본문 순서가 아님): {outOfOrder.Count:N0}, 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.IncomeOutOfOrder == true)):N0}. 줄의 자리로 매출액 안인지 알 수 없어 지주사 조정 줄을 읽지 않습니다 (영업이익은 그대로)");
         md.AppendLine(inv, $"- 값이 정정본의 것인 기간: {fromCorrection:N0} (P3: 그 기간은 정정 접수일부터 씀, 그전에는 앞 분기까지)");
         md.AppendLine(inv, $"- 4분기 3개월 영업이익 (사업보고서 − 3분기 누적): 사업보고서 {annual.Count:N0}개 가운데 못 만듦 {noQuarter.Count:N0}");
         foreach (var g in noQuarter.GroupBy(p => p.QuarterProblem!).OrderByDescending(g => g.Count()))

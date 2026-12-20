@@ -257,6 +257,12 @@ public sealed partial class AccountTable
         public string? IncomeStatement { get; set; }
 
         public bool BalanceSheetSplit { get; set; }
+
+        /// <summary>
+        /// True when the income lines do not stand in the statement's own order (a revenue or cost head after the
+        /// operating-income line): then no line is placed under revenue or cost (<see cref="IncomeInStatementOrder"/>).
+        /// </summary>
+        public bool IncomeOutOfOrder { get; set; }
     }
 
     /// <summary>Reads one period's lines with the table.</summary>
@@ -277,9 +283,39 @@ public sealed partial class AccountTable
         }
 
         ReadPart(bs, reading, BalanceHead, isIncome: false);
-        ReadPart(income, reading, IncomeHead, isIncome: true);
+        reading.IncomeOutOfOrder = !IncomeInStatementOrder(income);
+        ReadPart(income, reading, reading.IncomeOutOfOrder ? NoHead : IncomeHead, isIncome: true);
         reading.BalanceSheetSplit = reading.Amounts.ContainsKey("CurrentAssets") && reading.Amounts.ContainsKey("CurrentLiabilities");
         return reading;
+    }
+
+    /// <summary>
+    /// Whether the income lines stand in the statement's order, so a line's place says whether it is inside revenue or
+    /// cost: no revenue or cost head comes after the operating-income line. Some OpenDART answers give <c>ord</c> in
+    /// another order (stonk#56, 케이씨: the standard ids grouped, 영업이익 first and 수익 just before the
+    /// equity-method line below operating income); read by place, that line was taken as equity-method income inside
+    /// revenue. Such a statement yields no holding-company adjustment line (WiseReport's own tree is not known from it).
+    /// A statement without an operating-income line counts as in order.
+    /// </summary>
+    public bool IncomeInStatementOrder(IReadOnlyList<DartLine> income)
+    {
+        var operating = Accounts.Where(a => a.Key == "OperatingIncome").ToList();
+        var seenOperating = false;
+        foreach (var line in income)
+        {
+            var name = Normalize(line.AccountName);
+            if (seenOperating && IncomeHead(line, name) is "revenue" or "cost")
+            {
+                return false;
+            }
+
+            if (operating.Any(a => a.Matches(line, name)))
+            {
+                seenOperating = true;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>The part a balance-sheet head line opens (CA, NCA, CL, NCL), "END" for a total that closes them, null otherwise.</summary>
@@ -295,6 +331,8 @@ public sealed partial class AccountTable
 
         return _heads["BSEND"].Matches(line, name) ? "END" : null;
     }
+
+    private static string? NoHead(DartLine line, string name) => null;
 
     private string? IncomeHead(DartLine line, string name) =>
         _heads["revenue"].Matches(line, name) ? "revenue"
