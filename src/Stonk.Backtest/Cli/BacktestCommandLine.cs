@@ -22,6 +22,9 @@ public static partial class BacktestCommandLine
     public const int ExitFailed = 1;
     public const int ExitUsage = 2;
 
+    /// <summary>The comparison of the minute and the fast daily engine that <c>run --engine compare</c> writes.</summary>
+    public const string FastCompareFile = "fast-compare.txt";
+
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
 
     public static async Task<int> RunAsync(
@@ -105,6 +108,13 @@ public static partial class BacktestCommandLine
         var to = options.Date("to");
         var adjustmentsPath = options.Value("adjustments");
         var dailyPath = options.Value("daily");
+        var engineChoice = options.Value("engine") ?? "minute";
+        if (engineChoice is not ("minute" or "daily" or "compare"))
+        {
+            throw new UsageException($"--engine 은 minute, daily, compare 가운데 하나입니다 (받은 값: {engineChoice}).");
+        }
+
+        var extraTicks = options.Int("fast-extra-ticks") ?? DailyBacktest.DefaultExtraTicks;
         var common = CommonOptions.Read(options);
 
         var parameters = options.Parameters();
@@ -166,6 +176,28 @@ public static partial class BacktestCommandLine
             throw new UsageException($"--daily 폴더 '{dailyPath}'가 없습니다.");
         }
 
+        if (engineChoice != "minute")
+        {
+            if (dailyPath is null)
+            {
+                throw new UsageException($"--engine {engineChoice} 는 --daily <폴더> 와 함께 씁니다.");
+            }
+
+            if (DailyBacktest.WhyNot(strategy) is { } why)
+            {
+                throw new UsageException($"--engine {engineChoice}: 이 규칙은 일봉만으로 돌 수 없습니다 ({why}).");
+            }
+
+            if (extraTicks < 0)
+            {
+                throw new UsageException("--fast-extra-ticks 는 0 이상이어야 합니다.");
+            }
+        }
+        else if (options.Value("fast-extra-ticks") is not null)
+        {
+            throw new UsageException("--fast-extra-ticks 는 --engine daily 또는 compare 와 함께 씁니다.");
+        }
+
         if (recipe is not null)
         {
             output.WriteLine($"레시피: {recipe.Describe()}");
@@ -193,9 +225,34 @@ public static partial class BacktestCommandLine
         // The factor table (docs/price-adjustment-format.md): a position carried over a split or rights day is adjusted.
         var adjustments = LoadAdjustments(adjustmentsPath, output);
         var dailyBars = dailyPath is null ? null : LoadDailyBars(data.BarsDirectory, dailyPath, adjustments, output);
-        var engine = new BacktestEngine(
-            new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings, dailyBars, adjustments);
-        var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
+        BacktestResult result;
+        if (engineChoice == "daily")
+        {
+            // The fast engine runs on every daily-bar day of the range (docs/holding-period.md 7.3).
+            result = await DailyBacktest.RunAsync(dailyBars!, watchlist, settings, strategy, adjustments, extraTicks, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            var engine = new BacktestEngine(
+                new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), watchlist, settings, dailyBars, adjustments);
+            result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (engineChoice == "compare")
+        {
+            // The same days as the minute run, the same rule (a fresh one), the fast engine's fills.
+            var fastSettings = result.Days.Count == 0 ? settings : settings with { From = result.Days[0].Date, To = result.Days[^1].Date };
+            var fast = await DailyBacktest.RunAsync(
+                    dailyBars!, watchlist, fastSettings, recipe!.CreateRule(RuleSettings.FromRisk(risk)), adjustments, extraTicks, cancellationToken)
+                .ConfigureAwait(false);
+            ReportWriter.WriteAll(Path.Combine(outDirectory, "fast"), fast, isFrameworkCheck: false);
+            var comparison = DailyBacktest.Compare(result, fast).Describe();
+            Directory.CreateDirectory(outDirectory);
+            File.WriteAllText(Path.Combine(outDirectory, FastCompareFile), comparison, new System.Text.UTF8Encoding(false));
+            output.Write(comparison);
+            output.WriteLine();
+        }
 
         var summaryText = ReportWriter.WriteAll(outDirectory, result, registration?.IsFrameworkCheck ?? false);
         output.Write(summaryText);
@@ -203,7 +260,8 @@ public static partial class BacktestCommandLine
         output.WriteLine($"보고서 폴더: {outDirectory}");
         output.WriteLine(
             $"  {ReportWriter.SummaryTextFile}, {ReportWriter.SummaryJsonFile}, {ReportWriter.DailyFile}, " +
-            $"{ReportWriter.SignalsFile}, {ReportWriter.FillsFile}, {ReportWriter.TradesFile}, {ReportWriter.RejectedOrdersFile}");
+            $"{ReportWriter.SignalsFile}, {ReportWriter.FillsFile}, {ReportWriter.TradesFile}, {ReportWriter.RejectedOrdersFile}, {ReportWriter.HoldingsFile}" +
+            (engineChoice == "compare" ? $", {FastCompareFile}, fast/" : string.Empty));
         return ExitOk;
     }
 
@@ -1062,6 +1120,12 @@ public static partial class BacktestCommandLine
                                      (YYYY-MM-DD/daily.csv)이 있으면 그 종목은 그것을 씁니다. 규칙은 날마다
                                      어제까지의 끝난 일봉을 그날 아침 기준으로 고쳐 봅니다 (일봉 블록, 날을 넘기는
                                      청산, docs/holding-period.md 4.2·4.3). 없으면 일봉이 없습니다.
+          --engine <minute|daily|compare>
+                                     minute(기본): 분봉 엔진. daily: 일봉만으로 도는 빠른 판 (일봉 블록만 쓰고
+                                     보유 방식이 당일이 아닌 형식 3 레시피, --daily 필요; 그날 시가에서 1틱 더
+                                     불리하게 체결). compare: 분봉 엔진을 돌리고 같은 기간에 빠른 판도 돌려
+                                     신호가 같은지와 체결 차이를 fast-compare.txt 에 씁니다 (docs/holding-period.md 7.3).
+          --fast-extra-ticks <N>     빠른 판이 분봉 엔진보다 더 불리하게 체결하는 틱 수 (기본 1).
           --adjustments <파일>       가격 조정 계수 표(factors.csv, mf-history adjustments). 표가 덮는 날
                                      (마지막 줄의 날까지)은 전일 종가가 그날 기준가입니다. 날을 넘긴
                                      보유를 계수 날(분할·권리락)에 고칩니다: 수량 ÷ r, 평균 매수가 × r,

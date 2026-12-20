@@ -2,6 +2,176 @@ namespace Stonk.Backtest;
 
 public sealed record DayExtreme(DateOnly Date, decimal ReturnRate, decimal NetPnL);
 
+/// <summary>How many holding intervals were held for a range of trading days.</summary>
+public sealed record DaysHeldBucket(string Label, int MinDays, int? MaxDays, int Count);
+
+/// <summary>
+/// The holding-period numbers of a run (docs/holding-period.md 7.1, 8.2): everything measured on the daily liquidation
+/// value (what selling everything at the day's end would bring, after costs and with dividends), the split of the result
+/// into the over-night gap, the intraday part and dividends, the holding intervals, and the goal check. Rates are
+/// fractions.
+/// </summary>
+public sealed record HoldingPeriodSummary
+{
+    /// <summary>The goal the reports are read against: at least 20% a year after costs, tax and dividends.</summary>
+    public const decimal GoalAnnualReturn = 0.20m;
+
+    /// <summary>The goal's largest drawdown: no more than 30%.</summary>
+    public const decimal GoalMaxDrawdown = 0.30m;
+
+    /// <summary>Trading days in a year, to annualize.</summary>
+    public const int TradingDaysPerYear = 252;
+
+    public required decimal LiquidationValueEnd { get; init; }
+    public required decimal LiquidationReturnRate { get; init; }
+
+    /// <summary>(1 + <see cref="LiquidationReturnRate"/>)^(252 / trading days) − 1.</summary>
+    public required decimal AnnualizedReturnRate { get; init; }
+
+    /// <summary>Mean over standard deviation of the daily liquidation-value returns, times √252. 0 with fewer than 2 days or no spread.</summary>
+    public required decimal AnnualizedSharpe { get; init; }
+
+    public required decimal MaxDrawdownRate { get; init; }
+    public required DateOnly? MaxDrawdownPeakDate { get; init; }
+    public required DateOnly? MaxDrawdownTroughDate { get; init; }
+
+    /// <summary>True when the annualized return reaches <see cref="GoalAnnualReturn"/> and the drawdown stays within <see cref="GoalMaxDrawdown"/>.</summary>
+    public required bool MeetsGoal { get; init; }
+
+    /// <summary>Over-night part: carried shares × (first open − carried price), summed over the run (7.2).</summary>
+    public required decimal GapPnL { get; init; }
+
+    /// <summary>The rest of the equity change: intraday moves and every cost (equity change − gap − dividends).</summary>
+    public required decimal IntradayPnL { get; init; }
+
+    /// <summary>After-tax cash dividends recognized during the run.</summary>
+    public required decimal DividendNet { get; init; }
+
+    public required int HoldingIntervals { get; init; }
+
+    /// <summary>Intervals held over at least one night.</summary>
+    public required int OvernightIntervals { get; init; }
+
+    /// <summary>Intervals still open at the end (valued, not sold).</summary>
+    public required int OpenIntervalsAtEnd { get; init; }
+
+    public required int DistinctSymbolsHeld { get; init; }
+
+    /// <summary>Days that ended with something held.</summary>
+    public required int DaysWithHoldings { get; init; }
+
+    public required int DaysHeldMin { get; init; }
+    public required decimal DaysHeldMedian { get; init; }
+    public required decimal DaysHeldMean { get; init; }
+    public required int DaysHeldMax { get; init; }
+    public required IReadOnlyList<DaysHeldBucket> DaysHeldBuckets { get; init; }
+
+    public required int EndingHoldings { get; init; }
+    public required decimal EndingHoldingsLiquidationValue { get; init; }
+    public required decimal EndingUnrealizedPnL { get; init; }
+
+    private static readonly (string Label, int Min, int? Max)[] Buckets =
+        [("0", 0, 0), ("1", 1, 1), ("2-5", 2, 5), ("6-20", 6, 20), ("21-60", 21, 60), ("61+", 61, null)];
+
+    public static HoldingPeriodSummary From(BacktestResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var initial = result.Settings.InitialCash;
+        var days = result.Days;
+        var values = days.Select(d => d.LiquidationValue ?? d.EndEquity).ToList();
+        var end = values.Count == 0 ? initial : values[^1];
+        var total = initial == 0m ? 0m : end / initial - 1m;
+
+        var annualized = 0m;
+        if (days.Count > 0)
+        {
+            annualized = total <= -1m
+                ? -1m
+                : (decimal)(Math.Pow((double)(1m + total), (double)TradingDaysPerYear / days.Count) - 1.0);
+        }
+
+        // Daily returns of the liquidation value, from the initial cash.
+        var returns = new List<double>(values.Count);
+        var previous = initial;
+        foreach (var value in values)
+        {
+            returns.Add(previous == 0m ? 0.0 : (double)(value / previous - 1m));
+            previous = value;
+        }
+
+        var sharpe = 0.0;
+        if (returns.Count >= 2)
+        {
+            var mean = returns.Average();
+            var sd = Math.Sqrt(returns.Sum(r => (r - mean) * (r - mean)) / (returns.Count - 1));
+            sharpe = sd > 1e-12 ? mean / sd * Math.Sqrt(TradingDaysPerYear) : 0.0;
+        }
+
+        var peak = initial;
+        DateOnly? peakDate = null;
+        var maxDrawdown = 0m;
+        DateOnly? drawdownPeak = null;
+        DateOnly? drawdownTrough = null;
+        for (var i = 0; i < days.Count; i++)
+        {
+            if (values[i] > peak)
+            {
+                peak = values[i];
+                peakDate = days[i].Date;
+                continue;
+            }
+
+            var rate = peak == 0m ? 0m : (peak - values[i]) / peak;
+            if (rate > maxDrawdown)
+            {
+                maxDrawdown = rate;
+                drawdownPeak = peakDate;
+                drawdownTrough = days[i].Date;
+            }
+        }
+
+        var gap = days.Sum(d => d.GapPnL);
+        var dividends = days.Sum(d => d.DividendNet);
+        var equityChange = days.Sum(d => d.EndEquity - d.StartEquity);
+
+        var intervals = result.HoldingIntervals;
+        var held = intervals.Select(i => i.TradingDaysHeld).Order().ToList();
+        var median = held.Count == 0
+            ? 0m
+            : held.Count % 2 == 1 ? held[held.Count / 2] : (held[held.Count / 2 - 1] + held[held.Count / 2]) / 2m;
+
+        return new HoldingPeriodSummary
+        {
+            LiquidationValueEnd = end,
+            LiquidationReturnRate = total,
+            AnnualizedReturnRate = Math.Round(annualized, 10),
+            AnnualizedSharpe = Math.Round((decimal)sharpe, 6),
+            MaxDrawdownRate = maxDrawdown,
+            MaxDrawdownPeakDate = drawdownPeak,
+            MaxDrawdownTroughDate = drawdownTrough,
+            MeetsGoal = days.Count > 0 && annualized >= GoalAnnualReturn && maxDrawdown <= GoalMaxDrawdown,
+            GapPnL = gap,
+            IntradayPnL = equityChange - gap - dividends,
+            DividendNet = dividends,
+            HoldingIntervals = intervals.Count,
+            OvernightIntervals = intervals.Count(i => i.TradingDaysHeld > 0),
+            OpenIntervalsAtEnd = intervals.Count(i => i.SoldOn is null),
+            DistinctSymbolsHeld = intervals.Select(i => i.Symbol).Distinct(StringComparer.Ordinal).Count(),
+            DaysWithHoldings = days.Count(d => d.OpenPositions > 0),
+            DaysHeldMin = held.Count == 0 ? 0 : held[0],
+            DaysHeldMedian = median,
+            DaysHeldMean = held.Count == 0 ? 0m : Math.Round((decimal)held.Sum() / held.Count, 4),
+            DaysHeldMax = held.Count == 0 ? 0 : held[^1],
+            DaysHeldBuckets = Buckets
+                .Select(b => new DaysHeldBucket(b.Label, b.Min, b.Max, held.Count(h => h >= b.Min && (b.Max is null || h <= b.Max))))
+                .ToList(),
+            EndingHoldings = result.EndingHoldings.Count,
+            EndingHoldingsLiquidationValue = result.EndingHoldings.Sum(h => h.LiquidationValue),
+            EndingUnrealizedPnL = result.EndingHoldings.Sum(h => h.UnrealizedPnL)
+        };
+    }
+}
+
 /// <summary>The headline numbers of a run. Rates are fractions (0.01 is 1%); money is won.</summary>
 public sealed record BacktestSummary
 {
@@ -105,6 +275,9 @@ public sealed record BacktestSummary
 
     /// <summary>Count of recognized cash dividends whose first disclosure was after the ex-dividend date (깜깜이 배당, H6).</summary>
     public int DividendsDisclosedAfterExDate { get; init; }
+
+    /// <summary>The holding-period numbers: liquidation value, annualized return, drawdown, the goal, gap and intervals (H7).</summary>
+    public HoldingPeriodSummary? HoldingPeriod { get; init; }
 
     public static BacktestSummary From(BacktestResult result)
     {
@@ -237,7 +410,8 @@ public sealed record BacktestSummary
             DividendNet = recognizedDividends.Sum(d => d.NetAmount),
             DividendPaidCash = paidDividends.Sum(d => d.NetAmount),
             DividendReceivableEnd = result.EndingReceivableDividends,
-            DividendsDisclosedAfterExDate = recognizedDividends.Count(d => d.DisclosedAfterExDate)
+            DividendsDisclosedAfterExDate = recognizedDividends.Count(d => d.DisclosedAfterExDate),
+            HoldingPeriod = HoldingPeriodSummary.From(result)
         };
     }
 

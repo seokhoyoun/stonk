@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Stonk.Core.Models;
 
 namespace Stonk.Backtest.Reporting;
 
@@ -20,6 +21,7 @@ public static class ReportWriter
     public const string FillsFile = "fills.csv";
     public const string TradesFile = "trades.csv";
     public const string RejectedOrdersFile = "rejected-orders.csv";
+    public const string HoldingsFile = "holdings.csv";
 
     public const string SyntheticWarning =
         "경고: 가짜(합성) 시세로 돌린 결과입니다. 이 수익률은 아무 뜻이 없습니다. 도구가 도는지 확인하는 데만 쓰십시오.";
@@ -55,6 +57,7 @@ public static class ReportWriter
         File.WriteAllText(Path.Combine(directory, FillsFile), FormatFills(result), Utf8NoBom);
         File.WriteAllText(Path.Combine(directory, TradesFile), FormatTrades(result), Utf8NoBom);
         File.WriteAllText(Path.Combine(directory, RejectedOrdersFile), FormatRejectedOrders(result), Utf8NoBom);
+        File.WriteAllText(Path.Combine(directory, HoldingsFile), FormatHoldings(result), Utf8NoBom);
         return text;
     }
 
@@ -90,6 +93,11 @@ public static class ReportWriter
         b.AppendLine($"하루 평균 수익률: {Percent(summary.AverageDailyReturnRate)} (중앙값 {Percent(summary.MedianDailyReturnRate)})");
         b.AppendLine($"오른 날 {summary.PositiveDays}일, 내린 날 {summary.NegativeDays}일, 변동 없는 날 {summary.FlatDays}일");
         b.AppendLine();
+
+        if (summary.HoldingPeriod is { } h)
+        {
+            AppendHoldingPeriod(b, result, h);
+        }
 
         b.AppendLine($"-- 하루 {Percent(summary.TargetDailyReturnRate)} 잣대와 비교 --");
         b.AppendLine($"잣대 이상인 날: {summary.DaysAtOrAboveTarget}일 / {summary.TradingDays}일 ({Percent(summary.ShareOfDaysAtOrAboveTarget)})");
@@ -173,6 +181,63 @@ public static class ReportWriter
         return b.ToString();
     }
 
+    /// <summary>
+    /// The holding-period part of the summary (docs/holding-period.md 7.1, 8.2): the liquidation value, the annualized
+    /// return and drawdown against the goal, the gap / intraday / dividend split, the holding intervals and what is left.
+    /// </summary>
+    private static void AppendHoldingPeriod(StringBuilder b, BacktestResult result, HoldingPeriodSummary h)
+    {
+        b.AppendLine("-- 보유 기간과 목표 (날마다의 청산 가치: 지금 모두 팔면 손에 쥘 돈, 비용·거래세·배당세 뒤) --");
+        b.AppendLine($"끝 청산 가치: {Won(h.LiquidationValueEnd)} (누적 {Percent(h.LiquidationReturnRate)}), 연 환산 {Percent(h.AnnualizedReturnRate)} " +
+                     $"(거래일 {result.Days.Count}일, 한 해 {HoldingPeriodSummary.TradingDaysPerYear}거래일로 셈), 연 환산 Sharpe {h.AnnualizedSharpe.ToString("0.00", Invariant)}");
+        b.AppendLine(h.MaxDrawdownTroughDate is null
+            ? "청산 가치의 가장 큰 낙폭: 없음"
+            : $"청산 가치의 가장 큰 낙폭: {Percent(h.MaxDrawdownRate)}, " +
+              $"{(h.MaxDrawdownPeakDate is null ? "시작" : Date(h.MaxDrawdownPeakDate.Value))} 고점에서 {Date(h.MaxDrawdownTroughDate.Value)}까지");
+        b.AppendLine(
+            $"목표 (비용·세금·배당 뒤 연 {Percent(HoldingPeriodSummary.GoalAnnualReturn, 0)} 이상, 최대 낙폭 {Percent(HoldingPeriodSummary.GoalMaxDrawdown, 0)} 이내): " +
+            (h.MeetsGoal ? "충족" : "미달") +
+            $" (연 환산 {Percent(h.AnnualizedReturnRate)}, 낙폭 {Percent(h.MaxDrawdownRate)}). 과거의 성적은 앞으로를 약속하지 않습니다.");
+        b.AppendLine($"손익 나눔: 밤 사이 갭 {SignedWon(h.GapPnL)}, 장중과 비용 {SignedWon(h.IntradayPnL)}, 현금 배당(세후) {SignedWon(h.DividendNet)}");
+        b.AppendLine(
+            $"보유 구간 {h.HoldingIntervals}개 ({h.DistinctSymbolsHeld}종목, 밤을 넘긴 것 {h.OvernightIntervals}개, 기간 끝에 남은 것 {h.OpenIntervalsAtEnd}개), " +
+            $"보유한 날 {h.DaysWithHoldings}일");
+        if (h.HoldingIntervals > 0)
+        {
+            b.AppendLine(
+                $"보유 일수 (산 날 0일): 최소 {h.DaysHeldMin}, 중앙 {Number(h.DaysHeldMedian)}, 평균 {Number(Math.Round(h.DaysHeldMean, 1))}, 최대 {h.DaysHeldMax}. " +
+                "분포: " + string.Join(", ", h.DaysHeldBuckets.Select(k => $"{k.Label}일 {k.Count}")));
+        }
+
+        if (h.EndingHoldings > 0)
+        {
+            b.AppendLine(
+                $"기간 끝에 남은 보유 {h.EndingHoldings}종목: 팔지 않고 청산 가치 {Won(h.EndingHoldingsLiquidationValue)}로 셈, 평가 손익 {SignedWon(h.EndingUnrealizedPnL)}");
+            const int shown = 20;
+            foreach (var e in result.EndingHoldings.Take(shown))
+            {
+                b.AppendLine(
+                    $"  {e.Symbol} {HoldingStyleName(e.Style)} 산 날 {(e.BoughtOn is { } bought ? Date(bought) : "모름")}, {e.Quantity}주, " +
+                    $"평균 매수가 {Number(Math.Round(e.AveragePrice, 2))}, 마지막 값 {Number(e.LastPrice)}, 청산 가치 {Won(e.LiquidationValue)}, 평가 손익 {SignedWon(e.UnrealizedPnL)}");
+            }
+
+            if (result.EndingHoldings.Count > shown)
+            {
+                b.AppendLine($"  ... 외 {result.EndingHoldings.Count - shown}종목 (summary.json의 endingHoldings)");
+            }
+        }
+
+        b.AppendLine();
+    }
+
+    private static string HoldingStyleName(HoldingStyle style) => style switch
+    {
+        HoldingStyle.Days => "days",
+        HoldingStyle.Rebalance => "rebalance",
+        HoldingStyle.Open => "open",
+        _ => "same-day"
+    };
+
     public static string FormatJson(BacktestResult result, BacktestSummary summary, bool isFrameworkCheck)
     {
         var settings = result.Settings;
@@ -210,7 +275,9 @@ public static class ReportWriter
                     marketCloseTime = settings.Risk.MarketSession.MarketCloseTime.ToString("HH\\:mm", Invariant)
                 }
             },
+            engine = result.Engine,
             summary,
+            endingHoldings = result.EndingHoldings,
             notes = result.Notes
         };
 
@@ -222,7 +289,8 @@ public static class ReportWriter
         var csv = new CsvBuilder(
             "date", "start_equity", "end_equity", "net_pnl", "return_rate", "cumulative_return_rate",
             "met_target", "fills", "closed_trades", "traded_amount", "commission", "tax", "spread_slippage_cost",
-            "end_cash", "open_positions", "watched_symbols", "watched_symbols_with_data", "watchlist_origin");
+            "end_cash", "open_positions", "watched_symbols", "watched_symbols_with_data", "watchlist_origin",
+            "liquidation_value", "gap_pnl", "dividend_net");
         foreach (var d in result.Days)
         {
             csv.Row(
@@ -230,7 +298,21 @@ public static class ReportWriter
                 Number(d.CumulativeReturnRate), d.ReturnRate >= result.Settings.TargetDailyReturn ? "true" : "false",
                 Number(d.FillCount), Number(d.ClosedTradeCount), Number(d.TradedAmount), Number(d.Commission),
                 Number(d.Tax), Number(d.SpreadSlippageCost), Number(d.EndCash), Number(d.OpenPositions),
-                Number(d.WatchedSymbols), Number(d.WatchedSymbolsWithData), d.WatchlistOrigin);
+                Number(d.WatchedSymbols), Number(d.WatchedSymbolsWithData), d.WatchlistOrigin,
+                Number(d.LiquidationValue ?? d.EndEquity), Number(d.GapPnL), Number(d.DividendNet));
+        }
+
+        return csv.ToString();
+    }
+
+    /// <summary>One row per holding interval (docs/holding-period.md 8.2, 보유 구간).</summary>
+    public static string FormatHoldings(BacktestResult result)
+    {
+        var csv = new CsvBuilder("symbol", "holding", "bought_on", "sold_on", "trading_days_held", "realized_pnl");
+        foreach (var i in result.HoldingIntervals)
+        {
+            csv.Row(i.Symbol, HoldingStyleName(i.Style), Date(i.BoughtOn), i.SoldOn is { } sold ? Date(sold) : string.Empty,
+                Number(i.TradingDaysHeld), Number(i.RealizedPnL));
         }
 
         return csv.ToString();

@@ -135,6 +135,67 @@ public sealed class SyntheticAndCommandLineTests : IDisposable
     }
 
     [Fact]
+    public async Task Run_EngineCompare_RunsTheFastEngine_AndWritesTheComparisonAndTheHoldingReports()
+    {
+        await GenerateAsync();
+
+        // Daily bars: 21 made-up days rising to each symbol's first synthetic open (so momentum is newly true on the
+        // first synthetic day and its open is no gap), then the synthetic days' own bars.
+        var dailyFolder = Path.Combine(_root, "daily");
+        var store = new DailyBarStore(dailyFolder, DailyBarFile.SourceDataGoKr);
+        var minutes = new MinuteBarStore(_data);
+        var synthetic = new[] { new DateOnly(2026, 12, 18), new DateOnly(2026, 12, 21), new DateOnly(2026, 12, 22) };
+        var firstOpen = new[] { A, B }.ToDictionary(s => s, s => minutes.TryRead(synthetic[0], s)!.Bars[0].Open);
+        var day = new DateOnly(2026, 11, 20);
+        for (var i = 0; i < 21; i++, day = day.AddDays(1))
+        {
+            var d = day;
+            var factor = 0.8m + i * 0.01m;
+            store.Write(d, new[] { A, B }.Select(s =>
+            {
+                var close = Math.Round(firstOpen[s] * factor);
+                return new Stonk.Core.Models.DailyBar(s, d, close, close, close, close, 1_000);
+            }));
+        }
+
+        foreach (var date in synthetic)
+        {
+            var bars = new[] { A, B }.Select(s => minutes.TryRead(date, s)!.Bars).ToList();
+            store.Write(date, bars.Select(b => new Stonk.Core.Models.DailyBar(
+                b[0].Symbol, date, b[0].Open, b.Max(x => x.High), b.Min(x => x.Low), b[^1].Close, b.Sum(x => x.Volume))));
+        }
+
+        var recipe = Path.Combine(_root, "recipe.json");
+        File.WriteAllText(recipe, """
+            {
+              "kind": "stonk-recipe", "formatVersion": 3, "id": "cli-compare",
+              "createdAt": "2026-11-01T18:00:00+09:00", "validFrom": "2026-11-01", "validTo": "2026-12-31",
+              "rule": {
+                "type": "blocks",
+                "holding": { "kind": "days", "numbers": { "maxHoldDays": 1, "decisionMinute": 30, "targetPositions": 2 } },
+                "entry": [ { "block": "momentum", "numbers": { "lookbackDays": 20, "minReturnPercent": 0 } } ]
+              }
+            }
+            """);
+
+        var (exitCode, output, error) = await Cli(
+            "run", "--data", _data, "--out", _out, "--recipe", recipe, "--cash", "10000000", "--daily", dailyFolder, "--engine", "compare");
+
+        Assert.True(exitCode == BacktestCommandLine.ExitOk, error + output);
+        var compare = File.ReadAllText(Path.Combine(_out, BacktestCommandLine.FastCompareFile));
+        Assert.True(compare.Contains("신호(날, 종목, 매수·매도, 사유): 같음", StringComparison.Ordinal), compare + File.ReadAllText(Path.Combine(_out, "signals.csv")) + File.ReadAllText(Path.Combine(_out, "fast", "signals.csv")));
+        Assert.Contains("보유 기간과 목표", output, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(_out, "fast", ReportWriter.SummaryJsonFile)));
+        Assert.True(File.Exists(Path.Combine(_out, ReportWriter.HoldingsFile)));
+
+        using var fast = JsonDocument.Parse(File.ReadAllText(Path.Combine(_out, "fast", ReportWriter.SummaryJsonFile)));
+        Assert.Equal("daily", fast.RootElement.GetProperty("engine").GetString());
+        using var minute = JsonDocument.Parse(File.ReadAllText(Path.Combine(_out, ReportWriter.SummaryJsonFile)));
+        Assert.Equal("minute", minute.RootElement.GetProperty("engine").GetString());
+        Assert.True(minute.RootElement.GetProperty("summary").GetProperty("fillCount").GetInt32() > 0, compare + output);
+    }
+
+    [Fact]
     public async Task Run_DoNothingOnSyntheticData_ReportsZero_AndSaysTheDataIsFake()
     {
         await GenerateAsync();
@@ -255,6 +316,9 @@ public sealed class SyntheticAndCommandLineTests : IDisposable
     [InlineData("run", "--data", "x", "--out", "y", "--strategy", "framework-check-do-nothing", "--cash", "1000", "--top-n", "0")]
     [InlineData("run", "--data", "x", "--out", "y", "--strategy", "framework-check-do-nothing", "--cash", "0")]
     [InlineData("run", "--data", "x", "--out", "y", "--strategy", "framework-check-do-nothing", "--cash", "1000", "--spread-ticks", "-1")]
+    [InlineData("run", "--data", "x", "--out", "y", "--strategy", "framework-check-do-nothing", "--cash", "1000", "--engine", "hourly")]
+    [InlineData("run", "--data", "x", "--out", "y", "--strategy", "framework-check-do-nothing", "--cash", "1000", "--engine", "daily")]
+    [InlineData("run", "--data", "x", "--out", "y", "--strategy", "framework-check-do-nothing", "--cash", "1000", "--fast-extra-ticks", "2")]
     [InlineData("run", "--data")]
     [InlineData("run", "stray")]
     [InlineData("generate-synthetic", "--out", "x")]

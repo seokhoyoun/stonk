@@ -238,6 +238,9 @@ public sealed class DailyBarHistory
         return found.AsReadOnly();
     }
 
+    /// <summary>The bars of <paramref name="date"/> as they traded (not adjusted), by symbol, or <c>null</c> when the day has none.</summary>
+    public IReadOnlyDictionary<string, DailyBar>? RawDay(DateOnly date) => Day(date);
+
     /// <summary>
     /// A bar of an earlier day in the total-return prices of the view's morning (docs/holding-period.md 5.3, 5.6):
     /// OHLC multiplied by price factors and known cash-dividend factors; volume divided by price factors only

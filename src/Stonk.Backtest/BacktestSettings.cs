@@ -25,6 +25,16 @@ public sealed record BacktestSettings
     /// <summary>The same limits the live worker's RiskGuard uses.</summary>
     public RiskConfig Risk { get; init; } = new();
 
+    /// <summary>
+    /// Ticks a holding's last price is moved down to value it at its liquidation value (docs/holding-period.md 8.2), or
+    /// <c>null</c> for <see cref="FillSettings.AdverseTicks"/>. The fast daily engine fills one tick worse but values the
+    /// same way as the minute engine.
+    /// </summary>
+    public int? ValuationTicks { get; init; }
+
+    /// <summary>The ticks the liquidation value uses.</summary>
+    public int EffectiveValuationTicks => ValuationTicks ?? Fills.AdverseTicks;
+
     /// <summary>First trading date to run (inclusive), or <c>null</c> for the first date in the data.</summary>
     public DateOnly? From { get; init; }
 

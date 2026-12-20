@@ -15,7 +15,7 @@ namespace Stonk.Tests.Holdings;
 /// multi-day exits (4.3), the once-a-day decision (4.4), the size (4.5), minute entries with multi-day holdings, and the
 /// backtest engine's flatten by holding style. Every price, rank and recipe here is made up.
 /// </summary>
-public sealed class HoldingPeriodH7Tests
+public sealed partial class HoldingPeriodH7Tests
 {
     private const string A = "005930";
     private const string B = "000660";
