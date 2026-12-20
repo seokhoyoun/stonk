@@ -119,6 +119,24 @@ public sealed class RuntimeFiles : IRuntimeFileTransfer
         return pieces.Count;
     }
 
+    /// <summary>Puts a few bytes in a runtime file in one request (never written to the PC's disk first).</summary>
+    public async Task UploadBytesAsync(ReadOnlyMemory<byte> bytes, string remotePath, CancellationToken cancellationToken)
+    {
+        if (bytes.Length > ChunkBytes)
+        {
+            throw new ArgumentOutOfRangeException(nameof(bytes), "한 요청에 들어가는 크기만 됩니다.");
+        }
+
+        var body = PieceBody(bytes.Span, null);
+        using var _ = await SendAsync(
+            c => new HttpRequestMessage(HttpMethod.Put, $"{c.Url.TrimEnd('/')}/api/contents/{ProxyPath(remotePath)}")
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            },
+            allowNotFoundRetry: true,
+            cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Downloads a runtime file to <paramref name="localPath"/> (written to a side file first). Returns its size.</summary>
     public async Task<long> DownloadAsync(string remotePath, string localPath, CancellationToken cancellationToken)
     {

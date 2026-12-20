@@ -25,6 +25,15 @@ public static class ColabCredentialStore
     public const string ProjectVariable = "STONK_COLAB_PROJECT";
     public const string FileName = "colab-credentials.json";
     public const string Scope = "https://www.googleapis.com/auth/colaboratory";
+
+    /// <summary>
+    /// Read-only Drive, for the runtime to fetch the search inputs from the private Drive folder (docs/colab-api.md
+    /// "데이터 전달"). The runtime only ever gets a short token of this scope alone, never the Colab one.
+    /// </summary>
+    public const string DriveReadonlyScope = "https://www.googleapis.com/auth/drive.readonly";
+
+    /// <summary>What <c>colab login</c> asks for when <c>--scope</c> is not given.</summary>
+    public static readonly IReadOnlyList<string> DefaultScopes = [Scope, DriveReadonlyScope];
     public const string TokenEndpoint = "https://oauth2.googleapis.com/token";
 
     /// <summary>The credentials file next to the research tool's config file.</summary>
@@ -56,10 +65,25 @@ public static class ColabCredentialStore
         HttpClient http,
         TimeProvider time)
     {
+        var (source, where, project, _) = ResolveLogin(explicitPath, configPath, env, http, time);
+        return (source, where, project);
+    }
+
+    /// <summary>
+    /// <see cref="Resolve"/>, and the login itself when it is a refresh token (null for a bare access token), from
+    /// which a Drive-only token can be had (<see cref="RefreshTokenSource"/> with <see cref="DriveReadonlyScope"/>).
+    /// </summary>
+    public static (IAccessTokenSource Source, string Where, string? QuotaProject, ColabCredentials? Credentials) ResolveLogin(
+        string? explicitPath,
+        string configPath,
+        Func<string, string?> env,
+        HttpClient http,
+        TimeProvider time)
+    {
         var token = env(AccessTokenVariable);
         if (!string.IsNullOrWhiteSpace(token))
         {
-            return (new StaticTokenSource(token.Trim()), $"환경 변수 {AccessTokenVariable}", null);
+            return (new StaticTokenSource(token.Trim()), $"환경 변수 {AccessTokenVariable}", null, null);
         }
 
         var candidates = new List<string>();
@@ -85,7 +109,7 @@ public static class ColabCredentialStore
             if (File.Exists(path))
             {
                 var credentials = Load(path);
-                return (new RefreshTokenSource(credentials, http, time), $"파일 {path}", credentials.QuotaProjectId);
+                return (new RefreshTokenSource(credentials, http, time), $"파일 {path}", credentials.QuotaProjectId, credentials);
             }
         }
 
@@ -185,8 +209,12 @@ public sealed class StaticTokenSource(string token) : IAccessTokenSource
     public Task<string> GetAccessTokenAsync(bool forceRefresh, CancellationToken cancellationToken) => Task.FromResult(token);
 }
 
-/// <summary>Trades the refresh token for an access token, and again a minute before it runs out.</summary>
-public sealed class RefreshTokenSource(ColabCredentials credentials, HttpClient http, TimeProvider time) : IAccessTokenSource
+/// <summary>
+/// Trades the refresh token for an access token, and again a minute before it runs out. With
+/// <paramref name="scope"/> it asks Google for a token of that one scope (a subset of the login's) and refuses an
+/// answer that carries any other scope: such a token is the one handed to the runtime.
+/// </summary>
+public sealed class RefreshTokenSource(ColabCredentials credentials, HttpClient http, TimeProvider time, string? scope = null) : IAccessTokenSource
 {
     private string? _token;
     private DateTimeOffset _expires;
@@ -198,25 +226,50 @@ public sealed class RefreshTokenSource(ColabCredentials credentials, HttpClient 
             return _token;
         }
 
-        using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+        var form = new Dictionary<string, string>
         {
             ["grant_type"] = "refresh_token",
             ["client_id"] = credentials.ClientId,
             ["client_secret"] = credentials.ClientSecret,
             ["refresh_token"] = credentials.RefreshToken
-        });
+        };
+        if (scope is not null)
+        {
+            form["scope"] = scope;
+        }
+
+        using var content = new FormUrlEncodedContent(form);
         using var response = await http.PostAsync(ColabCredentialStore.TokenEndpoint, content, cancellationToken).ConfigureAwait(false);
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
         {
+            var error = OAuthError(body);
+            if (scope is not null && error is ("invalid_scope" or "access_denied"))
+            {
+                throw new InvalidOperationException(
+                    $"로그인에 {scope} 권한이 없습니다 ({error}). 'stonk-research colab login --client <OAuth 클라이언트 JSON>'을 다시 하십시오 " +
+                    "(이제 colaboratory와 drive.readonly를 함께 묻습니다, docs/colab-api.md).");
+            }
+
             throw new InvalidOperationException(
-                $"Google 로그인 토큰을 새로 받지 못했습니다 (HTTP {(int)response.StatusCode} {OAuthError(body)}). " +
+                $"Google 로그인 토큰을 새로 받지 못했습니다 (HTTP {(int)response.StatusCode} {error}). " +
                 "로그인이 취소되었거나 만료되었으면 'stonk-research colab login'을 다시 하십시오.");
         }
 
         using var document = JsonDocument.Parse(body);
-        _token = RuntimeSpec.Text(document.RootElement, "access_token");
+        var token = RuntimeSpec.Text(document.RootElement, "access_token");
+        if (scope is not null)
+        {
+            var granted = RuntimeSpec.Text(document.RootElement, "scope").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (granted.Length == 0 || granted.Any(g => g != scope))
+            {
+                throw new InvalidOperationException(
+                    $"Google이 {scope} 하나만 든 토큰을 주지 않았습니다 (받은 범위 {granted.Length}개). 런타임에 넘기지 않습니다.");
+            }
+        }
+
         var seconds = document.RootElement.TryGetProperty("expires_in", out var e) && e.TryGetInt32(out var s) ? s : 3600;
+        _token = token;
         _expires = time.GetUtcNow().AddSeconds(seconds);
         return _token.Length > 0 ? _token : throw new InvalidOperationException("Google이 액세스 토큰을 주지 않았습니다.");
     }

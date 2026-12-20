@@ -140,27 +140,54 @@ public sealed class ColabSearchJob
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16];
     }
 
-    public async Task<int> RunAsync(SearchInputs inputs, ColabSearchOptions options, CancellationToken cancellationToken)
+    /// <summary>Seconds of each part, for the <c>timing</c> line (docs/colab-api.md "기록").</summary>
+    private sealed class Timing
+    {
+        public double Upload;
+        public double Drive;
+        public double Search;
+        public double Results;
+    }
+
+    /// <param name="delivery">
+    /// How the inputs travel, made with a fresh temporary folder it may use (removed at the end). Null: one pack over
+    /// the runtime's HTTP address (<c>--inputs upload</c>).
+    /// </param>
+    public async Task<int> RunAsync(
+        SearchInputs inputs,
+        ColabSearchOptions options,
+        CancellationToken cancellationToken,
+        Func<string, IInputDelivery>? delivery = null)
     {
         var localOut = inputs.Out;
         Directory.CreateDirectory(localOut);
         var remoteArgs = inputs.RemoteArgs(_layout);
+        var total = Stopwatch.StartNew();
+        var timing = new Timing();
 
         var packDir = Path.Combine(Path.GetTempPath(), "stonk-colab-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(packDir);
         try
         {
-            var watch = Stopwatch.StartNew();
-            var pack = inputs.Pack(Path.Combine(packDir, "input.tar.gz"));
-            _log.Event("pack", ("days", pack.Days), ("first", pack.FirstDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
-                ("last", pack.LastDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)), ("files", pack.Files),
-                ("mb", pack.Bytes / 1e6), ("seconds", watch.Elapsed.TotalSeconds), ("sha256", pack.Sha256[..12]));
-            var job = JobId(pack.Sha256, remoteArgs, options.ToolVersion);
+            var send = delivery?.Invoke(packDir) ?? new PackDelivery(inputs, Path.Combine(packDir, "input.tar.gz"), _log, _layout);
+            var inputSha = await send.PrepareAsync(cancellationToken).ConfigureAwait(false);
+            timing.Upload += send.PrepareSeconds;
+            var job = JobId(inputSha, remoteArgs, options.ToolVersion);
             _log.Event("job", ("id", job), ("tool", options.ToolVersion), ("args", string.Join(' ', remoteArgs)));
 
             for (var round = 0; ; round++)
             {
-                var outcome = await RunOnOneRuntimeAsync(inputs, options, pack, job, remoteArgs, localOut, cancellationToken).ConfigureAwait(false);
+                int? outcome;
+                try
+                {
+                    outcome = await RunOnOneRuntimeAsync(inputs, options, send, inputSha, job, remoteArgs, localOut, timing, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _log.Event("timing", ("upload", timing.Upload), ("drive", timing.Drive), ("search", timing.Search),
+                        ("results", timing.Results), ("total", total.Elapsed.TotalSeconds));
+                }
+
                 if (outcome is { } exit)
                 {
                     return exit;
@@ -192,10 +219,12 @@ public sealed class ColabSearchJob
     private async Task<int?> RunOnOneRuntimeAsync(
         SearchInputs inputs,
         ColabSearchOptions options,
-        PackResult pack,
+        IInputDelivery send,
+        string inputSha,
         string job,
         IReadOnlyList<string> remoteArgs,
         string localOut,
+        Timing timing,
         CancellationToken cancellationToken)
     {
         var runtimeWatch = Stopwatch.StartNew();
@@ -247,9 +276,11 @@ public sealed class ColabSearchJob
             }
             else
             {
-                if (TextOrNull(state, "inputSha256") != pack.Sha256)
+                if (TextOrNull(state, "inputSha256") != inputSha)
                 {
-                    await SendInputsAsync(session, files, pack, cancellationToken).ConfigureAwait(false);
+                    var (upload, drive) = await send.DeliverAsync(session, _runner, files, cancellationToken).ConfigureAwait(false);
+                    timing.Upload += upload;
+                    timing.Drive += drive;
                 }
                 else
                 {
@@ -273,9 +304,13 @@ public sealed class ColabSearchJob
             }
 
             started = true;
+            var searchWatch = Stopwatch.StartNew();
             var exit = await WatchAsync(session, files, localOut, options, cancellationToken).ConfigureAwait(false);
+            timing.Search += searchWatch.Elapsed.TotalSeconds;
+            var resultsWatch = Stopwatch.StartNew();
             await FetchResultsAsync(session, files, localOut, cancellationToken).ConfigureAwait(false);
-            _log.Event("search-exit", ("code", exit));
+            timing.Results += resultsWatch.Elapsed.TotalSeconds;
+            _log.Event("search-exit", ("code", exit), ("searchSeconds", searchWatch.Elapsed.TotalSeconds), ("resultsSeconds", resultsWatch.Elapsed.TotalSeconds));
             return exit;
         }
         catch (ColabApiException ex) when (ex.Status == ColabStatus.NotFound && runtime is not null && started && !cancellationToken.IsCancellationRequested)
@@ -362,31 +397,6 @@ public sealed class ColabSearchJob
 
         _log.Event("runtime-created", ("runtime", created.Name), ("spec", spec.ToString()), ("seconds", watch.Elapsed.TotalSeconds));
         return new Acquired(created, Created: true);
-    }
-
-    private async Task SendInputsAsync(string session, IRuntimeFileTransfer files, PackResult pack, CancellationToken cancellationToken)
-    {
-        for (var attempt = 1; ; attempt++)
-        {
-            var watch = Stopwatch.StartNew();
-            var requests = await files.UploadAsync(pack.Path, _layout.UploadFile, cancellationToken).ConfigureAwait(false);
-            var seconds = watch.Elapsed.TotalSeconds;
-            _log.Event("upload", ("mb", pack.Bytes / 1e6), ("requests", requests), ("seconds", seconds),
-                ("mbPerSecond", seconds > 0 ? pack.Bytes / 1e6 / seconds : 0));
-            var extract = (await _runner.RunAsync(session, RemoteScripts.Extract(pack.Sha256, _layout), cancellationToken).ConfigureAwait(false)).Payload();
-            if (extract.GetProperty("ok").GetBoolean())
-            {
-                _log.Event("unpack", ("seconds", extract.GetProperty("seconds").GetDouble()));
-                return;
-            }
-
-            if (attempt >= 3)
-            {
-                throw new InvalidOperationException("올린 입력 묶음의 SHA-256이 세 번 다 맞지 않았습니다.");
-            }
-
-            _log.Note("올린 입력 묶음의 SHA-256이 다릅니다. 처음부터 다시 올립니다.");
-        }
     }
 
     /// <summary>Puts the local checkpoint and ledger in the runtime's output folder, so the search resumes and counts N.</summary>
@@ -558,6 +568,9 @@ public sealed class ColabSearchJob
 public interface IRuntimeFileTransfer
 {
     Task<int> UploadAsync(string localPath, string remotePath, CancellationToken cancellationToken);
+
+    /// <summary>Writes a few bytes to a runtime file in one request (the Drive token: never put on the PC's disk).</summary>
+    Task UploadBytesAsync(ReadOnlyMemory<byte> bytes, string remotePath, CancellationToken cancellationToken);
 
     Task<long> DownloadAsync(string remotePath, string localPath, CancellationToken cancellationToken);
 }

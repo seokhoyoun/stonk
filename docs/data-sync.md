@@ -52,8 +52,11 @@
 ├── adjustments/                      # 연구용 PC → 서버. 가격 조정 계수 표 (price-adjustment-format.md)
 │   ├── factors.csv                   # 서버가 받아 가는 계수 표 (stonk-adjustments-fetch, 켰을 때만)
 │   └── history/                      # 지난 계수 표. 서버는 읽지 않습니다
-└── magic-formula/                    # 서버 → 사람. 마법공식 성적표 (stonk-magic-formula-upload, magic-formula.md)
-    └── magic-formula-2026-12-18.md
+├── magic-formula/                    # 서버 → 사람. 마법공식 성적표 (stonk-magic-formula-upload, magic-formula.md)
+│   └── magic-formula-2026-12-18.md
+└── colab-inputs/                     # 연구용 PC → Colab 런타임. 드라이브에 없는 탐색 입력의 조각과 목록 (colab-api.md)
+    ├── piece-2026-12-<내용 해시>.tar.gz
+    └── manifest-<내용 해시>.json.gz
 ```
 
 - 서버는 `daily/`에만 씁니다 (빠진 분봉 받기를 켠 서버는 `extra/`에도). `rclone copy`는 원격의 파일을 지우지 않으므로 서버의 묶음 폴더가 용량 한도로 오래된 날을 지워도 원격에는 남습니다.

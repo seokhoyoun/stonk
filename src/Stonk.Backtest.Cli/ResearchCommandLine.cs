@@ -273,16 +273,21 @@ public static class ResearchCommandLine
                               안 되고 다른 방식이 되면 설정 "mfHistoryDartConnection" 에 적을 값(예: {"client": "curl"})을
                               알려 줍니다. 기본 방식이 닿으면 끝 코드 0, 아니면 1. 리눅스에서는 fetch 의 .NET 호출이 2번
                               잇달아 끊기면 curl 이 있을 때 curl 로 바꿔 계속합니다.
-          colab login --client <OAuth 클라이언트 JSON> [--project <프로젝트 ID>] [--scope colaboratory] [--credentials <파일>]
+          colab login --client <OAuth 클라이언트 JSON> [--project <프로젝트 ID>] [--scope colaboratory,drive.readonly] [--credentials <파일>]
                               Google 로그인을 한 번 하고 refresh token을 설정 파일 옆 colab-credentials.json 에 둡니다
                               (리눅스 0600). 주소를 찍기만 하므로 브라우저가 없는 PC에서도 됩니다 (docs/colab-api.md).
+                              기본 권한은 colaboratory 와 drive.readonly (런타임이 드라이브에서 입력을 받을 때).
           colab status [--project <ID>]
                               Colab 등급, 켜진 런타임, CPU 고용량 RAM 런타임을 쓸 수 있는지 봅니다.
           colab search [--tool-version <태그>] [--poll 60s] [--checkpoint-every 5m] [--max-replacements 2] [--keep-runtime]
+                       [--inputs drive|upload] [--remote <원격>] [--folder <폴더>] [--archives <폴더>] [--rclone <경로>]
                        [--project <ID>] -- <search 옵션: --data --out --cash ...>
                               Colab CPU 고용량 RAM 런타임 하나(없으면 만듦, 둘은 만들지 않음)에서 search 를 돌립니다.
-                              릴리스를 런타임이 받고, 필요한 거래일만 묶어 50MB 미만 조각으로 올리고, 탐색을 백그라운드로
-                              띄운 뒤 짧은 호출로 지켜봅니다. search-checkpoint.json 은 --out(이 PC)에 주기적으로 받아 두고,
+                              릴리스를 런타임이 받고, 입력은 기본(--inputs drive)으로 드라이브를 거칩니다: 서버가 올린
+                              하루 묶음은 드라이브의 것을 쓰고, 드라이브에 없는 것만 sync 와 같은 rclone 원격의
+                              <폴더>/colab-inputs/ 에 올립니다(바뀐 것만). 런타임은 drive.readonly 짧은 토큰으로 받아 파일마다
+                              SHA-256을 이 PC의 것과 견주고, 다르면 멈춥니다. --inputs upload 는 예전처럼 필요한 거래일을
+                              묶어 런타임 주소로 직접 올립니다. 탐색은 백그라운드로 띄운 뒤 짧은 호출로 지켜봅니다. search-checkpoint.json 은 --out(이 PC)에 주기적으로 받아 두고,
                               끝나면 결과 파일을 --out 으로 받은 뒤 런타임을 지웁니다(실패, Ctrl+C 때도). --threads 가 없으면 8.
                               로그인: STONK_COLAB_ACCESS_TOKEN, STONK_COLAB_CREDENTIALS(authorized_user 파일), 설정 파일 옆
                               colab-credentials.json, gcloud 의 application_default_credentials.json 순서. 프로젝트: --project,
