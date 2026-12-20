@@ -478,6 +478,14 @@ public static partial class BacktestCommandLine
         var noResume = OnOff(options, "resume") == false;
         var typesText = options.Value("types");
         var adjustmentsPath = options.Value("adjustments");
+        var dailyPath = options.Value("daily");
+        var holding = OnOff(options, "holding") ?? false;
+        var blocksGiven = OnOff(options, "blocks");
+        if (holding && blocksGiven == false)
+        {
+            throw new UsageException("--holding on 은 블록 조합을 찾습니다. --blocks off 와 함께 쓸 수 없습니다.");
+        }
+
         var search = new SearchSettings
         {
             Seed = options.Int("seed") ?? defaults.Seed,
@@ -494,9 +502,12 @@ public static partial class BacktestCommandLine
             StallGenerations = StallOption(options) ?? defaults.StallGenerations,
             Threads = options.Int("threads") ?? cpu.Threads,
             RuleTypes = typesText is null ? null : SplitList(typesText),
-            Blocks = OnOff(options, "blocks") ?? defaults.Blocks,
+            Blocks = blocksGiven ?? (holding || defaults.Blocks),
             MaxEntryBlocks = options.Int("max-entry-blocks") ?? defaults.MaxEntryBlocks,
-            RecipeFormat = options.Int("recipe-format")
+            RecipeFormat = options.Int("recipe-format"),
+            Holding = holding,
+            HoldoutMonths = options.Int("holdout-months") ?? defaults.HoldoutMonths,
+            BaselineTopN = common.TopN
         };
         var recipeId = options.Value("recipe-id");
         var validFrom = options.Date("valid-from");
@@ -507,6 +518,26 @@ public static partial class BacktestCommandLine
         if (!search.Blocks && options.Value("max-entry-blocks") is not null)
         {
             throw new UsageException("--max-entry-blocks 는 --blocks on 과 함께 씁니다.");
+        }
+
+        if (!holding && (dailyPath is not null || options.Value("holdout-months") is not null))
+        {
+            throw new UsageException("--daily 와 --holdout-months 는 --holding on 과 함께 씁니다.");
+        }
+
+        if (holding && options.Value("holdout-share") is not null)
+        {
+            throw new UsageException("--holding on 은 남겨 둔 기간을 달로 정합니다 (--holdout-months). --holdout-share 는 쓰지 않습니다.");
+        }
+
+        if (holding && dailyPath is null)
+        {
+            throw new UsageException("--holding on 은 --daily <일봉 폴더> 가 필요합니다 (일봉 블록, 날을 넘기는 청산, 빠른 판).");
+        }
+
+        if (dailyPath is not null && !Directory.Exists(dailyPath))
+        {
+            throw new UsageException($"--daily 폴더 '{dailyPath}'가 없습니다.");
         }
 
         if (recipeId is not null && !RecipeIdPattern().IsMatch(recipeId))
@@ -526,6 +557,10 @@ public static partial class BacktestCommandLine
             settings = common.Settings(cash, risk, from, to);
             search.Validate();
             FoldPlan.CheckOptions(search.Folds, search.CheckShare, search.HoldoutShare);
+            if (holding && common.FeedHistory is null)
+            {
+                output.WriteLine("주의: --feed-history 가 없어 피드 순위가 없습니다. mf-rank 블록과 기준 후보(사서 들고 있기 등)는 사지 않습니다.");
+            }
         }
         catch (ArgumentException ex)
         {
@@ -536,6 +571,7 @@ public static partial class BacktestCommandLine
         using var data = OpenedData.Open(dataPath, output);
         watchlist = common.WithRecordedDays(watchlist, data.BarsDirectory);
         var adjustments = LoadAdjustments(adjustmentsPath, output);
+        var dailyBars = dailyPath is null ? null : LoadDailyBars(data.BarsDirectory, dailyPath, adjustments, output);
 
         // The bars are read once; every backtest of the search reads them from memory.
         var loading = System.Diagnostics.Stopwatch.StartNew();
@@ -550,7 +586,14 @@ public static partial class BacktestCommandLine
         var periodDays = bars.ListDates().Where(d => (from is null || d >= from) && (to is null || d <= to)).ToList();
         try
         {
-            FoldPlan.Plan(periodDays, search.Folds, search.CheckShare, search.HoldoutShare);
+            if (holding)
+            {
+                FoldPlan.PlanByMonths(periodDays, search.Folds, search.CheckShare, search.HoldoutMonths);
+            }
+            else
+            {
+                FoldPlan.Plan(periodDays, search.Folds, search.CheckShare, search.HoldoutShare);
+            }
         }
         catch (ArgumentException ex)
         {
@@ -559,7 +602,7 @@ public static partial class BacktestCommandLine
 
         // Resume: the finished backtests of an earlier run of the same search are not run again.
         var checkpointPath = Path.Combine(outDirectory, SearchCheckpoint.FileName);
-        var fingerprint = new RuleSearch(bars, frozen, settings, search, adjustments: adjustments).Fingerprint();
+        var fingerprint = new RuleSearch(bars, frozen, settings, search, adjustments: adjustments, dailyBars: dailyBars).Fingerprint();
         var start = CheckpointStart.Fresh;
         var checkpoint = noResume
             ? SearchCheckpoint.Create(checkpointPath, fingerprint)
@@ -599,7 +642,7 @@ public static partial class BacktestCommandLine
             : "탐색 시간 한도: 없음 (--time-limit off).");
         output.WriteLine();
 
-        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger, adjustments: adjustments);
+        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger, adjustments: adjustments, dailyBars: dailyBars);
         var outcome = await runner
             .RunAsync(e => output.WriteLine(e.Message), cancellationToken)
             .ConfigureAwait(false);
@@ -1175,9 +1218,19 @@ public static partial class BacktestCommandLine
           --types <a,b>              찾을 규칙 종류 (기본 숫자가 있는 모든 종류). --blocks on 이면 쓸 진입 블록 (기본 모든 블록).
           --blocks <on|off>          블록 조합의 구조와 숫자를 함께 찾습니다 (기본 off. docs/rule-blocks.md).
                                      on 이면 레시피를 형식 2(블록 조합)로 씁니다. 서버가 v0.14.0 이상이어야 읽습니다.
-          --recipe-format <1|2>      레시피 형식 (기본: --blocks on 이면 2, 아니면 1). 1 이면 1등이 옛 종류와 같은
-                                     조합이 아닐 때 no-trade, 2 면 옛 종류도 같은 이름의 블록 하나로 씁니다.
+          --recipe-format <1|2|3>    레시피 형식 (기본: --holding on 이면 위의 2 또는 3, --blocks on 이면 2, 아니면 1). 1 이면 1등이
+                                     옛 종류와 같은 조합이 아닐 때 no-trade, 2 면 옛 종류도 같은 이름의 블록 하나로 씁니다 (보유 방식이
+                                     있는 1등은 no-trade). 3 은 --holding on 에서만, 1등을 언제나 형식 3으로 씁니다.
           --max-entry-blocks <N>     --blocks on 일 때 진입 블록을 몇 개까지 AND로 묶을지 (1~3, 기본 2).
+          --holding <on|off>         보유 방식도 함께 찾습니다 (기본 off. docs/holding-period.md 8, H10). on 이면 --blocks on 이고,
+                                     후보마다 보유 방식(same-day, days, rebalance, open)과 그 숫자, 날을 넘기는 청산,
+                                     positionWeightPercent 를 찾으며 일봉 블록도 씁니다. 첫 세대에 기준 후보(사서 들고 있기,
+                                     달마다 다시 맞추기, 마법공식 레시피; --top-n 의 순위)를 심고, 기간은 달 단위로 접으며,
+                                     모든 후보를 날마다의 청산 가치로 재고, 거래 수 대신 보유 구간으로 기준을 봅니다.
+                                     일봉 블록만 쓰는 여러 날 후보는 빠른 판, 나머지는 분봉 엔진으로 잽니다 (같은 날들).
+                                     1등이 당일이고 분봉 블록만 쓰면 형식 2, 아니면 형식 3 레시피를 씁니다. --daily 필요.
+          --daily <폴더>             --holding on 의 일봉 폴더 (run 의 --daily 와 같음).
+          --holdout-months <N>       --holding on 일 때 끝에서 남겨 두는 달 수 (기본 6, 6 이상).
           --recipe-id <id>           레시피 id (기본 search-<기간 끝 YYYYMMDD>-seed<씨앗>).
           --valid-from, --valid-to <YYYY-MM-DD>
                                      레시피를 쓸 수 있는 날 (기본: 기간 끝 다음 평일부터 14일).
