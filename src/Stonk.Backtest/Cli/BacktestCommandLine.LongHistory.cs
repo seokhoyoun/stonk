@@ -1,0 +1,122 @@
+using System.Security.Cryptography;
+using Stonk.Backtest.LongHistory;
+using Stonk.Backtest.Search;
+using Stonk.Core.Rules;
+
+namespace Stonk.Backtest.Cli;
+
+/// <summary>
+/// <c>long-daily build</c> and <c>gate</c> (docs/long-history.md L4–L6): the long daily folder from the server's Toss
+/// history and data.go.kr's daily bars, and the long-history gate on it. Files only; no broker.
+/// </summary>
+public static partial class BacktestCommandLine
+{
+    private static int LongDaily(string? command, Options options, TextWriter output)
+    {
+        if (command != "build")
+        {
+            throw new UsageException($"long-daily 다음에는 build 가 옵니다 (받은 값 '{command}').");
+        }
+
+        var bundle = options.Required("toss-bundle");
+        var dataGoDaily = options.Value("datago-daily");
+        var dataGoFactors = options.Value("datago-factors");
+        var outFolder = options.Required("out");
+        options.RejectUnknown();
+        if (!File.Exists(bundle))
+        {
+            throw new UsageException($"--toss-bundle 파일 '{bundle}'가 없습니다.");
+        }
+
+        if (dataGoFactors is not null && !File.Exists(dataGoFactors))
+        {
+            throw new UsageException($"--datago-factors 파일 '{dataGoFactors}'가 없습니다.");
+        }
+
+        var result = LongDailyBuild.Build(bundle, dataGoDaily, dataGoFactors, outFolder, line => output.WriteLine("  " + line));
+        output.WriteLine($"긴 일봉 폴더: {Path.GetFullPath(outFolder)} ({result.Meta.From:yyyy-MM-dd} ~ {result.Meta.To:yyyy-MM-dd})");
+        output.WriteLine($"  보고서: {Path.Combine(outFolder, LongDailyBuild.ReportFile)}. 구간 B 대조: 맞음 {result.Overlap.Matched}, 공공데이터포털에만 {result.Overlap.OnlyDataGo}, 토스 비에만 {result.Overlap.OnlyEstimated}; 가격제한폭 밖 갭 {result.GapsOverLimitCount}.");
+        return ExitOk;
+    }
+
+    private static async Task<int> GateAsync(Options options, TextWriter output, CancellationToken cancellationToken)
+    {
+        var recipePath = options.Required("recipe");
+        var longDaily = options.Required("long-daily");
+        var ledgerPath = options.Required("ledger");
+        var outFolder = options.Required("out");
+        var cash = options.RequiredDecimal("cash");
+        var searchKey = options.Value("search-key");
+        var baselinesText = options.Value("baselines");
+        var common = CommonOptions.Read(options);
+        options.RejectUnknown();
+        common.Validate();
+        if (!Directory.Exists(longDaily))
+        {
+            throw new UsageException($"--long-daily 폴더 '{longDaily}'가 없습니다 (long-daily build 로 만듭니다).");
+        }
+
+        var risk = common.LoadRisk();
+        BacktestSettings settings;
+        try
+        {
+            settings = common.Settings(cash, risk, null, null);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new UsageException(ex.Message);
+        }
+
+        var pick = ReadCandidate(recipePath, "1등");
+        var baselines = (baselinesText ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(path => ReadCandidate(path, Path.GetFileNameWithoutExtension(path)))
+            .ToList();
+        var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
+        var ledger = TrialLedger.Open(ledgerPath);
+        output.WriteLine($"관문: {pick.Recipe.Describe()}");
+        output.WriteLine($"  기간 {LongHistoryRules.GateFrom:yyyy-MM-dd} ~ {LongHistoryRules.GateTo:yyyy-MM-dd}, 기준 G1 수익 > 0, G2 낙폭 ≤ 30%, G3 보유 구간 ≥ 30, G4 연 20% 이상 (판 {LongHistoryRules.CriteriaVersion}, 상수).");
+        var report = await LongHistoryGate.RunAsync(pick, baselines, longDaily, ledger, searchKey, settings, watchlist, outFolder, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        output.WriteLine($"판정: {report.Verdict}{(report.AlreadyRead ? " (이미 읽은 관문: 장부의 판정)" : string.Empty)}. 관문을 읽은 횟수 K = {report.GateReads}.");
+        output.WriteLine($"  보고서: {Path.Combine(outFolder, LongHistoryGate.ReportFile)}, {Path.Combine(outFolder, LongHistoryGate.JsonFile)}");
+        if (report.Applicable && !report.Passed)
+        {
+            output.WriteLine("  불합격: 이 탐색의 레시피는 no-trade 입니다. 2등을 관문에 걸지 않습니다 (docs/long-history.md 4.2).");
+        }
+
+        return ExitOk;
+    }
+
+    private static GateCandidate ReadCandidate(string path, string label)
+    {
+        if (!File.Exists(path))
+        {
+            throw new UsageException($"레시피 파일 '{path}'가 없습니다.");
+        }
+
+        var read = RecipeFile.Read(path, acceptHoldingFormat: true);
+        var recipe = read.Recipe ?? throw new InvalidOperationException($"레시피를 쓸 수 없습니다 ({path}): {read.Problem}");
+        var sha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
+        return new GateCandidate(label, recipe, sha);
+    }
+
+    private const string LongHistoryHelpText = """
+
+        긴 과거 관문 (docs/long-history.md L4~L6):
+          long-daily build    서버의 토스 긴 일봉 묶음(Stonk.Worker market-data daily-history pack)과 공공데이터포털
+                              일봉으로 관문이 읽을 폴더를 만듭니다. 2022-11-22 뒤의 날은 넣지 않습니다.
+                              --toss-bundle <묶음> --out <새 폴더>
+                              [--datago-daily <mf-history 의 derived/daily>] [--datago-factors <factors.csv>]
+                              구간 A(공공데이터포털 첫날 앞)는 토스 일봉(지금 상장 종목만: 생존 편향)이고 계수는
+                              토스 수정/원래 가격의 비로 추정합니다(estimated). 보고서에 구간 B 대조와 그날 가격제한폭
+                              (2015-06-15 전 ±15%) 밖의 갭 수가 나옵니다.
+          gate                탐색의 1등(또는 손으로 쓴 레시피)을 관문 기간에서 빠른 판으로 한 번 잽니다.
+                              --recipe <형식 3 레시피> --long-daily <폴더> --ledger <search-ledger.json>
+                              --cash <원> --out <폴더> [--search-key <탐색 확인값>] [--baselines <레시피,레시피>]
+                              [run 의 --symbols --feed-history --top-n --risk-settings 와 비용·체결 옵션]
+                              기준(상수, 넷 다): 세후 수익 > 0, 최대 낙폭 ≤ 30%, 보유 구간 ≥ 30, 연 환산 ≥ 20%.
+                              장부에 먼저 적고 읽습니다. 같은 탐색(같은 --search-key, 같은 자료)은 다시 읽지 않습니다.
+                              불합격이면 no-trade. gate-report.md 와 gate.json 을 씁니다.
+        """;
+}

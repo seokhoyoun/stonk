@@ -34,11 +34,13 @@ public sealed class TrialLedger
 
     private readonly Lock _gate = new();
     private readonly List<Entry> _entries;
+    private List<GateRead>? _gateReads;
 
-    private TrialLedger(string? path, List<Entry> entries)
+    private TrialLedger(string? path, List<Entry> entries, List<GateRead>? gateReads = null)
     {
         Path = path;
         _entries = entries;
+        _gateReads = gateReads;
     }
 
     /// <summary>Where it is saved; <c>null</c> for a ledger kept in memory only.</summary>
@@ -80,12 +82,13 @@ public sealed class TrialLedger
         }
 
         if (saved is null || saved.Kind != Kind || saved.Version != Version || saved.Searches is null ||
-            saved.Searches.Any(e => e is null || string.IsNullOrEmpty(e.Fingerprint) || e.HoldoutReads is null || e.CandidatesTried < 0))
+            saved.Searches.Any(e => e is null || string.IsNullOrEmpty(e.Fingerprint) || e.HoldoutReads is null || e.CandidatesTried < 0) ||
+            saved.GateReads?.Any(g => g is null || string.IsNullOrEmpty(g.Key) || string.IsNullOrEmpty(g.Candidate)) == true)
         {
             throw new InvalidDataException($"The trial ledger {path} is not a version {Version} ledger.");
         }
 
-        return new TrialLedger(path, saved.Searches);
+        return new TrialLedger(path, saved.Searches, saved.GateReads);
     }
 
     /// <summary>Candidates tried by the other searches of this held-back stretch.</summary>
@@ -135,6 +138,60 @@ public sealed class TrialLedger
         }
     }
 
+    /// <summary>
+    /// The finished long-history gate read of <paramref name="key"/> (docs/long-history.md 4.2 point 1), or <c>null</c>
+    /// when there is none: the same search's pick is never read again, its earlier verdict stands.
+    /// </summary>
+    public GateRead? FinishedGateRead(string key)
+    {
+        lock (_gate)
+        {
+            return _gateReads?.LastOrDefault(g => string.Equals(g.Key, key, StringComparison.Ordinal) && g.Verdict is not null);
+        }
+    }
+
+    /// <summary>
+    /// Records, before anything of the gate is read, that <paramref name="candidate"/> reads the gate period (4.2 point 2;
+    /// a read cut short still counts), and returns how many reads that period now has (K), this one included.
+    /// </summary>
+    public int RecordGateRead(string key, string candidate, DateOnly from, DateOnly to, string dataVersion, string criteriaVersion)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        ArgumentException.ThrowIfNullOrEmpty(candidate);
+        lock (_gate)
+        {
+            _gateReads ??= [];
+            _gateReads.Add(new GateRead
+            {
+                Key = key, Candidate = candidate, From = from, To = to, DataVersion = dataVersion, CriteriaVersion = criteriaVersion
+            });
+            return GateReadCountLocked(from, to);
+        }
+    }
+
+    /// <summary>How many times the gate period from <paramref name="from"/> to <paramref name="to"/> has been read (K).</summary>
+    public int GateReadCount(DateOnly from, DateOnly to)
+    {
+        lock (_gate)
+        {
+            return GateReadCountLocked(from, to);
+        }
+    }
+
+    /// <summary>Writes the verdict onto the last unfinished read of <paramref name="key"/>.</summary>
+    public void RecordGateVerdict(string key, string verdict)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(verdict);
+        lock (_gate)
+        {
+            var read = _gateReads?.LastOrDefault(g => string.Equals(g.Key, key, StringComparison.Ordinal) && g.Verdict is null)
+                       ?? throw new InvalidOperationException($"No unfinished gate read of {key} is in the ledger.");
+            read.Verdict = verdict;
+        }
+    }
+
+    private int GateReadCountLocked(DateOnly from, DateOnly to) => _gateReads?.Count(g => g.From == from && g.To == to) ?? 0;
+
     /// <summary>Writes the ledger (nothing for one kept in memory).</summary>
     public void Save()
     {
@@ -146,7 +203,7 @@ public sealed class TrialLedger
         byte[] bytes;
         lock (_gate)
         {
-            bytes = JsonSerializer.SerializeToUtf8Bytes(new Saved(Kind, Version, _entries), Json);
+            bytes = JsonSerializer.SerializeToUtf8Bytes(new Saved(Kind, Version, _entries, _gateReads), Json);
         }
 
         var directory = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path));
@@ -199,5 +256,31 @@ public sealed class TrialLedger
         public List<string> HoldoutReads { get; set; } = [];
     }
 
-    private sealed record Saved(string Kind, int Version, List<Entry>? Searches);
+    /// <summary>
+    /// One read of the long-history gate period (docs/long-history.md 4.2): which search (or hand-written recipe) and
+    /// which pick, the period, the data and criteria versions, and the verdict once it is known (<c>null</c> while
+    /// reading, and forever when the read was cut short: it still counts in K).
+    /// </summary>
+    public sealed class GateRead
+    {
+        public string Key { get; set; } = "";
+
+        public string Candidate { get; set; } = "";
+
+        public DateOnly From { get; set; }
+
+        public DateOnly To { get; set; }
+
+        public string DataVersion { get; set; } = "";
+
+        public string CriteriaVersion { get; set; } = "";
+
+        public string? Verdict { get; set; }
+    }
+
+    private sealed record Saved(
+        string Kind,
+        int Version,
+        List<Entry>? Searches,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<GateRead>? GateReads = null);
 }

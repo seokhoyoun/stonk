@@ -1,0 +1,519 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Stonk.Backtest.Search;
+using Stonk.Core.Interfaces;
+using Stonk.Core.MarketData;
+using Stonk.Core.Models;
+using Stonk.Core.Rules;
+using Stonk.Core.Strategies;
+
+namespace Stonk.Backtest.LongHistory;
+
+/// <summary>A recipe the gate is asked to measure.</summary>
+/// <param name="Label">How the report names it (the pick, or a baseline's name).</param>
+/// <param name="Sha256">SHA-256 of its file: the candidate in the ledger.</param>
+public sealed record GateCandidate(string Label, Recipe Recipe, string Sha256);
+
+/// <summary>The numbers of one stretch of one run (the whole gate, a regime, or a part of one).</summary>
+public sealed record GateNumbers(
+    DateOnly From,
+    DateOnly To,
+    int TradingDays,
+    decimal TotalReturn,
+    decimal AnnualizedReturn,
+    decimal MaxDrawdown,
+    DateOnly? DrawdownPeak,
+    DateOnly? DrawdownTrough,
+    int HoldingIntervals,
+    int DaysWithFills,
+    string Source);
+
+/// <summary>One of the four criteria (docs/long-history.md 4.3).</summary>
+public sealed record GateCriterion(string Key, string What, string Threshold, string Value, bool Passed);
+
+/// <summary>One regime of one candidate: its rows (two when the regime crosses parts A and B), or why there are none.</summary>
+public sealed record GateRegimeResult(string Key, string Name, DateOnly From, DateOnly To, IReadOnlyList<GateNumbers> Rows, string? NotAvailable);
+
+/// <summary>A baseline next to the pick: shown only, it need not pass (4.1).</summary>
+public sealed record GateBaselineResult(string Label, GateNumbers? Whole, IReadOnlyList<GateRegimeResult> Regimes, string? NotAvailable);
+
+/// <summary>The survivor bias measured on part B (docs/long-history.md 2.3 point 3).</summary>
+public sealed record GateSurvivorEstimate(
+    DateOnly From,
+    DateOnly To,
+    GateNumbers AllSymbols,
+    GateNumbers SurvivorsOnly,
+    decimal AnnualizedDifference,
+    decimal DrawdownDifference,
+    int MissingSymbolDays,
+    long SymbolDays);
+
+/// <summary>What the gate wrote into <c>gate.json</c>.</summary>
+public sealed record GateReport(
+    string Format,
+    int Version,
+    string Verdict,
+    bool Passed,
+    bool Applicable,
+    string? NotApplicableReason,
+    bool AlreadyRead,
+    string Candidate,
+    string CandidateSha256,
+    string LedgerKey,
+    int GateReads,
+    DateOnly GateFrom,
+    DateOnly GateTo,
+    DateOnly? ReadFrom,
+    DateOnly? ReadTo,
+    DateOnly? Boundary,
+    string DataVersion,
+    string CriteriaVersion,
+    GateNumbers? Whole,
+    IReadOnlyList<GateCriterion> Criteria,
+    IReadOnlyList<GateRegimeResult> Regimes,
+    IReadOnlyList<GateBaselineResult> Baselines,
+    GateSurvivorEstimate? SurvivorEstimate,
+    string Watchlist,
+    IReadOnlyList<string> Notes);
+
+/// <summary>
+/// The long-history gate (docs/long-history.md 4, L6): the pick of one search (or one hand-written recipe) is measured
+/// once more on the days before the common period, with the fast daily engine, against four fixed criteria. It can only
+/// drop the pick (<c>no-trade</c>), never rank. It writes the ledger before it reads a bar, reads at most once per
+/// search, never past <see cref="LongHistoryRules.GateTo"/>, and writes <c>gate-report.md</c> and <c>gate.json</c>
+/// (same inputs, same bytes).
+/// </summary>
+public static class LongHistoryGate
+{
+    public const string FormatName = "stonk-long-history-gate";
+    public const int FormatVersion = 1;
+    public const string ReportFile = "gate-report.md";
+    public const string JsonFile = "gate.json";
+
+    public const string VerdictPass = "합격";
+    public const string VerdictPassWithBias = "합격(생존 편향 있는 구간 포함)";
+    public const string VerdictFail = "불합격";
+    public const string VerdictNotApplicable = "해당 없음";
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+    /// <param name="searchKey">The search the pick came from (its fingerprint), or <c>null</c> for a hand-written recipe (then the recipe's SHA-256).</param>
+    /// <param name="settings">Cash, costs, fills and risk; <see cref="BacktestSettings.From"/> and <see cref="BacktestSettings.To"/> are set here.</param>
+    public static async Task<GateReport> RunAsync(
+        GateCandidate pick,
+        IReadOnlyList<GateCandidate> baselines,
+        string longDailyFolder,
+        TrialLedger ledger,
+        string? searchKey,
+        BacktestSettings settings,
+        IWatchlistSource watchlist,
+        string outFolder,
+        Func<DateOnly, IReadOnlyDictionary<string, DailyBar>?, IReadOnlyDictionary<string, DailyBar>?>? onRead = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(pick);
+        ArgumentNullException.ThrowIfNull(baselines);
+        ArgumentNullException.ThrowIfNull(ledger);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(watchlist);
+        var meta = LongDailyBuild.ReadMeta(longDailyFolder);
+        var key = $"{searchKey ?? "recipe:" + pick.Sha256}|{meta.DataVersion}|{LongHistoryRules.CriteriaVersion}";
+        var ruleSettings = RuleSettings.FromRisk(settings.Risk);
+
+        GateReport report;
+        if (DailyBacktest.WhyNot(pick.Recipe.CreateRule(ruleSettings)) is { } why)
+        {
+            // Not a candidate of the fast engine: no ledger line, nothing read (4.1).
+            report = Empty(pick, key, meta, VerdictNotApplicable, applicable: false, $"일봉만으로 돌 수 없는 후보 ({why})", ledger, watchlist);
+        }
+        else if (ledger.FinishedGateRead(key) is { } earlier)
+        {
+            // The same search's pick is never read again: the ledger's verdict stands (4.2 point 1).
+            report = Empty(pick, key, meta, earlier.Verdict!, applicable: true, null, ledger, watchlist) with
+            {
+                AlreadyRead = true,
+                Passed = earlier.Verdict is VerdictPass or VerdictPassWithBias
+            };
+        }
+        else
+        {
+            var reads = ledger.RecordGateRead(key, pick.Sha256, LongHistoryRules.GateFrom, LongHistoryRules.GateTo, meta.DataVersion, LongHistoryRules.CriteriaVersion);
+            ledger.Save(); // before the first bar is read: a read cut short still counts (4.2 point 2)
+            report = await MeasureAsync(pick, baselines, longDailyFolder, meta, key, reads, settings, watchlist, onRead, cancellationToken).ConfigureAwait(false);
+            ledger.RecordGateVerdict(key, report.Verdict);
+            ledger.Save();
+        }
+
+        Write(report, outFolder);
+        return report;
+    }
+
+    private static async Task<GateReport> MeasureAsync(
+        GateCandidate pick,
+        IReadOnlyList<GateCandidate> baselines,
+        string folder,
+        LongDailyMeta meta,
+        string key,
+        int reads,
+        BacktestSettings settings,
+        IWatchlistSource watchlist,
+        Func<DateOnly, IReadOnlyDictionary<string, DailyBar>?, IReadOnlyDictionary<string, DailyBar>?>? onRead,
+        CancellationToken cancellationToken)
+    {
+        var store = new DailyBarStore(Path.Combine(folder, LongDailyBuild.DailyFolder), DailyBarFile.SourceTossDaily);
+        var dates = store.ListDates().Where(d => d >= LongHistoryRules.GateFrom && d <= LongHistoryRules.GateTo).ToList();
+        if (dates.Count == 0)
+        {
+            throw new InvalidOperationException($"'{folder}' has no daily bar between {LongHistoryRules.GateFrom:yyyy-MM-dd} and {LongHistoryRules.GateTo:yyyy-MM-dd}.");
+        }
+
+        var factorsPath = Path.Combine(folder, LongDailyBuild.FactorsFile);
+        var adjustments = File.Exists(factorsPath) ? PriceAdjustments.Load(factorsPath) : PriceAdjustments.Empty;
+        var survivors = meta.Survivors.ToHashSet(StringComparer.Ordinal);
+        long bSymbolDays = 0;
+        var bMissing = 0;
+
+        IReadOnlyDictionary<string, DailyBar>? Read(DateOnly date, bool survivorsOnly)
+        {
+            if (date > LongHistoryRules.GateTo)
+            {
+                throw new InvalidOperationException($"The gate asked for {date:yyyy-MM-dd}, after its last day {LongHistoryRules.GateTo:yyyy-MM-dd}.");
+            }
+
+            var content = DailyBarFile.TryRead(store.GetPath(date)); // parts A and B differ in source: the file's own is kept
+            IReadOnlyDictionary<string, DailyBar>? day = content?.Bars
+                .Where(b => !survivorsOnly || survivors.Contains(b.Symbol))
+                .ToDictionary(b => b.Symbol, StringComparer.Ordinal);
+            return onRead is null ? day : onRead(date, day);
+        }
+
+        var first = dates[0];
+        var last = dates[^1];
+        var history = new DailyBarHistory(dates, d => Read(d, survivorsOnly: false), adjustments);
+        var run = settings with { From = first, To = last };
+        var result = await DailyBacktest.RunAsync(history, watchlist, run, pick.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk)), adjustments, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        if (result.Days.Count > 0 && result.Days[^1].Date > LongHistoryRules.GateTo)
+        {
+            throw new InvalidOperationException("The gate run went past its last day.");
+        }
+
+        var whole = Numbers(result, first, last, meta.Boundary, settings.InitialCash, wholeSource: true);
+        var partAIncluded = meta.Boundary is null || first < meta.Boundary.Value;
+        var (criteria, passed, verdict) = Judge(whole, partAIncluded);
+
+        var baselineResults = new List<GateBaselineResult>();
+        foreach (var baseline in baselines)
+        {
+            var rule = baseline.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk));
+            if (DailyBacktest.WhyNot(rule) is { } whyNot)
+            {
+                baselineResults.Add(new GateBaselineResult(baseline.Label, null, [], $"일봉만으로 돌 수 없음 ({whyNot})"));
+                continue;
+            }
+
+            var baseResult = await DailyBacktest.RunAsync(history, watchlist, run, rule, adjustments, cancellationToken: cancellationToken).ConfigureAwait(false);
+            baselineResults.Add(new GateBaselineResult(
+                baseline.Label,
+                Numbers(baseResult, first, last, meta.Boundary, settings.InitialCash, wholeSource: true),
+                Regimes(baseResult, meta.Boundary, settings.InitialCash),
+                null));
+        }
+
+        GateSurvivorEstimate? estimate = null;
+        if (meta.Boundary is { } boundary && boundary <= last)
+        {
+            var bDates = dates.Where(d => d >= boundary).ToList();
+            foreach (var date in bDates)
+            {
+                var content = DailyBarFile.TryRead(store.GetPath(date));
+                if (content is not null)
+                {
+                    bSymbolDays += content.Bars.Count;
+                    bMissing += content.Bars.Count(b => !survivors.Contains(b.Symbol));
+                }
+            }
+
+            var bRun = settings with { From = boundary, To = last };
+            var all = await DailyBacktest.RunAsync(
+                    new DailyBarHistory(bDates, d => Read(d, survivorsOnly: false), adjustments), watchlist, bRun,
+                    pick.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk)), adjustments, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            var only = await DailyBacktest.RunAsync(
+                    new DailyBarHistory(bDates, d => Read(d, survivorsOnly: true), adjustments), watchlist, bRun,
+                    pick.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk)), adjustments, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            var allNumbers = Numbers(all, boundary, last, null, settings.InitialCash, wholeSource: false) with { Source = LongHistoryRules.AllSymbolsLabel };
+            var onlyNumbers = Numbers(only, boundary, last, null, settings.InitialCash, wholeSource: false) with { Source = "지금 상장 종목만 (같은 공공데이터포털 일봉)" };
+            estimate = new GateSurvivorEstimate(
+                boundary, last, allNumbers, onlyNumbers,
+                onlyNumbers.AnnualizedReturn - allNumbers.AnnualizedReturn,
+                onlyNumbers.MaxDrawdown - allNumbers.MaxDrawdown,
+                bMissing, bSymbolDays);
+        }
+
+        var notes = new List<string>
+        {
+            "비용은 지금의 비용 모형(수수료·거래세·불리한 틱)을 2000년에도 그대로 쓴다: \"지금 이 레시피를 그때 돌렸다면\"이다 (4.1).",
+            "관문은 순위를 바꾸지 않는다. 불합격이면 2등을 걸지 않고 no-trade다 (4.2).",
+            $"기준 숫자는 코드의 상수다 (판 {LongHistoryRules.CriteriaVersion}). 국면 구간의 날짜는 초안이다 (8절의 결정 5).",
+            "과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다."
+        };
+        if (partAIncluded)
+        {
+            notes.Add($"구간 A({(meta.Boundary is null ? "관문 전체" : $"~ {meta.Boundary.Value.AddDays(-1):yyyy-MM-dd}")})는 지금 상장 종목만 있다: 수익은 높게, 낙폭은 얕게 나온다. 합격은 필요조건일 뿐이고 불합격은 믿을 만하다 (2.3).");
+            notes.Add("구간 A의 감시 종목은 지금 상장 종목 가운데서만 골랐다 (2.3의 5). 구간 A의 분할·병합 계수는 토스 비로 추정했다 (estimated, 5.1).");
+        }
+
+        if (meta.Boundary is null || meta.Boundary.Value > new DateOnly(2015, 1, 1))
+        {
+            notes.Add("2015년 앞의 현금 배당은 빠졌다 (배당 빠짐, 5.2): 그 구간의 수익은 낮게 나온다.");
+        }
+
+        return new GateReport(
+            FormatName, FormatVersion, verdict, passed, Applicable: true, NotApplicableReason: null, AlreadyRead: false,
+            pick.Label, pick.Sha256, key, reads, LongHistoryRules.GateFrom, LongHistoryRules.GateTo,
+            result.Days.Count == 0 ? null : result.Days[0].Date, result.Days.Count == 0 ? null : result.Days[^1].Date,
+            meta.Boundary, meta.DataVersion, LongHistoryRules.CriteriaVersion, whole, criteria,
+            Regimes(result, meta.Boundary, settings.InitialCash), baselineResults, estimate, watchlist.Describe(), notes);
+    }
+
+    /// <summary>
+    /// The four criteria of 4.3 on the whole gate's numbers, and the verdict: all four pass, or it fails (<c>no-trade</c>).
+    /// A pass with part A in the period keeps its survivor mark (2.3 point 4).
+    /// </summary>
+    public static (IReadOnlyList<GateCriterion> Criteria, bool Passed, string Verdict) Judge(GateNumbers whole, bool partAIncluded)
+    {
+        ArgumentNullException.ThrowIfNull(whole);
+        var criteria = new List<GateCriterion>
+        {
+            new("G1", "세후 수익 (관문 전체, 청산 가치)", "> 0", Percent(whole.TotalReturn), whole.TotalReturn > LongHistoryRules.MinReturn),
+            new("G2", "최대 낙폭 (관문 전체, 청산 가치)", $"≤ {Percent(LongHistoryRules.MaxDrawdown)}", Percent(whole.MaxDrawdown), whole.MaxDrawdown <= LongHistoryRules.MaxDrawdown),
+            new("G3", "보유 구간 수", $"≥ {LongHistoryRules.MinIntervals}", whole.HoldingIntervals.ToString(CultureInfo.InvariantCulture), whole.HoldingIntervals >= LongHistoryRules.MinIntervals),
+            new("G4", "세후 연 환산 수익 (관문 전체)", $"≥ {Percent(LongHistoryRules.MinAnnualReturn)}", Percent(whole.AnnualizedReturn), whole.AnnualizedReturn >= LongHistoryRules.MinAnnualReturn)
+        };
+        var passed = criteria.All(c => c.Passed);
+        return (criteria, passed, !passed ? VerdictFail : partAIncluded ? VerdictPassWithBias : VerdictPass);
+    }
+
+    private static GateReport Empty(GateCandidate pick, string key, LongDailyMeta meta, string verdict, bool applicable, string? reason, TrialLedger ledger, IWatchlistSource watchlist) =>
+        new(FormatName, FormatVersion, verdict, Passed: false, applicable, reason, AlreadyRead: false, pick.Label, pick.Sha256, key,
+            ledger.GateReadCount(LongHistoryRules.GateFrom, LongHistoryRules.GateTo), LongHistoryRules.GateFrom, LongHistoryRules.GateTo,
+            null, null, meta.Boundary, meta.DataVersion, LongHistoryRules.CriteriaVersion, null, [], [], [], null, watchlist.Describe(), []);
+
+    private static IReadOnlyList<GateRegimeResult> Regimes(BacktestResult result, DateOnly? boundary, decimal cash)
+    {
+        var list = new List<GateRegimeResult>();
+        foreach (var regime in LongHistoryRules.Regimes)
+        {
+            var parts = new List<(DateOnly From, DateOnly To)>();
+            if (boundary is { } b && regime.From < b && regime.To >= b)
+            {
+                parts.Add((regime.From, b.AddDays(-1)));
+                parts.Add((b, regime.To));
+            }
+            else
+            {
+                parts.Add((regime.From, regime.To));
+            }
+
+            var rows = parts
+                .Where(p => result.Days.Any(d => d.Date >= p.From && d.Date <= p.To))
+                .Select(p => Numbers(result, p.From, p.To, boundary, cash, wholeSource: false))
+                .ToList();
+            list.Add(new GateRegimeResult(regime.Key, regime.Name, regime.From, regime.To, rows, rows.Count == 0 ? "자료 없음 (관문 폴더에 그 날들이 없음)" : null));
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// The numbers of [<paramref name="from"/>, <paramref name="to"/>] cut from one run's liquidation values (4.4: no new
+    /// start, the stretch's first value is the value of the day before it, or the cash when the run starts in it).
+    /// </summary>
+    private static GateNumbers Numbers(BacktestResult result, DateOnly from, DateOnly to, DateOnly? boundary, decimal cash, bool wholeSource)
+    {
+        var days = result.Days.Where(d => d.Date >= from && d.Date <= to).ToList();
+        var before = result.Days.LastOrDefault(d => d.Date < from);
+        var start = before is null ? cash : Value(before);
+        var peak = start;
+        DateOnly? peakDate = before?.Date;
+        var drawdown = 0m;
+        DateOnly? ddPeak = null;
+        DateOnly? ddTrough = null;
+        foreach (var day in days)
+        {
+            var value = Value(day);
+            if (value > peak)
+            {
+                peak = value;
+                peakDate = day.Date;
+                continue;
+            }
+
+            var rate = peak == 0m ? 0m : (peak - value) / peak;
+            if (rate > drawdown)
+            {
+                drawdown = rate;
+                ddPeak = peakDate;
+                ddTrough = day.Date;
+            }
+        }
+
+        var end = days.Count == 0 ? start : Value(days[^1]);
+        var total = start == 0m ? 0m : end / start - 1m;
+        var annualized = days.Count == 0 ? 0m
+            : total <= -1m ? -1m
+            : (decimal)(Math.Pow((double)(1m + total), (double)HoldingPeriodSummary.TradingDaysPerYear / days.Count) - 1.0);
+        var lastDay = result.Days.Count == 0 ? to : result.Days[^1].Date;
+        var intervals = result.HoldingIntervals.Count(i => i.BoughtOn <= to && (i.SoldOn ?? lastDay) >= from);
+        var source = boundary is null ? LongHistoryRules.SurvivorLabel
+            : to < boundary.Value ? LongHistoryRules.SurvivorLabel
+            : from >= boundary.Value ? LongHistoryRules.AllSymbolsLabel
+            : wholeSource ? $"{LongHistoryRules.SurvivorLabel} ~ {boundary.Value.AddDays(-1):yyyy-MM-dd}, 그 뒤 {LongHistoryRules.AllSymbolsLabel}"
+            : LongHistoryRules.SurvivorLabel;
+        return new GateNumbers(
+            days.Count == 0 ? from : days[0].Date,
+            days.Count == 0 ? to : days[^1].Date,
+            days.Count,
+            Math.Round(total, 10),
+            Math.Round(annualized, 10),
+            Math.Round(drawdown, 10),
+            ddPeak,
+            ddTrough,
+            intervals,
+            days.Count(d => d.FillCount > 0),
+            source);
+    }
+
+    private static decimal Value(DayResult day) => day.LiquidationValue ?? day.EndEquity;
+
+    private static string Percent(decimal rate) => rate.ToString("0.00%", CultureInfo.InvariantCulture);
+
+    private static string Date(DateOnly? date) => date is null ? "-" : date.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private static void Write(GateReport report, string outFolder)
+    {
+        Directory.CreateDirectory(outFolder);
+        File.WriteAllBytes(Path.Combine(outFolder, JsonFile), Utf8NoBom.GetBytes(JsonSerializer.Serialize(report, JsonOptions) + "\n"));
+        File.WriteAllBytes(Path.Combine(outFolder, ReportFile), Utf8NoBom.GetBytes(Markdown(report)));
+    }
+
+    /// <summary>The human report. No time stamp: the same inputs give the same bytes.</summary>
+    public static string Markdown(GateReport r)
+    {
+        var b = new StringBuilder();
+        b.Append("# 긴 과거 관문 보고서\n\n");
+        b.Append("docs/long-history.md 4절. **과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.**\n\n");
+        b.Append($"**판정: {r.Verdict}**{(r.Passed || !r.Applicable ? string.Empty : " → 레시피는 `no-trade`")}\n\n");
+        b.Append("| 항목 | 값 |\n| --- | --- |\n");
+        b.Append($"| 후보 | {r.Candidate} (`{r.CandidateSha256[..Math.Min(12, r.CandidateSha256.Length)]}`) |\n");
+        b.Append($"| 관문 기간 | {Date(r.GateFrom)} ~ {Date(r.GateTo)} (읽은 날 {Date(r.ReadFrom)} ~ {Date(r.ReadTo)}) |\n");
+        b.Append($"| 구간 B 첫날 | {Date(r.Boundary)} (그 앞은 구간 A: {LongHistoryRules.SurvivorLabel}) |\n");
+        b.Append($"| 관문을 읽은 횟수 K | {r.GateReads} (이 관문 기간, 모든 탐색) |\n");
+        b.Append($"| 자료의 판 / 기준의 판 | `{r.DataVersion[..Math.Min(12, r.DataVersion.Length)]}` / {r.CriteriaVersion} |\n");
+        b.Append($"| 감시 종목 | {r.Watchlist} |\n\n");
+        if (!r.Applicable)
+        {
+            b.Append($"관문에 걸 수 없는 후보다: {r.NotApplicableReason}. 장부에 적지 않았고 아무 날도 읽지 않았다.\n");
+            return b.ToString();
+        }
+
+        if (r.AlreadyRead)
+        {
+            b.Append("이 탐색의 1등은 이미 관문을 읽었다. 다시 읽지 않고 장부의 판정을 쓴다 (4.2의 1). 숫자는 그때의 보고서에 있다.\n");
+            return b.ToString();
+        }
+
+        b.Append("## 기준 (넷 다 넘어야 합격, 4.3)\n\n| # | 기준 | 값 | 기준값 | 결과 |\n| --- | --- | --- | --- | --- |\n");
+        foreach (var c in r.Criteria)
+        {
+            b.Append($"| {c.Key} | {c.What} | {c.Value} | {c.Threshold} | {(c.Passed ? "넘음" : "못 넘음")} |\n");
+        }
+
+        var w = r.Whole!;
+        b.Append($"\n관문 전체: {w.TradingDays}거래일, 총수익 {Percent(w.TotalReturn)}, 연 환산 {Percent(w.AnnualizedReturn)}, 최대 낙폭 {Percent(w.MaxDrawdown)} ({Date(w.DrawdownPeak)} → {Date(w.DrawdownTrough)}), 보유 구간 {w.HoldingIntervals}, 거래가 있던 날 {w.DaysWithFills}. 출처: {w.Source}.\n\n");
+        var annualOk = r.Criteria.First(c => c.Key == "G4").Passed;
+        var ddOk = r.Criteria.First(c => c.Key == "G2").Passed;
+        b.Append($"목표(연 20% · 낙폭 30%): 공통 기간 <탐색 보고서를 보라>, 관문 기간 수익 {(annualOk ? "충족" : "미달")} · 기준, 낙폭 {(ddOk ? "충족" : "미달")} · 기준\n\n");
+
+        b.Append("## 국면 구간 (보이기만 한다, 4.4)\n\n");
+        b.Append("| 구간 | 후보 | 날 | 총수익 | 연 환산 | 최대 낙폭 (정점 → 바닥) | 보유 구간 | 거래한 날 | 출처 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+        void RegimeRows(string who, IReadOnlyList<GateRegimeResult> regimes)
+        {
+            foreach (var regime in regimes)
+            {
+                if (regime.Rows.Count == 0)
+                {
+                    b.Append($"| {regime.Name} | {who} | {Date(regime.From)} ~ {Date(regime.To)} | - | - | - | - | - | {regime.NotAvailable} |\n");
+                    continue;
+                }
+
+                foreach (var n in regime.Rows)
+                {
+                    b.Append($"| {regime.Name} | {who} | {Date(n.From)} ~ {Date(n.To)} ({n.TradingDays}일) | {Percent(n.TotalReturn)} | {Percent(n.AnnualizedReturn)} | {Percent(n.MaxDrawdown)} ({Date(n.DrawdownPeak)} → {Date(n.DrawdownTrough)}) | {n.HoldingIntervals} | {n.DaysWithFills} | {n.Source} |\n");
+                }
+            }
+        }
+
+        RegimeRows(r.Candidate, r.Regimes);
+        foreach (var baseline in r.Baselines)
+        {
+            if (baseline.NotAvailable is not null)
+            {
+                b.Append($"| (전체) | {baseline.Label} | - | - | - | - | - | - | {baseline.NotAvailable} |\n");
+                continue;
+            }
+
+            RegimeRows(baseline.Label, baseline.Regimes);
+        }
+
+        b.Append("| (모든 구간) | 현금 | - | 0.00% | 0.00% | 0.00% | 0 | 0 | 견줄 자리 |\n\n");
+
+        if (r.Baselines.Count > 0)
+        {
+            b.Append("## 기준 후보 (견줄 자리, 합격할 필요 없음)\n\n| 후보 | 총수익 | 연 환산 | 최대 낙폭 | 보유 구간 |\n| --- | --- | --- | --- | --- |\n");
+            foreach (var baseline in r.Baselines.Where(x => x.Whole is not null))
+            {
+                var n = baseline.Whole!;
+                b.Append($"| {baseline.Label} | {Percent(n.TotalReturn)} | {Percent(n.AnnualizedReturn)} | {Percent(n.MaxDrawdown)} | {n.HoldingIntervals} |\n");
+            }
+
+            b.Append('\n');
+        }
+
+        b.Append("## 생존 편향 (2.3)\n\n");
+        if (r.SurvivorEstimate is { } e)
+        {
+            var share = e.SymbolDays == 0 ? "-" : (e.MissingSymbolDays / (decimal)e.SymbolDays).ToString("0.00%", CultureInfo.InvariantCulture);
+            b.Append($"구간 B({Date(e.From)} ~ {Date(e.To)})에서 같은 후보를 두 번 잼:\n\n| 자료 | 연 환산 | 최대 낙폭 |\n| --- | --- | --- |\n");
+            b.Append($"| (가) {e.AllSymbols.Source} | {Percent(e.AllSymbols.AnnualizedReturn)} | {Percent(e.AllSymbols.MaxDrawdown)} |\n");
+            b.Append($"| (나) {e.SurvivorsOnly.Source} | {Percent(e.SurvivorsOnly.AnnualizedReturn)} | {Percent(e.SurvivorsOnly.MaxDrawdown)} |\n\n");
+            b.Append($"**생존 편향 어림**: 연 환산 수익 (나) − (가) = {Percent(e.AnnualizedDifference)}, 최대 낙폭 (나) − (가) = {Percent(e.DrawdownDifference)}. ");
+            b.Append($"구간 B에서 그날 공공데이터포털에 있었는데 지금 상장돼 있지 않은 종목·날: {e.MissingSymbolDays:N0} / {e.SymbolDays:N0} ({share}). ");
+            b.Append("구간 A에서는 빠진 수를 셀 수 없다(모름). 구간 A에 같은 크기가 맞는다는 보장은 없다 (2000년 무렵은 퇴출이 더 많았을 수 있다).\n\n");
+        }
+        else
+        {
+            b.Append("구간 B가 관문 기간에 없어 편향을 어림하지 못했다. 관문 전체가 지금 상장 종목만으로 잰 값이다.\n\n");
+        }
+
+        b.Append("## 알아 둘 것\n\n");
+        foreach (var note in r.Notes)
+        {
+            b.Append("- ").Append(note).Append('\n');
+        }
+
+        return b.ToString();
+    }
+}

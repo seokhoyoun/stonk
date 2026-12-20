@@ -42,12 +42,13 @@ public static partial class BacktestCommandLine
         if (args.Length == 0 || args[0] is "help" or "--help" or "-h")
         {
             output.Write(HelpText);
+            output.Write(LongHistoryHelpText);
             return args.Length == 0 ? ExitUsage : ExitOk;
         }
 
         try
         {
-            var options = Options.Parse(args.Skip(1));
+            var options = Options.Parse(args.Skip(args[0] == "long-daily" ? 2 : 1));
             switch (args[0])
             {
                 case "run":
@@ -60,6 +61,10 @@ public static partial class BacktestCommandLine
                     return ImportDays(options, output);
                 case "generate-synthetic":
                     return GenerateSynthetic(options, output);
+                case "long-daily":
+                    return LongDaily(args.Skip(1).FirstOrDefault(), options, output);
+                case "gate":
+                    return await GateAsync(options, output, cancellationToken).ConfigureAwait(false);
                 case "strategies":
                     options.RejectUnknown();
                     ListStrategies(registry, output);
@@ -86,7 +91,10 @@ public static partial class BacktestCommandLine
                                        or UnauthorizedAccessException
                                        or JsonException
                                        or ArgumentException
-                                       or InvalidOperationException)
+                                       or InvalidOperationException
+                                       or InvalidDataException
+                                       or FormatException
+                                       or PriceAdjustmentFormatException)
         {
             error.WriteLine("실패: " + ex.Message);
             return ExitFailed;

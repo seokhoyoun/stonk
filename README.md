@@ -22,6 +22,7 @@
 | 상태 페이지 | 서버가 암호화해 올린 상태 파일을 GitHub Pages에서 브라우저가 풀어 보여 줌 | [dashboard.md](docs/dashboard.md) |
 | 데이터 동기화 | 서버의 하루치 분봉을 구글 드라이브로 올려 연구용 PC가 받음 | [data-sync.md](docs/data-sync.md), [market-data.md](docs/market-data.md) |
 | 규칙 찾기 | 연구용 PC에서 과거 분봉으로 규칙의 숫자를 찾고 앞뒤 기간으로 확인해 레시피로 씀. 릴리스의 `stonk-research` 하나로 받기(`sync`)부터 찾기(`search`)까지 | [rule-search.md](docs/rule-search.md), [backtest.md](docs/backtest.md) |
+| 긴 과거 관문 | 연구용 PC에서 2000년부터의 일봉(토스, 공공데이터포털)으로 고른 1등을 한 번 더 시험 (`stonk-research long-daily build`, `gate`) | [long-history.md](docs/long-history.md) |
 | 레시피 전달 | 레시피를 구글 드라이브로 올리면 서버가 검사한 뒤 받아 놓음 | [recipes.md](docs/recipes.md) |
 | 마법공식 스크리너 | 서버가 평일 장 마감 뒤 감시 종목 피드(JSON)를 직접 만듦. 증권사를 부르지 않음 | [magic-formula.md](docs/magic-formula.md), [malphite-feed-spec.md](docs/malphite-feed-spec.md) |
 | 릴리스와 자동 업데이트 | `v*` 태그로 릴리스를 만들고 서버가 당겨 가 교체 | [release.md](docs/release.md) |
