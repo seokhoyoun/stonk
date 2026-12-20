@@ -7,6 +7,7 @@
 | | 무엇을 찾나 | 쓰는 레시피 |
 | --- | --- | --- |
 | `--blocks on` (**권하는 길**) | 진입 블록의 묶음(구조)과 숫자, 청산 숫자와 선택 청산을 함께 (아래 "블록 조합 찾기") | **형식 2** (블록 조합). 서버(워커)가 v0.14.0 이상이어야 읽는다 |
+| `--blocks on --holding on --daily <폴더>` | 위에 더해 **보유 방식**(당일, N일, 리밸런싱, 기한 없음)과 일봉 블록도 함께. 모든 후보를 날마다의 청산 가치로 잰다 (아래 "보유 방식도 찾기") | 1등이 분봉 블록만 쓰고 당일이면 **형식 2**, 아니면 **형식 3**. 서버가 H8 이상이어야 형식 3을 읽는다 (DryRun에서만) |
 | `--blocks off` (기본, 처음부터 있던 길) | [`RuleCatalog`](../src/Stonk.Core/Rules/RuleCatalog.cs)의 옛 두 종류마다 숫자만 | **형식 1** (규칙 종류와 숫자) |
 
 `--recipe-format`으로 쓰는 형식을 바꿀 수 있다 (아래 "레시피의 형식"). 기본이 `off`인 까닭은 지금까지의 명령과 결과(순위, 이어 하기, 시도 장부)를 그대로 두기 위해서다.
@@ -70,7 +71,10 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 | `--types` | 숫자가 있는 모든 종류 | 찾을 규칙 종류 (쉼표로). `--blocks on`이면 조합에 쓸 진입 블록 (기본 9개 모두) |
 | `--blocks` | off | `on`이면 블록 조합의 구조와 숫자를 함께 찾는다 (아래 "블록 조합 찾기"). 레시피는 형식 2로 쓴다 |
 | `--max-entry-blocks` | 2 | `--blocks on`일 때 진입 블록을 몇 개까지 AND로 묶을지 (1~3). `--blocks on` 없이 주면 사용법 오류 |
-| `--recipe-format` | `--blocks on`이면 2, 아니면 1 | 쓰는 레시피의 형식 (`1` 또는 `2`. 아래 "레시피의 형식"). 탐색과 순위는 바뀌지 않고 쓰는 파일만 바뀐다. 이어 하기의 확인값에 들어가지 않는다 |
+| `--recipe-format` | `--holding on`이면 3, `--blocks on`이면 2, 아니면 1 | 쓰는 레시피의 형식 (`1`, `2`, `3`. 아래 "레시피의 형식"). 탐색과 순위는 바뀌지 않고 쓰는 파일만 바뀐다. 이어 하기의 확인값에 들어가지 않는다. `3`은 `--holding on`에서만 |
+| `--holding` | off | `on`이면 보유 방식도 찾는다 (아래 "보유 방식도 찾기"). `--blocks on`을 뜻하고(`--blocks off`와 함께 주면 사용법 오류) `--daily`가 있어야 한다 |
+| `--daily` | 없음 | `--holding on`의 일봉 폴더 (`run --daily`와 같다). `--holding on` 없이 주면 사용법 오류 |
+| `--holdout-months` | 6 | `--holding on`일 때 남겨 둔 기간: 마지막 몇 **달**(6 이상). `--holding on`이면 `--holdout-share`는 쓰지 않는다 (주면 사용법 오류) |
 | `--recipe-id` | `search-<기간 끝 YYYYMMDD>-seed<씨앗>` | 레시피 id |
 | `--valid-from`, `--valid-to` | 기간 끝 다음 평일부터 14일 | 레시피를 쓸 수 있는 날 |
 
@@ -91,7 +95,7 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 
 ### 레시피의 형식
 
-쓰는 형식은 `--recipe-format`(기본: `--blocks on`이면 2, 아니면 1)으로 정한다. 형식의 칸은 [recipes.md](recipes.md#레시피-파일)에 있다.
+쓰는 형식은 `--recipe-format`(기본: `--holding on`이면 3, `--blocks on`이면 2, 아니면 1)으로 정한다. 형식의 칸은 [recipes.md](recipes.md#레시피-파일)에 있다.
 
 | 1등 | 형식 2로 쓸 때 | 형식 1로 쓸 때 |
 | --- | --- | --- |
@@ -103,7 +107,7 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 - 진입 블록은 탐색이 둔 순서(이름 순)로, 각 블록의 숫자와 청산 숫자는 `BlockCatalog`에 적힌 순서로 쓴다. 같은 1등이면 같은 바이트다 (`createdAt` 빼고).
 - 보고서의 레시피 줄은 형식 2이면 `레시피 (형식 2, 블록 조합): gap-down [gapPercent=…], 청산 [exitByMinute=…, …] + 선택 청산`이다. `search-ranking.json`의 `chosen`은 레시피가 된 후보의 키(`blocks|…`), 아니면 `no-trade`다.
 - **언제 형식 1을 쓰나**: 서버가 아직 v0.14.0보다 옛 판이면 형식 2를 "모르는 `formatVersion`"으로 받지 않고 그날 매매하지 않는다 (안전한 쪽이지만 그날이 빈다). 그럴 때만 `--recipe-format 1`을 준다. 서버의 판은 `recipe verify`로 확인할 수 있다: 받는 유닛이 부르는 워커의 `recipe verify`가 형식 2 파일에 `ok … rule=blocks`를 찍으면 읽는다.
-- 이 선택은 한 곳(`SearchReportWriter.RuleToWrite`)에서 한다. [holding-period.md](holding-period.md)의 형식 3(보유 방식)은 같은 곳에 "당일이고 형식 2로 쓸 수 있으면 형식 2, 아니면 형식 3"으로 더한다.
+- 이 선택은 한 곳(`SearchReportWriter.RuleToWrite`)에서 한다. `--holding on`이면 1등이 분봉 블록만 쓰는 당일 조합일 때 형식 2(`--recipe-format 3`을 직접 주면 형식 3의 `same-day`), 그 밖이면 형식 3이다. `--recipe-format 2`인데 1등이 보유가 있는 조합이면 `no-trade`와 그 이유다.
 
 서버에 놓기 전에 같은 검사를 연구용 PC에서 할 수 있다: `stonk-research recipe verify <결과 폴더>/recipe.json`이 워커의 `recipe verify`와 같은 한 줄(`ok id=… sha256=… rule=blocks valid=…`)을 찍는다 ([recipes.md](recipes.md#레시피가-서버로-오는-길)).
 
@@ -174,6 +178,20 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 - **레시피는 형식 2다** (단계 9). 1등 조합을 그대로 쓴다. 옛 종류와 같은 조합(블록 하나, 선택 청산 없음)도 블록으로 쓴다. `--recipe-format 1`이면 단계 8까지처럼 형식 1만 쓴다 (위 "레시피의 형식").
 - 결과 파일: `search-ranking.json`의 `settings`에 `blocks`, `maxEntryBlocks`, `entryBlocks`, 접기마다 구조마다 시도한 수와 넘긴 수(`searchByFoldAndStructure`), 후보마다 `structure`와 `optionalExits`가 더해진다. 후보의 `ruleType`은 `blocks`이고 `numbers`는 `<블록>.<숫자>`와 청산 숫자의 한 목록이다 (형식 2 레시피의 로그와 같은 꼴). 보고서에 "진입 구조 N가지를 시도했고 M가지에서 후보가 확인 기간으로 갔다"가 있다.
 - 블록 조합은 가속 해석기([`FastBlockRule`](../src/Stonk.Backtest/Search/FastBlockRule.cs))로 돈다. 순위와 결과는 기준 해석기와 같다 (단계 5의 시험).
+
+### 보유 방식도 찾기 (`--holding on`)
+
+[holding-period.md](holding-period.md) 8절의 한 번의 탐색이다 (H10). 블록 조합 찾기(위)의 뼈대는 그대로이고, 다른 것만 적는다. 만든 것의 자세한 내용은 holding-period.md 12.7.
+
+- **후보**: 진입 블록(분봉 블록과 일봉 블록 어느 것이든) + **보유**(방식 `same-day`·`days`·`rebalance`·`open`, 그 방식의 숫자 `maxHoldDays`·`rebalance`, `decisionMinute`, `targetPositions`, 있거나 없는 `positionWeightPercent`) + 청산(당일이면 지금의 청산 숫자와 선택 청산, 여러 날이면 `stopLossPercent`·`trailingStopPercent`·`takeProfitPercent`·`exitRank` 각각 있거나 없음). 첫 세대는 방식을 고르게 뽑는다. 자식은 구조를 준 부모의 방식을 받고 숫자는 다른 숫자처럼 섞고 흔들며, 있거나 없는 칸은 10% 확률로 바꾸고, **15% 확률로 방식을 바꾼다**(새 방식에 없는 칸은 버리고 새 칸은 새로 뽑음).
+- **구조 = 진입 블록 묶음 + 보유 방식** (예: `gap-up@days`, 분봉 블록만의 당일은 방식 없이 `gap-up`). `--keep`은 구조마다다.
+- **기준 후보를 첫 세대에 심는다**: `buy-and-hold`(감시 범위 `--top-n`의 `mf-rank`를 사서 팔지 않음), `monthly-rebalance`(같은 범위를 달마다 다시 맞춤), `magic-formula`(9절의 마법공식 레시피). 다른 후보와 같이 N에 들고, 찾는 기간의 기준을 넘으면 `--keep`과 상관없이 언제나 확인 기간으로 간다. 보고서는 현금으로 있기(`no-trade`, 날마다 0)와 기준 후보 셋의 확인 기간 성적을 순위 옆에 언제나 적는다.
+- **한 잣대**: 모든 후보를 모든 기간에서 날마다의 **청산 가치**(비용·거래세·배당세 뒤)로 잰다 (8.2). 점수는 그 하루 수익률의 평균이고, 거래 수 대신 **보유 구간 수**(`--min-trades`), 보유가 있던 날(`--min-traded-days`), 보유한 종목(`--min-traded-symbols`)이 기준이다. 순위는 이 평균을 **보고서의 자리(0.001 %p)까지** 견주고, 같으면 블록이 적은 것, 그다음 기준 후보가 앞선다 (rule-blocks 3.3의 5). 정수 주식으로 산 돈의 자투리만 다른 후보는 같은 점수다.
+- **엔진**: 일봉 블록만 쓰고 여러 날 보유인 후보는 빠른 판(일봉만, 체결에 1틱 더), 나머지는 분봉 엔진 (8.3). 후보마다 결과에 어느 엔진이었는지 적는다.
+- **기간**: 분봉과 일봉이 다 있는 공통 기간. 남겨 둔 기간은 마지막 `--holdout-months`달, 접기는 달의 첫 거래일에서 나눈다.
+- **이어 하기의 확인값**에 보유 정의의 판(방식, 숫자와 범위, 바꾸는 확률), 기준 후보의 정의, `--holdout-months`, 빠른 판의 틱, **일봉 전체의 지문**과 날마다의 순위가 더해진다. `--holding off`의 확인값은 바뀌지 않았다.
+- **보고서와 순위 파일**: 후보마다 연 환산 수익, 최대 낙폭, **목표**(비용·세금·배당 뺀 연 20% 이상, 최대 낙폭 30% 이내) 충족 여부, 보유 구간·보유한 날·종목, 손익의 밤 몫(갭)과 장중·비용 몫, 배당. `search-ranking.json`의 기간마다 `engine`, `holdingIntervals`, `heldDays`, `heldSymbols`, `gapPnL`, `intradayPnL`, `dividendNet`, `annualizedReturnRate`, `meetsGoal`, 후보마다 `holding`, `rebalance`, `baseline`, 그리고 `baselines`와 `longHistoryGate`. 목표는 보여 줄 뿐 레시피를 내는 기준이 아니다 (기준은 그대로 deflated Sharpe 0.95 등).
+- **긴 일봉 관문** ([long-history.md](long-history.md)): 고른 1등을 넘길 자리(`IChosenCandidateGate`)만 있다. 아직 붙이지 않아 보고서와 순위 파일에 "붙이지 않음"으로 적는다. 붙이면 남겨 둔 기간을 넘은 1등 하나에 한 번 돌고, 떨어지면 레시피는 `no-trade`다.
 
 ### 순위
 
@@ -367,5 +385,12 @@ VM의 vCPU를 다른 VM과 나눠 쓰는 경우(호스트가 시간을 가져가
 - 함정 날(남겨 둔 기간에서 기준을 못 넘음)과 잡음에서는 `--blocks on`이어도 형식 1의 `no-trade`다.
 - 옛 종류의 탐색은 기본이 형식 1이고, `--recipe-format 2`이면 순위는 같고 그 종류의 블록 하나로 쓰며 두 레시피가 남겨 둔 기간에서 같은 결과다.
 - 명령 `search --blocks on`이 형식 2 레시피를 쓰고, 워커의 `recipe verify`와 연구용 도구의 `recipe verify`가 같은 `ok … rule=blocks` 한 줄을 찍으며, `run --recipe`로 남겨 둔 기간을 돌리면 순위의 `holdout`과 같다. `--recipe-format 1`은 형식 1을, `3`은 사용법 오류.
+
+`tests/Stonk.Tests/Backtest/RuleSearchHoldingTests.cs` (`--holding on`, H10, 모두 지어낸 봉으로):
+
+- 같은 씨앗이면 스레드 수와 상관없이 순위와 레시피가 같고, 끊고 이어 돌리면 바이트까지 같다. 확인값이 보유 차원, `--holdout-months`, 일봉에 따라 달라지고 스레드 수에는 그대로이며, `--holding off`는 일봉을 읽지 않는다.
+- 방식 넷이 모두 시도되고, 기준 후보 셋이 첫 세대에 들어 확인 기간 성적이 보고되며, 남겨 둔 기간이 마지막 6달이고 빠른 판으로 돈 후보가 있다.
+- 잡음뿐인 시세 둘에서 언제나 `no-trade`.
+- 심은 무늬에서: 장 초반 고가를 넘어 오르는 당일 무늬는 당일 후보(형식 2), 갭 뒤 40일 오르고 떨어지는 무늬는 40일 안의 `days` 후보(형식 3, 씨앗 4의 48×8 탐색), 상위 다섯만 오르는 무늬는 산 것을 확인 기간 내내 들고 있는 후보(기준 후보가 아님), 모든 종목이 함께 오르기만 하는 시세는 블록 하나의 기준 후보가 1등이다.
 
 `tests/Stonk.Tests/Virtual/VirtualFillSearchRecipeTests.cs`: 탐색이 쓴 형식 2 레시피(`gap-down` 블록)를 남겨 둔 기간의 하루와 그 전날에 놓고, 검증 도구와 실전 루프의 가상 체결(DryRun)로 돌리면 주문과 체결 하나하나가 같고, 그날의 가상 결과(`recipes`)에 그 파일의 `sha256`이 남는다.

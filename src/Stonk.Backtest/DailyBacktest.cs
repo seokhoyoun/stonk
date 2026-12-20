@@ -55,9 +55,39 @@ public static class DailyBacktest
         }
 
         var rule = (BlockRule)strategy;
-        var open = settings.Risk.MarketSession.MarketOpenTime;
-        var decision = rule.DecisionBar!.Value;
-        var source = new DailySkeletonSource(daily, open, decision, settings.Risk.MarketSession.MarketCloseTime.AddMinutes(-1));
+        var source = SkeletonSource(daily, settings.Risk.MarketSession, rule.DecisionBar!.Value);
+        return await RunOnAsync(source, daily, watchlist, settings, strategy, adjustments, extraTicks, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The skeleton bars of <paramref name="daily"/> for a rule deciding on the bar starting at <paramref name="decision"/>.</summary>
+    public static IMinuteBarSource SkeletonSource(DailyBarHistory daily, Stonk.Core.Models.MarketSessionConfig session, TimeOnly decision)
+    {
+        ArgumentNullException.ThrowIfNull(daily);
+        ArgumentNullException.ThrowIfNull(session);
+        return new DailySkeletonSource(daily, session.MarketOpenTime, decision, session.MarketCloseTime.AddMinutes(-1));
+    }
+
+    /// <summary>
+    /// <see cref="RunAsync"/> on skeleton bars made by <see cref="SkeletonSource"/> (perhaps limited to some days): the
+    /// search shares one skeleton per decision minute between its runs (docs/holding-period.md 8.3).
+    /// </summary>
+    public static async Task<BacktestResult> RunOnAsync(
+        IMinuteBarSource source,
+        DailyBarHistory daily,
+        IWatchlistSource watchlist,
+        BacktestSettings settings,
+        ITradingStrategy strategy,
+        PriceAdjustments? adjustments = null,
+        int extraTicks = DefaultExtraTicks,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(settings);
+        if (WhyNot(strategy) is { } problem)
+        {
+            throw new ArgumentException($"This rule cannot run on daily bars only: {problem}.", nameof(strategy));
+        }
+
         var fastSettings = settings with
         {
             Fills = settings.Fills with { SlippageTicks = settings.Fills.SlippageTicks + extraTicks },

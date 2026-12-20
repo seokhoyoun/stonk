@@ -12,6 +12,7 @@ using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
 using Stonk.Core.Rules.Blocks;
+using Stonk.Core.Strategies;
 
 namespace Stonk.Backtest.Search;
 
@@ -114,11 +115,32 @@ public sealed record SearchSettings
     /// </summary>
     public int? RecipeFormat { get; init; }
 
-    /// <summary>The format the recipe is written in: <see cref="RecipeFormat"/>, or the search's own.</summary>
-    public int WrittenRecipeFormat => RecipeFormat ?? (Blocks ? RecipeFile.BlocksFormatVersion : RecipeFile.FormatVersion);
+    /// <summary>
+    /// The format the recipe is written in: <see cref="RecipeFormat"/>, or the search's own. With <see cref="Holding"/>
+    /// and no format given it is 3, which writes a chosen same-day combination of minute blocks as format 2 and any
+    /// other as format 3 (docs/holding-period.md 10, step 9).
+    /// </summary>
+    public int WrittenRecipeFormat => RecipeFormat ?? (Holding ? RecipeFile.HoldingFormatVersion : Blocks ? RecipeFile.BlocksFormatVersion : RecipeFile.FormatVersion);
 
     /// <summary>Most entry blocks a combination of the structure search has (<c>maxEntryBlocks</c>, the owner's decision: 2).</summary>
     public int MaxEntryBlocks { get; init; } = 2;
+
+    /// <summary>
+    /// The holding dimension (docs/holding-period.md 8, H10): with <see cref="Blocks"/>, every candidate also has a
+    /// holding style (same-day, days, rebalance, open) and may use the daily blocks; the planted baselines are in the
+    /// first generation; the period is cut by month with <see cref="HoldoutMonths"/> held back; every candidate is
+    /// scored on its daily liquidation value, judged by holding intervals instead of trades, and run on the fast
+    /// daily engine when it can be (8.3). Off by default: the search is then exactly what it was.
+    /// </summary>
+    public bool Holding { get; init; }
+
+    /// <summary>Calendar months held back at the end with <see cref="Holding"/> (decision 11: at least 6, 초안 6).</summary>
+    public int HoldoutMonths { get; init; } = DefaultHoldoutMonths;
+
+    public const int DefaultHoldoutMonths = 6;
+
+    /// <summary>The feed ranks the planted baselines buy with <see cref="Holding"/> (<c>--top-n</c>, 30).</summary>
+    public int BaselineTopN { get; init; } = 30;
 
     public void Validate()
     {
@@ -162,9 +184,27 @@ public sealed record SearchSettings
             throw new ArgumentException("At least 1 thread is needed.");
         }
 
-        if (RecipeFormat is { } format && format != RecipeFile.FormatVersion && format != RecipeFile.BlocksFormatVersion)
+        if (RecipeFormat is { } format && format != RecipeFile.FormatVersion && format != RecipeFile.BlocksFormatVersion
+            && !(Holding && format == RecipeFile.HoldingFormatVersion))
         {
-            throw new ArgumentException($"The recipe format must be {RecipeFile.FormatVersion} or {RecipeFile.BlocksFormatVersion}.");
+            throw new ArgumentException(Holding
+                ? $"The recipe format must be {RecipeFile.FormatVersion}, {RecipeFile.BlocksFormatVersion} or {RecipeFile.HoldingFormatVersion}."
+                : $"The recipe format must be {RecipeFile.FormatVersion} or {RecipeFile.BlocksFormatVersion} (format {RecipeFile.HoldingFormatVersion} needs the holding dimension).");
+        }
+
+        if (Holding && !Blocks)
+        {
+            throw new ArgumentException("The holding dimension searches block combinations: it needs the structure search (blocks).");
+        }
+
+        if (Holding && HoldoutMonths < DefaultHoldoutMonths)
+        {
+            throw new ArgumentException($"The held-back stretch of the holding search must be at least {DefaultHoldoutMonths} months (decision 11).");
+        }
+
+        if (Holding && (BaselineTopN < 1 || BaselineTopN > 1_000))
+        {
+            throw new ArgumentException("The baselines' feed ranks must be 1 or more.");
         }
 
         if (Blocks)
@@ -176,10 +216,11 @@ public sealed record SearchSettings
 
             foreach (var name in RuleTypes ?? [])
             {
-                if (!BlockCatalog.TryGetEntry(name, out _))
+                if (!(Holding ? BlockCatalog.TryGetAnyEntry(name, out _) : BlockCatalog.TryGetEntry(name, out _)))
                 {
                     throw new ArgumentException(
-                        $"'{name}' is not an entry block. Blocks: {string.Join(", ", BlockCatalog.Entries.Select(t => t.Name))}");
+                        $"'{name}' is not an entry block. Blocks: {string.Join(", ", AllEntryBlocks().Select(t => t.Name))}" +
+                        (!Holding && BlockCatalog.TryGetAnyEntry(name, out _) ? " (a daily block needs the holding dimension)" : ""));
                 }
             }
 
@@ -205,9 +246,11 @@ public sealed record SearchSettings
     public IReadOnlyList<RuleType> Types() =>
         Searchable().Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
 
-    /// <summary>The entry blocks the structure search may use, in catalog order.</summary>
+    /// <summary>The entry blocks the structure search may use, in catalog order (with <see cref="Holding"/>, the daily blocks after the minute ones).</summary>
     public IReadOnlyList<EntryBlockType> EntryBlocks() =>
-        BlockCatalog.Entries.Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
+        AllEntryBlocks().Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
+
+    private IEnumerable<EntryBlockType> AllEntryBlocks() => Holding ? BlockCatalog.Entries.Concat(BlockCatalog.DailyEntries) : BlockCatalog.Entries;
 
     private static IEnumerable<RuleType> Searchable() => RuleCatalog.All.Where(t => t.Numbers.Count > 0);
 }
@@ -249,6 +292,121 @@ public sealed record PartResult(
         };
     }
 
+    /// <summary>
+    /// True when the numbers are measured on the daily liquidation value (docs/holding-period.md 8.2: the search with
+    /// the holding dimension); false for the end-of-day equity of the search without it.
+    /// </summary>
+    public bool Liquidation { get; init; }
+
+    /// <summary>Holding intervals (8.2, 6): a symbol from the fill that bought it to the one that sold it, or to the end. With <see cref="Liquidation"/> only.</summary>
+    public int HoldingIntervals { get; init; }
+
+    /// <summary>Different symbols with a holding interval. With <see cref="Liquidation"/> only.</summary>
+    public int HeldSymbols { get; init; }
+
+    /// <summary>Trading days on which some holding interval was open (a same-day trade's day counts). With <see cref="Liquidation"/> only.</summary>
+    public int HeldDays { get; init; }
+
+    /// <summary>
+    /// The over-night part of the result (docs/holding-period.md 7.2, <see cref="HoldingPeriodSummary.GapPnL"/>): what the
+    /// market made while the holdings were carried. With <see cref="Liquidation"/> only.
+    /// </summary>
+    public decimal GapPnL { get; init; }
+
+    /// <summary>The rest of the equity change: intraday moves and every cost (<see cref="HoldingPeriodSummary.IntradayPnL"/>). With <see cref="Liquidation"/> only.</summary>
+    public decimal IntradayPnL { get; init; }
+
+    /// <summary>After-tax cash dividends recognized (<see cref="HoldingPeriodSummary.DividendNet"/>). With <see cref="Liquidation"/> only.</summary>
+    public decimal DividendNet { get; init; }
+
+    /// <summary>
+    /// (1 + <see cref="TotalReturnRate"/>)^(252 / <see cref="Days"/>) − 1: the return a year at this pace
+    /// (<see cref="HoldingPeriodSummary.AnnualizedReturnRate"/>). A short stretch makes it large.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public decimal AnnualizedReturnRate => Annualize(TotalReturnRate, Days);
+
+    /// <summary>The owner's goal: at least 20% a year after costs, tax and dividends, and a largest drawdown of no more than 30%.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool MeetsGoal =>
+        Days > 0 && AnnualizedReturnRate >= HoldingPeriodSummary.GoalAnnualReturn && MaxDrawdownRate <= HoldingPeriodSummary.GoalMaxDrawdown;
+
+    /// <summary>Which engine measured it: <c>minute</c>, or <c>daily</c> for the fast daily-only engine (8.3).</summary>
+    public string Engine { get; init; } = "minute";
+
+    private static decimal Annualize(decimal total, int days) =>
+        days <= 0 ? 0m
+        : total <= -1m ? -1m
+        : Math.Round((decimal)(Math.Pow((double)(1m + total), (double)HoldingPeriodSummary.TradingDaysPerYear / days) - 1.0), 10);
+
+    /// <summary>
+    /// One stretch measured on the daily liquidation value (docs/holding-period.md 8.2, 2 to 4): what selling everything
+    /// at each day's end would bring, after costs and tax, with recognized dividends; holdings left at the end are
+    /// valued, not sold. The trades are still the closed ones; the holding intervals stand in for them in the conditions.
+    /// </summary>
+    public static PartResult OfLiquidation(BacktestResult result, DateOnly from, DateOnly to)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var summary = BacktestSummary.From(result);
+        var parts = HoldingPeriodSummary.From(result);
+        var initial = result.Settings.InitialCash;
+        var values = result.Days.Select(d => d.LiquidationValue ?? d.EndEquity).ToList();
+        var returns = new List<decimal>(values.Count);
+        var previous = initial;
+        foreach (var value in values)
+        {
+            returns.Add(previous == 0m ? 0m : value / previous - 1m);
+            previous = value;
+        }
+
+        var end = values.Count == 0 ? initial : values[^1];
+        var peak = initial;
+        var drawdown = 0m;
+        foreach (var value in values)
+        {
+            peak = Math.Max(peak, value);
+            drawdown = Math.Max(drawdown, peak == 0m ? 0m : (peak - value) / peak);
+        }
+
+        var dates = result.Days.Select(d => d.Date).ToArray();
+        var held = new bool[dates.Length];
+        foreach (var interval in result.HoldingIntervals)
+        {
+            var first = Array.BinarySearch(dates, interval.BoughtOn);
+            first = first >= 0 ? first : ~first;
+            var last = interval.SoldOn is { } sold ? Array.BinarySearch(dates, sold) : dates.Length - 1;
+            last = last >= 0 ? last : ~last - 1;
+            for (var i = first; i <= last && i < held.Length; i++)
+            {
+                held[i] = true;
+            }
+        }
+
+        return new PartResult(
+            from,
+            to,
+            summary.TradingDays,
+            initial == 0m ? 0m : end / initial - 1m,
+            returns.Count == 0 ? 0m : returns.Sum() / returns.Count,
+            end - initial,
+            drawdown,
+            summary.ClosedTradeCount,
+            summary.WinRate)
+        {
+            TradedDays = result.Trades.Select(t => t.Date).Distinct().Count(),
+            TradedSymbols = result.Trades.Select(t => t.Symbol).Distinct(StringComparer.Ordinal).Count(),
+            Shape = ReturnShape.Of(returns),
+            Liquidation = true,
+            HoldingIntervals = result.HoldingIntervals.Count,
+            HeldSymbols = result.HoldingIntervals.Select(i => i.Symbol).Distinct(StringComparer.Ordinal).Count(),
+            HeldDays = held.Count(h => h),
+            GapPnL = parts.GapPnL,
+            IntradayPnL = parts.IntradayPnL,
+            DividendNet = parts.DividendNet,
+            Engine = result.Engine
+        };
+    }
+
     /// <summary>The headline numbers only (no traded days, symbols or return shape).</summary>
     public static PartResult Of(BacktestSummary summary, DateOnly from, DateOnly to)
     {
@@ -287,7 +445,10 @@ public sealed record SearchCandidate(
     public string Key => Blocks is null ? RuleSearch.KeyOf(RuleType, Numbers) : RuleSearch.KeyOf(Blocks);
 
     /// <summary>The entry structure: the rule type, or the entry blocks' names joined by <c>&amp;</c>.</summary>
-    public string Structure => Blocks is null ? RuleType : RuleSearch.StructureOf(Blocks.Entry.Select(e => e.Block));
+    public string Structure => Blocks is null ? RuleType : RuleSearch.StructureOf(Blocks);
+
+    /// <summary>The name of the planted baseline this is (<see cref="SearchBaselines"/>), or <c>null</c>.</summary>
+    public string? Baseline { get; init; }
 }
 
 /// <summary>What the structure search did for one entry structure in one fold.</summary>
@@ -405,6 +566,44 @@ public sealed record SearchOutcome(
 
     /// <summary>Every condition of docs/rule-blocks.md 3.3, in order, for the top ranked candidate.</summary>
     public IReadOnlyList<ExportCriterion> Criteria { get; init; } = [];
+
+    /// <summary>
+    /// With the holding dimension: each planted baseline (docs/holding-period.md 8.1) on the check part of the
+    /// earliest fold it was checked in, for the report next to the top candidate. Empty without it.
+    /// </summary>
+    public IReadOnlyList<BaselineResult> Baselines { get; init; } = [];
+
+    /// <summary>
+    /// The long-history gate's verdict on the chosen candidate (docs/long-history.md), or <c>null</c> when no gate
+    /// was given (<see cref="RuleSearch"/>'s <c>gate</c>) or nothing was chosen before it.
+    /// </summary>
+    public GateVerdict? Gate { get; init; }
+
+    /// <summary>The candidate the held-back stretch passed, before the gate: <see cref="Chosen"/> unless the gate refused it.</summary>
+    public SearchCandidate? PassedHoldout { get; init; }
+}
+
+/// <summary>A planted baseline (<see cref="SearchBaselines"/>) as the search measured it.</summary>
+/// <param name="Fold">The fold whose check part <paramref name="Check"/> is (the earliest it was checked in).</param>
+/// <param name="Rank">Its place in the ranking, or <c>null</c> when it is not ranked (not kept, or excluded).</param>
+public sealed record BaselineResult(string Name, string Key, int Fold, PartResult Search, PartResult? Check, int? Rank);
+
+/// <summary>What a gate after the held-back stretch said about the chosen candidate (docs/long-history.md 4).</summary>
+/// <param name="Name">The gate's name, as in the report and the recipe's evidence.</param>
+/// <param name="Passed">False makes the recipe no-trade; the ranking does not change.</param>
+/// <param name="Summary">One line for the report.</param>
+public sealed record GateVerdict(string Name, bool Passed, string Summary);
+
+/// <summary>
+/// The place for the long-history gate (docs/long-history.md 7, L7): run once per search on the candidate that passed
+/// the held-back stretch, after the choice, never on another. It records its own read in the trial ledger before it
+/// reads (4.2). The search only calls it and writes its verdict; it is built elsewhere (L6).
+/// </summary>
+public interface IChosenCandidateGate
+{
+    string Name { get; }
+
+    Task<GateVerdict> RunAsync(SearchCandidate chosen, SearchOutcome outcome, CancellationToken cancellationToken);
 }
 
 public enum SearchEventKind
@@ -448,6 +647,14 @@ public sealed class RuleSearch
     private readonly TrialLedger? _ledger;
     private readonly TimeProvider _clock;
     private readonly PriceAdjustments? _adjustments;
+    private readonly DailyBarHistory? _dailyBars;
+    private readonly IChosenCandidateGate? _gate;
+
+    // The planted baselines' keys and names (docs/holding-period.md 8.1); empty without the holding dimension.
+    private readonly Dictionary<string, string> _baselines = new(StringComparer.Ordinal);
+
+    // The fast engine's skeleton bars (docs/holding-period.md 7.3), one per decision minute, shared by every run.
+    private readonly ConcurrentDictionary<TimeOnly, Lazy<IMinuteBarSource>> _skeletons = new();
 
     // Search time after each generation run so far, in order over every fold and rule type
     // (docs/rule-blocks.md 5.4); taken from the checkpoint for the generations it already holds.
@@ -474,6 +681,11 @@ public sealed class RuleSearch
     /// held-back stretch raise N. <c>null</c> counts this search alone.
     /// </param>
     /// <param name="clock">Measures the search time against the limit; tests give a clock that ticks per call.</param>
+    /// <param name="dailyBars">
+    /// With the holding dimension: the daily bars rules see (daily blocks, multi-day exits) and the fast engine runs
+    /// on (docs/holding-period.md 7.3, 8.3). <c>null</c>: no daily bars, every candidate on the minute engine.
+    /// </param>
+    /// <param name="gate">The long-history gate (docs/long-history.md), or <c>null</c> for none yet.</param>
     public RuleSearch(
         IMinuteBarSource source,
         IWatchlistSource watchlist,
@@ -482,9 +694,13 @@ public sealed class RuleSearch
         SearchCheckpoint? checkpoint = null,
         TrialLedger? ledger = null,
         TimeProvider? clock = null,
-        PriceAdjustments? adjustments = null)
+        PriceAdjustments? adjustments = null,
+        DailyBarHistory? dailyBars = null,
+        IChosenCandidateGate? gate = null)
     {
         _adjustments = adjustments;
+        _dailyBars = dailyBars;
+        _gate = gate;
         _checkpoint = checkpoint;
         _ledger = ledger;
         _clock = clock ?? TimeProvider.System;
@@ -497,6 +713,13 @@ public sealed class RuleSearch
 
         // The size of a buy comes from the risk settings, as for the worker; the search does not tune it.
         _ruleSettings = RuleSettings.FromRisk(backtest.Risk);
+        if (_settings.Holding)
+        {
+            foreach (var (name, setting) in SearchBaselines.Settings(_settings.BaselineTopN))
+            {
+                _baselines[KeyOf(setting)] = name;
+            }
+        }
     }
 
     /// <summary>Backtests whose result came from the checkpoint instead of being run (they still count in <see cref="SearchOutcome.BacktestsRun"/>).</summary>
@@ -543,6 +766,17 @@ public sealed class RuleSearch
             Text(BlockDefinitions.Describe());
         }
 
+        if (_settings.Holding)
+        {
+            // Only with the holding dimension, so the structure search's state stays usable.
+            Text(string.Create(
+                CultureInfo.InvariantCulture,
+                $"holding holdoutMonths={_settings.HoldoutMonths} fastExtraTicks={DailyBacktest.DefaultExtraTicks}"));
+            Text(BlockDefinitions.DescribeHolding());
+            Text(SearchBaselines.Describe(_settings.BaselineTopN));
+            Text(_dailyBars is null ? "daily none" : DailyDigest(_dailyBars));
+        }
+
         Text(JsonSerializer.Serialize(_backtest));
         Text(_watchlist.Describe());
 
@@ -557,6 +791,14 @@ public sealed class RuleSearch
             var symbols = _source.ListSymbols(date);
             var selection = _watchlist.GetWatchlist(date, symbols);
             Text(string.Create(CultureInfo.InvariantCulture, $"{date:yyyyMMdd} {string.Join(",", symbols)} | {selection.Origin} {string.Join(",", selection.Symbols)}"));
+            if (_settings.Holding)
+            {
+                // mf-rank and exitRank read every rank of the day's feed (docs/holding-period.md 4.2, 4.3).
+                var ranks = selection.RanksOn(date);
+                Text(ranks is null
+                    ? "ranks none"
+                    : "ranks " + string.Join(",", ranks.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => r.Key + ":" + r.Value.ToString(CultureInfo.InvariantCulture))));
+            }
             foreach (var symbol in symbols)
             {
                 if (_source.TryRead(date, symbol) is not { } content)
@@ -590,6 +832,25 @@ public sealed class RuleSearch
         return Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
+    /// <summary>Every daily bar the rules and the fast engine can read, as they traded (the factor table is hashed apart).</summary>
+    private static string DailyDigest(DailyBarHistory daily)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var date in daily.Dates)
+        {
+            var bars = daily.RawDay(date);
+            var text = new StringBuilder(string.Create(CultureInfo.InvariantCulture, $"{date:yyyyMMdd}"));
+            foreach (var bar in bars?.Values.OrderBy(b => b.Symbol, StringComparer.Ordinal) ?? Enumerable.Empty<DailyBar>())
+            {
+                text.Append(CultureInfo.InvariantCulture, $" {bar.Symbol} {bar.Open} {bar.High} {bar.Low} {bar.Close} {bar.Volume}");
+            }
+
+            hash.AppendData(Encoding.UTF8.GetBytes(text.Append('\n').ToString()));
+        }
+
+        return "daily " + Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
     private static string PriceAdjustmentDigest(PriceAdjustments table)
     {
         var text = new StringBuilder("adjustments ");
@@ -616,11 +877,28 @@ public sealed class RuleSearch
         ArgumentNullException.ThrowIfNull(setting);
         var key = KeyOf(BlockCatalog.RuleType, FlatNumbers(setting));
         var exits = BlockCatalog.OptionalExits.Where(t => setting.OptionalExits.Contains(t.Name, StringComparer.Ordinal)).Select(t => t.Name).ToList();
-        return exits.Count == 0 ? key : key + "|" + string.Join("+", exits);
+        key = exits.Count == 0 ? key : key + "|" + string.Join("+", exits);
+
+        // Format 3 (docs/holding-period.md 4.1): the holding style and cadence; its numbers are among the flat ones.
+        // A combination without a holding keeps the key it had before the holding dimension.
+        return setting.Holding is { } holding
+            ? key + "|holding=" + HoldingCatalog.NameOf(holding.Kind) + (holding.Rebalance is { } cadence ? "/" + HoldingCatalog.NameOf(cadence) : "")
+            : key;
     }
 
     /// <summary>An entry structure's name: the entry blocks' names in name order, joined by <c>&amp;</c>.</summary>
     public static string StructureOf(IEnumerable<string> blocks) => string.Join("&", blocks.Order(StringComparer.Ordinal));
+
+    /// <summary>
+    /// A combination's structure (docs/holding-period.md 8.1: "구조 = 진입 블록 묶음 + 보유 방식"): its entry structure,
+    /// and with a holding <c>@</c> and the style's name. A combination without a holding (format 2) is its entry structure alone.
+    /// </summary>
+    public static string StructureOf(BlockRuleSetting setting)
+    {
+        ArgumentNullException.ThrowIfNull(setting);
+        var entry = StructureOf(setting.Entry.Select(e => e.Block));
+        return setting.Holding is { } holding ? entry + "@" + HoldingCatalog.NameOf(holding.Kind) : entry;
+    }
 
     /// <summary>
     /// A combination's numbers as one list: <c>&lt;block&gt;.&lt;number&gt;</c> and the exit
@@ -643,6 +921,12 @@ public sealed class RuleSearch
             flat[name] = value;
         }
 
+        // As a format 3 recipe's numbers are logged (RecipeFile).
+        foreach (var (name, value) in setting.Holding?.Numbers ?? new Dictionary<string, decimal>())
+        {
+            flat[$"holding.{name}"] = value;
+        }
+
         return flat;
     }
 
@@ -652,7 +936,10 @@ public sealed class RuleSearch
         var dates = _source.ListDates()
             .Where(d => (_backtest.From is null || d >= _backtest.From) && (_backtest.To is null || d <= _backtest.To))
             .ToList();
-        var plan = FoldPlan.Plan(dates, _settings.Folds, _settings.CheckShare, _settings.HoldoutShare);
+        // With the holding dimension the period is cut by month, the last months held back (docs/holding-period.md 8.2, 7).
+        var plan = _settings.Holding
+            ? FoldPlan.PlanByMonths(dates, _settings.Folds, _settings.CheckShare, _settings.HoldoutMonths)
+            : FoldPlan.Plan(dates, _settings.Folds, _settings.CheckShare, _settings.HoldoutShare);
         var folds = plan.Folds;
         var periodEnd = dates[^1];
 
@@ -660,13 +947,14 @@ public sealed class RuleSearch
         var rankingEnd = plan.RankingEnd;
         // One population per old rule type, or one of block combinations for the structure search.
         IReadOnlyList<SearchSpace> spaces = _settings.Blocks
-            ? [new BlockSpace(_settings.EntryBlocks(), _settings.MaxEntryBlocks)]
+            ? [new BlockSpace(_settings.EntryBlocks(), _settings.MaxEntryBlocks, _settings.Holding, _settings.BaselineTopN)]
             : _settings.Types().Select(t => (SearchSpace)new TypeSpace(t)).ToList();
         var foldTypes = new List<FoldTypeSummary>();
         var foldStructures = new List<FoldStructureSummary>();
         var checkedCandidates = new List<SearchCandidate>();
         var trialSharpes = new List<double>();
         var tried = 0;
+        var baselineChecks = new List<(string Name, string Key, int Fold, PartResult Search, PartResult? Check)>();
 
         foreach (var fold in folds)
         {
@@ -682,6 +970,13 @@ public sealed class RuleSearch
                 var space = spaces[t];
                 var (evaluated, generations, stoppedBy) = await SearchSpaceAsync(fold, folds.Count, t, space, searchSource, progress, cancellationToken).ConfigureAwait(false);
                 tried += evaluated.Count;
+                foreach (var (name, seed) in space.Seeds())
+                {
+                    if (evaluated.TryGetValue(seed.Key, out var found))
+                    {
+                        baselineChecks.Add((name, seed.Key, fold.Number, found.Result, null));
+                    }
+                }
 
                 // Every trial's Sharpe ratio on its search part: how much they spread is reported, not used for the bar (see Deflate).
                 trialSharpes.AddRange(evaluated.Values.OrderBy(s => s.Genome.Key, StringComparer.Ordinal).Select(s => s.Result.Shape.Sharpe));
@@ -693,9 +988,15 @@ public sealed class RuleSearch
                     var best = structure
                         .Where(Qualifies)
                         .OrderByDescending(s => s.Score)
+                        // A planted baseline first among equals (docs/holding-period.md 8.1); none without the holding dimension.
+                        .ThenBy(s => _baselines.ContainsKey(s.Genome.Key) ? 0 : 1)
                         .ThenBy(s => s.Genome.Key, StringComparer.Ordinal)
                         .Take(_settings.KeepPerType)
                         .ToList();
+
+                    // A planted baseline that qualifies always goes on to the check part too: the report puts its
+                    // check-part score next to the first's, and with the same score it wins (docs/holding-period.md 8.1).
+                    best.AddRange(structure.Where(s => _baselines.ContainsKey(s.Genome.Key) && Qualifies(s) && !best.Contains(s)).OrderBy(s => s.Genome.Key, StringComparer.Ordinal));
                     kept.AddRange(best);
                     keptHere += best.Count;
                     if (_settings.Blocks)
@@ -729,11 +1030,33 @@ public sealed class RuleSearch
             for (var i = 0; i < kept.Count; i++)
             {
                 var check = checks[i];
-                var excluded = check.Trades < _settings.MinTrades
-                    ? $"{check.Trades} trade(s) on the check part, fewer than {_settings.MinTrades}"
+                var excluded = Samples(check) < _settings.MinTrades
+                    ? _settings.Holding
+                        ? $"{check.HoldingIntervals} holding interval(s) on the check part, fewer than {_settings.MinTrades}"
+                        : $"{check.Trades} trade(s) on the check part, fewer than {_settings.MinTrades}"
                     : null;
-                checkedCandidates.Add(kept[i].Genome.ToCandidate(fold.Number, kept[i].Result, check, excluded));
+                var candidate = kept[i].Genome.ToCandidate(fold.Number, kept[i].Result, check, excluded);
+                checkedCandidates.Add(_baselines.TryGetValue(candidate.Key, out var baseline) ? candidate with { Baseline = baseline } : candidate);
             }
+
+            // The planted baselines on this fold's check part, for the report only (docs/holding-period.md 8.1): those
+            // kept above already have it; the others are run here and do not enter the ranking.
+            for (var i = 0; i < baselineChecks.Count; i++)
+            {
+                var b = baselineChecks[i];
+                if (b.Fold != fold.Number || b.Check is not null)
+                {
+                    continue;
+                }
+
+                var keptIndex = kept.FindIndex(k => k.Genome.Key == b.Key);
+                var baselineCheck = keptIndex >= 0
+                    ? checks[keptIndex]
+                    : (await EvaluateAllAsync([BlockGenome.Of(SearchBaselines.Settings(_settings.BaselineTopN).First(x => x.Name == b.Name).Setting)], checkSource, fold.CheckFrom, fold.CheckTo, cancellationToken).ConfigureAwait(false))[0];
+                baselineChecks[i] = b with { Check = baselineCheck };
+            }
+
+            _checkpoint?.Save();
 
             progress?.Invoke(new SearchEvent(SearchEventKind.FoldCheckFinished, fold.Number, null, 0, $"접기 {fold.Number}/{folds.Count}: 확인 끝"));
         }
@@ -758,9 +1081,11 @@ public sealed class RuleSearch
             .ToList();
         var ranked = unique
             .Where(c => c.Excluded is null)
-            .OrderByDescending(c => c.Check!.AverageDailyReturnRate)
+            .OrderByDescending(c => RankScore(c.Check!))
             // The same score: fewer entry blocks first (docs/rule-blocks.md 3.3, item 5). Old rule types are all one.
             .ThenBy(BlockCount)
+            // Then a planted baseline (docs/holding-period.md 8.1: with the same result, what the market alone makes wins).
+            .ThenBy(c => c.Baseline is null ? 1 : 0)
             .ThenByDescending(c => c.Check!.TotalReturnRate)
             .ThenBy(c => c.Check!.MaxDrawdownRate)
             .ThenBy(c => c.Fold)
@@ -816,8 +1141,20 @@ public sealed class RuleSearch
         criteria.AddRange(holdoutCriteria);
         var chosen = picked is not null && holdoutCriteria.All(c => c.Met == true) ? picked : null;
 
+        // Each baseline once: on the check part of the earliest fold it was checked in, with its rank if it has one.
+        var baselines = baselineChecks
+            .Where(b => b.Check is not null)
+            .GroupBy(b => b.Name, StringComparer.Ordinal)
+            .Select(g => g.OrderBy(b => b.Fold).First())
+            .Select(b =>
+            {
+                var rank = ranked.FindIndex(c => c.Key == b.Key);
+                return new BaselineResult(b.Name, b.Key, b.Fold, b.Search, b.Check, rank < 0 ? null : rank + 1);
+            })
+            .ToList();
+
         stopwatch.Stop();
-        return new SearchOutcome(
+        var outcome = new SearchOutcome(
             dates[0],
             periodEnd,
             dates.Count,
@@ -848,11 +1185,38 @@ public sealed class RuleSearch
             TrialSharpeVariance = DeflatedSharpe.Variance(trialSharpes),
             CheckDeflatedSharpe = checkDeflated,
             HoldoutDeflatedSharpe = holdoutDeflated,
-            Criteria = criteria
+            Criteria = criteria,
+            Baselines = baselines,
+            PassedHoldout = chosen
         };
+
+        // The long-history gate (docs/long-history.md 4): once, on the candidate that passed the held-back stretch.
+        // A refusal makes the recipe no-trade; it never brings up the next candidate.
+        if (chosen is not null && _gate is not null)
+        {
+            var verdict = await _gate.RunAsync(chosen, outcome, cancellationToken).ConfigureAwait(false);
+            outcome = outcome with { Gate = verdict, Chosen = verdict.Passed ? chosen : null };
+        }
+
+        return outcome;
     }
 
+    /// <summary>The samples the conditions count: holding intervals with the holding dimension (8.2, 6), closed trades without.</summary>
+    private int Samples(PartResult part) => _settings.Holding ? part.HoldingIntervals : part.Trades;
+
     private static int BlockCount(SearchCandidate candidate) => candidate.Blocks?.Entry.Count ?? 1;
+
+    /// <summary>
+    /// The check-part score the ranking orders by. With the holding dimension it is the average daily return to the
+    /// precision the report shows (0.001 %p), so that "the same score" (docs/rule-blocks.md 3.3, item 5) holds for
+    /// candidates whose days differ only by how many whole shares the money bought; fewer blocks and then a planted
+    /// baseline win among those (docs/holding-period.md 8.1). Without it, the exact average as before.
+    /// </summary>
+    private decimal RankScore(PartResult check) =>
+        _settings.Holding ? Math.Round(check.AverageDailyReturnRate, RankDecimals, MidpointRounding.AwayFromZero) : check.AverageDailyReturnRate;
+
+    /// <summary>Decimals of a daily return rate the holding ranking compares (0.001 %p).</summary>
+    public const int RankDecimals = 5;
 
     /// <summary>
     /// The deflated Sharpe ratio of <paramref name="part"/> against the expected best of <paramref name="trials"/>
@@ -877,6 +1241,32 @@ public sealed class RuleSearch
         string Text(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
         ExportCriterion Of(string name, string what, bool? met, string actual, string required) =>
             new($"{prefix}-{name}", $"{korean}의 {what}", met, actual, required);
+
+        if (_settings.Holding)
+        {
+            // Holding intervals, days with a holding and symbols held instead of trades (docs/holding-period.md 8.2, 6).
+            if (part is null)
+            {
+                return
+                [
+                    Of("return", "세후 수익", null, notLookedAt, "> 0"),
+                    Of("holding-intervals", "보유 구간", null, notLookedAt, Text($">= {_settings.MinTrades}")),
+                    Of("held-days", "보유가 있던 날", null, notLookedAt, Text($">= {_settings.MinTradedDays}")),
+                    Of("held-symbols", "보유한 종목", null, notLookedAt, Text($">= {_settings.MinTradedSymbols}")),
+                    Of("deflated-sharpe", "deflated Sharpe", null, notLookedAt, Text($">= {DeflatedSharpe.Threshold:0.00}"))
+                ];
+            }
+
+            return
+            [
+                Of("return", "세후 수익", part.TotalReturnRate > 0m && part.AverageDailyReturnRate > 0m,
+                    Text($"total {part.TotalReturnRate:P2}, daily mean {part.AverageDailyReturnRate:P3} (liquidation value)"), "> 0"),
+                Of("holding-intervals", "보유 구간", part.HoldingIntervals >= _settings.MinTrades, Text($"{part.HoldingIntervals}"), Text($">= {_settings.MinTrades}")),
+                Of("held-days", "보유가 있던 날", part.HeldDays >= _settings.MinTradedDays, Text($"{part.HeldDays}"), Text($">= {_settings.MinTradedDays}")),
+                Of("held-symbols", "보유한 종목", part.HeldSymbols >= _settings.MinTradedSymbols, Text($"{part.HeldSymbols}"), Text($">= {_settings.MinTradedSymbols}")),
+                Of("deflated-sharpe", "deflated Sharpe", deflated!.Passes, Text($"{deflated.Probability:0.0000}"), Text($">= {DeflatedSharpe.Threshold:0.00}"))
+            ];
+        }
 
         if (part is null)
         {
@@ -916,8 +1306,9 @@ public sealed class RuleSearch
         // One stream of random numbers per fold and type, so the result does not depend on thread timing.
         var random = new Random(unchecked(_settings.Seed * 486_187_739 + fold.Number * 7_919 + typeIndex * 104_729));
         var evaluated = new Dictionary<string, Scored>(StringComparer.Ordinal);
-        var population = new List<Genome>();
-        for (var i = 0; i < _settings.Population; i++)
+        // The planted baselines first (docs/holding-period.md 8.1; none without the holding dimension), then random ones.
+        var population = space.Seeds().Select(s => s.Genome).Take(_settings.Population).ToList();
+        while (population.Count < _settings.Population)
         {
             population.Add(space.Random(random));
         }
@@ -1048,13 +1439,13 @@ public sealed class RuleSearch
     private string LeaderText(Scored leader) => _settings.Blocks ? " " + leader.Genome.Structure : "";
 
     /// <summary>Could go on to the check: enough trades, and money made on the search part.</summary>
-    private bool Qualifies(Scored s) => s.Result.Trades >= _settings.MinTrades && s.Result.TotalReturnRate > 0m;
+    private bool Qualifies(Scored s) => Samples(s.Result) >= _settings.MinTrades && s.Result.TotalReturnRate > 0m;
 
     /// <summary>Higher is better. A candidate with too few trades ranks below every candidate with enough.</summary>
     private decimal Score(PartResult result) =>
-        result.Trades >= _settings.MinTrades
+        Samples(result) >= _settings.MinTrades
             ? result.TotalReturnRate
-            : -1m - (decimal)(_settings.MinTrades - result.Trades) / _settings.MinTrades;
+            : -1m - (decimal)(_settings.MinTrades - Samples(result)) / _settings.MinTrades;
 
     private List<Genome> Breed(SearchSpace space, List<Scored> ranked, Random random)
     {
@@ -1158,10 +1549,19 @@ public sealed class RuleSearch
         CancellationToken cancellationToken)
     {
         var settings = _backtest with { From = from, To = to };
-        var engine = new BacktestEngine(source, _watchlist, settings, adjustments: _adjustments);
         var rule = genome.CreateRule(_ruleSettings);
-        var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
         BacktestResult result;
+        if (_settings.Holding && _dailyBars is not null && DailyBacktest.WhyNot(rule) is null)
+        {
+            // Daily blocks only and a multi-day holding: the fast daily engine, on the same days (docs/holding-period.md 8.3).
+            result = await DailyBacktest.RunOnAsync(Skeleton((BlockRule)rule, source), _dailyBars, _watchlist, settings, rule, _adjustments, DailyBacktest.DefaultExtraTicks, cancellationToken)
+                .ConfigureAwait(false);
+            Interlocked.Increment(ref _backtestsRun);
+            return (PartResult.OfLiquidation(result, from, to), false);
+        }
+
+        var engine = new BacktestEngine(source, _watchlist, settings, _settings.Holding ? _dailyBars : null, _adjustments);
+        var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
         if (strategy is IFlatScreen screen && !MaySignal(genome, screen, source, settings))
         {
             // No bar to buy on: the same backtest as a rule that never trades (EntrySignals).
@@ -1181,7 +1581,20 @@ public sealed class RuleSearch
             Volatile.Write(ref _synthetic, true);
         }
 
-        return (PartResult.Of(result, from, to), result.UsesSyntheticData);
+        return (_settings.Holding ? PartResult.OfLiquidation(result, from, to) : PartResult.Of(result, from, to), result.UsesSyntheticData);
+    }
+
+    /// <summary>
+    /// The fast engine's skeleton bars for the rule's decision minute, on the days of <paramref name="source"/> only: the
+    /// common period of every candidate (docs/holding-period.md 8.2, 7), never a day the minute engine would not see.
+    /// </summary>
+    private IMinuteBarSource Skeleton(BlockRule rule, IMinuteBarSource source)
+    {
+        var decision = rule.DecisionBar!.Value;
+        var skeleton = _skeletons.GetOrAdd(
+            decision,
+            d => new Lazy<IMinuteBarSource>(() => DailyBacktest.SkeletonSource(_dailyBars!, _backtest.Risk.MarketSession, d))).Value;
+        return new DaySetMinuteBarSource(skeleton, source.ListDates());
     }
 
     /// <summary>Whether the candidate's rule may make any signal on the stretch, from its entry bars counted once per entry.</summary>

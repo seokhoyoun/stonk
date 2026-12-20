@@ -71,7 +71,7 @@ public static class SearchReportWriter
         Directory.CreateDirectory(directory);
 
         var recipe = FormatRecipe(outcome, stamp);
-        var check = RecipeFile.Parse(recipe);
+        var check = RecipeFile.Parse(recipe, acceptHoldingFormat: outcome.Settings.Holding);
         if (check.Recipe is null)
         {
             // Never leave a recipe behind that the worker would refuse.
@@ -147,6 +147,32 @@ public static class SearchReportWriter
             return null;
         }
 
+        if (outcome.Settings.Holding && chosen.Blocks is { } chosenBlocks && outcome.Settings.WrittenRecipeFormat != RecipeFile.FormatVersion)
+        {
+            // docs/holding-period.md 10, step 9: a same-day combination of minute blocks is format 2 (unless format 3
+            // was asked for), any other format 3; told to write format 2, a combination with a holding is no-trade.
+            // Format 3 is the default with the holding dimension; only --recipe-format 3 asks for it.
+            var asked = outcome.Settings.RecipeFormat;
+            if (chosenBlocks.Holding is null && asked != RecipeFile.HoldingFormatVersion)
+            {
+                return BlockCatalog.Check(chosenBlocks) is null
+                    ? new RecipeRule(RecipeFile.BlocksFormatVersion, BlockCatalog.RuleType, RuleSearch.FlatNumbers(chosenBlocks), chosenBlocks)
+                    : null;
+            }
+
+            if (outcome.Settings.WrittenRecipeFormat != RecipeFile.HoldingFormatVersion)
+            {
+                return null;
+            }
+
+            var withHolding = chosenBlocks.Holding is null
+                ? chosenBlocks with { Holding = new HoldingSetting(Stonk.Core.Models.HoldingStyle.SameDay, new Dictionary<string, decimal>()) }
+                : chosenBlocks;
+            return BlockCatalog.Check(withHolding) is null
+                ? new RecipeRule(RecipeFile.HoldingFormatVersion, BlockCatalog.RuleType, RuleSearch.FlatNumbers(withHolding), withHolding)
+                : null;
+        }
+
         if (outcome.Settings.WrittenRecipeFormat == RecipeFile.BlocksFormatVersion)
         {
             return FormatTwoRule(chosen) is { } blocks
@@ -204,6 +230,11 @@ public static class SearchReportWriter
             WritePeriod(json, "holdoutPeriod", outcome.HoldoutFrom, outcome.HoldoutTo);
             WriteOverfitting(json, outcome);
             WriteTimeLimit(json, outcome);
+            if (outcome.Settings.Holding)
+            {
+                WriteHoldingEvidence(json, outcome);
+            }
+
             if (outcome.Chosen is { } chosen && rule is not null)
             {
                 json.WriteString("trustMost", TrustMost);
@@ -246,10 +277,36 @@ public static class SearchReportWriter
     {
         json.WriteStartObject("rule");
         json.WriteString("type", BlockCatalog.RuleType);
+        if (blocks.Holding is { } holding)
+        {
+            json.WriteStartObject("holding");
+            json.WriteString("kind", HoldingCatalog.NameOf(holding.Kind));
+            if (holding.Rebalance is { } cadence)
+            {
+                json.WriteString("rebalance", HoldingCatalog.NameOf(cadence));
+            }
+
+            if (holding.Numbers.Count > 0)
+            {
+                json.WriteStartObject("numbers");
+                foreach (var number in new[] { HoldingCatalog.MaxHoldDays, HoldingCatalog.DecisionMinute, HoldingCatalog.TargetPositions, HoldingCatalog.PositionWeightPercent })
+                {
+                    if (holding.Numbers.TryGetValue(number.Name, out var value))
+                    {
+                        json.WriteNumber(number.Name, value);
+                    }
+                }
+
+                json.WriteEndObject();
+            }
+
+            json.WriteEndObject();
+        }
+
         json.WriteStartArray("entry");
         foreach (var entry in blocks.Entry)
         {
-            BlockCatalog.TryGetEntry(entry.Block, out var type);
+            BlockCatalog.TryGetAnyEntry(entry.Block, out var type);
             json.WriteStartObject();
             json.WriteString("block", entry.Block);
             json.WriteStartObject("numbers");
@@ -263,6 +320,29 @@ public static class SearchReportWriter
         }
 
         json.WriteEndArray();
+        if (blocks.Holding is { IsMultiDay: true })
+        {
+            // A multi-day exit is all optional (4.3): no exit object when none is on.
+            if (blocks.ExitNumbers.Count > 0)
+            {
+                json.WriteStartObject("exit");
+                json.WriteStartObject("numbers");
+                foreach (var number in HoldingCatalog.MultiDayExitNumbers)
+                {
+                    if (blocks.ExitNumbers.TryGetValue(number.Name, out var value))
+                    {
+                        json.WriteNumber(number.Name, value);
+                    }
+                }
+
+                json.WriteEndObject();
+                json.WriteEndObject();
+            }
+
+            json.WriteEndObject();
+            return;
+        }
+
         json.WriteStartObject("exit");
         json.WriteStartObject("numbers");
         foreach (var number in BlockCatalog.ExitNumbers)
@@ -274,6 +354,79 @@ public static class SearchReportWriter
         json.WriteBoolean("previousCloseTarget", blocks.OptionalExits.Contains(BlockCatalog.PreviousCloseTarget, StringComparer.Ordinal));
         json.WriteBoolean("vwapTarget", blocks.OptionalExits.Contains(BlockCatalog.VwapTarget, StringComparer.Ordinal));
         json.WriteEndObject();
+        json.WriteEndObject();
+    }
+
+    /// <summary>
+    /// What the holding search adds to the recipe's evidence (docs/holding-period.md 8): the month-cut period, the
+    /// server's weight limit the candidates without their own ran with, the baselines and the long-history gate.
+    /// </summary>
+    private static void WriteHoldingEvidence(Utf8JsonWriter json, SearchOutcome outcome)
+    {
+        json.WriteStartObject("holding");
+        json.WriteNumber("holdoutMonths", outcome.Settings.HoldoutMonths);
+        json.WriteNumber("serverMaxPositionWeightPercent", outcome.Backtest.Risk.MaxPositionWeightPercent);
+        json.WriteString("scoredOn", "daily liquidation value after costs, tax and dividends");
+        json.WriteNumber("goalAnnualReturnRate", HoldingPeriodSummary.GoalAnnualReturn);
+        json.WriteNumber("goalMaxDrawdownRate", HoldingPeriodSummary.GoalMaxDrawdown);
+        json.WriteEndObject();
+        WriteBaselines(json, outcome);
+        WriteGate(json, outcome);
+    }
+
+    private static void WriteBaselines(Utf8JsonWriter json, SearchOutcome outcome)
+    {
+        json.WriteStartArray("baselines");
+        json.WriteStartObject();
+        json.WriteString("name", SearchBaselines.Cash);
+        json.WriteString("rule", RuleCatalog.NoTrade);
+        json.WriteNumber("totalReturnRate", 0);
+        json.WriteNumber("maxDrawdownRate", 0);
+        json.WriteBoolean("meetsGoal", false);
+        json.WriteEndObject();
+        foreach (var baseline in outcome.Baselines)
+        {
+            json.WriteStartObject();
+            json.WriteString("name", baseline.Name);
+            json.WriteString("key", baseline.Key);
+            json.WriteNumber("fold", baseline.Fold);
+            if (baseline.Rank is { } rank)
+            {
+                json.WriteNumber("rank", rank);
+            }
+            else
+            {
+                json.WriteNull("rank");
+            }
+
+            WritePart(json, "search", baseline.Search);
+            if (baseline.Check is { } check)
+            {
+                WritePart(json, "check", check);
+            }
+
+            json.WriteEndObject();
+        }
+
+        json.WriteEndArray();
+    }
+
+    /// <summary>The long-history gate (docs/long-history.md): its verdict, or that none is attached yet.</summary>
+    private static void WriteGate(Utf8JsonWriter json, SearchOutcome outcome)
+    {
+        json.WriteStartObject("longHistoryGate");
+        if (outcome.Gate is { } gate)
+        {
+            json.WriteString("name", gate.Name);
+            json.WriteBoolean("passed", gate.Passed);
+            json.WriteString("summary", gate.Summary);
+        }
+        else
+        {
+            json.WriteNull("passed");
+            json.WriteString("summary", outcome.PassedHoldout is null ? "not run: nothing passed the held-back stretch" : "not run: no gate attached yet (docs/long-history.md L6, L7)");
+        }
+
         json.WriteEndObject();
     }
 
@@ -322,6 +475,14 @@ public static class SearchReportWriter
                 }
 
                 json.WriteEndArray();
+            }
+
+            if (outcome.Settings.Holding)
+            {
+                json.WriteBoolean("holding", true);
+                json.WriteNumber("holdoutMonths", outcome.Settings.HoldoutMonths);
+                json.WriteNumber("baselineTopN", outcome.Settings.BaselineTopN);
+                json.WriteNumber("serverMaxPositionWeightPercent", outcome.Backtest.Risk.MaxPositionWeightPercent);
             }
 
             json.WriteNumber("initialCash", outcome.Backtest.InitialCash);
@@ -414,6 +575,12 @@ public static class SearchReportWriter
                 json.WriteString("noTradeReason", NoTradeReason(outcome));
             }
 
+            if (outcome.Settings.Holding)
+            {
+                WriteBaselines(json, outcome);
+                WriteGate(json, outcome);
+            }
+
             json.WriteStartArray("ranked");
             for (var i = 0; i < outcome.Ranked.Count; i++)
             {
@@ -475,17 +642,31 @@ public static class SearchReportWriter
         b.AppendLine(Inv(
             $"시도한 후보 {outcome.CandidatesTried}개 (모든 접기를 합해, 서로 다른 규칙과 숫자), 돌린 검증 {outcome.BacktestsRun}번, 걸린 시간 {outcome.Elapsed.TotalSeconds:0.0}초."));
         b.AppendLine(TimeText(outcome));
-        b.AppendLine(Inv($"거래가 {outcome.Settings.MinTrades}번보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각)."));
+        if (outcome.Settings.Holding)
+        {
+            b.AppendLine(
+                "보유 방식 차원 (docs/holding-period.md 8): 후보마다 보유 방식(당일·N일·리밸런싱·기한 없음)도 함께 찾고, 모든 후보를 날마다의 청산 가치(비용·거래세·배당세 뒤)로 잽니다. " +
+                "일봉 블록만 쓰고 여러 날 보유인 후보는 빠른 판(일봉만)으로, 나머지는 분봉 엔진으로 잽니다. N은 모든 보유 방식을 합친 하나입니다.");
+            b.AppendLine(Inv(
+                $"보유 구간이 {outcome.Settings.MinTrades}개보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각). 종목 비중 한도가 없는 후보는 서버 값 Risk:MaxPositionWeightPercent {outcome.Backtest.Risk.MaxPositionWeightPercent}%로 돌았습니다."));
+        }
+        else
+        {
+            b.AppendLine(Inv($"거래가 {outcome.Settings.MinTrades}번보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각)."));
+        }
         if (outcome.Settings.Blocks)
         {
             var structures = outcome.FoldStructures.Select(f => f.Structure).Distinct(StringComparer.Ordinal).Count();
             var keptStructures = outcome.FoldStructures.Where(f => f.KeptForCheck > 0).Select(f => f.Structure).Distinct(StringComparer.Ordinal).Count();
             b.AppendLine(Inv(
-                $"진입 구조(진입 블록의 묶음) {structures}가지를 시도했고, 그 가운데 {keptStructures}가지에서 후보가 확인 기간으로 갔습니다 (접기마다, 구조마다 많아야 {outcome.Settings.KeepPerType}개)."));
+                $"진입 구조(진입 블록의 묶음) {structures}가지를 시도했고, 그 가운데 {keptStructures}가지에서 후보가 확인 기간으로 갔습니다 (접기마다, 구조마다 많아야 {outcome.Settings.KeepPerType}개") +
+                (outcome.Settings.Holding ? ", 기준을 넘은 기준 후보는 그 밖에 언제나" : "") + ").");
         }
 
         b.AppendLine();
-        b.AppendLine("접기 (찾는 기간 -> 확인 기간; 확인 기간은 그 접기의 탐색이 보지 않은 날들):");
+        b.AppendLine(outcome.Settings.Holding
+            ? "접기 (달 단위. 찾는 기간 -> 확인 기간; 확인 기간은 그 접기의 탐색이 보지 않은 날들):"
+            : "접기 (찾는 기간 -> 확인 기간; 확인 기간은 그 접기의 탐색이 보지 않은 날들):");
         foreach (var fold in outcome.Folds)
         {
             b.AppendLine(
@@ -494,11 +675,21 @@ public static class SearchReportWriter
         }
 
         b.AppendLine(
-            $"남겨 둔 기간: {Day(outcome.HoldoutFrom)} ~ {Day(outcome.HoldoutTo)} ({outcome.HoldoutDays}일). " +
+            $"남겨 둔 기간: {Day(outcome.HoldoutFrom)} ~ {Day(outcome.HoldoutTo)} ({outcome.HoldoutDays}일{(outcome.Settings.Holding ? Inv($", 마지막 {outcome.Settings.HoldoutMonths}달") : "")}). " +
             "탐색도 순위도 이 날들을 읽지 않습니다. 고른 후보 하나만, 고른 뒤에 한 번 돌립니다.");
 
         b.AppendLine();
-        b.AppendLine("순위 (확인 기간의 하루 평균 세후 수익률 순):");
+        b.AppendLine(Inv(
+            $"목표: 비용·세금·배당 뺀 연 {HoldingPeriodSummary.GoalAnnualReturn:P0} 이상, 최대 낙폭 {HoldingPeriodSummary.GoalMaxDrawdown:P0} 이내. 후보마다 기간의 연 환산 수익과 최대 낙폭으로 충족/미달을 적습니다 (짧은 기간의 연 환산은 크게 부풉니다). 레시피를 내는 기준은 아닙니다."));
+        if (outcome.Settings.Holding)
+        {
+            AppendBaselines(b, outcome);
+        }
+
+        b.AppendLine();
+        b.AppendLine(outcome.Settings.Holding
+            ? "순위 (확인 기간의 청산 가치로 센 하루 평균 세후 수익률 순):"
+            : "순위 (확인 기간의 하루 평균 세후 수익률 순):");
         if (outcome.Ranked.Count == 0)
         {
             b.AppendLine("  순위에 든 후보가 없습니다.");
@@ -526,18 +717,32 @@ public static class SearchReportWriter
         {
             b.AppendLine($"남겨 둔 기간의 결과 (가장 믿을 만한 숫자): {Describe(picked)}");
             b.AppendLine(Inv(
-                $"       {Day(held.From)}~{Day(held.To)}: 하루 평균 {held.AverageDailyReturnRate:P3}, 합계 {held.TotalReturnRate:P2}, 최대 낙폭 {held.MaxDrawdownRate:P2}, 거래 {held.Trades}번, 이긴 비율 {held.WinRate:P0}"));
+                $"       {Day(held.From)}~{Day(held.To)}: 하루 평균 {held.AverageDailyReturnRate:P3}, 합계 {held.TotalReturnRate:P2}, 최대 낙폭 {held.MaxDrawdownRate:P2}, 거래 {held.Trades}번, 이긴 비율 {held.WinRate:P0}{IntervalsText(held)}"));
+            b.AppendLine("       " + GoalText(held));
             b.AppendLine("       확인 기간의 성적은 1등을 고르는 데도 썼으므로 그 1등에게 좋게 나옵니다. 이 숫자는 고른 뒤에 처음 본 날들의 것입니다.");
             b.AppendLine();
         }
 
         AppendCriteria(b, outcome);
+        if (outcome.Settings.Holding)
+        {
+            b.AppendLine(outcome.Gate is { } gate
+                ? $"긴 과거 관문 ({gate.Name}): {(gate.Passed ? "통과" : "불합격, no-trade")}. {gate.Summary}"
+                : outcome.PassedHoldout is null
+                    ? "긴 과거 관문 (docs/long-history.md): 남겨 둔 기간을 넘은 후보가 없어 걸지 않았습니다."
+                    : "긴 과거 관문 (docs/long-history.md): 아직 붙이지 않았습니다 (L6·L7). 이 1등을 관문에 넘길 자리만 있습니다.");
+        }
+
         b.AppendLine();
         if (outcome.Chosen is { } chosen && RuleToWrite(outcome) is { } rule)
         {
             b.AppendLine(rule.Blocks is { } blocks
-                ? $"레시피 (형식 2, 블록 조합): {DescribeBlocks(blocks)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다)."
+                ? $"레시피 (형식 {rule.FormatVersion}, 블록 조합): {DescribeBlocks(blocks)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다)."
                 : $"레시피: {rule.RuleType} {Numbers(rule.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다).");
+        }
+        else if (outcome.Gate is { Passed: false })
+        {
+            b.AppendLine("레시피: no-trade (매매하지 않음). 1등이 긴 과거 관문을 넘지 못했습니다 (2등을 걸지 않습니다).");
         }
         else if (outcome.Chosen is { } combination)
         {
@@ -567,12 +772,16 @@ public static class SearchReportWriter
     }
 
     private static string NoTradeReason(SearchOutcome outcome) =>
-        outcome.Chosen is not null
+        outcome.Gate is { Passed: false } gate
+            ? $"the top candidate passed the held-back stretch but not the long-history gate ({gate.Name}): {gate.Summary}"
+            : outcome.Chosen is not null
             ? outcome.Settings.WrittenRecipeFormat == RecipeFile.FormatVersion ? NeedsFormat2 : NotABlockCombination
             : outcome.Picked is not null
             ? "the top ranked candidate did not meet every condition on the held-back last stretch: " + NotMetText(outcome)
             : outcome.Ranked.Count == 0
-                ? "no candidate had enough trades and made money on its search part and had enough trades on its check part"
+                ? outcome.Settings.Holding
+                    ? "no candidate had enough holding intervals and made money on its search part and had enough holding intervals on its check part"
+                    : "no candidate had enough trades and made money on its search part and had enough trades on its check part"
                 : "the top ranked candidate did not meet every condition on its check part, so the held-back last stretch was not read: " + NotMetText(outcome);
 
     private static string NotMetText(SearchOutcome outcome) =>
@@ -723,9 +932,40 @@ public static class SearchReportWriter
         var check = c.Check!;
         b.AppendLine($"  {rank,3}. {Describe(c)} (접기 {c.Fold})");
         b.AppendLine(Inv(
-            $"       확인 {Day(check.From)}~{Day(check.To)}: 하루 평균 {check.AverageDailyReturnRate:P3}, 합계 {check.TotalReturnRate:P2}, 최대 낙폭 {check.MaxDrawdownRate:P2}, 거래 {check.Trades}번, 이긴 비율 {check.WinRate:P0}"));
+            $"       확인 {Day(check.From)}~{Day(check.To)}: 하루 평균 {check.AverageDailyReturnRate:P3}, 합계 {check.TotalReturnRate:P2}, 최대 낙폭 {check.MaxDrawdownRate:P2}, 거래 {check.Trades}번, 이긴 비율 {check.WinRate:P0}{IntervalsText(check)}"));
+        b.AppendLine("       " + GoalText(check));
         b.AppendLine(Inv(
             $"       찾기 {Day(c.Search.From)}~{Day(c.Search.To)}: 하루 평균 {c.Search.AverageDailyReturnRate:P3}, 합계 {c.Search.TotalReturnRate:P2}, 최대 낙폭 {c.Search.MaxDrawdownRate:P2}, 거래 {c.Search.Trades}번"));
+    }
+
+    /// <summary>The annualized return, the drawdown and the goal (연 20% 이상, 최대 낙폭 30% 이내) of one stretch.</summary>
+    private static string GoalText(PartResult part) =>
+        Inv($"연 환산 {part.AnnualizedReturnRate:P2} ({part.Days}거래일), 최대 낙폭 {part.MaxDrawdownRate:P2}, 목표 {(part.MeetsGoal ? "충족" : "미달")}") +
+        // Where the result came from (docs/holding-period.md 8.1, 알고 쓸 한계): the market over night or the day's moves.
+        (part.Liquidation ? Inv($"; 손익 밤 몫(갭) {part.GapPnL:#,0}원, 장중·비용 몫 {part.IntradayPnL:#,0}원, 배당 {part.DividendNet:#,0}원") : "");
+
+    private static string IntervalsText(PartResult part) =>
+        part.Liquidation
+            ? Inv($", 보유 구간 {part.HoldingIntervals}개·종목 {part.HeldSymbols}개·보유한 날 {part.HeldDays}일, {(part.Engine == "daily" ? "빠른 판" : "분봉 엔진")}")
+            : "";
+
+    /// <summary>The planted baselines next to the ranking (docs/holding-period.md 8.1, decision 15).</summary>
+    private static void AppendBaselines(StringBuilder b, SearchOutcome outcome)
+    {
+        b.AppendLine();
+        b.AppendLine("기준 후보 (탐색에 심은 후보. 같은 잣대, 같은 N. 시장 몫만으로 버는 것과 견주십시오):");
+        b.AppendLine($"  {SearchBaselines.Korean(SearchBaselines.Cash)}: 날마다 수익률 0, 연 환산 0.00%, 최대 낙폭 0.00%, 목표 미달. 기준을 넘는 후보가 없으면 레시피는 이것입니다.");
+        foreach (var baseline in outcome.Baselines)
+        {
+            var rank = baseline.Rank is { } r ? Inv($"순위 {r}") : "순위 밖";
+            b.AppendLine($"  {SearchBaselines.Korean(baseline.Name)} ({rank}, 접기 {baseline.Fold}): {baseline.Key}");
+            if (baseline.Check is { } check)
+            {
+                b.AppendLine(Inv(
+                    $"       확인 {Day(check.From)}~{Day(check.To)}: 하루 평균 {check.AverageDailyReturnRate:P3}, 합계 {check.TotalReturnRate:P2}{IntervalsText(check)}"));
+                b.AppendLine("       " + GoalText(check));
+            }
+        }
     }
 
     private static void WriteCandidate(Utf8JsonWriter json, SearchCandidate candidate, int? rank)
@@ -747,6 +987,20 @@ public static class SearchReportWriter
         if (candidate.Blocks is { } blocks)
         {
             json.WriteString("structure", candidate.Structure);
+            if (blocks.Holding is { } holding)
+            {
+                json.WriteString("holding", HoldingCatalog.NameOf(holding.Kind));
+                if (holding.Rebalance is { } cadence)
+                {
+                    json.WriteString("rebalance", HoldingCatalog.NameOf(cadence));
+                }
+            }
+
+            if (candidate.Baseline is { } baseline)
+            {
+                json.WriteString("baseline", baseline);
+            }
+
             json.WriteStartArray("optionalExits");
             foreach (var name in blocks.OptionalExits)
             {
@@ -782,6 +1036,20 @@ public static class SearchReportWriter
         json.WriteNumber("maxDrawdownRate", Math.Round(part.MaxDrawdownRate, 6));
         json.WriteNumber("trades", part.Trades);
         json.WriteNumber("winRate", Math.Round(part.WinRate, 4));
+        if (part.Liquidation)
+        {
+            // Only with the holding dimension, so the search without it writes what it wrote before.
+            json.WriteString("engine", part.Engine);
+            json.WriteNumber("holdingIntervals", part.HoldingIntervals);
+            json.WriteNumber("heldDays", part.HeldDays);
+            json.WriteNumber("heldSymbols", part.HeldSymbols);
+            json.WriteNumber("gapPnL", Math.Round(part.GapPnL, 0));
+            json.WriteNumber("intradayPnL", Math.Round(part.IntradayPnL, 0));
+            json.WriteNumber("dividendNet", Math.Round(part.DividendNet, 0));
+            json.WriteNumber("annualizedReturnRate", Math.Round(part.AnnualizedReturnRate, 6));
+            json.WriteBoolean("meetsGoal", part.MeetsGoal);
+        }
+
         json.WriteEndObject();
     }
 
@@ -794,17 +1062,28 @@ public static class SearchReportWriter
     }
 
     /// <summary>The rule type and numbers; for a block combination also the optional exits that are on.</summary>
-    private static string Describe(SearchCandidate c) =>
-        c.Blocks is { OptionalExits.Count: > 0 } blocks
+    private static string Describe(SearchCandidate c)
+    {
+        var text = c.Blocks is { OptionalExits.Count: > 0 } blocks
             ? $"{c.RuleType} {Numbers(c.Numbers)} + {string.Join(", ", blocks.OptionalExits)}"
             : $"{c.RuleType} {Numbers(c.Numbers)}";
+        if (c.Blocks?.Holding is { } holding)
+        {
+            text += $" 보유 {HoldingCatalog.NameOf(holding.Kind)}{(holding.Rebalance is { } cadence ? "/" + HoldingCatalog.NameOf(cadence) : "")}";
+        }
+
+        return c.Baseline is { } baseline ? $"{text} [기준 후보: {SearchBaselines.Korean(baseline)}]" : text;
+    }
 
     /// <summary>A format 2 recipe's rule in one line: the entry blocks with their numbers, the exit numbers and the optional exits.</summary>
     private static string DescribeBlocks(BlockRuleSetting blocks)
     {
         var entry = string.Join(" & ", blocks.Entry.Select(e => $"{e.Block} {Numbers(e.Numbers)}"));
         var exits = blocks.OptionalExits.Count == 0 ? "" : " + " + string.Join(", ", blocks.OptionalExits);
-        return $"{entry}, 청산 {Numbers(blocks.ExitNumbers)}{exits}";
+        var holding = blocks.Holding is { } h
+            ? $", 보유 {HoldingCatalog.NameOf(h.Kind)}{(h.Rebalance is { } cadence ? "/" + HoldingCatalog.NameOf(cadence) : "")} {Numbers(h.Numbers)}"
+            : "";
+        return $"{entry}, 청산 {Numbers(blocks.ExitNumbers)}{exits}{holding}";
     }
 
     private static string Numbers(IReadOnlyDictionary<string, decimal> numbers) =>

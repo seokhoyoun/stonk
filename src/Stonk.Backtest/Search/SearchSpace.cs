@@ -89,16 +89,22 @@ internal sealed class BlockGenome : Genome
     /// <summary>The exit numbers in the order a genome holds them: as the old rule types list them.</summary>
     public static readonly IReadOnlyList<RuleNumber> ExitNumbers = [BlockCatalog.TakeProfit, BlockCatalog.StopLoss, BlockCatalog.ExitBy];
 
-    public BlockGenome(IEnumerable<(EntryBlockType Type, decimal[] Values)> entries, decimal[] exit, bool[] optionalExits)
+    /// <param name="holding">
+    /// The holding genes of the search with the holding dimension (docs/holding-period.md 8.1), or <c>null</c> for the
+    /// structure search without it: then the combination is format 2's, exactly as before.
+    /// </param>
+    public BlockGenome(IEnumerable<(EntryBlockType Type, decimal[] Values)> entries, decimal[] exit, bool[] optionalExits, HoldingGene? holding = null)
     {
         Entries = entries.OrderBy(e => e.Type.Name, StringComparer.Ordinal).ToList();
         Exit = exit;
         OptionalExits = optionalExits;
-        Setting = new BlockRuleSetting(
-            Entries.Select(e => new EntryBlockSetting(e.Type.Name, NumbersOf(e.Type.Numbers, e.Values))).ToList(),
-            NumbersOf(ExitNumbers, exit),
-            BlockCatalog.OptionalExits.Where((_, i) => optionalExits[i]).Select(t => t.Name).ToList());
-        Structure = RuleSearch.StructureOf(Entries.Select(e => e.Type.Name));
+        Holding = holding;
+        var entrySettings = Entries.Select(e => new EntryBlockSetting(e.Type.Name, NumbersOf(e.Type.Numbers, e.Values))).ToList();
+        var sameDayOptional = BlockCatalog.OptionalExits.Where((_, i) => optionalExits[i]).Select(t => t.Name).ToList();
+        Setting = holding is null
+            ? new BlockRuleSetting(entrySettings, NumbersOf(ExitNumbers, exit), sameDayOptional)
+            : holding.Express(entrySettings, Entries.Any(e => e.Type.IsDaily), NumbersOf(ExitNumbers, exit), sameDayOptional);
+        Structure = RuleSearch.StructureOf(Setting);
         Key = RuleSearch.KeyOf(Setting);
         IsValid = BlockCatalog.Check(Setting) is null;
     }
@@ -113,23 +119,42 @@ internal sealed class BlockGenome : Genome
 
     public BlockRuleSetting Setting { get; }
 
+    /// <summary>The holding genes, or <c>null</c> without the holding dimension.</summary>
+    public HoldingGene? Holding { get; }
+
     public override string Key { get; }
 
     public override string Structure { get; }
 
     public override bool IsValid { get; }
 
-    public static BlockGenome Of(BlockRuleSetting setting)
+    /// <param name="holdingSearch">
+    /// True for a candidate of the search with the holding dimension: a format 2 combination (same-day, minute blocks)
+    /// gets same-day holding genes, so it is the same candidate, key and rule either way.
+    /// </param>
+    public static BlockGenome Of(BlockRuleSetting setting, bool holdingSearch = false)
     {
         var entries = setting.Entry.Select(e =>
         {
-            var type = BlockCatalog.TryGetEntry(e.Block, out var found) ? found : throw new InvalidOperationException($"Unknown entry block {e.Block}.");
+            var type = BlockCatalog.TryGetAnyEntry(e.Block, out var found) ? found : throw new InvalidOperationException($"Unknown entry block {e.Block}.");
             return (type, type.Numbers.Select(n => e.Numbers[n.Name]).ToArray());
-        });
+        }).ToList();
+        if (setting.Holding is null && !holdingSearch)
+        {
+            return new BlockGenome(
+                entries,
+                ExitNumbers.Select(n => setting.ExitNumbers[n.Name]).ToArray(),
+                BlockCatalog.OptionalExits.Select(t => setting.OptionalExits.Contains(t.Name, StringComparer.Ordinal)).ToArray());
+        }
+
+        // The genes a multi-day setting does not express (the same-day exit numbers) take their lowest values: they
+        // change neither the rule nor the key.
+        var multiDay = setting.Holding is { IsMultiDay: true };
         return new BlockGenome(
             entries,
-            ExitNumbers.Select(n => setting.ExitNumbers[n.Name]).ToArray(),
-            BlockCatalog.OptionalExits.Select(t => setting.OptionalExits.Contains(t.Name, StringComparer.Ordinal)).ToArray());
+            ExitNumbers.Select(n => multiDay ? n.Min : setting.ExitNumbers[n.Name]).ToArray(),
+            BlockCatalog.OptionalExits.Select(t => setting.OptionalExits.Contains(t.Name, StringComparer.Ordinal)).ToArray(),
+            HoldingGene.Of(setting));
     }
 
     public override ITradingStrategy CreateRule(RuleSettings settings) => BlockCatalog.Create(Setting, settings);
@@ -167,6 +192,9 @@ internal abstract class SearchSpace
     /// <summary>A child of <paramref name="a"/> and <paramref name="b"/>; it may be invalid, and the caller then draws again.</summary>
     public abstract Genome Child(Genome a, Genome b, Random random);
 
+    /// <summary>Candidates planted at the head of every fold's first generation, by name (none by default).</summary>
+    public virtual IReadOnlyList<(string Name, Genome Genome)> Seeds() => [];
+
     /// <summary>
     /// The numbers of a child: each taken from either parent where both have it (else from
     /// the first), then shaken with <see cref="MutationChance"/>. For two parents of one old
@@ -198,6 +226,12 @@ internal abstract class SearchSpace
             return random.Next((int)number.Min, (int)number.Max + 1);
         }
 
+        if (number.Min <= 0m)
+        {
+            // A range from 0 (a daily block's minReturnPercent) has no log scale: drawn evenly.
+            return Snap(number, (double)number.Min + random.NextDouble() * (double)(number.Max - number.Min));
+        }
+
         var low = Math.Log((double)number.Min);
         var high = Math.Log((double)number.Max);
         return Snap(number, Math.Exp(low + random.NextDouble() * (high - low)));
@@ -209,7 +243,7 @@ internal abstract class SearchSpace
     {
         // A normal step (Box-Muller) of MutationScale of the range, on the same scale Draw uses.
         var gaussian = Math.Sqrt(-2.0 * Math.Log(1.0 - random.NextDouble())) * Math.Cos(2.0 * Math.PI * random.NextDouble());
-        if (number.IsInteger)
+        if (number.IsInteger || number.Min <= 0m)
         {
             var step = gaussian * MutationScale * (double)(number.Max - number.Min);
             return Snap(number, (double)value + step);
@@ -267,10 +301,24 @@ internal sealed class BlockSpace : SearchSpace
     /// <summary>Chance each optional exit of a child is switched on or off.</summary>
     public const double ExitSwitchChance = 0.1;
 
+    /// <summary>Chance a child's holding style changes (docs/holding-period.md 8.1, 초안), with the holding dimension only.</summary>
+    public const double StyleChance = 0.15;
+
+    /// <summary>Chance each optional holding gene of a child (a multi-day exit, the weight limit) is switched on or off.</summary>
+    public const double HoldingSwitchChance = 0.1;
+
     private readonly IReadOnlyList<EntryBlockType> _allowed;
     private readonly int _maxEntryBlocks;
+    private readonly bool _holding;
+    private readonly int _baselineTopN;
 
-    public BlockSpace(IReadOnlyList<EntryBlockType> allowed, int maxEntryBlocks)
+    /// <param name="holding">
+    /// The holding dimension (docs/holding-period.md 8.1): every candidate has holding genes, the first generation
+    /// draws the style evenly and holds the planted baselines, and a child may change its style. Without it the
+    /// space draws exactly the same random numbers as before.
+    /// </param>
+    /// <param name="baselineTopN">The feed ranks the planted baselines buy (<c>--top-n</c>).</param>
+    public BlockSpace(IReadOnlyList<EntryBlockType> allowed, int maxEntryBlocks, bool holding = false, int baselineTopN = 30)
     {
         if (allowed.Count == 0 || allowed.All(t => !t.StandsAlone))
         {
@@ -279,7 +327,18 @@ internal sealed class BlockSpace : SearchSpace
 
         _allowed = allowed;
         _maxEntryBlocks = maxEntryBlocks;
+        _holding = holding;
+        _baselineTopN = baselineTopN;
     }
+
+    /// <summary>
+    /// The planted baselines (docs/holding-period.md 8.1), by name: first in every fold's first generation. Empty
+    /// without the holding dimension.
+    /// </summary>
+    public override IReadOnlyList<(string Name, Genome Genome)> Seeds() =>
+        _holding
+            ? SearchBaselines.Settings(_baselineTopN).Select(s => (s.Name, (Genome)BlockGenome.Of(s.Setting))).ToList()
+            : [];
 
     public override string Name => BlockCatalog.RuleType;
 
@@ -303,7 +362,8 @@ internal sealed class BlockSpace : SearchSpace
 
             var exit = DrawAll(BlockGenome.ExitNumbers, random);
             var optional = BlockCatalog.OptionalExits.Select(_ => random.Next(2) == 1).ToArray();
-            var genome = new BlockGenome(entries, exit, optional);
+            var holding = _holding ? HoldingGene.Draw(HoldingGene.Styles[random.Next(HoldingGene.Styles.Count)], random, Draw) : null;
+            var genome = new BlockGenome(entries, exit, optional, holding);
             if (Fits(genome))
             {
                 return genome;
@@ -349,8 +409,45 @@ internal sealed class BlockSpace : SearchSpace
             ChangeStructure(entries, random);
         }
 
-        var child = new BlockGenome(entries, exit, optional);
+        var holding = _holding ? ChildHolding(first.Holding!, second.Holding!, random) : null;
+        var child = new BlockGenome(entries, exit, optional, holding);
         return Fits(child) ? child : Invalid;
+    }
+
+    /// <summary>
+    /// The holding genes of a child: the style of the parent whose structure it took, the numbers mixed and shaken as
+    /// any other, optional genes switched with <see cref="HoldingSwitchChance"/>, and with <see cref="StyleChance"/>
+    /// another style ("보유 방식 바꾸기", docs/holding-period.md 8.1).
+    /// </summary>
+    private static HoldingGene ChildHolding(HoldingGene first, HoldingGene second, Random random)
+    {
+        var cadence = random.Next(2) == 0 ? first.Cadence : second.Cadence;
+        var numbers = Mix(HoldingGene.NumberTypes, first.Numbers, second.Numbers, random);
+        var weightOn = random.Next(2) == 0 ? first.WeightOn : second.WeightOn;
+        if (random.NextDouble() < HoldingSwitchChance)
+        {
+            weightOn = !weightOn;
+        }
+
+        var exits = Mix(HoldingCatalog.MultiDayExitNumbers, first.Exits, second.Exits, random);
+        var exitsOn = new bool[first.ExitsOn.Length];
+        for (var i = 0; i < exitsOn.Length; i++)
+        {
+            exitsOn[i] = random.Next(2) == 0 ? first.ExitsOn[i] : second.ExitsOn[i];
+            if (random.NextDouble() < HoldingSwitchChance)
+            {
+                exitsOn[i] = !exitsOn[i];
+            }
+        }
+
+        var gene = new HoldingGene(first.Style, cadence, numbers, weightOn, exits, exitsOn);
+        if (random.NextDouble() < StyleChance)
+        {
+            var others = HoldingGene.Styles.Where(s => s != gene.Style).ToList();
+            gene = gene.SwitchStyle(others[random.Next(others.Count)], random, Draw);
+        }
+
+        return gene;
     }
 
     /// <summary>Swaps, adds or removes one entry block, each equally likely among those that can be done.</summary>
@@ -439,5 +536,22 @@ internal static class BlockDefinitions
                string.Join(";", BlockCatalog.Entries.Select(t => $"{t.Name}/{t.Family}/{(t.StandsAlone ? "alone" : "narrows")}/{Numbers(t.Numbers)}")) +
                " | exit " + Numbers(BlockCatalog.ExitNumbers) +
                " | optional " + string.Join(",", BlockCatalog.OptionalExits.Select(t => t.Name));
+    }
+
+    /// <summary>Raised when what a daily block, a holding style or a multi-day exit does changes without its names or ranges changing.</summary>
+    public const int HoldingVersion = 1;
+
+    /// <summary>The daily blocks, the holding numbers and the multi-day exits (the holding dimension, docs/holding-period.md 8.1).</summary>
+    public static string DescribeHolding()
+    {
+        static string Numbers(IEnumerable<RuleNumber> numbers) =>
+            string.Join(",", numbers.Select(n => string.Create(CultureInfo.InvariantCulture, $"{n.Name}:{n.Min}..{n.Max}{(n.IsInteger ? "i" : "")}")));
+
+        return string.Create(CultureInfo.InvariantCulture, $"holding v{HoldingVersion} ") +
+               string.Join(";", BlockCatalog.DailyEntries.Select(t => $"{t.Name}/{t.Family}/{Numbers(t.Numbers)}")) +
+               " | styles " + string.Join(",", HoldingGene.Styles.Select(HoldingCatalog.NameOf)) +
+               " | numbers " + Numbers(HoldingGene.NumberTypes) +
+               " | exits " + Numbers(HoldingCatalog.MultiDayExitNumbers) +
+               string.Create(CultureInfo.InvariantCulture, $" | styleChance {BlockSpace.StyleChance} switchChance {BlockSpace.HoldingSwitchChance}");
     }
 }

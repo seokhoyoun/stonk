@@ -139,3 +139,27 @@ public sealed class FrozenWatchlist : IWatchlistSource
 
     public string Describe() => _description;
 }
+
+/// <summary>
+/// The days of another source that are also in a given list (the fast engine's skeleton on the minute engine's days:
+/// one common period for every candidate, docs/holding-period.md 8.2, 7).
+/// </summary>
+public sealed class DaySetMinuteBarSource : IMinuteBarSource
+{
+    private readonly IMinuteBarSource _inner;
+    private readonly HashSet<DateOnly> _days;
+    private readonly IReadOnlyList<DateOnly> _dates;
+
+    public DaySetMinuteBarSource(IMinuteBarSource inner, IEnumerable<DateOnly> days)
+    {
+        _inner = inner ?? throw new ArgumentNullException(nameof(inner));
+        _days = (days ?? throw new ArgumentNullException(nameof(days))).ToHashSet();
+        _dates = inner.ListDates().Where(_days.Contains).ToList().AsReadOnly();
+    }
+
+    public IReadOnlyList<DateOnly> ListDates() => _dates;
+
+    public IReadOnlyList<string> ListSymbols(DateOnly date) => _days.Contains(date) ? _inner.ListSymbols(date) : [];
+
+    public MinuteBarFileContent? TryRead(DateOnly date, string symbol) => _days.Contains(date) ? _inner.TryRead(date, symbol) : null;
+}
