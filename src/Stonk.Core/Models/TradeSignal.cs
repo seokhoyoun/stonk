@@ -22,6 +22,13 @@ public sealed record TradeSignal(
     public string? Recipe { get; init; }
 
     /// <summary>
+    /// For a buy of a format 3 recipe whose holding gives <c>positionWeightPercent</c>: that limit of one symbol's weight,
+    /// which RiskGuard uses instead of <c>Risk:MaxPositionWeightPercent</c> (docs/holding-period.md 4.5, decision 18).
+    /// <c>null</c> for every other signal: the server's setting applies.
+    /// </summary>
+    public decimal? PositionWeightPercent { get; init; }
+
+    /// <summary>
     /// The order a signal asks for. The live loop and the backtest both use this,
     /// so a signal turns into the same order in both.
     ///
@@ -42,7 +49,8 @@ public sealed record TradeSignal(
     {
         // What the holding a buy opens is kept with (docs/holding-period.md 6.1); a sell opens nothing.
         Holding = Side == OrderSide.Buy ? Holding : HoldingStyle.SameDay,
-        Recipe = Side == OrderSide.Buy ? Recipe : null
+        Recipe = Side == OrderSide.Buy ? Recipe : null,
+        PositionWeightPercent = Side == OrderSide.Buy ? PositionWeightPercent : null
     };
 
     // At most 36 characters of letters, digits, '-' and '_' (the strictest broker rule we know).

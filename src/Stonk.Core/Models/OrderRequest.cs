@@ -33,4 +33,12 @@ public sealed record OrderRequest(
     /// <summary>For a buy of a format 3 recipe's rule, that recipe's SHA-256 (<see cref="TradeSignal.Recipe"/>); otherwise <c>null</c>.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? Recipe { get; init; }
+
+    /// <summary>
+    /// For a multi-day buy of a format 3 recipe that sets <c>positionWeightPercent</c>: the limit of one symbol's weight
+    /// RiskGuard uses instead of <c>Risk:MaxPositionWeightPercent</c> (docs/holding-period.md 4.5, decision 18); otherwise
+    /// <c>null</c>. Never sent to a broker.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public decimal? PositionWeightPercent { get; init; }
 }

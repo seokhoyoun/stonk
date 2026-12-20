@@ -14,7 +14,8 @@ public interface IRiskGuard
     /// The check every order of the program takes (the live order road and the backtest): the checks above with today's
     /// profit and loss taken from <paramref name="balance"/> (<see cref="AccountBalance.PnLBeforeToday"/> left out), and,
     /// for a buy that opens a multi-day holding, the limits of docs/holding-period.md 6.3: symbols held
-    /// (<see cref="RiskConfig.MaxHeldPositions"/>), one symbol's weight (<see cref="RiskConfig.MaxPositionWeightPercent"/>)
+    /// (<see cref="RiskConfig.MaxHeldPositions"/>), one symbol's weight (<see cref="RiskConfig.MaxPositionWeightPercent"/>, or the recipe's
+    /// <see cref="OrderRequest.PositionWeightPercent"/> when it gives one)
     /// and the multi-day holdings' total (<see cref="RiskConfig.MaxOvernightExposurePercent"/>). A sell is never refused by
     /// any of them, and a same-day buy is checked exactly as before.
     /// </summary>

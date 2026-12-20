@@ -44,7 +44,8 @@ public sealed class RiskConfig
 
     /// <summary>
     /// Largest share of the account's evaluation amount (평가금액) one symbol may take after a multi-day buy, in percent
-    /// (docs/holding-period.md 6.3). Same-day buys and sells are never refused by it. 0 means no limit.
+    /// (docs/holding-period.md 6.3). Same-day buys and sells are never refused by it. 0 means no limit. A format 3 recipe
+    /// whose holding gives <c>positionWeightPercent</c> sets its own limit for its buys instead (decision 18).
     /// </summary>
     public decimal MaxPositionWeightPercent { get; set; } = 10m;
 

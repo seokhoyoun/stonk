@@ -52,7 +52,7 @@ public sealed partial class HoldingPeriodH8Tests : IDisposable
     private string KeepFolder => Path.Combine(_root, "recipes-kept");
 
     /// <summary>A days-held recipe on daily breakouts: buys a newly true breakout at 09:32, sells two trading days later at 09:30.</summary>
-    internal static string SwingJson(string id = "test-swing-1", int maxHoldDays = 2, string extraExit = "") => $$"""
+    internal static string SwingJson(string id = "test-swing-1", int maxHoldDays = 2, string extraExit = "", string extraHolding = "") => $$"""
         {
           "kind": "stonk-recipe",
           "formatVersion": 3,
@@ -62,7 +62,7 @@ public sealed partial class HoldingPeriodH8Tests : IDisposable
           "validTo": "2027-03-31",
           "rule": {
             "type": "blocks",
-            "holding": { "kind": "days", "numbers": { "maxHoldDays": {{maxHoldDays}}, "decisionMinute": 30, "targetPositions": 2 } },
+            "holding": { "kind": "days", "numbers": { "maxHoldDays": {{maxHoldDays}}, "decisionMinute": 30, "targetPositions": 2{{extraHolding}} } },
             "entry": [ { "block": "daily-breakout", "numbers": { "lookbackDays": 20 } } ],
             "exit": { "numbers": { "stopLossPercent": 8.0{{extraExit}} } }
           },

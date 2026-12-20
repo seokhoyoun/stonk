@@ -205,7 +205,10 @@ public static partial class BacktestCommandLine
             {
                 output.WriteLine(
                     $"  보유 방식 {Core.Rules.Blocks.HoldingCatalog.NameOf(holding.Kind)}: 정리(--flatten-at)는 당일 보유만 팝니다. 이 레시피의 보유는 날을 넘깁니다. " +
-                    $"매수 한 번은 평가 금액 ÷ targetPositions({holding.TargetPositions})도 넘지 않습니다.");
+                    $"매수 한 번은 평가 금액 ÷ targetPositions({holding.TargetPositions})도 넘지 않습니다. " +
+                    (holding.PositionWeightPercent is { } weight
+                        ? $"종목 비중 한도는 레시피의 positionWeightPercent {weight.ToString(CultureInfo.InvariantCulture)}%입니다."
+                        : "종목 비중 한도는 Risk:MaxPositionWeightPercent(기본 10%)입니다."));
                 if (dailyPath is null)
                 {
                     output.WriteLine("  --daily 가 없어 일봉이 없습니다: 일봉 블록은 거짓이고, 손절·추적 손절·목표 수익은 판단하지 않습니다.");

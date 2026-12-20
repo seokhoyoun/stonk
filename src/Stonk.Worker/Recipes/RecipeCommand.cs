@@ -82,6 +82,9 @@ public static class RecipeCommand
                 if (holding.IsMultiDay)
                 {
                     output.WriteLine("형식 3, 여러 날 보유: 15:15 정리는 이 규칙이 산 것을 팔지 않습니다. 규칙 자신의 청산으로 팔거나, 'Stonk.Worker positions close-all'로 모두 팝니다.");
+                    output.WriteLine(holding.PositionWeightPercent is { } weight
+                        ? $"종목 비중 한도: 레시피의 positionWeightPercent {weight.ToString("0.##", CultureInfo.InvariantCulture)}% (Risk:MaxPositionWeightPercent 대신). 보유 종목 수와 익일 이월 합계 한도는 서버 설정 그대로입니다."
+                        : $"종목 비중 한도: Risk:MaxPositionWeightPercent {risk.MaxPositionWeightPercent.ToString("0.##", CultureInfo.InvariantCulture)}% (레시피에 positionWeightPercent가 없음).");
                 }
 
                 var market = services.GetService<IOptions<Stonk.Worker.MarketData.MarketDataOptions>>()?.Value;
