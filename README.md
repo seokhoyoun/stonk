@@ -71,6 +71,7 @@ Stonk.sln
 - `Stonk.Worker broker check`: 토스증권 연결 확인 (조회만, 주문 없음). [docs/server-setup.md](docs/server-setup.md#토스증권-연결-확인)
 - `Stonk.Worker recipe check`: 레시피를 워커와 같은 검사로 읽고 오늘 그것으로 가상 매매하는지 말함 (주문 없음)
 - `Stonk.Worker market-data status` / `export`: 시세 기록 확인과 내보내기 (아래 "서버의 시세 기록")
+- `Stonk.Worker market-data daily-history fetch` / `pack`: 토스 일봉을 2000년부터 받아 묶음으로 (사람이 한 번, 장 밖에만. [docs/market-data.md](docs/market-data.md#긴-일봉-받기-daily-history-사람이-한-번-돌림))
 - `Stonk.Worker magic-formula run`: 마법공식 피드 만들기 ([docs/magic-formula.md](docs/magic-formula.md)). 서버에서 손으로 돌릴 때는 root가 아니라 `sudo -u stonk-screener`로 돌립니다 ([이유](docs/magic-formula.md#주말휴장일에-한-번-손으로-돌리기---force))
 
 각 클래스와 매매 주기, 주문이 나가는 길은 [docs/architecture.md](docs/architecture.md)에 있습니다.
