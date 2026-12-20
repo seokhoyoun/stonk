@@ -45,6 +45,7 @@ Stonk.sln
 │   ├── bar-request-format.md # 빠진 분봉 목록 형식 (연구용 PC → 서버, 종목코드와 날짜만)
 │   ├── recipes.md           # 규칙의 종류와 숫자, 레시피 파일 형식, 서버가 레시피를 쓰는 법
 │   ├── holding-period.md    # (설계) 보유 방식(당일~기한 없음)을 탐색의 한 차원으로: 날을 넘기는 청산, 15:15 정리와 리스크 한도, 일봉과 수정주가
+│   ├── long-history.md      # (설계) 2000년부터의 일봉으로 고른 1등을 한 번 더 시험하는 관문: 출처, 생존 편향, 규칙
 │   ├── rule-search.md       # 규칙의 숫자 찾기: 탐색(유전 알고리즘), 앞뒤 기간 확인, 순위, 레시피 쓰기 (search)
 │   ├── colab.md             # Colab Pro CPU 런타임 하나에서 search 돌리기 (Drive, 이어 하기)
 │   ├── recipe-examples/     # 예시 레시피 (숫자는 지어낸 것)
