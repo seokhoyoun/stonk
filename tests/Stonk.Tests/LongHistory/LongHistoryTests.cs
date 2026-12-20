@@ -302,6 +302,28 @@ public sealed class LongHistoryTests(LongHistoryTests.Market market) : IDisposab
         Assert.True(gfc.MaxDrawdown > 0.30m);
     }
 
+    [Fact]
+    public async Task TheRecipesPositionWeightPercent_ReplacesTheDefaultTenPercentLimit_InTheGate()
+    {
+        var (folder, _) = market.Rising;
+        var defaults = Settings();
+        defaults.Risk.MaxPositionWeightPercent = new RiskConfig().MaxPositionWeightPercent; // 10%: one sixth of the cash is refused
+        var withWeight = Recipe
+            .Replace("test-gate-hold-0001", "test-gate-hold-0002", StringComparison.Ordinal)
+            .Replace("\"targetPositions\": 6 }", "\"targetPositions\": 6, \"positionWeightPercent\": 20 }", StringComparison.Ordinal);
+        Assert.NotEqual(Recipe, withWeight);
+
+        var refused = await LongHistoryGate.RunAsync(
+            Candidate(), [], folder, TrialLedger.Open(Path.Combine(_root, "ledger-a.json")), "search-1", defaults,
+            new Stonk.Backtest.AllDataSymbolsWatchlist(), Path.Combine(_root, "gate-a"), cancellationToken: Ct);
+        var bought = await LongHistoryGate.RunAsync(
+            Candidate(withWeight), [], folder, TrialLedger.Open(Path.Combine(_root, "ledger-b.json")), "search-1", defaults,
+            new Stonk.Backtest.AllDataSymbolsWatchlist(), Path.Combine(_root, "gate-b"), cancellationToken: Ct);
+
+        Assert.Equal(0, refused.Whole!.HoldingIntervals);
+        Assert.True(bought.Whole!.HoldingIntervals > 0);
+    }
+
     [Theory]
     [InlineData(0.01, 0.30, 30, 0.20, true, true)]
     [InlineData(0.01, 0.30, 30, 0.20, false, true)]
