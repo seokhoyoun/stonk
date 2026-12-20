@@ -932,7 +932,7 @@ public static class SearchReportWriter
         var check = c.Check!;
         b.AppendLine($"  {rank,3}. {Describe(c)} (접기 {c.Fold})");
         b.AppendLine(Inv(
-            $"       확인 {Day(check.From)}~{Day(check.To)}: 하루 평균 {check.AverageDailyReturnRate:P3}, 합계 {check.TotalReturnRate:P2}, 최대 낙폭 {check.MaxDrawdownRate:P2}, 거래 {check.Trades}번, 이긴 비율 {check.WinRate:P0}{IntervalsText(check)}"));
+            $"       확인 {Day(check.From)}~{Day(check.To)}: 하루 평균 {check.AverageDailyReturnRate:P3}, 합계 {check.TotalReturnRate:P2}, 최대 낙폭 {check.MaxDrawdownRate:P2}, 거래 {check.Trades}번{(check.Liquidation ? "(끝난 매도만)" : "")}, 이긴 비율 {check.WinRate:P0}{IntervalsText(check)}"));
         b.AppendLine("       " + GoalText(check));
         b.AppendLine(Inv(
             $"       찾기 {Day(c.Search.From)}~{Day(c.Search.To)}: 하루 평균 {c.Search.AverageDailyReturnRate:P3}, 합계 {c.Search.TotalReturnRate:P2}, 최대 낙폭 {c.Search.MaxDrawdownRate:P2}, 거래 {c.Search.Trades}번"));
@@ -946,7 +946,7 @@ public static class SearchReportWriter
 
     private static string IntervalsText(PartResult part) =>
         part.Liquidation
-            ? Inv($", 보유 구간 {part.HoldingIntervals}개·종목 {part.HeldSymbols}개·보유한 날 {part.HeldDays}일, {(part.Engine == "daily" ? "빠른 판" : "분봉 엔진")}")
+            ? Inv($", 보유 구간 {part.HoldingIntervals}개(끝난 {part.HoldingIntervals - part.OpenIntervals}개·보유 중 {part.OpenIntervals}개; 최소 수는 보유 구간으로 셈)·종목 {part.HeldSymbols}개·보유한 날 {part.HeldDays}일, {(part.Engine == "daily" ? "빠른 판" : "분봉 엔진")}")
             : "";
 
     /// <summary>The planted baselines next to the ranking (docs/holding-period.md 8.1, decision 15).</summary>
@@ -1041,6 +1041,7 @@ public static class SearchReportWriter
             // Only with the holding dimension, so the search without it writes what it wrote before.
             json.WriteString("engine", part.Engine);
             json.WriteNumber("holdingIntervals", part.HoldingIntervals);
+            json.WriteNumber("openIntervals", part.OpenIntervals);
             json.WriteNumber("heldDays", part.HeldDays);
             json.WriteNumber("heldSymbols", part.HeldSymbols);
             json.WriteNumber("gapPnL", Math.Round(part.GapPnL, 0));

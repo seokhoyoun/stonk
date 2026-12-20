@@ -301,6 +301,9 @@ public sealed record PartResult(
     /// <summary>Holding intervals (8.2, 6): a symbol from the fill that bought it to the one that sold it, or to the end. With <see cref="Liquidation"/> only.</summary>
     public int HoldingIntervals { get; init; }
 
+    /// <summary>Holding intervals not sold by the end of the stretch (still held). With <see cref="Liquidation"/> only.</summary>
+    public int OpenIntervals { get; init; }
+
     /// <summary>Different symbols with a holding interval. With <see cref="Liquidation"/> only.</summary>
     public int HeldSymbols { get; init; }
 
@@ -398,6 +401,7 @@ public sealed record PartResult(
             Shape = ReturnShape.Of(returns),
             Liquidation = true,
             HoldingIntervals = result.HoldingIntervals.Count,
+            OpenIntervals = result.HoldingIntervals.Count(i => i.SoldOn is null),
             HeldSymbols = result.HoldingIntervals.Select(i => i.Symbol).Distinct(StringComparer.Ordinal).Count(),
             HeldDays = held.Count(h => h),
             GapPnL = parts.GapPnL,
