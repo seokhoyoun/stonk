@@ -197,7 +197,7 @@ public sealed class LongHistoryTests(LongHistoryTests.Market market) : IDisposab
         InitialCash = 10_000_000m,
         Costs = new CostSettings { CommissionRate = 0.0005m, SellTaxRate = 0.0020m, Rounding = CostRounding.Ceiling },
         Fills = new FillSettings { SpreadTicks = 1, SlippageTicks = 0 },
-        Risk = new RiskConfig { MaxDailyLoss = 1_000_000_000m, MaxSingleOrderAmount = 10_000_000m }
+        Risk = new RiskConfig { MaxDailyLoss = 1_000_000_000m, MaxSingleOrderAmount = 10_000_000m, MaxPositionWeightPercent = 0 }
     };
 
     private static GateCandidate Candidate(string json = Recipe)
