@@ -348,8 +348,8 @@ public sealed class MorningBasePricesTests
     public async Task DayArchiveVersionThree_CarriesBasePricesCsv_ValidatesHash_AndImportDaysExtractsIt()
     {
         using var h = Server(enabled: true, outbox: true, symbols: [A]);
-        // Seed yesterday's minute close (200,000) and today's 2:1 split limits (base 100,000 -> 130,000 / 70,000).
-        h.Store.Write(Tuesday, A, MinuteBarFile.SourceTossCandles, MarketDataHarness.Day(A, Tuesday, count: 1, price: 200_000m));
+        // Seed yesterday's closing minute bar (200,000) and today's 2:1 split limits (base 100,000 -> 130,000 / 70,000).
+        h.Store.Write(Tuesday, A, MinuteBarFile.SourceTossCandles, [MarketDataHarness.Bar(A, Tuesday, 15, 30, 200_000m)]); // the closing bar (issue #85)
         h.PriceLimitClient.Limits[A] = KrxPriceLimits.ComputeLimits(100_000m);
 
         // Pre-open morning query runs and writes base-prices/2026-12-16.csv.

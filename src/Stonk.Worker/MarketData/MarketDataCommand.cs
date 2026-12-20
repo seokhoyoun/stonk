@@ -152,6 +152,14 @@ public static partial class MarketDataCommand
         var state = BackfillState.Load(storage.StateDirectory);
         output.WriteLine($"과거 분봉을 물었는데 봉이 없던 종목-일: {state.EmptyCount}");
         output.WriteLine($"올라간 것을 확인하고 서버에서 비운 날: {ReleasedDays.Load(storage.StateDirectory).Count}일");
+        if (Directory.Exists(storage.DailyDirectory))
+        {
+            // Issue #85: the symbol-days the trading side still reads with Toss's close (no regular-session close yet).
+            var (rows, days) = new RegularDailyBars(storage).CountTossCloses();
+            output.WriteLine($"일봉 가운데 정규장 종가가 없어 토스 종가로 읽는 종목-일: {rows} ({days}일). " +
+                             $"공공데이터포털 일봉 파일을 {storage.DailyDataGoDirectory}에 넣으면 그 값으로 읽습니다 (docs/daily-bar-format.md)");
+        }
+
         return ExitOk;
     }
 
