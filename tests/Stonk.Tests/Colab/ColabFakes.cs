@@ -37,6 +37,14 @@ internal sealed class FakeTransfer : IRuntimeFileTransfer
         return Task.FromResult(1);
     }
 
+    public Task UploadBytesAsync(ReadOnlyMemory<byte> bytes, string remotePath, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Files[remotePath] = bytes.ToArray();
+        Uploads.Add(remotePath);
+        return Task.CompletedTask;
+    }
+
     public Task<long> DownloadAsync(string remotePath, string localPath, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -89,6 +97,15 @@ internal sealed class FakeColab : IColabTools
     public string RunState { get; set; } = "none";
 
     public string? InputSha { get; set; }
+
+    /// <summary>The fake Drive behind the runtime's Drive API: a file's bytes by its ID.</summary>
+    public Func<string, byte[]>? DriveFile { get; set; }
+
+    /// <summary>The Drive tokens the runtime read (each from the token file, which it removed).</summary>
+    public List<string> DriveTokens { get; } = [];
+
+    /// <summary>Makes drive-assemble find a file that differs from the PC's.</summary>
+    public bool AssembleFindsDifference { get; set; }
 
     private int _polls;
 
@@ -206,6 +223,8 @@ internal sealed class FakeColab : IColabTools
             "poll" => Poll(disk),
             "stop" => Stop(disk),
             "files" => Files(disk, p),
+            "drive-fetch" => DriveFetch(disk, p),
+            "drive-assemble" => DriveAssemble(p),
             _ => throw new InvalidOperationException("unexpected step " + step)
         };
         return new JsonObject
@@ -229,6 +248,56 @@ internal sealed class FakeColab : IColabTools
         InputSha = sha;
         disk.Files.Remove(_layout.UploadFile);
         return new JsonObject { ["ok"] = true, ["seconds"] = 0.5 };
+    }
+
+    private JsonObject DriveFetch(FakeTransfer disk, JsonElement p)
+    {
+        var tokenFile = p.GetProperty("tokenFile").GetString()!;
+        if (!disk.Files.Remove(tokenFile, out var token))
+        {
+            throw new InvalidOperationException("no token file");
+        }
+
+        DriveTokens.Add(Encoding.UTF8.GetString(token));
+        long bytes = 0;
+        var fetched = 0;
+        foreach (var item in p.GetProperty("items").EnumerateArray())
+        {
+            var cache = p.GetProperty("cacheDir").GetString() + "/" + item.GetProperty("cache").GetString();
+            if (disk.Files.ContainsKey(cache))
+            {
+                continue;
+            }
+
+            var content = DriveFile!(item.GetProperty("id").GetString()!);
+            var sha = item.GetProperty("sha256");
+            if (content.Length != item.GetProperty("size").GetInt64() ||
+                (sha.ValueKind == JsonValueKind.String && sha.GetString() != Convert.ToHexStringLower(SHA256.HashData(content))))
+            {
+                return new JsonObject(); // no marker answer: the real one raises
+            }
+
+            disk.Files[cache] = content;
+            bytes += content.Length;
+            fetched++;
+        }
+
+        return new JsonObject { ["bytes"] = bytes, ["fetched"] = fetched, ["remaining"] = 0, ["seconds"] = 1.5 };
+    }
+
+    private JsonObject DriveAssemble(JsonElement p)
+    {
+        if (AssembleFindsDifference)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false, ["reason"] = "files", ["missing"] = 0, ["extra"] = 0, ["different"] = 1,
+                ["examples"] = new JsonArray((JsonNode)"data/2026-01-05/005930.csv")
+            };
+        }
+
+        InputSha = p.GetProperty("inputSha256").GetString();
+        return new JsonObject { ["ok"] = true, ["files"] = 3, ["bytes"] = 100, ["seconds"] = 0.4 };
     }
 
     private static JsonObject ClearOut(FakeTransfer disk, JsonElement p)

@@ -161,6 +161,142 @@ public static class RemoteScripts
             done({'ok': True, 'seconds': round(time.time() - t0, 1)})
         """);
 
+    /// <summary>
+    /// Fetches files from Drive with the Drive API (no <c>drive.mount()</c>: an API runtime has no consent window), eight
+    /// at a time, into the cache folder under their content names; a file already there with the right size (and
+    /// SHA-256, where given) is not fetched again. The token comes in a file that is read and removed before anything
+    /// else, and it is never printed. Stops starting new fetches after <c>budget</c> seconds and answers how many
+    /// remain, so one call stays far under the 600 s limit; the driver calls again with a fresh token.
+    /// </summary>
+    public static string DriveFetch(IReadOnlyList<DriveDownload> items, int budgetSeconds, RemoteLayout layout) => Script("drive-fetch", new JsonObject
+    {
+        ["items"] = new JsonArray(items.Select(i => (JsonNode)new JsonObject
+        {
+            ["id"] = i.Id,
+            ["cache"] = i.CacheName,
+            ["size"] = i.Size,
+            ["sha256"] = i.Sha256,
+            ["label"] = i.Label
+        }).ToArray()),
+        ["budget"] = budgetSeconds,
+        ["cacheDir"] = layout.DriveCacheDir,
+        ["tokenFile"] = layout.DriveTokenFile
+    }, """
+        import shutil, threading, urllib.error, urllib.parse, urllib.request
+        from concurrent.futures import ThreadPoolExecutor
+        t0 = time.time()
+        try:
+            with open(P['tokenFile']) as f:
+                token = f.read().strip()
+        finally:
+            try:
+                os.remove(P['tokenFile'])
+            except FileNotFoundError:
+                pass
+        cache = P['cacheDir']
+        os.makedirs(cache, exist_ok=True)
+        deadline = t0 + P['budget']
+        def have(it):
+            p = os.path.join(cache, it['cache'])
+            return os.path.exists(p) and os.path.getsize(p) == it['size'] and (not it['sha256'] or sha256(p) == it['sha256'])
+        def get(it):
+            if have(it):
+                return (0, True)
+            if time.time() > deadline:
+                return (0, False)
+            part = os.path.join(cache, '.part-' + it['cache'] + '-' + str(threading.get_ident()))
+            url = 'https://www.googleapis.com/drive/v3/files/' + urllib.parse.quote(it['id'], safe='') + '?alt=media&supportsAllDrives=true'
+            for attempt in range(7):
+                req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token})
+                try:
+                    with urllib.request.urlopen(req, timeout=240) as r, open(part, 'wb') as f:
+                        shutil.copyfileobj(r, f, 1 << 20)
+                    break
+                except urllib.error.HTTPError as e:
+                    body = b''
+                    try:
+                        body = e.read(2000)
+                    except Exception:
+                        pass
+                    limited = e.code in (429, 500, 502, 503, 504) or (e.code == 403 and b'ateLimitExceeded' in body)
+                    if limited and attempt < 6:
+                        time.sleep(min(60, 2 ** attempt))
+                        continue
+                    raise RuntimeError('Drive HTTP %d for %s' % (e.code, it['label'])) from None
+                except (urllib.error.URLError, OSError) as e:
+                    if attempt < 6:
+                        time.sleep(min(60, 2 ** attempt))
+                        continue
+                    raise RuntimeError('Drive connection failed for %s: %s' % (it['label'], type(e).__name__)) from None
+            n = os.path.getsize(part)
+            if n != it['size'] or (it['sha256'] and sha256(part) != it['sha256']):
+                os.remove(part)
+                raise RuntimeError('DRIVE_DIFFERS %s: the file on Drive is not the one the research PC has' % it['label'])
+            os.replace(part, os.path.join(cache, it['cache']))
+            return (n, True)
+        with ThreadPoolExecutor(8) as ex:
+            got = list(ex.map(get, P['items']))
+        del token
+        done({'bytes': sum(g[0] for g in got), 'fetched': sum(1 for g in got if g[0] > 0),
+              'remaining': sum(1 for g in got if not g[1]), 'seconds': round(time.time() - t0, 1)})
+        """);
+
+    /// <summary>
+    /// Builds the input folder from the fetched files: the listed day files out of the server's day archives, then the
+    /// research PC's pieces, and checks the whole folder against the PC's list of every file with its size and SHA-256.
+    /// Any file missing, extra or different: the folder is removed and the answer is not ok (the driver stops).
+    /// </summary>
+    public static string DriveAssemble(string inputSha256, string manifestCacheName, string manifestSha256, RemoteLayout layout) => Script("drive-assemble", new JsonObject
+    {
+        ["inputSha256"] = inputSha256,
+        ["manifest"] = manifestCacheName,
+        ["manifestSha256"] = manifestSha256,
+        ["cacheDir"] = layout.DriveCacheDir,
+        ["inputDir"] = layout.InputDir
+    }, """
+        import gzip, hashlib, shutil, tarfile
+        t0 = time.time()
+        cache = P['cacheDir']
+        inp = P['inputDir']
+        with gzip.open(os.path.join(cache, P['manifest']), 'rb') as f:
+            raw = f.read()
+        if hashlib.sha256(raw).hexdigest() != P['manifestSha256']:
+            done({'ok': False, 'reason': 'manifest', 'examples': []})
+        else:
+            m = json.loads(raw)
+            shutil.rmtree(inp, ignore_errors=True)
+            os.makedirs(inp)
+            for a in m['archives']:
+                take = set(n for n in a['take'] if n == os.path.basename(n) and not n.startswith('.'))
+                prefix = 'bars/' + a['date'] + '/'
+                dest_dir = os.path.join(inp, 'data', a['date'])
+                os.makedirs(dest_dir, exist_ok=True)
+                with tarfile.open(os.path.join(cache, a['cache'])) as t:
+                    for mem in t:
+                        if mem.isfile() and mem.name.startswith(prefix) and mem.name[len(prefix):] in take:
+                            with t.extractfile(mem) as src, open(os.path.join(dest_dir, mem.name[len(prefix):]), 'wb') as dst:
+                                shutil.copyfileobj(src, dst, 1 << 20)
+            for p in m['pieces']:
+                untar(os.path.join(cache, p['cache']), inp)
+            want = {f[0]: (f[1], f[2]) for f in m['files']}
+            have = {}
+            for root, dirs, files in os.walk(inp):
+                for n in files:
+                    full = os.path.join(root, n)
+                    have[os.path.relpath(full, inp).replace(os.sep, '/')] = full
+            missing = sorted(n for n in want if n not in have)
+            extra = sorted(n for n in have if n not in want)
+            different = sorted(n for n in want if n in have and (os.path.getsize(have[n]) != want[n][0] or sha256(have[n]) != want[n][1]))
+            if missing or extra or different:
+                shutil.rmtree(inp, ignore_errors=True)
+                done({'ok': False, 'reason': 'files', 'missing': len(missing), 'extra': len(extra), 'different': len(different),
+                      'examples': (different + missing + extra)[:5]})
+            else:
+                with open(inp + '/.pack-sha256', 'w') as f:
+                    f.write(P['inputSha256'])
+                done({'ok': True, 'files': len(want), 'bytes': sum(v[0] for v in want.values()), 'seconds': round(time.time() - t0, 1)})
+        """);
+
     /// <summary>The SHA-256 of a file on the runtime (null when missing).</summary>
     public static string Hash(string path) => Script("hash", new JsonObject { ["path"] = path }, """
         done({'sha256': sha256(P['path']) if os.path.exists(P['path']) else None,

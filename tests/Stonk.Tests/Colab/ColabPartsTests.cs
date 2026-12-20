@@ -710,7 +710,8 @@ public sealed class ColabRemoteScriptsTests : IDisposable
         {
             RemoteScripts.Install("0.25.0", layout), RemoteScripts.State(layout), RemoteScripts.Extract("ab", layout),
             RemoteScripts.Hash("/x"), RemoteScripts.Start("j", "/x", ["search"], layout), RemoteScripts.Poll(0, 10, layout),
-            RemoteScripts.Stop(5, layout), RemoteScripts.Files(["a"], layout), RemoteScripts.ClearOut(["a"], layout)
+            RemoteScripts.Stop(5, layout), RemoteScripts.Files(["a"], layout), RemoteScripts.ClearOut(["a"], layout),
+            RemoteScripts.DriveFetch([new DriveDownload("i", "c", 1, null, "l")], 300, layout), RemoteScripts.DriveAssemble("ab", "m", "cd", layout)
         };
         foreach (var code in snippets)
         {

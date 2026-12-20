@@ -21,7 +21,8 @@ public static class ColabCommand
         ["login"] = ["client", "scope", "project", "credentials", "config"],
         ["status"] = ["project", "credentials", "config"],
         ["delete"] = ["runtime", "all", "project", "credentials", "config"],
-        ["search"] = ["tool-version", "poll", "checkpoint-every", "max-replacements", "keep-runtime", "project", "credentials", "config"]
+        ["search"] = ["tool-version", "poll", "checkpoint-every", "max-replacements", "keep-runtime", "project", "credentials", "config",
+            "inputs", "remote", "folder", "archives", "rclone"]
     };
 
     public static Parsed Parse(IReadOnlyList<string> args)
@@ -125,10 +126,12 @@ public static class ColabCommand
             var clientPath = parsed.Value("client")
                 ?? throw new ResearchUsageException("colab login 은 --client <OAuth 클라이언트 JSON 파일>이 필요합니다 (Google Cloud 콘솔에서 받은 데스크톱 앱 클라이언트).");
             var client = ColabLogin.ReadClient(clientPath);
-            var scopes = (parsed.Value("scope") ?? ColabCredentialStore.Scope)
-                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(s => s.Contains('/', StringComparison.Ordinal) ? s : "https://www.googleapis.com/auth/" + s)
-                .ToList();
+            var scopes = parsed.Value("scope") is { } scopeList
+                ? scopeList
+                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Select(s => s.Contains('/', StringComparison.Ordinal) ? s : "https://www.googleapis.com/auth/" + s)
+                    .ToList()
+                : ColabCredentialStore.DefaultScopes.ToList();
             var project = parsed.Value("project") ?? config.ColabProject ?? environment.GetEnvironmentVariable(ColabCredentialStore.ProjectVariable);
             var credentials = await ColabLogin.RunAsync(client, scopes, project, Console.In, output, http, cancellationToken).ConfigureAwait(false);
             var target = parsed.Value("credentials") ?? ColabCredentialStore.DefaultPath(configPath);
@@ -137,8 +140,15 @@ public static class ColabCommand
             return BacktestCommandLine.ExitOk;
         }
 
-        var (tokens, where, quotaProject) = ColabCredentialStore.Resolve(
+        var drive = parsed.Sub == "search" ? DriveSettingsFor(parsed, config, environment) : null;
+        var (tokens, where, quotaProject, login) = ColabCredentialStore.ResolveLogin(
             parsed.Value("credentials"), configPath, environment.GetEnvironmentVariable, http, environment.Time);
+        if (drive is not null && login is null)
+        {
+            throw new ResearchUsageException(
+                $"드라이브로 보내려면 refresh token 로그인 파일이 있어야 합니다 ({ColabCredentialStore.AccessTokenVariable}만으로는 drive.readonly 토큰을 따로 받지 못합니다). " +
+                "로그인 파일을 쓰거나 --inputs upload 로 돌리십시오.");
+        }
         var projectId = parsed.Value("project")
             ?? environment.GetEnvironmentVariable(ColabCredentialStore.ProjectVariable)
             ?? config.ColabProject
@@ -213,9 +223,23 @@ public static class ColabCommand
                     jobLog,
                     environment.Time,
                     delay);
+                Func<string, IInputDelivery>? delivery = null;
+                if (drive is not null)
+                {
+                    jobLog.Note("입력: 드라이브 경유 (--inputs drive). 서버의 하루 묶음은 드라이브의 것을 쓰고, 드라이브에 없는 것만 rclone으로 올립니다.");
+                    var driveTokens = new RefreshTokenSource(login!, http, environment.Time, ColabCredentialStore.DriveReadonlyScope);
+                    var folder = new RcloneDriveFolder(drive.Rclone, drive.Remote, drive.Folder, error);
+                    var indexes = new ArchiveIndexCache(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath)) ?? ".", ArchiveIndexFileName));
+                    delivery = work => new DriveDelivery(inputs, folder, drive.Archives, indexes, driveTokens, work, jobLog, new RemoteLayout());
+                }
+                else
+                {
+                    jobLog.Note("입력: 런타임 주소로 직접 올림 (--inputs upload).");
+                }
+
                 try
                 {
-                    return await job.RunAsync(inputs, options, cancellationToken).ConfigureAwait(false);
+                    return await job.RunAsync(inputs, options, cancellationToken, delivery).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is ColabApiException or RemoteCodeException or HttpRequestException)
                 {
@@ -226,6 +250,54 @@ public static class ColabCommand
         }
     }
 
+
+    /// <summary>The cache of the server day archives' file hashes, next to the config file.</summary>
+    public const string ArchiveIndexFileName = "colab-archive-index.json";
+
+    /// <summary>Where the Drive way finds the private folder: the same rclone remote, folder and archive folder as <c>sync</c>.</summary>
+    public sealed record DriveSettings(string Rclone, string Remote, string Folder, string? Archives);
+
+    /// <summary>
+    /// The Drive settings of <c>colab search</c>, or null with <c>--inputs upload</c>. Options win over the config
+    /// file's <c>remote</c>, <c>folder</c>, <c>archives</c>, <c>rclone</c> (those <c>sync</c> uses).
+    /// </summary>
+    public static DriveSettings? DriveSettingsFor(Parsed parsed, ResearchConfig config, ResearchEnvironment environment)
+    {
+        var mode = parsed.Value("inputs") ?? "drive";
+        if (mode == "upload")
+        {
+            return null;
+        }
+
+        if (mode != "drive")
+        {
+            throw new ResearchUsageException("--inputs 는 drive(기본) 또는 upload 입니다.");
+        }
+
+        static string? Pick(string? option, string? configured)
+        {
+            var value = !string.IsNullOrWhiteSpace(option) ? option : configured;
+            return string.IsNullOrWhiteSpace(value) ? null : ResearchConfig.ExpandHome(value);
+        }
+
+        var remote = Pick(parsed.Value("remote"), config.Remote)
+            ?? throw new ResearchUsageException(
+                "드라이브로 보내려면 rclone 원격 이름이 필요합니다: --remote 나 설정 파일의 \"remote\" (sync 와 같은 것). 드라이브 없이 올리려면 --inputs upload.");
+        var folder = (Pick(parsed.Value("folder"), config.Folder) ?? ResearchConfig.DefaultFolder).Trim('/', '\\');
+        if (remote.Contains(':', StringComparison.Ordinal) || remote.StartsWith('-') || folder.StartsWith('-') || folder.Length == 0)
+        {
+            throw new ResearchUsageException("--remote 는 rclone 원격 이름만 (':' 없이), --folder 는 그 안의 폴더입니다.");
+        }
+
+        var archives = Pick(parsed.Value("archives"), config.Archives);
+        if (archives is not null && !Directory.Exists(archives))
+        {
+            archives = null;
+        }
+
+        var rclone = Pick(parsed.Value("rclone"), config.Rclone) ?? environment.DefaultRcloneProgram ?? "rclone";
+        return new DriveSettings(rclone, remote, folder, archives);
+    }
 
     /// <summary>Reads and checks everything a search needs from the PC before anything is asked of Google.</summary>
     public static (SearchInputs Inputs, ColabSearchOptions Options) PrepareSearch(Parsed parsed, string currentVersion)

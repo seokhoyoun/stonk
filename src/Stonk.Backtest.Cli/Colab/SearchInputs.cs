@@ -15,7 +15,16 @@ public sealed record RemoteLayout(string Root = "/content/stonk")
     public string OutDir => Root + "/out";
     public string RunDir => Root + "/run";
     public string LogFile => RunDir + "/search.log";
+
+    /// <summary>Files fetched from Drive, kept under content names so a reused runtime does not fetch them again.</summary>
+    public string DriveCacheDir => Root + "/drive";
+
+    /// <summary>The short Drive token for one fetch call; the call reads it and removes it first thing.</summary>
+    public string DriveTokenFile => RunDir + "/drive-token";
 }
+
+/// <summary>The files a search needs (source on the PC, path in the runtime's input folder) and the days they cover.</summary>
+public sealed record InputSelection(IReadOnlyList<(string Source, string Name)> Entries, int Days, DateOnly? FirstDay, DateOnly? LastDay);
 
 /// <summary>What one pack of inputs held.</summary>
 public sealed record PackResult(string Path, long Bytes, int Files, int Days, DateOnly? FirstDay, DateOnly? LastDay, string Sha256);
@@ -161,11 +170,11 @@ public sealed class SearchInputs
     }
 
     /// <summary>
-    /// Writes the inputs as one tar.gz: <c>data/</c> (the selected day folders and the files at the top of the price
-    /// folder, or the bundle file), <c>risk/</c>, <c>adjustments/</c>, <c>feeds/</c>. Entry times are fixed so the same
-    /// inputs make the same file (and a reused runtime that already has them is not sent them again).
+    /// The files the runtime needs, each with its path in the runtime's input folder: <c>data/</c> (the selected day
+    /// folders and the files at the top of the price folder, or the bundle file), <c>risk/</c>, <c>adjustments/</c>,
+    /// <c>feeds/</c>. Both ways of sending (one pack, or Drive) send exactly these.
     /// </summary>
-    public PackResult Pack(string packPath)
+    public InputSelection Select()
     {
         var entries = new List<(string Source, string Name)>();
         int days = 0;
@@ -215,6 +224,17 @@ public sealed class SearchInputs
             AddTree(entries, feeds, "feeds");
         }
 
+        return new InputSelection(entries, days, firstDay, lastDay);
+    }
+
+    /// <summary>
+    /// Writes the inputs (<see cref="Select"/>) as one tar.gz. Entry times are fixed so the same inputs make the same
+    /// file (and a reused runtime that already has them is not sent them again).
+    /// </summary>
+    public PackResult Pack(string packPath)
+    {
+        var selection = Select();
+        var entries = selection.Entries;
         var fixedTime = new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
         using (var file = File.Create(packPath))
         using (var gzip = new GZipStream(file, CompressionLevel.Fastest))
@@ -239,7 +259,7 @@ public sealed class SearchInputs
             sha = Convert.ToHexStringLower(SHA256.HashData(stream));
         }
 
-        return new PackResult(packPath, new FileInfo(packPath).Length, entries.Count, days, firstDay, lastDay, sha);
+        return new PackResult(packPath, new FileInfo(packPath).Length, entries.Count, selection.Days, selection.FirstDay, selection.LastDay, sha);
     }
 
     private static void AddTree(List<(string, string)> entries, string directory, string prefix)
