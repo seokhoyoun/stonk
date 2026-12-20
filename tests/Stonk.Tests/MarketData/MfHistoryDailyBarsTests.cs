@@ -169,9 +169,55 @@ public sealed class MfHistoryDailyBarsTests : IDisposable
         Assert.Contains("분봉 파일이 없는 종목·날 2", output, StringComparison.Ordinal);
         Assert.Contains("어긋난 수가 0이 아닙니다", output, StringComparison.Ordinal);
 
+        // Telling the causes apart (issue #85), in counts only. Monday's Toss day against Tuesday's data.go.kr and the other
+        // way round: the same three closes are equal shifted as unshifted (made-up prices that do not move).
+        Assert.Contains("같은 날(0) 같음 4/6 (66.7%)", output, StringComparison.Ordinal);
+        Assert.Contains("하루 앞 날(-1) 같음 2/3 (66.7%)", output, StringComparison.Ordinal);
+        Assert.Contains("하루 뒤 날(+1) 같음 2/3 (66.7%)", output, StringComparison.Ordinal);
+        // 20,250 against 20,100: 150 at a tick of 50 is 3 ticks, 0.75%, Toss higher.
+        Assert.Contains("토스 ↔ 공공데이터포털 종가 어긋남 크기(호가 단위): 1틱 0, 2틱 0, 3~5틱 2,", output, StringComparison.Ordinal);
+        Assert.Contains("0.5~1% 2,", output, StringComparison.Ordinal);
+        Assert.Contains("토스 종가가 높음 2, 낮음 0", output, StringComparison.Ordinal);
+        // Same: Toss 6,000 against KRX 5,000 (1.2x) and equal closes; Nxt: 9,000 against 7,000; NoMinute: equal volume.
+        Assert.Contains("거래량(토스 ÷ 공공데이터포털)별 종가 같음: 같음 2/2 (100.0%), 토스가 적음 -, 1.05배까지 -, 1.05~1.5배 2/4 (50.0%), 1.5배 넘음 -", output, StringComparison.Ordinal);
+        Assert.Contains("토스 거래량이 더 많은 날이 있는 종목(NXT로 보임) 2/3, 그런 날이 없는 종목 1 (그 종목들의 종가 같음 2/2 (100.0%))", output, StringComparison.Ordinal);
+        Assert.Contains("종목별 종가가 어긋난 날의 비율: 0% 2, 25%까지 0, 25~50% 0, 50~75% 0, 75% 넘음 1", output, StringComparison.Ordinal);
+        Assert.Contains("공공데이터포털 ↔ 분봉 어긋남: 날 0, 종목 0, 한 날 가장 많이 0, 마지막 봉이 15:30이 아님 0", output, StringComparison.Ordinal);
+
         var report = File.ReadAllText(Path.Combine(Folder, "reports", "daily-compare.md"));
         Assert.Contains("| 2024-04-08 | 100020 | 20250 | 20100 | +150 |", report, StringComparison.Ordinal);
         Assert.Contains("KRX·NXT 통합 마지막 체결가", report, StringComparison.Ordinal);
+        Assert.Contains("## 까닭 가르기", report, StringComparison.Ordinal);
+        Assert.Contains("**날짜 밀림**", report, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DailyCompare_ShowsADayReadOneTradingDayEarly_AsAMatchOnTheDayAfter()
+    {
+        // The Toss bar stamped Monday carries Tuesday's prices: as if its date were read a day early.
+        WriteDataGo(Monday, new P(Same, 10_000, 10_500, 9_900, 10_200, 5_000), new P(Nxt, 20_000, 20_400, 19_800, 20_100, 7_000));
+        WriteDataGo(Tuesday, new P(Same, 10_200, 10_800, 10_100, 10_700, 5_000), new P(Nxt, 20_100, 21_500, 20_000, 21_300, 7_000));
+        var minutes = new MinuteBarStore(Data);
+        foreach (var day in new[] { Monday, Tuesday })
+        {
+            minutes.Write(day, Same, MinuteBarFile.SourceTossCandles, [new MinuteBar(Same, day, new TimeOnly(15, 30), 1, 1, 1, 1, 1)]);
+        }
+
+        DailyBarFile.Write(DailyBarSources.TossPath(Data, Monday), Monday, DailyBarFile.SourceTossDaily,
+        [
+            new DailyBar(Same, Monday, 10_200, 10_800, 10_100, 10_700, 5_000),
+            new DailyBar(Nxt, Monday, 20_100, 21_500, 20_000, 21_300, 7_000)
+        ]);
+
+        var (code, output, _) = await Run("mf-history", "daily-compare");
+
+        Assert.Equal(BacktestCommandLine.ExitOk, code);
+        Assert.Contains("하루 앞 날(-1) 같음 -, 같은 날(0) 같음 0/2 (0.0%), 하루 뒤 날(+1) 같음 2/2 (100.0%)", output, StringComparison.Ordinal);
+        // Equal volumes and still different closes: not an NXT trade.
+        Assert.Contains("같음 0/2 (0.0%)", output, StringComparison.Ordinal);
+        Assert.Contains("토스 거래량이 더 많은 날이 있는 종목(NXT로 보임) 0/2", output, StringComparison.Ordinal);
+        // The last minute bars (made up at 1) all differ from data.go.kr on Monday, ending at 15:30.
+        Assert.Contains("공공데이터포털 ↔ 분봉 어긋남: 날 1, 종목 1, 한 날 가장 많이 1, 마지막 봉이 15:30이 아님 0", output, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -65,6 +65,9 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
 
         public int Unreadable { get; set; }
 
+        /// <summary>What tells the causes of a difference apart (issue #85).</summary>
+        public DailyCompareDiagnosis Diagnosis { get; } = new();
+
         public int Mismatches => TossVsDataGo.Differences.Count + TossVsMinute.Differences.Count + DataGoVsMinute.Differences.Count;
     }
 
@@ -127,7 +130,9 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
         var sources = new DailyBarSources(minuteData, Directory.Exists(DailyDirectory) ? DailyDirectory : null);
         var minutes = new MinuteBarStore(minuteData);
         var result = new CompareResult();
-        foreach (var day in minutes.ListDates())
+        var tradingDays = minutes.ListDates().OrderBy(d => d).ToList();
+        var tossDays = new List<(DateOnly Day, IReadOnlyList<DailyBar> Bars)>();
+        foreach (var day in tradingDays)
         {
             if ((from is not null && day < from) || (to is not null && day > to))
             {
@@ -152,6 +157,7 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
             }
 
             result.Days++;
+            tossDays.Add((day, toss.Bars));
             var dataGo = DataGoBars(day, sources);
             if (dataGo is null)
             {
@@ -167,10 +173,13 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
                     result.NoDataGoRow++;
                 }
 
-                var lastClose = LastMinuteClose(minutes, day, bar.Symbol, result);
+                var lastBar = LastMinuteBar(minutes, day, bar.Symbol, result);
+                var lastClose = lastBar?.Close;
                 if (official is not null)
                 {
                     Note(result.TossVsDataGo, day, bar.Symbol, bar.Close, official.Close);
+                    result.Diagnosis.NoteSameDay(bar, official);
+                    result.Diagnosis.NoteShift(0, bar.Close, official.Close);
                     // Counted only: the list in the report is of closes.
                     result.TossVsDataGoRange.Pairs++;
                     if (bar.Open != official.Open || bar.High != official.High || bar.Low != official.Low)
@@ -185,6 +194,40 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
                     if (official is not null)
                     {
                         Note(result.DataGoVsMinute, day, bar.Symbol, official.Close, lastClose.Value);
+                        if (official.Close != lastClose.Value && lastBar!.Time != DailyCompareDiagnosis.LastRegularMinute)
+                        {
+                            result.Diagnosis.DataGoVsMinuteNotAtClose++;
+                        }
+                    }
+                }
+            }
+        }
+
+        // The Toss day against the trading day before and after it (a date read in the wrong time zone).
+        var dataGoCache = new Dictionary<DateOnly, Dictionary<string, DailyBar>?>();
+        foreach (var (day, bars) in tossDays)
+        {
+            var index = tradingDays.BinarySearch(day);
+            foreach (var offset in new[] { -1, 1 })
+            {
+                var other = index + offset;
+                if (other < 0 || other >= tradingDays.Count)
+                {
+                    continue;
+                }
+
+                var otherDay = tradingDays[other];
+                if (!dataGoCache.TryGetValue(otherDay, out var otherBars))
+                {
+                    otherBars = DataGoBars(otherDay, sources);
+                    dataGoCache[otherDay] = otherBars;
+                }
+
+                foreach (var bar in bars)
+                {
+                    if (otherBars?.GetValueOrDefault(bar.Symbol) is { } official)
+                    {
+                        result.Diagnosis.NoteShift(offset, bar.Close, official.Close);
                     }
                 }
             }
@@ -208,6 +251,12 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
 
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
                 $"  공공데이터포털 일봉이 없는 날 {result.NoDataGoDay:N0}, 그날 행이 없는 종목 {result.NoDataGoRow:N0}, 분봉 파일이 없는 종목·날 {result.NoMinuteFile:N0}"));
+            output.WriteLine("  까닭 가르기 (수와 비율만, 가격 없음):");
+            foreach (var line in result.Diagnosis.Lines(result))
+            {
+                output.WriteLine("    " + line);
+            }
+
             output.WriteLine(result.Mismatches == 0
                 ? "  어긋난 수 0."
                 : "  어긋난 수가 0이 아닙니다: 보고서의 종목·날을 살펴보십시오 (넥스트레이드 종목의 토스 일봉 종가는 통합 마지막 체결가라 다를 수 있음).");
@@ -247,7 +296,7 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
         return bars is null or { Count: 0 } ? null : bars.ToDictionary(b => b.Symbol, StringComparer.Ordinal);
     }
 
-    private static decimal? LastMinuteClose(MinuteBarStore minutes, DateOnly day, string symbol, CompareResult result)
+    private static MinuteBar? LastMinuteBar(MinuteBarStore minutes, DateOnly day, string symbol, CompareResult result)
     {
         try
         {
@@ -258,7 +307,7 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
                 return null;
             }
 
-            return content.Bars[^1].Close;
+            return content.Bars[^1];
         }
         catch (Exception ex) when (ex is MinuteBarFormatException or IOException)
         {
@@ -368,6 +417,16 @@ public sealed class DailyBarsBuild(MfHistoryStore store, TextWriter output)
         text.AppendLine("- 토스의 국내 일봉은 KRX와 넥스트레이드(NXT)를 합친 값입니다. 토스 FAQ: \"국내 일봉의 전일 `closePrice` 는 KRX·NXT 통합 마지막 체결가\". 그래서 NXT에서 거래되는 종목은 애프터마켓(~20:00) 체결 때문에 종가·고가·저가가 다를 수 있습니다. 그런 차이는 형식의 잘못이 아닙니다. 다만 그 종목·날은 여러 날 규칙이 어느 종가로 판단할지 정할 때(H5 뒤) 기억해 둘 것입니다.");
         text.AppendLine("- 거래량은 견주지 않습니다 (토스 일봉은 모든 매매 구분의 합, 분봉 합과 다름).");
         text.AppendLine("- 위의 까닭으로 설명되지 않는 어긋남(특히 공공데이터포털 ↔ 분봉)은 그 종목·날을 살펴보십시오.");
+        text.AppendLine();
+        text.AppendLine("## 까닭 가르기");
+        text.AppendLine();
+        foreach (var line in r.Diagnosis.Lines(r))
+        {
+            text.AppendLine("- " + line);
+        }
+
+        text.AppendLine();
+        DailyCompareDiagnosis.AppendReading(text);
         foreach (var c in new[] { r.TossVsDataGo, r.TossVsMinute, r.DataGoVsMinute })
         {
             text.AppendLine();
