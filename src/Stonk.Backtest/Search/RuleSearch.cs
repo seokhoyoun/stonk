@@ -302,6 +302,7 @@ public sealed record PartResult(
     public int HoldingIntervals { get; init; }
 
     /// <summary>Holding intervals not sold by the end of the stretch (still held). With <see cref="Liquidation"/> only.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public int OpenIntervals { get; init; }
 
     /// <summary>Different symbols with a holding interval. With <see cref="Liquidation"/> only.</summary>

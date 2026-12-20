@@ -126,7 +126,8 @@ public sealed class SearchGoldenTests : IDisposable
     public async Task TheHoldingSearch_GivesTheSameResultsAsBefore()
     {
         var hash = await HashOf("holding", Minutes(200), Common with { Folds = 1, Blocks = true, Holding = true, BaselineTopN = Symbols.Length }, daily: true);
-        Assert.Equal("09f903fe9186541d731ea3226087a747b83fa4dd18d758fe22e7d52ddeeba105", hash);
+        // hash changed only by the report wording and openIntervals (#111): same 53 backtests, 4 ranked
+        Assert.Equal("3c4b929497bb2399cabefc4d2fdcc6623553d6bd8473818a04d88b1205c4fce4", hash);
     }
 
     [Fact]
