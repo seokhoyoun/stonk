@@ -8,7 +8,7 @@ public sealed class ResearchUsageException(string message) : Exception(message);
 /// <summary>
 /// The research tool's command line: every backtest command exactly as <see cref="BacktestCommandLine"/>
 /// has it (run, search, import-days, verify-bundle, generate-synthetic, strategies), plus
-/// <c>sync</c>, <c>recipe verify</c>, <c>bar-request verify</c>, <c>mf-history</c> and <c>--version</c>, and the optional newer-release notice.
+/// <c>sync</c>, <c>recipe verify</c>, <c>bar-request verify</c>, <c>mf-history</c>, <c>colab</c> and <c>--version</c>, and the optional newer-release notice.
 /// </summary>
 public static class ResearchCommandLine
 {
@@ -114,6 +114,7 @@ public static class ResearchCommandLine
             "bar-request" => BarRequestVerifyCommand.Run(args[1..], output, error, environment.Time),
             "adjustments" => AdjustmentsVerifyCommand.Run(args[1..], output, error),
             "mf-history" => await MfHistory.MfHistoryCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
+            "colab" => await Colab.ColabCommand.RunAsync(args[1..], output, error, environment, environment.CurrentVersion ?? CurrentVersionFromAssembly(), cancellationToken).ConfigureAwait(false),
             _ => await BacktestCommandLine.RunAsync(args, output, error, cancellationToken: cancellationToken).ConfigureAwait(false)
         };
     }
@@ -264,6 +265,22 @@ public static class ResearchCommandLine
                               안 되고 다른 방식이 되면 설정 "mfHistoryDartConnection" 에 적을 값(예: {"client": "curl"})을
                               알려 줍니다. 기본 방식이 닿으면 끝 코드 0, 아니면 1. 리눅스에서는 fetch 의 .NET 호출이 2번
                               잇달아 끊기면 curl 이 있을 때 curl 로 바꿔 계속합니다.
+          colab login --client <OAuth 클라이언트 JSON> [--project <프로젝트 ID>] [--scope colaboratory] [--credentials <파일>]
+                              Google 로그인을 한 번 하고 refresh token을 설정 파일 옆 colab-credentials.json 에 둡니다
+                              (리눅스 0600). 주소를 찍기만 하므로 브라우저가 없는 PC에서도 됩니다 (docs/colab-api.md).
+          colab status [--project <ID>]
+                              Colab 등급, 켜진 런타임, CPU 고용량 RAM 런타임을 쓸 수 있는지 봅니다.
+          colab search [--tool-version <태그>] [--poll 60s] [--checkpoint-every 5m] [--max-replacements 2] [--keep-runtime]
+                       [--project <ID>] -- <search 옵션: --data --out --cash ...>
+                              Colab CPU 고용량 RAM 런타임 하나(없으면 만듦, 둘은 만들지 않음)에서 search 를 돌립니다.
+                              릴리스를 런타임이 받고, 필요한 거래일만 묶어 50MB 미만 조각으로 올리고, 탐색을 백그라운드로
+                              띄운 뒤 짧은 호출로 지켜봅니다. search-checkpoint.json 은 --out(이 PC)에 주기적으로 받아 두고,
+                              끝나면 결과 파일을 --out 으로 받은 뒤 런타임을 지웁니다(실패, Ctrl+C 때도). --threads 가 없으면 8.
+                              로그인: STONK_COLAB_ACCESS_TOKEN, STONK_COLAB_CREDENTIALS(authorized_user 파일), 설정 파일 옆
+                              colab-credentials.json, gcloud 의 application_default_credentials.json 순서. 프로젝트: --project,
+                              STONK_COLAB_PROJECT, 설정 파일의 "colabProject", 로그인 파일의 quota_project_id 순서.
+          colab delete --runtime <이름> | --all
+                              런타임을 지웁니다 (남은 것이 있으면 유닛이 듭니다).
           --version           버전을 보여 주고 끝냅니다.
 
         새 릴리스 안내: 시작할 때 GitHub에 새 릴리스가 있는지 한 번(3초 안에) 묻고, 있으면 끝에 알려 줍니다.
