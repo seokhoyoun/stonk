@@ -1,6 +1,8 @@
 # Colab에서 규칙 탐색 돌리기
 
-연구용 PC 대신 Google Colab Pro의 **CPU + 고용량 RAM 런타임 하나**(`nproc` 8)에서 `stonk-research search`를 통째로 돌리는 법이다. 노트북에서 셀을 손으로 실행한다 (Colab API나 MCP로 돌리지 않는다). 탐색 자체는 [rule-search.md](rule-search.md), 시세 묶음은 [data-sync.md](data-sync.md)에 있다.
+> **운영팀은 이제 이 노트북 방법을 쓰지 않는다 (#105).** 연구용 PC에서 Colab API로 런타임을 띄워 돌리는 명령 `stonk-research colab search`와 그 순서, 로그인, 체크포인트 위치, 보고할 것은 [colab-api.md](colab-api.md)에 있다. 아래는 노트북에서 손으로 돌리는 예전 방법이고, 런타임 안에서 무엇을 하는지 보는 참고로 남긴다.
+
+연구용 PC 대신 Google Colab Pro의 **CPU + 고용량 RAM 런타임 하나**(`nproc` 8)에서 `stonk-research search`를 통째로 돌리는 법이다. 노트북에서 셀을 손으로 실행한다 (API로 돌리는 법은 [colab-api.md](colab-api.md)). 탐색 자체는 [rule-search.md](rule-search.md), 시세 묶음은 [data-sync.md](data-sync.md)에 있다.
 
 - **런타임 하나, `--threads 8`.** 여러 런타임으로 나눠 돌리지 않는다 (무료 등급은 분산 워커를 금지하고, 나누지 않아도 시간이 된다: 아래 "걸리는 시간"). GPU 런타임은 쓰지 않는다: 탐색은 GPU를 쓰지 않고 단위만 더 든다.
 - **비밀이 없다.** 릴리스는 공개 저장소에서 받고, 탐색은 증권사·DART·data.go.kr 키를 쓰지 않는다. Drive는 Colab 화면에서 로그인해 붙인다. `--risk-settings` 파일에는 서버의 `Risk` 값만 담는다 (키가 든 설정 파일을 Drive에 올리지 않는다).

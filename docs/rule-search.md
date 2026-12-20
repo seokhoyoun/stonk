@@ -299,7 +299,7 @@ for t in 1 2 8; do
 done
 ```
 
-Colab에서 돌리는 법은 [colab.md](colab.md).
+Colab에서 돌리는 법은 [colab-api.md](colab-api.md) (운영팀, API로), 노트북으로는 [colab.md](colab.md).
 
 시간이 너무 길면 `--population`, `--generations`, `--types`를 줄이거나 `--from`으로 기간을 줄인다.
 

@@ -57,6 +57,12 @@ public sealed class ResearchConfig
     /// </summary>
     public Stonk.Backtest.Cli.MfHistory.DartConnectionSettings? MfHistoryDartConnection { get; init; }
 
+    /// <summary>
+    /// The Google Cloud project ID for <c>colab</c> (quota and billing of the Colab API calls, docs/colab-api.md).
+    /// An ID, not a secret; the login itself lives in <c>colab-credentials.json</c> next to this file.
+    /// </summary>
+    public string? ColabProject { get; init; }
+
     public const string DefaultFolder = "stonk-data";
 
     public static string DefaultPath()
