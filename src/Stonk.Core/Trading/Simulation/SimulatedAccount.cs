@@ -149,7 +149,34 @@ public sealed record SimulatedAccountState
 
     /// <summary>Cash dividends earned on ex-dividend days and not yet paid into cash (H6). Missing in files written before H6.</summary>
     public List<PendingDividend> PendingDividends { get; init; } = [];
+
+    /// <summary>
+    /// The multi-day holdings carried into the current day, by symbol (H9). Left out when there are none, so an account
+    /// with same-day holdings only is saved as before H9.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, CarriedHolding>? Carried { get; init; }
+
+    /// <summary>What today's sales of carried multi-day shares realized before today (H9). Left out when 0.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public decimal RealizedBeforeToday { get; init; }
 }
+
+/// <summary>
+/// A multi-day holding carried into the current day (docs/holding-period.md 6.3, 6.5, H9).
+/// </summary>
+/// <param name="PreviousClose">Its last price when the day was opened (yesterday's close), adjusted for a factor day.</param>
+/// <param name="ReferenceCost">
+/// What the shares held count from for today's profit and loss: the carried shares at <paramref name="PreviousClose"/>,
+/// plus what today's buys cost, less the sold shares' proportional part (as <see cref="BookPosition.Cost"/> is kept).
+/// </param>
+/// <param name="DaysHeld">Trading days held (the buy day is 0), counted in the days the account was opened.</param>
+/// <param name="DaysWithoutBar">Trading days in a row up to yesterday on which it had no minute bar (a halt), 0 when it traded.</param>
+/// <param name="ReferenceCommission">
+/// The buy commission of today's buys of it, less the sold shares' part: a buy commission paid before today is not
+/// today's loss when the shares are sold.
+/// </param>
+public sealed record CarriedHolding(decimal PreviousClose, decimal ReferenceCost, int DaysHeld, int DaysWithoutBar, decimal ReferenceCommission = 0m);
 
 /// <summary>
 /// A cash account that fills orders against minute bars. The backtest engine and
@@ -185,6 +212,10 @@ public sealed class SimulatedAccount
     private long _sequence;
     private DateOnly? _dividendDay;
 
+    // The multi-day holdings carried into the day, and what today's sales of carried shares realized before today (H9).
+    private readonly Dictionary<string, CarriedHolding> _carried;
+    private decimal _realizedBeforeToday;
+
     public SimulatedAccount(decimal initialCash, CostSettings costs, FillSettings fills, SaleProceedsUse proceedsUse)
         : this(new SimulatedAccountState { InitialCash = initialCash, Cash = initialCash, MinimumCash = initialCash }, costs, fills, proceedsUse)
     {
@@ -210,6 +241,8 @@ public sealed class SimulatedAccount
         _pendingDividends = [.. state.PendingDividends ?? []];
         _lastPrice = new Dictionary<string, decimal>(state.LastPrices ?? [], StringComparer.Ordinal);
         _lastBarTimeToday = new Dictionary<string, TimeOnly>(state.LastBarTimesToday ?? [], StringComparer.Ordinal);
+        _carried = new Dictionary<string, CarriedHolding>(state.Carried ?? [], StringComparer.Ordinal);
+        _realizedBeforeToday = state.RealizedBeforeToday;
     }
 
     public decimal InitialCash { get; }
@@ -273,15 +306,72 @@ public sealed class SimulatedAccount
         LastPrices = new Dictionary<string, decimal>(_lastPrice, StringComparer.Ordinal),
         LastBarTimesToday = new Dictionary<string, TimeOnly>(_lastBarTimeToday, StringComparer.Ordinal),
         DividendDay = _dividendDay,
-        PendingDividends = [.. _pendingDividends]
+        PendingDividends = [.. _pendingDividends],
+        Carried = _carried.Count == 0 ? null : new Dictionary<string, CarriedHolding>(_carried, StringComparer.Ordinal),
+        RealizedBeforeToday = _realizedBeforeToday
     };
 
+    /// <summary>The multi-day holdings carried into the current day, by symbol (H9). Empty with same-day holdings only.</summary>
+    public IReadOnlyDictionary<string, CarriedHolding> Carried => _carried;
+
+    /// <summary>
+    /// The part of <see cref="RealizedToday"/> plus the holdings' unrealized profit and loss that was earned before today:
+    /// the carried multi-day shares up to yesterday's close (docs/holding-period.md 6.3, H9). 0 with same-day holdings only.
+    /// </summary>
+    public decimal PnLBeforeToday
+    {
+        get
+        {
+            if (_carried.Count == 0)
+            {
+                return _realizedBeforeToday;
+            }
+
+            var value = _realizedBeforeToday;
+            foreach (var position in _book.Positions)
+            {
+                if (_carried.TryGetValue(position.Symbol, out var carried))
+                {
+                    value += carried.ReferenceCost - position.Cost;
+                }
+            }
+
+            return value;
+        }
+    }
+
     /// <summary>A new trading day: yesterday's sale proceeds become usable, today's realized profit and loss starts at zero.</summary>
+    /// <remarks>
+    /// Each multi-day holding is carried into the day at its last price (yesterday's close): today's profit and loss
+    /// counts it from there, its days held go up by one, and a day it had no bar is counted (docs/holding-period.md 6.3,
+    /// 6.4, H9). A same-day holding is not carried that way: it still counts from its purchase price, as always.
+    /// </remarks>
     public void StartDay()
     {
         _cash += _unsettledProceeds;
         _unsettledProceeds = 0m;
         _realizedToday = 0m;
+        _realizedBeforeToday = 0m;
+
+        var known = new Dictionary<string, CarriedHolding>(_carried, StringComparer.Ordinal);
+        _carried.Clear();
+        foreach (var position in _book.Positions)
+        {
+            if (IsSameDay(position.Symbol))
+            {
+                continue;
+            }
+
+            var price = _lastPrice.TryGetValue(position.Symbol, out var last) ? last : position.AveragePrice;
+            var traded = _lastBarTimeToday.ContainsKey(position.Symbol);
+            known.TryGetValue(position.Symbol, out var before);
+            _carried[position.Symbol] = new CarriedHolding(
+                price,
+                _lastPrice.ContainsKey(position.Symbol) ? price * position.Quantity : position.Cost,
+                (before?.DaysHeld ?? 0) + 1,
+                traded ? 0 : (before?.DaysWithoutBar ?? 0) + 1);
+        }
+
         _lastBarTimeToday.Clear();
     }
 
@@ -385,7 +475,8 @@ public sealed class SimulatedAccount
         {
             _cash += adjustment.CashInLieu;
             _realizedToday += adjustment.Net;
-            if (_lastPrice.TryGetValue(adjustment.Symbol, out var last))
+            var hasLast = _lastPrice.TryGetValue(adjustment.Symbol, out var last);
+            if (hasLast)
             {
                 // With the exact price ratios, as the average price: a holding is worth the same before and after.
                 foreach (var day in adjustment.Applied)
@@ -394,6 +485,23 @@ public sealed class SimulatedAccount
                 }
 
                 _lastPrice[adjustment.Symbol] = last;
+            }
+
+            // A carried multi-day holding counts from yesterday's close on the new basis; what the fractions of a share
+            // realized against yesterday's close rather than the purchase price is the part earned before today (H9).
+            if (_carried.TryGetValue(adjustment.Symbol, out var carried))
+            {
+                var costAfter = _book.Positions.FirstOrDefault(p => p.Symbol == adjustment.Symbol)?.Cost ?? 0m;
+                var referenceAfter = hasLast ? last * adjustment.QuantityAfter : costAfter;
+                _realizedBeforeToday += carried.ReferenceCost - referenceAfter - adjustment.CostOut - adjustment.BuyCommissionOut;
+                if (adjustment.QuantityAfter == 0)
+                {
+                    _carried.Remove(adjustment.Symbol);
+                }
+                else
+                {
+                    _carried[adjustment.Symbol] = carried with { PreviousClose = hasLast ? last : adjustment.AveragePriceAfter, ReferenceCost = referenceAfter };
+                }
             }
         }
 
@@ -633,6 +741,7 @@ public sealed class SimulatedAccount
             var pnl = (price - average) * holding.Quantity;
             unrealized += pnl;
             var bought = _book.HoldingOf(symbol);
+            _carried.TryGetValue(symbol, out var carried);
             positions.Add(new Position(
                 Symbol: symbol,
                 Name: string.Empty,
@@ -645,7 +754,10 @@ public sealed class SimulatedAccount
             {
                 BoughtOn = bought?.BoughtOn,
                 Holding = bought?.Style,
-                Recipe = bought?.Recipe
+                Recipe = bought?.Recipe,
+                PreviousClose = carried?.PreviousClose,
+                DaysHeld = carried?.DaysHeld ?? (bought is { Style: not HoldingStyle.SameDay } ? 0 : null),
+                DaysWithoutBar = carried?.DaysWithoutBar
             });
         }
 
@@ -656,7 +768,26 @@ public sealed class SimulatedAccount
             RealizedPnL: _realizedToday,
             UnrealizedPnL: unrealized,
             Positions: positions.AsReadOnly(),
-            RetrievedAt: retrievedAt);
+            RetrievedAt: retrievedAt)
+        {
+            PnLBeforeToday = PnLBeforeToday,
+            PendingBuys = PendingBuys()
+        };
+    }
+
+    /// <summary>The buys waiting for a fill (amount: the cash set aside), or <c>null</c> when there are none (H9).</summary>
+    public IReadOnlyList<PendingBuy>? PendingBuys()
+    {
+        List<PendingBuy>? buys = null;
+        foreach (var order in _pending)
+        {
+            if (order.Request.Side == OrderSide.Buy && !order.IsFlatten)
+            {
+                (buys ??= []).Add(new PendingBuy(order.Request.Symbol, order.ReservedCash, order.Holding));
+            }
+        }
+
+        return buys;
     }
 
     /// <summary>
@@ -723,6 +854,14 @@ public sealed class SimulatedAccount
             _cash -= amount + commission;
             _minimumCash = Math.Min(_minimumCash, _cash);
             _book.ApplyBuy(request.Symbol, quantity, amount, commission, date, order.Holding, order.Recipe);
+            if (_carried.TryGetValue(request.Symbol, out var carriedBought))
+            {
+                _carried[request.Symbol] = carriedBought with
+                {
+                    ReferenceCost = carriedBought.ReferenceCost + amount,
+                    ReferenceCommission = carriedBought.ReferenceCommission + commission
+                };
+            }
 
             return new SimulatedFill(order, date, time, kind, quantity, referencePrice, price, amount, commission, 0m,
                 Math.Abs(price - spreadReference) * quantity, _cash, barVolume, Sale: null);
@@ -739,7 +878,29 @@ public sealed class SimulatedAccount
         var tax = _costs.SellTax(sellAmount);
 
         // Average cost: the sold shares take their share of the cost and of the buy commission.
+        var heldBefore = _book.QuantityOf(request.Symbol);
         var sale = _book.ApplySell(request.Symbol, sellQuantity, sellAmount, sellCommission, tax);
+        if (_carried.TryGetValue(request.Symbol, out var carriedSold))
+        {
+            // The sold shares take their part of the day's reference cost as they take their part of the cost; the
+            // difference of the two is what the sale realized before today (H9).
+            var sellsAll = sellQuantity == heldBefore;
+            var referenceOut = sellsAll ? carriedSold.ReferenceCost : carriedSold.ReferenceCost * sellQuantity / heldBefore;
+            var commissionOut = sellsAll ? carriedSold.ReferenceCommission : carriedSold.ReferenceCommission * sellQuantity / heldBefore;
+            _realizedBeforeToday += referenceOut - sale.CostOut + commissionOut - sale.BuyCommissionOut;
+            if (sellsAll)
+            {
+                _carried.Remove(request.Symbol);
+            }
+            else
+            {
+                _carried[request.Symbol] = carriedSold with
+                {
+                    ReferenceCost = carriedSold.ReferenceCost - referenceOut,
+                    ReferenceCommission = carriedSold.ReferenceCommission - commissionOut
+                };
+            }
+        }
 
         var proceeds = sellAmount - sellCommission - tax;
         if (_proceedsUse == SaleProceedsUse.SameDay)

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Core.Interfaces;
@@ -57,6 +58,11 @@ public sealed class RecipeOptions
 /// <item>A format 3 recipe is kept under <see cref="RecipeOptions.KeepDirectory"/>, so a
 /// restart finds the rule of a holding again. A holding whose rule cannot be found is
 /// sold by no rule (an error line says so); <c>positions close-all</c> sells it.</item>
+/// <item>A multi-day holding no rule will sell (its rule cannot be found, or its rule retired
+/// and has no exit at all) is sold by the server once it has been seen that way on
+/// <c>Risk:OrphanHoldingMaxDays</c> trading days after the first (docs/holding-period.md 6.2,
+/// 6 and 7; H9). The first day and the count are kept in <see cref="OrphanFileName"/> under
+/// <see cref="RecipeOptions.KeepDirectory"/>, so a restart does not start the count again.</item>
 /// <item>A format 3 rule that judges by daily bars (a multi-day holding or a daily block)
 /// does not buy, and does not sell a multi-day holding, on a day the symbol's base price
 /// is not known (<see cref="PreviousCloseBasis.LastClose"/>, docs/holding-period.md 5.4):
@@ -72,6 +78,11 @@ public sealed class RecipeOptions
 public sealed class RecipeStrategy : ITradingStrategy
 {
     public const string StrategyName = "recipe";
+
+    /// <summary>The file under <see cref="RecipeOptions.KeepDirectory"/> that keeps when each recipe's holdings were first seen with no rule to sell them (H9).</summary>
+    public const string OrphanFileName = "orphan-holdings.json";
+
+    private static readonly JsonSerializerOptions OrphanJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true };
 
     private readonly RecipeOptions _options;
     private readonly OrderSubmissionGate _gate;
@@ -92,6 +103,10 @@ public sealed class RecipeStrategy : ITradingStrategy
     private readonly HashSet<string> _restoreTried = new(StringComparer.Ordinal);
     private readonly HashSet<string> _loggedOrphans = new(StringComparer.Ordinal);
     private readonly HashSet<string> _loggedUnknownBase = new(StringComparer.Ordinal);
+
+    // Recipes (SHA-256) whose multi-day holdings no rule sells: the first day seen so, and trading days seen since (H9).
+    private Dictionary<string, OrphanEntry>? _orphanDays;
+    private readonly HashSet<string> _orphanSoldToday = new(StringComparer.Ordinal);
 
     // Symbols a rule asked to buy today, until a later bar shows the buy filled and
     // sold, or lapsed. A buy that has not filled yet is not in the balance. The recipe is
@@ -145,6 +160,8 @@ public sealed class RecipeStrategy : ITradingStrategy
             _day = date;
             _boughtToday.Clear(); // orders do not outlive their day in the virtual account
             _loggedUnknownBase.Clear();
+            _orphanSoldToday.Clear();
+            PruneOrphanDays(context);
         }
 
         if (_boughtToday.TryGetValue(context.Symbol, out var bought)
@@ -216,16 +233,151 @@ public sealed class RecipeStrategy : ITradingStrategy
             {
                 _logger.LogError(
                     "Recipe: holding(s) bought by recipe sha256={Sha} (first: {Symbol}) have no rule: that recipe is neither the current one nor the retiring one, and no copy was found in {Folder}. " +
-                    "No rule sells them. Sell them with 'Stonk.Worker positions close-all' (docs/holding-period.md 6.2).",
-                    owner[..Math.Min(12, owner.Length)], context.Symbol, string.IsNullOrWhiteSpace(_options.KeepDirectory) ? "(no keep folder)" : _options.KeepDirectory);
+                    "No rule sells them. {Orphan}Sell them sooner with 'Stonk.Worker positions close-all' (docs/holding-period.md 6.2).",
+                    owner[..Math.Min(12, owner.Length)], context.Symbol, string.IsNullOrWhiteSpace(_options.KeepDirectory) ? "(no keep folder)" : _options.KeepDirectory,
+                    _risk.OrphanHoldingMaxDays > 0 ? $"The server sells a multi-day one after {_risk.OrphanHoldingMaxDays} trading days (Risk:OrphanHoldingMaxDays). " : string.Empty);
             }
 
-            return null;
+            return OrphanSale(context, owner, "its rule cannot be found");
         }
 
         NoteUse(context, rule.Recipe);
         var signal = Guard(rule, context, await rule.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false));
-        return signal is { Side: OrderSide.Sell } ? signal : null; // a retiring rule buys nothing
+        if (signal is { Side: OrderSide.Sell })
+        {
+            return signal;
+        }
+
+        // A retiring rule with no exit at all never sells (6.2, 6): after OrphanHoldingMaxDays the server does.
+        return rule.Rule is BlockRule { NeverSells: true } && rule == _retiring
+            ? OrphanSale(context, owner, $"its rule (recipe {rule.Recipe.Id}) retired and has no exit")
+            : null; // a retiring rule buys nothing
+    }
+
+    /// <summary>
+    /// A multi-day holding no rule sells: counted on each trading day it is asked about, and sold at market once it has
+    /// been so on <see cref="RiskConfig.OrphanHoldingMaxDays"/> trading days after the first (docs/holding-period.md 6.2,
+    /// 6 and 7; H9). The sale takes the one order road like any rule's.
+    /// </summary>
+    private TradeSignal? OrphanSale(StrategyContext context, string owner, string why)
+    {
+        var maxDays = _risk.OrphanHoldingMaxDays;
+        if (maxDays <= 0 || context.Position is not { Quantity: > 0 } held || context.Holding is not { } style || style == HoldingStyle.SameDay)
+        {
+            return null;
+        }
+
+        var days = CountOrphanDay(owner, context.LastBar.Date);
+        if (days < maxDays || !_orphanSoldToday.Add(context.Symbol))
+        {
+            return null;
+        }
+
+        _logger.LogWarning(
+            "Recipe: selling {Quantity} {Symbol} at market: no rule sells this multi-day holding ({Why}) and it has been so for {Days} trading days (Risk:OrphanHoldingMaxDays = {Max}, docs/holding-period.md 6.2).",
+            held.Quantity, context.Symbol, why, days, maxDays);
+        return new TradeSignal(
+            context.Symbol, OrderSide.Sell, OrderType.Market, held.Quantity, null,
+            $"orphan-holding: no rule sells it ({why}) for {days} trading days", context.AsOf);
+    }
+
+    /// <summary>Notes that <paramref name="owner"/>'s holdings had no selling rule on <paramref name="date"/>; returns trading days since the first such day.</summary>
+    private int CountOrphanDay(string owner, DateOnly date)
+    {
+        var known = LoadOrphanDays();
+        if (!known.TryGetValue(owner, out var entry))
+        {
+            entry = new OrphanEntry(date, date, 0);
+        }
+        else if (date > entry.LastSeen)
+        {
+            entry = entry with { LastSeen = date, Days = entry.Days + 1 };
+        }
+        else
+        {
+            return entry.Days;
+        }
+
+        known[owner] = entry;
+        SaveOrphanDays(known);
+        return entry.Days;
+    }
+
+    /// <summary>Forgets the count of a recipe that holds nothing any more, so a later retirement counts from its own first day.</summary>
+    private void PruneOrphanDays(StrategyContext context)
+    {
+        var known = LoadOrphanDays();
+        var gone = known.Keys.Where(sha => !context.Balance.Positions.Any(p => p.Quantity > 0 && p.Recipe == sha)).ToList();
+        if (gone.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var sha in gone)
+        {
+            known.Remove(sha);
+        }
+
+        SaveOrphanDays(known);
+    }
+
+    private Dictionary<string, OrphanEntry> LoadOrphanDays()
+    {
+        if (_orphanDays is not null)
+        {
+            return _orphanDays;
+        }
+
+        _orphanDays = new Dictionary<string, OrphanEntry>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(_options.KeepDirectory))
+        {
+            return _orphanDays;
+        }
+
+        var path = Path.Combine(_options.KeepDirectory, OrphanFileName);
+        try
+        {
+            if (File.Exists(path)
+                && JsonSerializer.Deserialize<Dictionary<string, OrphanEntry>>(File.ReadAllText(path), OrphanJson) is { } read)
+            {
+                foreach (var (sha, entry) in read)
+                {
+                    if (IsSha(sha) && entry is not null)
+                    {
+                        _orphanDays[sha] = entry;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
+        {
+            _logger.LogWarning("Recipe: {File} could not be read ({Error}); days of holdings with no rule are counted again from today.", path, ex.Message);
+        }
+
+        return _orphanDays;
+    }
+
+    private void SaveOrphanDays(Dictionary<string, OrphanEntry> known)
+    {
+        if (string.IsNullOrWhiteSpace(_options.KeepDirectory))
+        {
+            return;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(_options.KeepDirectory);
+            var path = Path.Combine(_options.KeepDirectory, OrphanFileName);
+            var temporary = path + ".tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(known, OrphanJson));
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            _logger.LogWarning(
+                "Recipe: days of holdings with no rule could not be kept in {Folder} ({Error}); after a restart they are counted again.",
+                _options.KeepDirectory, ex.Message);
+        }
     }
 
     /// <summary>
@@ -475,6 +627,9 @@ public sealed class RecipeStrategy : ITradingStrategy
     /// <summary>Whether a format 3 rule still holds something, or asked to buy something today that may still fill.</summary>
     private bool OwnsOrBuying(Loaded loaded, StrategyContext context) =>
         Owns(loaded, context) || _boughtToday.Values.Any(b => b.Recipe == loaded.Recipe.Sha256);
+
+    /// <summary>When a recipe's holdings were first seen with no rule to sell them, the last day seen, and trading days seen since the first.</summary>
+    private sealed record OrphanEntry(DateOnly Since, DateOnly LastSeen, int Days);
 
     private static bool IsSha(string text) => text.Length == 64 && text.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 

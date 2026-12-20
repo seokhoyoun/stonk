@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Stonk.Worker.Status;
 
@@ -85,10 +86,58 @@ public sealed record StatusAccount(
     decimal? RealizedToday,
     string? LastBarTime,
     IReadOnlyList<StatusPosition> Positions,
-    string? Problem);
+    string? Problem)
+{
+    /// <summary>
+    /// The virtual account's multi-day holdings together (docs/holding-period.md 6.3, H9), or <c>null</c> (left out)
+    /// when there are none.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public StatusOvernight? Overnight { get; init; }
+}
+
+/// <summary>
+/// The multi-day holdings together, against the account's evaluation amount (평가금액), with the server's limits
+/// (<c>Risk:MaxOvernightExposurePercent</c>, <c>MaxHeldPositions</c>, <c>MaxPositionWeightPercent</c>; 0 = no limit).
+/// </summary>
+public sealed record StatusOvernight(
+    int Positions,
+    decimal Amount,
+    decimal? PercentOfEquity,
+    decimal LimitPercent,
+    int HeldPositions,
+    int HeldPositionsLimit,
+    decimal PositionWeightLimitPercent);
 
 /// <summary>A holding. <paramref name="Name"/>: the stock's name from the watchlist feed, or <c>null</c> when none is known (the page shows the code alone).</summary>
-public sealed record StatusPosition(string Symbol, string? Name, int Quantity, decimal AveragePrice, decimal? LastPrice);
+public sealed record StatusPosition(string Symbol, string? Name, int Quantity, decimal AveragePrice, decimal? LastPrice)
+{
+    // The fields below are set for a multi-day holding of the virtual account only (docs/holding-period.md 6.5, H9).
+
+    /// <summary>The trading day it was bought.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateOnly? BoughtOn { get; init; }
+
+    /// <summary>Trading days held (the buy day is 0), counted in the days the virtual account was opened.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? DaysHeld { get; init; }
+
+    /// <summary>The holding style's name in a recipe: <c>days</c>, <c>rebalance</c> or <c>open</c>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Holding { get; init; }
+
+    /// <summary>The first 12 characters of the SHA-256 of the recipe whose rule bought it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RecipeSha { get; init; }
+
+    /// <summary>Yesterday's close (adjusted), from which the day's profit and loss counts it; <c>null</c> on the buy day.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public decimal? PreviousClose { get; init; }
+
+    /// <summary>Trading days in a row up to yesterday with no minute bar (a halt: it cannot be sold); left out when 0.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? DaysWithoutBar { get; init; }
+}
 
 /// <summary>One of today's orders. <paramref name="Outcome"/>: the virtual outcome (<c>waiting</c>, <c>filled</c>, <c>lapsed</c>, <c>refused</c>) or the real order's state.</summary>
 public sealed record StatusOrder(

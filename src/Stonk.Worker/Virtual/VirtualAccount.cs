@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
+using Stonk.Core.Rules.Blocks;
 using Stonk.Core.Trading;
 using Stonk.Core.Trading.Simulation;
 using Stonk.Worker.Recipes;
@@ -54,8 +55,45 @@ public sealed record VirtualFillRecord(
     decimal CashAfter,
     decimal? NetPnL);
 
-/// <summary>A position the virtual account still holds.</summary>
-public sealed record VirtualPositionRecord(string Symbol, int Quantity, decimal AveragePrice, decimal? LastPrice);
+/// <summary>
+/// A position the virtual account still holds. The fields after <paramref name="LastPrice"/> are written for a multi-day
+/// holding only (docs/holding-period.md 6.5, H9); a same-day holding is written as before.
+/// </summary>
+public sealed record VirtualPositionRecord(string Symbol, int Quantity, decimal AveragePrice, decimal? LastPrice)
+{
+    /// <summary>The trading day it was bought, when known.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateOnly? BoughtOn { get; init; }
+
+    /// <summary>Trading days held (the buy day is 0), counted in the days the virtual account was opened.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? DaysHeld { get; init; }
+
+    /// <summary>The holding style's name in a recipe (<c>days</c>, <c>rebalance</c>, <c>open</c>).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Holding { get; init; }
+
+    /// <summary>The SHA-256 of the format 3 recipe whose rule bought it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Recipe { get; init; }
+
+    /// <summary>The price the day's profit and loss counts it from: yesterday's close (adjusted), or <c>null</c> for one bought today.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public decimal? PreviousClose { get; init; }
+
+    /// <summary>(last price − average price) × quantity.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public decimal? UnrealizedPnL { get; init; }
+
+    /// <summary>Trading days in a row up to yesterday with no minute bar (a halt: it cannot be sold); 0 when it traded.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? DaysWithoutBar { get; init; }
+}
+
+/// <summary>The multi-day holdings carried over night at the end of a virtual day (docs/holding-period.md 6.1, 6.3, H9).</summary>
+/// <param name="Amount">Their value at the last prices.</param>
+/// <param name="PercentOfEquity">That value as a percentage of the end equity (평가금액).</param>
+public sealed record VirtualOvernightRecord(int Positions, decimal Amount, decimal PercentOfEquity);
 
 /// <summary>A factor day applied to a virtual position carried into a new day (docs/holding-period.md 6.5).</summary>
 /// <param name="CashInLieu">Virtual cash paid for the fractions of a share, at the base price.</param>
@@ -140,7 +178,12 @@ public sealed record VirtualDayResult(
     IReadOnlyList<VirtualOrderRecord> OrderList,
     IReadOnlyList<VirtualFillRecord> Fills,
     IReadOnlyList<VirtualPositionRecord> PositionsLeft,
-    VirtualSettingsRecord Settings);
+    VirtualSettingsRecord Settings)
+{
+    /// <summary>The multi-day holdings carried over night, or <c>null</c> (left out) when there are none (H9).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public VirtualOvernightRecord? Overnight { get; init; }
+}
 
 /// <summary>
 /// The virtual account of the live worker: what would have happened to the orders
@@ -168,8 +211,12 @@ public sealed class VirtualAccount : IRecipeUseLog
     public const string StateFileName = "virtual-state.json";
     public const string ResultFilePrefix = "virtual-result-";
     public const string ResultKind = "stonk-virtual-day";
-    /// <summary>2: the result names the recipes the day was traded by (<see cref="VirtualDayResult.Recipes"/>).</summary>
-    public const int SchemaVersion = 2;
+    /// <summary>
+    /// 2: the result names the recipes the day was traded by (<see cref="VirtualDayResult.Recipes"/>).
+    /// 3: a multi-day position left has its holding fields (<see cref="VirtualPositionRecord"/>), and the day its
+    /// overnight exposure (<see cref="VirtualDayResult.Overnight"/>), both only when there is a multi-day holding (H9).
+    /// </summary>
+    public const int SchemaVersion = 3;
 
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
@@ -782,10 +829,13 @@ public sealed class VirtualAccount : IRecipeUseLog
         state.DayClosed = true;
 
         var multiDay = MultiDaySymbols(account);
+        VirtualOvernightRecord? overnightRecord = null;
         if (multiDay.Count > 0)
         {
             var overnight = account.Positions.Where(p => multiDay.Contains(p.Symbol)).ToList();
             var exposure = overnight.Sum(p => (account.LastPriceOf(p.Symbol) ?? p.AveragePrice) * p.Quantity);
+            overnightRecord = new VirtualOvernightRecord(
+                overnight.Count, exposure, account.Equity == 0m ? 0m : decimal.Round(exposure / account.Equity * 100m, 2));
             _logger.LogInformation(
                 "[VIRTUAL] Holding overnight: {Count} position(s), exposure={Exposure}% of equity ({Amount} won): [{Positions}]. Multi-day holdings are kept (docs/holding-period.md 6.1).",
                 overnight.Count,
@@ -817,9 +867,7 @@ public sealed class VirtualAccount : IRecipeUseLog
                 Lapsed: orders.Count(o => o.Outcome == "lapsed")),
             OrderList: orders.ToList(),
             Fills: fills.ToList(),
-            PositionsLeft: account.Positions
-                .Select(p => new VirtualPositionRecord(p.Symbol, p.Quantity, p.AveragePrice, account.LastPriceOf(p.Symbol)))
-                .ToList(),
+            PositionsLeft: PositionRecords(account),
             Settings: new VirtualSettingsRecord(
                 _options.Costs.CommissionRate,
                 _options.Costs.SellTaxRate,
@@ -827,7 +875,10 @@ public sealed class VirtualAccount : IRecipeUseLog
                 _options.Fills.SpreadTicks,
                 _options.Fills.SlippageTicks,
                 _options.ProceedsUse,
-                _session.EffectiveFlattenTime));
+                _session.EffectiveFlattenTime))
+        {
+            Overnight = overnightRecord
+        };
 
         Save();
         var path = WriteResult(result);
@@ -848,6 +899,31 @@ public sealed class VirtualAccount : IRecipeUseLog
             Describe(account.Positions),
             path ?? "(not written)");
         return result;
+    }
+
+    /// <summary>The positions left, with the holding fields of the multi-day ones (H9).</summary>
+    private static List<VirtualPositionRecord> PositionRecords(SimulatedAccount account)
+    {
+        var balance = account.BuildBalance(DateTimeOffset.MinValue).Positions.ToDictionary(p => p.Symbol, StringComparer.Ordinal);
+        return account.Positions.Select(p =>
+        {
+            var record = new VirtualPositionRecord(p.Symbol, p.Quantity, p.AveragePrice, account.LastPriceOf(p.Symbol));
+            if (!balance.TryGetValue(p.Symbol, out var position) || position.Holding is not { } style || style == HoldingStyle.SameDay)
+            {
+                return record;
+            }
+
+            return record with
+            {
+                BoughtOn = position.BoughtOn,
+                DaysHeld = position.DaysHeld,
+                Holding = HoldingCatalog.NameOf(style),
+                Recipe = position.Recipe,
+                PreviousClose = position.PreviousClose,
+                UnrealizedPnL = position.UnrealizedPnL,
+                DaysWithoutBar = position.DaysWithoutBar
+            };
+        }).ToList();
     }
 
     private void Record(IEnumerable<SimulatedOutcome> outcomes)

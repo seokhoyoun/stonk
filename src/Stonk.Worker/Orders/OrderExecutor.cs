@@ -156,7 +156,7 @@ public sealed class OrderExecutor
         }
 
         // 1. RiskGuard, exactly as the backtest calls it.
-        var risk = _riskGuard.EvaluateOrder(request, referencePrice, balance.RealizedPnL ?? 0m, balance.UnrealizedPnL);
+        var risk = _riskGuard.EvaluateOrder(request, referencePrice, balance);
         if (!risk.IsAllowed)
         {
             _logger.LogWarning(

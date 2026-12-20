@@ -177,6 +177,29 @@ export function holdingsTotal(positions) {
   return { value, profit, percent: cost > 0 ? (profit / cost) * 100 : null };
 }
 
+/** A holding's style as a brokerage would say it, with "거래정지 N일째 · 매도 불가" when it had no trades (docs/holding-period.md 6.4). */
+export function holdingStyleText(position) {
+  const names = { days: "기간 보유", rebalance: "리밸런싱", open: "기한 없음" };
+  const style = position.holding ? names[position.holding] ?? String(position.holding) : "당일";
+  const halted = num(position.daysWithoutBar);
+  return halted ? `${style} · 거래정지 ${won.format(halted)}일째 · 매도 불가` : style;
+}
+
+/** One line on the multi-day holdings together against the evaluation amount and the server's limits, or null. */
+function overnightLine(doc, overnight) {
+  if (!overnight) return null;
+  const percent = num(overnight.percentOfEquity);
+  const limit = num(overnight.limitPercent);
+  const over = percent !== null && limit !== null && limit > 0 && percent > limit;
+  const parts = [
+    `익일 이월 보유 ${won.format(overnight.positions)}종목 · 평가금액 ${money(overnight.amount)}`,
+    percent === null ? null : ` (총평가금액의 ${percentText(percent).replace(/^\+/, "")}${limit ? ` · 한도 ${price.format(limit)}%` : ""})`,
+    num(overnight.heldPositionsLimit) ? ` · 보유 종목 수 ${won.format(overnight.heldPositions)}/${won.format(overnight.heldPositionsLimit)}` : null,
+    num(overnight.positionWeightLimitPercent) ? ` · 종목당 비중 한도 ${price.format(overnight.positionWeightLimitPercent)}%` : null,
+  ].filter(Boolean);
+  return el(doc, "p", { class: over ? "warn note" : "note" }, parts.join(""));
+}
+
 export function percentText(value) {
   const n = num(value);
   if (n === null) return "-";
@@ -1083,13 +1106,18 @@ export function render(snapshot, root, now = new Date(), options = {}) {
     value: { key: "value", head: "평가금액", num: true, cell: (p) => money(valuation(p).value), sort: (p) => valuation(p).value },
     profit: { key: "profit", head: "평가손익", num: true, cell: (p) => [signedMoney(valuation(p).profit), tone(valuation(p).profit)], sort: (p) => valuation(p).profit },
     percent: { key: "percent", head: "수익률(%)", num: true, cell: (p) => [percentText(valuation(p).percent), tone(valuation(p).percent)], sort: (p) => valuation(p).percent },
+    // Multi-day holdings only (docs/holding-period.md 6.5): shown when the account holds one, so a same-day day looks as before.
+    style: { key: "style", head: "보유 방식", cell: (p) => [holdingStyleText(p), num(p.daysWithoutBar) ? "warn" : null], sort: (p) => String(p.holding ?? "") },
+    bought: { key: "bought", head: "매수일", cell: (p) => p.boughtOn ?? "-", sort: (p) => String(p.boughtOn ?? "") },
+    days: { key: "days", head: "보유일수", num: true, cell: (p) => (num(p.daysHeld) === null ? "-" : `${won.format(p.daysHeld)}일`), sort: (p) => num(p.daysHeld) },
+    previous: { key: "previous", head: "전일종가", num: true, cell: (p) => priceText(p.previousClose), sort: (p) => num(p.previousClose) },
   };
   // On a phone the result columns come right after the stock (as a brokerage app's 잔고 screen), so
   // they are in view without pushing the table sideways; on a wide column the statement order.
   const holdingColumns = (todayColumn < 600
     ? ["stock", "profit", "percent", "value", "quantity", "average", "last"]
     : ["stock", "quantity", "average", "last", "value", "profit", "percent"]
-  ).map((k) => col[k]);
+  ).concat((a.positions || []).some((p) => p.holding) ? ["style", "bought", "days", "previous"] : []).map((k) => col[k]);
   const positions = a.positions || [];
   const accountLine = [
     a.virtual ? el(doc, "span", null, "가상 계좌 (DryRun, 실제 계좌 아님)") : el(doc, "span", { class: "real" }, "실제 계좌 (이 프로그램의 주문 기록 기준, 직접 매수한 종목 제외)"),
@@ -1103,6 +1131,7 @@ export function render(snapshot, root, now = new Date(), options = {}) {
     headed(doc, "Holdings", positions.length ? `${positions.length}종목` : null),
     el(doc, "p", { class: "note" }, accountLine),
     a.problem ? el(doc, "p", { class: "warn note" }, a.problem) : null,
+    overnightLine(doc, a.overnight),
     grid(doc, {
       columns: holdingColumns,
       items: positions,

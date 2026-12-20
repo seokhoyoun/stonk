@@ -193,6 +193,12 @@ public sealed class BlockRule : ITradingStrategy
     /// <summary>The rank exit, or <c>null</c>.</summary>
     public int? ExitRank { get; }
 
+    /// <summary>
+    /// True for an <c>open</c> holding with no multi-day exit at all: the rule never sells what it bought (docs/holding-period.md
+    /// 4.3, 6.2). When such a rule retires, the server sells its holdings after <c>Risk:OrphanHoldingMaxDays</c> (H9).
+    /// </summary>
+    public bool NeverSells => Holding is { Kind: HoldingStyle.Open } && _holdingExits.Count == 0;
+
     public string Name => Settings.NameFor(BlockCatalog.RuleType);
 
     public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default)

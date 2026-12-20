@@ -188,12 +188,9 @@ public sealed class StatusSnapshotTests : IDisposable
         Assert.DoesNotContain(_root, json, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
-    public void EveryFieldName_IsOnTheAllowList()
-    {
-        // The snapshot's fields, all of them. A new field is added here on purpose, after
-        // asking whether the page should show it (docs/dashboard.md, "보이지 않는 것").
-        string[] allowed =
+    // The snapshot's fields, all of them. A new field is added here on purpose, after
+    // asking whether the page should show it (docs/dashboard.md, "보이지 않는 것").
+    private static readonly string[] AllowedFields =
         [
             "kind", "schemaVersion", "generatedAt", "trigger", "intervalSeconds",
             "worker", "version", "commit", "startedAt",
@@ -205,8 +202,16 @@ public sealed class StatusSnapshotTests : IDisposable
             "orders", "decidedAt", "side", "type", "price", "purpose", "outcome", "filledQuantity", "filledAmount",
             "fills", "time", "amount", "commission", "tax", "netPnL",
             "days", "note", "list", "realizedPnL", "startEquity", "endEquity", "endCash",
-            "ordersSubmitted", "ordersFilled", "ordersLapsed", "ordersRefused", "positionsLeft", "recipeIds"
+            "ordersSubmitted", "ordersFilled", "ordersLapsed", "ordersRefused", "positionsLeft", "recipeIds",
+            // A multi-day holding of the virtual account (docs/holding-period.md 6.5, H9).
+            "boughtOn", "daysHeld", "holding", "recipeSha", "previousClose", "daysWithoutBar",
+            "overnight", "percentOfEquity", "limitPercent", "heldPositions", "heldPositionsLimit", "positionWeightLimitPercent"
         ];
+
+    [Fact]
+    public void EveryFieldName_IsOnTheAllowList()
+    {
+        string[] allowed = AllowedFields;
 
         var time = FakeTimeProvider.FromKst(2026, 12, 22, 10, 5);
         WriteFeed(("000002", "예시상사"));
@@ -232,6 +237,49 @@ public sealed class StatusSnapshotTests : IDisposable
         var days = root.GetProperty("days");
         Assert.True(days.GetProperty("virtual").GetBoolean());
         Assert.Equal("2026-12-21", days.GetProperty("list")[0].GetProperty("date").GetString());
+    }
+
+    [Fact]
+    public void AMultiDayVirtualHolding_ShowsItsBuyDayDaysHeldYesterdaysCloseAndStyle_AndTheOvernightLine_AllOnTheAllowList()
+    {
+        var time = FakeTimeProvider.FromKst(2026, 12, 21, 9, 1, 5);
+        using var provider = Build(Settings(dryRun: true), time);
+        var account = provider.GetRequiredService<VirtualAccount>();
+        var monday = Tuesday.AddDays(-1);
+        var sha = new string('a', 64);
+        account.OpenDay(monday);
+        account.OnBars([BacktestTestKit.Flat("000001", monday, "09:00", 10_000m), BacktestTestKit.Flat("000003", monday, "09:00", 5_000m)]);
+        Assert.True(account.Submit(new OrderRequest("000001", OrderSide.Buy, OrderType.Market, 30, 0m, "ex-1", "made-up") { Holding = HoldingStyle.Days, Recipe = sha }, OrderPurpose.Signal, time.GetUtcNow()).Accepted);
+        Assert.True(account.Submit(new OrderRequest("000003", OrderSide.Buy, OrderType.Market, 10, 0m, "ex-3", "made-up"), OrderPurpose.Signal, time.GetUtcNow()).Accepted);
+        time.SetKst(2026, 12, 21, 9, 2, 5);
+        account.OnBars([BacktestTestKit.Flat("000001", monday, "09:01", 10_000m), BacktestTestKit.Flat("000003", monday, "09:01", 5_000m)]);
+        account.OnBars([BacktestTestKit.Flat("000001", monday, "15:29", 10_200m)]);
+        time.SetKst(2026, 12, 21, 16, 0, 0);
+        Assert.NotNull(account.CloseDayIfOver()); // the same-day 000003 is sold at its last close, 000001 is carried
+
+        time.SetKst(2026, 12, 22, 9, 1, 5);
+        account.OpenDay(Tuesday);
+        account.OnBars([BacktestTestKit.Flat("000001", Tuesday, "09:00", 10_100m)]);
+        using var document = JsonDocument.Parse(SnapshotJson(provider));
+
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        Collect(document.RootElement, names, insideFreeForm: false);
+        Assert.Empty(names.Except(AllowedFields));
+
+        var position = Assert.Single(document.RootElement.GetProperty("account").GetProperty("positions").EnumerateArray());
+        Assert.Equal("2026-12-21", position.GetProperty("boughtOn").GetString());
+        Assert.Equal(1, position.GetProperty("daysHeld").GetInt32());
+        Assert.Equal("days", position.GetProperty("holding").GetString());
+        Assert.Equal(sha[..12], position.GetProperty("recipeSha").GetString());
+        Assert.Equal(10_200m, position.GetProperty("previousClose").GetDecimal());
+        Assert.False(position.TryGetProperty("daysWithoutBar", out _)); // it traded yesterday
+
+        var overnight = document.RootElement.GetProperty("account").GetProperty("overnight");
+        Assert.Equal(1, overnight.GetProperty("positions").GetInt32());
+        Assert.Equal(303_000m, overnight.GetProperty("amount").GetDecimal());
+        Assert.Equal(100m, overnight.GetProperty("limitPercent").GetDecimal());
+        Assert.Equal(30, overnight.GetProperty("heldPositionsLimit").GetInt32());
+        Assert.Equal(10m, overnight.GetProperty("positionWeightLimitPercent").GetDecimal());
     }
 
     [Fact]

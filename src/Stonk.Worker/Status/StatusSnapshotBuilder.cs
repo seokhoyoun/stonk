@@ -6,6 +6,7 @@ using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
+using Stonk.Core.Rules.Blocks;
 using Stonk.Core.Trading;
 using Stonk.Core.Trading.Simulation;
 using Stonk.Worker.Recipes;
@@ -264,13 +265,36 @@ public sealed class StatusSnapshotBuilder
         }
 
         var lastBar = account.LastBarTimesToday.Count == 0 ? (TimeOnly?)null : account.LastBarTimesToday.Values.Max();
+        var holdings = (account.Holdings ?? []).Where(h => h is not null).GroupBy(h => h.Symbol, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Last(), StringComparer.Ordinal);
+        var carried = account.Carried ?? [];
         var positions = account.Positions
             .Where(p => p.Quantity > 0)
             .OrderBy(p => p.Symbol, StringComparer.Ordinal)
-            .Select(p => new StatusPosition(p.Symbol, name(p.Symbol), p.Quantity, decimal.Round(p.AveragePrice, 2), account.LastPrices.TryGetValue(p.Symbol, out var last) ? last : null))
+            .Select(p =>
+            {
+                var position = new StatusPosition(p.Symbol, name(p.Symbol), p.Quantity, decimal.Round(p.AveragePrice, 2), account.LastPrices.TryGetValue(p.Symbol, out var last) ? last : null);
+                if (!holdings.TryGetValue(p.Symbol, out var holding) || holding.Style == HoldingStyle.SameDay)
+                {
+                    return position; // a same-day holding is shown as before
+                }
+
+                carried.TryGetValue(p.Symbol, out var day);
+                return position with
+                {
+                    BoughtOn = holding.BoughtOn,
+                    DaysHeld = day?.DaysHeld ?? 0,
+                    Holding = HoldingCatalog.NameOf(holding.Style),
+                    RecipeSha = holding.Recipe is { Length: >= 12 } sha ? sha[..12] : null,
+                    PreviousClose = day is null ? null : decimal.Round(day.PreviousClose, 2),
+                    DaysWithoutBar = day is { DaysWithoutBar: > 0 } ? day.DaysWithoutBar : null
+                };
+            })
             .ToList();
         var status = new StatusAccount(
-            true, "virtual-account", state.Day, state.DayClosed, account.InitialCash, account.Cash, account.RealizedToday, Clock(lastBar), positions, null);
+            true, "virtual-account", state.Day, state.DayClosed, account.InitialCash, account.Cash, account.RealizedToday, Clock(lastBar), positions, null)
+        {
+            Overnight = Overnight(account, positions)
+        };
 
         var orders = state.Orders
             .Select(o => new StatusOrder(
@@ -280,6 +304,29 @@ public sealed class StatusSnapshotBuilder
             .Select(f => new StatusFill(true, Clock(f.Time)!, f.Symbol, name(f.Symbol), f.Side.ToString(), f.Quantity, f.Price, f.Amount, f.Commission, f.Tax, f.NetPnL))
             .ToList();
         return (status, orders, fills);
+    }
+
+    /// <summary>The multi-day holdings together against the evaluation amount, or <c>null</c> when there are none (H9).</summary>
+    private StatusOvernight? Overnight(SimulatedAccountState account, IReadOnlyList<StatusPosition> positions)
+    {
+        var multiDay = positions.Where(p => p.Holding is not null).ToList();
+        if (multiDay.Count == 0)
+        {
+            return null;
+        }
+
+        var amount = multiDay.Sum(p => (p.LastPrice ?? p.AveragePrice) * p.Quantity);
+        var equity = account.Cash + account.UnsettledProceeds
+                     + (account.PendingDividends ?? []).Where(d => account.DividendDay is { } day && d.RecognizedOn <= day).Sum(d => d.NetAmount)
+                     + positions.Sum(p => (p.LastPrice ?? p.AveragePrice) * p.Quantity);
+        return new StatusOvernight(
+            multiDay.Count,
+            amount,
+            equity <= 0m ? null : decimal.Round(amount / equity * 100m, 2),
+            _risk.MaxOvernightExposurePercent,
+            positions.Count,
+            _risk.MaxHeldPositions,
+            _risk.MaxPositionWeightPercent);
     }
 
     private List<StatusDay> VirtualDays()

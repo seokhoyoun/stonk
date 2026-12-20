@@ -93,7 +93,11 @@ Stonk.sln
 | `VirtualTrading:InitialCash` (`VirtualTrading__InitialCash`) | `10000000` | DryRun일 때 보내지 않은 주문을 실제 분봉으로 가상 체결하는 가상 계좌의 시작 현금. 중립적인 기본값이니 서버에서 정합니다. DryRun이 꺼져 있으면 쓰지 않습니다 ([가상 체결](docs/architecture.md#가상-체결-dryrun)) |
 | `Risk:TradingEnabled` | `true` | `false` 설정 시 모든 주문 즉시 차단 (킬 스위치) |
 | `Risk:MaxSingleOrderAmount` | `1,000,000` | 단일 주문 최대 금액 제한 (KRW) |
-| `Risk:MaxDailyLoss` | `100,000` | 일일 실현+평가 손실 한도 (KRW) |
+| `Risk:MaxDailyLoss` | `100,000` | 일일 손실 한도 (KRW): 오늘 실현손익 + 평가손익. 날을 넘긴 보유는 전일 종가 대비로 셉니다 ([보유 기간 6.3](docs/holding-period.md#63-리스크-가드-밤을-넘기는-보유의-한도)) |
+| `Risk:MaxHeldPositions` | `30` | 보유 종목 수 한도. 여러 날 보유의 매수만 막고 매도는 막지 않습니다 |
+| `Risk:MaxPositionWeightPercent` | `10` | 여러 날 보유 매수 뒤 한 종목이 총평가금액에서 차지할 수 있는 비중(%) |
+| `Risk:MaxOvernightExposurePercent` | `100` | 여러 날 보유 매수 뒤 익일 이월 보유 합계가 총평가금액에서 차지할 수 있는 비중(%). DryRun 동안 100 |
+| `Risk:OrphanHoldingMaxDays` | `20` | 파는 규칙이 없는 여러 날 보유(규칙을 잃었거나, 물러난 규칙에 청산이 없음)를 서버가 파는 거래일 수 |
 | `Risk:DuplicateOrderCooldown` | `00:00:10` | 동일 종목/매수·매도 방향 중복 주문 방지 시간 |
 
 - 토스증권에는 모의투자 서버가 없으므로 워커의 시작 로그는 언제나 `Mode=LIVE`입니다. 주문이 나가는지는 같은 줄의 `DryRun=True/False`가 말합니다.

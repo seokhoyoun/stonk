@@ -123,7 +123,7 @@ public sealed partial class VirtualFillTests
             Assert.Equal(recipe.Numbers, used.Numbers);
             Assert.Equal(new TimeOnly(9, 0), used.FirstBar);
             var written = Stonk.Worker.Virtual.VirtualAccount.ReadResult(loop.Orders.Virtual.ResultPath(Wednesday)!);
-            Assert.Equal(2, written.SchemaVersion);
+            Assert.Equal(3, written.SchemaVersion);
             Assert.Equal(recipe.Sha256, Assert.Single(written.Recipes!).Sha256);
         }
         finally

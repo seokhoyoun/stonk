@@ -16,4 +16,22 @@ public sealed record AccountBalance(
     decimal? RealizedPnL,
     decimal UnrealizedPnL,
     IReadOnlyList<Position> Positions,
-    DateTimeOffset RetrievedAt);
+    DateTimeOffset RetrievedAt)
+{
+    /// <summary>
+    /// The part of <see cref="RealizedPnL"/> + <see cref="UnrealizedPnL"/> that was earned before today: the gains or
+    /// losses of multi-day holdings carried into the day, up to yesterday's close (docs/holding-period.md 6.3, H9). 0 with
+    /// same-day holdings only, and for a broker's balance. Today's profit and loss for the daily loss limit is
+    /// <see cref="RealizedPnL"/> + <see cref="UnrealizedPnL"/> − this.
+    /// </summary>
+    public decimal PnLBeforeToday { get; init; }
+
+    /// <summary>
+    /// Buys sent but not filled yet, or <c>null</c> when there are none or they are not known (a broker's balance).
+    /// RiskGuard counts them with the holdings for the limits of multi-day buys (H9).
+    /// </summary>
+    public IReadOnlyList<PendingBuy>? PendingBuys { get; init; }
+}
+
+/// <summary>A buy that has not filled yet: its symbol, the amount set aside for it, and the holding style it opens.</summary>
+public sealed record PendingBuy(string Symbol, decimal Amount, HoldingStyle Holding);

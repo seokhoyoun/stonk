@@ -147,7 +147,11 @@ public sealed class BacktestEngine
             RealizedPnL: account.RealizedToday,
             UnrealizedPnL: 0m,
             Positions: NoPositions,
-            RetrievedAt: retrievedAt);
+            RetrievedAt: retrievedAt)
+        {
+            PnLBeforeToday = account.PnLBeforeToday,
+            PendingBuys = account.PendingBuys()
+        };
     }
 
     private sealed class SessionAccumulator(int capacity)
@@ -691,7 +695,7 @@ public sealed class BacktestEngine
         {
             // Same call, same arguments as the live loop. The simulated account always
             // knows its realized profit and loss, so the fallback never applies here.
-            var risk = _riskGuard.EvaluateOrder(request, riskReferencePrice, balance.RealizedPnL ?? 0m, balance.UnrealizedPnL);
+            var risk = _riskGuard.EvaluateOrder(request, riskReferencePrice, balance);
             if (!risk.IsAllowed)
             {
                 Reject(date, closeTime, request, RejectionStage.RiskGuard, risk.RejectionReason ?? "Rejected by RiskGuard.");
