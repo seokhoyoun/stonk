@@ -27,4 +27,14 @@ public enum HoldingStyle
 /// before buy dates were kept). Buying more of a held symbol keeps the first day.
 /// </param>
 /// <param name="Style">The holding style of the buy that opened the holding.</param>
-public sealed record HoldingInfo(string Symbol, DateOnly? BoughtOn, HoldingStyle Style = HoldingStyle.SameDay);
+/// <param name="Recipe">
+/// The SHA-256 of the recipe file whose rule opened the holding (docs/holding-period.md 6.1, 6.2), or <c>null</c> when it
+/// is not known: a recipe of format 1 or 2, a holding recorded before H8, a buy no recipe made. Only a format 3 recipe
+/// tags its buys, so the files written for formats 1 and 2 stay as they were.
+/// </param>
+public sealed record HoldingInfo(
+    string Symbol,
+    DateOnly? BoughtOn,
+    HoldingStyle Style = HoldingStyle.SameDay,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Recipe = null);

@@ -1,0 +1,20 @@
+{
+  "kind": "stonk-recipe",
+  "formatVersion": 3,
+  "id": "example-swing-breakout-0001",
+  "createdAt": "2026-12-28T18:00:00+09:00",
+  "validFrom": "2027-01-04",
+  "validTo": "2027-03-31",
+  "rule": {
+    "type": "blocks",
+    "holding": {
+      "kind": "days",
+      "numbers": { "maxHoldDays": 5, "decisionMinute": 30, "targetPositions": 5 }
+    },
+    "entry": [ { "block": "daily-breakout", "numbers": { "lookbackDays": 20 } } ],
+    "exit": {
+      "numbers": { "stopLossPercent": 8.0 }
+    }
+  },
+  "evidence": { "note": "EXAMPLE ONLY, made-up numbers: a 20-day closing breakout held at most 5 trading days (docs/holding-period.md 4.1, docs/recipes.md). Never tested on any data." }
+}

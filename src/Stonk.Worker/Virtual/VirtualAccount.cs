@@ -364,15 +364,32 @@ public sealed class VirtualAccount : IRecipeUseLog
             };
             Save();
 
-            var positions = _account.Positions;
-            if (positions.Count > 0)
+            // A same-day holding carried over is a leftover the flatten sells today; a multi-day one is meant to be carried
+            // (docs/holding-period.md 6.1, 6.5).
+            var multiDay = MultiDaySymbols(_account);
+            var sameDay = _account.Positions.Where(p => !multiDay.Contains(p.Symbol)).ToList();
+            if (sameDay.Count > 0)
             {
                 _logger.LogWarning(
                     "[VIRTUAL] Virtual positions carried into {Date:yyyy-MM-dd}: [{Positions}]. Today's flatten sells them.",
-                    marketDate, Describe(positions));
+                    marketDate, Describe(sameDay));
+            }
+
+            var carried = _account.Positions.Where(p => multiDay.Contains(p.Symbol)).ToList();
+            if (carried.Count > 0)
+            {
+                _logger.LogInformation(
+                    "[VIRTUAL] Multi-day virtual holdings carried into {Date:yyyy-MM-dd}: [{Positions}]. They are kept; the rule that bought them sells them.",
+                    marketDate, Describe(carried));
             }
         }
     }
+
+    /// <summary>The symbols of the account's holdings of a multi-day style (docs/holding-period.md 4.1).</summary>
+    private static HashSet<string> MultiDaySymbols(SimulatedAccount account) => account.Holdings
+        .Where(h => h.Style != HoldingStyle.SameDay)
+        .Select(h => h.Symbol)
+        .ToHashSet(StringComparer.Ordinal);
 
     /// <summary>
     /// When and how each virtual position was bought (docs/holding-period.md H5). Virtual accounts saved before H5
@@ -631,7 +648,10 @@ public sealed class VirtualAccount : IRecipeUseLog
             }
             else
             {
-                refusal = _account.Submit(request, date, signalTime, out _, isFlatten: purpose == OrderPurpose.Flatten);
+                refusal = _account.Submit(
+                    request, date, signalTime, out _, isFlatten: purpose == OrderPurpose.Flatten,
+                    holding: request.Side == OrderSide.Buy ? request.Holding : HoldingStyle.SameDay,
+                    recipe: request.Side == OrderSide.Buy ? request.Recipe : null);
             }
 
             if (_state is not null && _state.Day == date)
@@ -756,8 +776,23 @@ public sealed class VirtualAccount : IRecipeUseLog
     {
         var state = _state!;
         var account = _account!;
-        Record(account.CloseDay(state.Day, _session.MarketCloseTime, _session.FlattenBeforeClose));
+        // Only the same-day holdings are sold at the last close; a multi-day one is carried (docs/holding-period.md 6.1).
+        // With nothing but same-day holdings this is the flatten it always was.
+        Record(account.CloseDay(state.Day, _session.MarketCloseTime, _session.FlattenBeforeClose, sameDayOnly: true));
         state.DayClosed = true;
+
+        var multiDay = MultiDaySymbols(account);
+        if (multiDay.Count > 0)
+        {
+            var overnight = account.Positions.Where(p => multiDay.Contains(p.Symbol)).ToList();
+            var exposure = overnight.Sum(p => (account.LastPriceOf(p.Symbol) ?? p.AveragePrice) * p.Quantity);
+            _logger.LogInformation(
+                "[VIRTUAL] Holding overnight: {Count} position(s), exposure={Exposure}% of equity ({Amount} won): [{Positions}]. Multi-day holdings are kept (docs/holding-period.md 6.1).",
+                overnight.Count,
+                account.Equity == 0m ? "0" : (exposure / account.Equity * 100m).ToString("0.#", CultureInfo.InvariantCulture),
+                Money(exposure),
+                Describe(overnight));
+        }
 
         var orders = state.Orders;
         var fills = state.Fills;

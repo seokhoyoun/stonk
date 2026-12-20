@@ -59,6 +59,13 @@ public sealed record StrategyContext(
     public HoldingStyle? Holding { get; init; }
 
     /// <summary>
+    /// The SHA-256 of the format 3 recipe whose rule bought the holding in <see cref="Symbol"/> (docs/holding-period.md 6.2),
+    /// or <c>null</c> when nothing is held or it is not known. The worker's recipe strategy uses it to hand a holding to
+    /// the rule that bought it; no rule reads it.
+    /// </summary>
+    public string? HoldingRecipe { get; init; }
+
+    /// <summary>
     /// The holding's average purchase price additionally adjusted by known cash-dividend factors since <see cref="BoughtOn"/>
     /// (docs/holding-period.md 5.6), for multi-day stop-loss and take-profit checks so ex-dividend drops are not treated
     /// as losses. <c>null</c> when nothing is held.

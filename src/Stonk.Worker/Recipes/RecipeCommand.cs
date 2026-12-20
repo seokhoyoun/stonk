@@ -64,7 +64,7 @@ public static class RecipeCommand
                 TimeZoneInfo.ConvertTime(time.GetUtcNow(), MarketTimeZone.Resolve(risk.MarketSession.TimeZoneId)).DateTime);
 
             output.WriteLine($"레시피 파일: {(string.IsNullOrWhiteSpace(path) ? "(설정 없음: Recipes__FilePath)" : path)}");
-            var read = RecipeFile.Read(path);
+            var read = RecipeFile.Read(path, acceptHoldingFormat: true);
             if (read.Recipe is not { } recipe)
             {
                 output.WriteLine($"쓸 수 없음: {read.Problem}");
@@ -74,7 +74,31 @@ public static class RecipeCommand
 
             output.WriteLine($"읽음: {recipe.Describe()}");
             var buy = RuleSettings.FromRisk(risk).BudgetPerBuy.ToString("N0", CultureInfo.InvariantCulture);
-            output.WriteLine($"매수 한 번의 크기: Risk:MaxSingleOrderAmount ({buy}원)와 주문 가능 현금 가운데 작은 쪽. 레시피가 정하지 않습니다.");
+            if (recipe.Blocks?.Holding is { } holding)
+            {
+                output.WriteLine(holding.TargetPositions is { } target
+                    ? $"매수 한 번의 크기: Risk:MaxSingleOrderAmount ({buy}원), 주문 가능 현금, 평가 금액 ÷ targetPositions({target}) 가운데 가장 작은 쪽."
+                    : $"매수 한 번의 크기: Risk:MaxSingleOrderAmount ({buy}원)와 주문 가능 현금 가운데 작은 쪽. 레시피가 정하지 않습니다.");
+                if (holding.IsMultiDay)
+                {
+                    output.WriteLine("형식 3, 여러 날 보유: 15:15 정리는 이 규칙이 산 것을 팔지 않습니다. 규칙 자신의 청산으로 팔거나, 'Stonk.Worker positions close-all'로 모두 팝니다.");
+                }
+
+                var market = services.GetService<IOptions<Stonk.Worker.MarketData.MarketDataOptions>>()?.Value;
+                if (market is { DailyBarsEnabled: false })
+                {
+                    output.WriteLine("주의: MarketData__DailyBarsEnabled가 꺼져 있어 일봉이 없습니다. 일봉 블록은 거짓이고, 날을 넘기는 청산(손절, 목표 수익, 보유 일수 등)은 판단하지 못합니다.");
+                }
+
+                if (market is { PreviousCloseBasePriceEnabled: true, BasePriceEstimateEnabled: false })
+                {
+                    output.WriteLine("주의: 기준가 스위치가 켜져 있고 아침 추정이 꺼져 있어, 계수 표가 덮지 않는 날은 기준가를 모릅니다. 그날 일봉으로 판단하는 매수·청산은 건너뜁니다.");
+                }
+            }
+            else
+            {
+                output.WriteLine($"매수 한 번의 크기: Risk:MaxSingleOrderAmount ({buy}원)와 주문 가능 현금 가운데 작은 쪽. 레시피가 정하지 않습니다.");
+            }
 
             var ok = true;
             if (recipe.CheckDate(today) is { } outside)
@@ -108,7 +132,7 @@ public static class RecipeCommand
     /// </summary>
     private static int Verify(string path, TextWriter output, TimeProvider time)
     {
-        var read = RecipeFile.Read(path);
+        var read = RecipeFile.Read(path, acceptHoldingFormat: true);
         if (read.Recipe is not { } recipe)
         {
             output.WriteLine($"refused: {OneLine(read.Problem)}");
@@ -125,9 +149,16 @@ public static class RecipeCommand
 
         output.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"ok id={recipe.Id} sha256={recipe.Sha256} rule={recipe.RuleType} valid={recipe.ValidFrom:yyyy-MM-dd}..{recipe.ValidTo:yyyy-MM-dd}"));
+            $"ok id={recipe.Id} sha256={recipe.Sha256} rule={recipe.RuleType} valid={recipe.ValidFrom:yyyy-MM-dd}..{recipe.ValidTo:yyyy-MM-dd}{FormatTag(recipe)}"));
         return ExitOk;
     }
+
+    /// <summary>
+    /// The end of the verify line for a format 3 recipe (<c> format=3</c>); nothing for formats 1 and 2, whose line is as
+    /// it always was. The research tool's <c>recipe verify</c> prints the same.
+    /// </summary>
+    public static string FormatTag(Recipe recipe) =>
+        (recipe ?? throw new ArgumentNullException(nameof(recipe))).FormatVersion == RecipeFile.HoldingFormatVersion ? " format=3" : string.Empty;
 
     private static string OneLine(string? text) =>
         (text ?? "unreadable").ReplaceLineEndings(" ");

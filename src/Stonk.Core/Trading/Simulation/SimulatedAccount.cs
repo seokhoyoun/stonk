@@ -47,6 +47,10 @@ public sealed record SimulatedOrder(
 {
     /// <summary>A buy's holding style: the holding it opens gets it (<see cref="HoldingStyle.SameDay"/> for every rule today).</summary>
     public HoldingStyle Holding { get; init; }
+
+    /// <summary>A format 3 recipe's buy: that recipe's SHA-256, which the holding it opens keeps (docs/holding-period.md 6.2).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Recipe { get; init; }
 }
 
 /// <summary>Something that happened to a <see cref="SimulatedOrder"/>.</summary>
@@ -411,14 +415,16 @@ public sealed class SimulatedAccount
     /// order). Otherwise the order waits for its fill bar.
     /// </summary>
     /// <returns>The reason it was refused, or <c>null</c> when it was accepted.</returns>
-    /// <param name="holding">A buy's holding style (<see cref="HoldingStyle.SameDay"/> for every rule today).</param>
+    /// <param name="holding">A buy's holding style (<see cref="HoldingStyle.SameDay"/> for every rule but a format 3 recipe's).</param>
+    /// <param name="recipe">A format 3 recipe's buy: that recipe's SHA-256 (<see cref="HoldingInfo.Recipe"/>).</param>
     public string? Submit(
         OrderRequest request,
         DateOnly date,
         TimeOnly signalTime,
         out SimulatedOrder? order,
         bool isFlatten = false,
-        HoldingStyle holding = HoldingStyle.SameDay)
+        HoldingStyle holding = HoldingStyle.SameDay,
+        string? recipe = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         order = null;
@@ -460,7 +466,7 @@ public sealed class SimulatedAccount
             }
         }
 
-        order = new SimulatedOrder(++_sequence, request, date, signalTime, reserved, isFlatten) { Holding = holding };
+        order = new SimulatedOrder(++_sequence, request, date, signalTime, reserved, isFlatten) { Holding = holding, Recipe = recipe };
         _pending.Add(order);
         return null;
     }
@@ -638,7 +644,8 @@ public sealed class SimulatedAccount
                 ProfitRate: average == 0m ? 0m : (price / average - 1m) * 100m)
             {
                 BoughtOn = bought?.BoughtOn,
-                Holding = bought?.Style
+                Holding = bought?.Style,
+                Recipe = bought?.Recipe
             });
         }
 
@@ -715,7 +722,7 @@ public sealed class SimulatedAccount
             var commission = _costs.Commission(amount);
             _cash -= amount + commission;
             _minimumCash = Math.Min(_minimumCash, _cash);
-            _book.ApplyBuy(request.Symbol, quantity, amount, commission, date, order.Holding);
+            _book.ApplyBuy(request.Symbol, quantity, amount, commission, date, order.Holding, order.Recipe);
 
             return new SimulatedFill(order, date, time, kind, quantity, referencePrice, price, amount, commission, 0m,
                 Math.Abs(price - spreadReference) * quantity, _cash, barVolume, Sale: null);

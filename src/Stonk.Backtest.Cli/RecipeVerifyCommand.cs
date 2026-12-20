@@ -12,9 +12,9 @@ namespace Stonk.Backtest.Cli;
 /// Stonk.Core, so the research tool needs no broker code for it. Same one-line output and exit
 /// codes as the worker's command; a test holds the two together.
 /// <para>
-/// <c>recipe verify --research &lt;file&gt;</c> also reads recipe format 3 (holding styles, docs/holding-period.md 4.1),
-/// as <c>run --recipe</c> does, for checking a file before a backtest. The worker does not read format 3 yet (H8), so
-/// a format 3 file's line ends in <c>research-only</c>: it is not a line the server would print.
+/// Since H8 the worker reads recipe format 3 (holding styles, docs/holding-period.md 4.1) too, and so does this check;
+/// a format 3 file's line ends in <c>format=3</c>, as the worker's does. <c>recipe verify --research &lt;file&gt;</c>
+/// is kept for the scripts written before H8 and does the same.
 /// </para>
 /// </summary>
 public static class RecipeVerifyCommand
@@ -23,7 +23,7 @@ public static class RecipeVerifyCommand
     public const int ExitNotUsable = 1;
     public const int ExitUsage = 2;
 
-    /// <summary>Reads recipe format 3 too, as <c>run --recipe</c> does. Not the server's check.</summary>
+    /// <summary>Kept from before H8, when only it read format 3; now the same check as without it.</summary>
     public const string ResearchOption = "--research";
 
     public static int Run(string[] args, TextWriter output, TextWriter error, TimeProvider time)
@@ -35,7 +35,7 @@ public static class RecipeVerifyCommand
             return ExitUsage;
         }
 
-        var read = RecipeFile.Read(args[^1], acceptHoldingFormat: research);
+        var read = RecipeFile.Read(args[^1], acceptHoldingFormat: true);
         if (read.Recipe is not { } recipe)
         {
             output.WriteLine($"refused: {(read.Problem ?? "unreadable").ReplaceLineEndings(" ")}");
@@ -50,10 +50,10 @@ public static class RecipeVerifyCommand
             return ExitNotUsable;
         }
 
-        var researchOnly = recipe.FormatVersion == RecipeFile.HoldingFormatVersion ? " format=3 research-only" : string.Empty;
+        var format = recipe.FormatVersion == RecipeFile.HoldingFormatVersion ? " format=3" : string.Empty;
         output.WriteLine(string.Create(
             CultureInfo.InvariantCulture,
-            $"ok id={recipe.Id} sha256={recipe.Sha256} rule={recipe.RuleType} valid={recipe.ValidFrom:yyyy-MM-dd}..{recipe.ValidTo:yyyy-MM-dd}{researchOnly}"));
+            $"ok id={recipe.Id} sha256={recipe.Sha256} rule={recipe.RuleType} valid={recipe.ValidFrom:yyyy-MM-dd}..{recipe.ValidTo:yyyy-MM-dd}{format}"));
         return ExitOk;
     }
 }

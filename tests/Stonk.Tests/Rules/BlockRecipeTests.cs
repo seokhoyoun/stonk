@@ -258,7 +258,7 @@ public sealed class BlockRecipeTests : IDisposable
         {
             WriteRecipe(BlocksJson(entry: [Block("follow-the-volume", ("x", 1))]), path: Path.Combine(_folder, "unknown.json")),
             WriteRecipe(BlocksJson(entry: [Block("gap-down", ("gapPercent", 1)), Block("gap-up", ("gapPercent", 1))]), path: Path.Combine(_folder, "family.json")),
-            WriteRecipe(BlocksJson(formatVersion: 3), path: Path.Combine(_folder, "version.json")),
+            WriteRecipe(BlocksJson(formatVersion: 4), path: Path.Combine(_folder, "version.json")),
             WriteRecipe(BlocksJson(validFrom: "2026-12-01", validTo: "2026-12-15"), path: Path.Combine(_folder, "ended.json"))
         };
         foreach (var path in refused)
@@ -416,7 +416,7 @@ public sealed class BlockRecipeTests : IDisposable
         { BlocksJson(entry: [Block("time-window", ("startMinute", 0), ("lengthMinutes", 60))]), "cannot be used alone" },
         { BlocksJson(entry: [Block("vwap-below", ("distancePercent", 50))]), "distancePercent must be between" },
         { BlocksJson(editExit: e => e["dryRun"] = false), "unknown field(s) dryRun" },
-        { BlocksJson(formatVersion: 3), "format version 3 is not known" },
+        { BlocksJson(formatVersion: 4), "format version 4 is not known (this program reads versions 1, 2 and 3)" },
         { BlocksJson(type: "oversold-rebound"), "format version 2 is not known with rule type oversold-rebound" },
         { BlocksJson().Replace("\"exit\"", "\"exit\": {}, \"exit\"", StringComparison.Ordinal), "twice" },
         { BlocksJson()[..200], "not valid JSON" }

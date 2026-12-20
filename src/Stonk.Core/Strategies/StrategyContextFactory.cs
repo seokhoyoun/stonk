@@ -42,7 +42,7 @@ public static class StrategyContextFactory
         var context = new StrategyContext(last.Symbol, asOf, bars, session, balance, position);
         if (day is null && position?.BoughtOn is null)
         {
-            return position is null ? context : context with { DividendAdjustedAveragePrice = position.AveragePurchasePrice };
+            return position is null ? context : context with { DividendAdjustedAveragePrice = position.AveragePurchasePrice, HoldingRecipe = position.Recipe };
         }
 
         if (day is not null && day.Day != last.Date)
@@ -54,7 +54,7 @@ public static class StrategyContextFactory
         var holding = position is null
             ? null
             : position.BoughtOn is not null || position.Holding is not null
-                ? new HoldingInfo(last.Symbol, position.BoughtOn, position.Holding ?? HoldingStyle.SameDay)
+                ? new HoldingInfo(last.Symbol, position.BoughtOn, position.Holding ?? HoldingStyle.SameDay, position.Recipe)
                 : day?.Holding(last.Symbol);
         var boughtOn = holding?.BoughtOn;
         decimal? dividendAdjustedAverage = position is null
@@ -69,6 +69,7 @@ public static class StrategyContextFactory
             BoughtOn = boughtOn,
             DaysHeld = boughtOn is { } b && day is not null ? day.TradingDaysSince(b) : null,
             Holding = holding?.Style,
+            HoldingRecipe = holding?.Recipe,
             DividendAdjustedAveragePrice = dividendAdjustedAverage,
             RanksKnown = day?.RanksKnown ?? false,
             PreviousTradingDay = day?.PreviousTradingDay
