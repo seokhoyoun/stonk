@@ -382,6 +382,83 @@ public sealed class MfHistoryDividendsTests : IDisposable
         Assert.Contains(PriceAdjustmentFlags.RevisedAmount, only.Flags);
     }
 
+    [Theory]
+    [InlineData("euc-kr")]
+    [InlineData("EUC-KR")]
+    [InlineData("ks_c_5601-1987")]
+    public void Parser_ReadsEucKrDeclaredDocument_AsCp949(string declared)
+    {
+        // DART's dividend documents declare euc-kr; .NET reads it only through the code-page provider (stonk#89).
+        // "똠" is cp949 but not EUC-KR, so the bytes are read as cp949, the superset DART writes in.
+        var xml = DividendXml(declared, "결산배당", "현금배당", "1,000", "-", "2024-02-29", "2024-04-19", note: "똠방각하");
+
+        var parsed = DartDividendParser.ParseZip(MakeZip("doc.xml", Cp949.GetBytes(xml)), out var error);
+
+        Assert.Null(error);
+        Assert.NotNull(parsed);
+        Assert.Equal(DartDividendParser.KindAnnual, parsed.DividendKind);
+        Assert.True(parsed.IsCashDividend);
+        Assert.Equal(1_000m, parsed.CommonCashDividend);
+        Assert.Equal(new DateOnly(2024, 2, 29), parsed.RecordDate);
+        Assert.Equal(new DateOnly(2024, 4, 19), parsed.PayDate);
+    }
+
+    [Fact]
+    public void Parser_ReadsCp949BytesUnderAUtf8Declaration()
+    {
+        var xml = DividendXml("utf-8", "결산배당", "현금배당", "700", "-", "2024-02-29", "-");
+
+        var parsed = DartDividendParser.ParseZip(MakeZip("doc.xml", Cp949.GetBytes(xml)), out var error);
+
+        Assert.Null(error);
+        Assert.NotNull(parsed);
+        Assert.Equal(700m, parsed.CommonCashDividend);
+        Assert.Equal(new DateOnly(2024, 2, 29), parsed.RecordDate);
+    }
+
+    [Fact]
+    public void Parser_ReportsAnUnknownDeclaredEncoding()
+    {
+        var xml = DividendXml("x-no-such-encoding", "결산배당", "현금배당", "700", "-", "2024-02-29", "-");
+
+        var parsed = DartDividendParser.ParseZip(MakeZip("doc.xml", Encoding.UTF8.GetBytes(xml)), out var error);
+
+        Assert.Null(parsed);
+        Assert.Contains("x-no-such-encoding", error);
+    }
+
+    [Fact]
+    public async Task DividendsBuild_ReadsEucKrDocuments_IntoTheLedger()
+    {
+        SeedDataGoDays();
+        var store = new MfHistoryStore(MfDir, new SecretRedactor([]));
+        var listJson = JsonSerializer.Serialize(new
+        {
+            status = "000",
+            message = "정상",
+            page_no = 1,
+            total_page = 1,
+            list = new object[]
+            {
+                new { corp_code = "00100310", corp_name = "가상A", stock_code = StockA, corp_cls = "Y", report_nm = "현금ㆍ현물배당결정", rcept_no = "20240207800021", rcept_dt = "20240207" }
+            }
+        });
+        store.WriteGzipAtomic(Path.Combine(DartDividends.ListFolder, "2024-Q1-Y-p1.json.gz"), Encoding.UTF8.GetBytes(listJson));
+        var xml = DividendXml("euc-kr", "결산배당", "현금배당", "1,000", "-", "2024-02-29", "2024-04-19");
+        store.WriteAtomic(DartDividends.DocPath("20240207800021"), MakeZip("dividend.xml", Cp949.GetBytes(xml)));
+
+        var (code, output, error) = await RunCli(null, FakeTimeProvider.FromKst(2024, 6, 1, 10, 0), "mf-history", "dividends");
+        Assert.True(code == 0, output + error);
+
+        var rows = DividendLedgerFile.Read(Path.Combine(MfDir, DividendBuild.LedgerPath));
+        var only = Assert.Single(rows);
+        Assert.Equal(StockA, only.Symbol);
+        Assert.Equal(1_000m, only.CashDividend);
+        Assert.Equal(new DateOnly(2024, 2, 7), only.DisclosedDate);
+    }
+
+    private static Encoding Cp949 => DartOldParser.Cp949;
+
     private void SeedDataGoDays()
     {
         var store = new MfHistoryStore(MfDir, new SecretRedactor([]));
@@ -459,33 +536,35 @@ public sealed class MfHistoryDividendsTests : IDisposable
         return (code, output.ToString(), error.ToString());
     }
 
-    private static byte[] MakeDividendZip(string kind, string type, string common, string preferred, string recordDate, string payDate)
-    {
-        var xml = $"""
-            <?xml version="1.0" encoding="utf-8"?>
-            <DOCUMENT>
-              <TABLE>
-                <TR><TD>1. 배당구분</TD><TD>{kind}</TD></TR>
-                <TR><TD>2. 배당종류</TD><TD>{type}</TD></TR>
-                <TR><TD>3. 1주당 배당금(원)</TD><TD>보통주식</TD><TD>{common}</TD></TR>
-                <TR><TD>종류주식</TD><TD>{preferred}</TD></TR>
-                <TR><TD>6. 배당기준일</TD><TD>{recordDate}</TD></TR>
-                <TR><TD>7. 배당금지급 예정일자</TD><TD>{payDate}</TD></TR>
-                <TR><TD>- 차등배당 여부</TD><TD>미해당</TD></TR>
-              </TABLE>
-            </DOCUMENT>
-            """;
-        return MakeZip("dividend.xml", xml);
-    }
+    private static byte[] MakeDividendZip(string kind, string type, string common, string preferred, string recordDate, string payDate) =>
+        MakeZip("dividend.xml", DividendXml("utf-8", kind, type, common, preferred, recordDate, payDate));
 
-    private static byte[] MakeZip(string entryName, string content)
+    private static string DividendXml(string encoding, string kind, string type, string common, string preferred, string recordDate, string payDate, string note = "") => $"""
+        <?xml version="1.0" encoding="{encoding}"?>
+        <DOCUMENT>
+          <TABLE>
+            <TR><TD>1. 배당구분</TD><TD>{kind}</TD></TR>
+            <TR><TD>2. 배당종류</TD><TD>{type}</TD></TR>
+            <TR><TD>3. 1주당 배당금(원)</TD><TD>보통주식</TD><TD>{common}</TD></TR>
+            <TR><TD>종류주식</TD><TD>{preferred}</TD></TR>
+            <TR><TD>6. 배당기준일</TD><TD>{recordDate}</TD></TR>
+            <TR><TD>7. 배당금지급 예정일자</TD><TD>{payDate}</TD></TR>
+            <TR><TD>- 차등배당 여부</TD><TD>미해당</TD></TR>
+          </TABLE>
+          <P>{note}</P>
+        </DOCUMENT>
+        """;
+
+    private static byte[] MakeZip(string entryName, string content) => MakeZip(entryName, new UTF8Encoding(false).GetBytes(content));
+
+    private static byte[] MakeZip(string entryName, byte[] content)
     {
         using var ms = new MemoryStream();
         using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
         {
             var entry = archive.CreateEntry(entryName);
-            using var writer = new StreamWriter(entry.Open(), new UTF8Encoding(false));
-            writer.Write(content);
+            using var stream = entry.Open();
+            stream.Write(content);
         }
 
         return ms.ToArray();
