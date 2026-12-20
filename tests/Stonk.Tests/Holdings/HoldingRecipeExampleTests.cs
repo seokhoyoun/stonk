@@ -12,7 +12,7 @@ namespace Stonk.Tests.Holdings;
 
 /// <summary>
 /// The format 3 example of docs/holding-period.md 9 (the magic formula bought, held and rebalanced monthly), as the file
-/// in docs/recipe-examples/holding: read by <c>recipe verify --research</c>, refused by the worker's check until H8, and
+/// in docs/recipe-examples/holding: read by <c>recipe verify</c> of the worker and the research tool alike (H8), and
 /// run by <c>run --engine daily</c> on made-up daily bars and past feeds. Every price and rank here is made up.
 /// </summary>
 public sealed class HoldingRecipeExampleTests : IDisposable
@@ -60,28 +60,45 @@ public sealed class HoldingRecipeExampleTests : IDisposable
     }
 
     [Fact]
-    public void RecipeVerify_Research_ReadsTheExample_AndTheServersCheckStillRefusesIt()
+    public void RecipeVerify_ReadsTheExample_InTheServerAndTheResearchTool_WithTheSameLine()
     {
         var time = FakeTimeProvider.FromKst(2026, 12, 28, 20, 0);
         var sha = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(ExamplePath)));
+        var expected = $"ok id=example-mf-monthly-0001 sha256={sha} rule=blocks valid=2027-01-04..2027-06-30 format=3";
 
-        var research = new StringWriter();
-        Assert.Equal(RecipeVerifyCommand.ExitOk, RecipeVerifyCommand.Run(["verify", RecipeVerifyCommand.ResearchOption, ExamplePath], research, new StringWriter(), time));
-        Assert.Equal(
-            $"ok id=example-mf-monthly-0001 sha256={sha} rule=blocks valid=2027-01-04..2027-06-30 format=3 research-only",
-            research.ToString().TrimEnd());
-
-        // Without --research the research tool's check is the worker's, line for line: format 3 waits for H8.
+        // Since H8 the server's check (what stonk-recipe-fetch runs) takes format 3; the research tool's is the same line.
         var services = new ServiceCollection().AddSingleton<TimeProvider>(time).BuildServiceProvider();
         var worker = new StringWriter();
-        Assert.Equal(RecipeCommand.ExitNotUsable, RecipeCommand.Run(["verify", ExamplePath], worker, new StringWriter(), services));
+        Assert.Equal(RecipeCommand.ExitOk, RecipeCommand.Run(["verify", ExamplePath], worker, new StringWriter(), services));
+        Assert.Equal(expected, worker.ToString().TrimEnd());
         var plain = new StringWriter();
-        Assert.Equal(RecipeVerifyCommand.ExitNotUsable, RecipeVerifyCommand.Run(["verify", ExamplePath], plain, new StringWriter(), time));
-        Assert.StartsWith("refused: ", worker.ToString(), StringComparison.Ordinal);
+        Assert.Equal(RecipeVerifyCommand.ExitOk, RecipeVerifyCommand.Run(["verify", ExamplePath], plain, new StringWriter(), time));
         Assert.Equal(worker.ToString(), plain.ToString());
+
+        // --research is kept from before H8 and is the same check.
+        var research = new StringWriter();
+        Assert.Equal(RecipeVerifyCommand.ExitOk, RecipeVerifyCommand.Run(["verify", RecipeVerifyCommand.ResearchOption, ExamplePath], research, new StringWriter(), time));
+        Assert.Equal(worker.ToString(), research.ToString());
 
         // An unknown option is a usage error.
         Assert.Equal(RecipeVerifyCommand.ExitUsage, RecipeVerifyCommand.Run(["verify", "--format3", ExamplePath], new StringWriter(), new StringWriter(), time));
+    }
+
+    [Fact]
+    public void EveryHoldingExample_PassesTheServersVerify_AndSaysFormat3()
+    {
+        var time = FakeTimeProvider.FromKst(2026, 12, 28, 20, 0);
+        var services = new ServiceCollection().AddSingleton<TimeProvider>(time).BuildServiceProvider();
+        var files = Directory.GetFiles(Path.Combine(RecipeFileTests.RepositoryRoot(), "docs", "recipe-examples", "holding"), "*.json");
+        Assert.True(files.Length >= 2);
+        foreach (var file in files)
+        {
+            var output = new StringWriter();
+            var error = new StringWriter();
+            Assert.True(RecipeCommand.ExitOk == RecipeCommand.Run(["verify", file], output, error, services), file + ": " + output + error);
+            Assert.EndsWith(" format=3", output.ToString().TrimEnd(), StringComparison.Ordinal);
+            Assert.Contains("made-up", RecipeFile.Read(file, acceptHoldingFormat: true).Recipe!.Evidence, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

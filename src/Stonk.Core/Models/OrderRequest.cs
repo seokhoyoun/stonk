@@ -21,4 +21,16 @@ public sealed record OrderRequest(
     /// never sold with a real order.
     /// </summary>
     public bool VirtualOnly { get; init; }
+
+    /// <summary>
+    /// For a buy, the holding style of the holding it opens (docs/holding-period.md 6.1); <see cref="HoldingStyle.SameDay"/>
+    /// for every other order. The order records and the virtual account keep it with the holding. It is never sent to a
+    /// broker, and RiskGuard does not read it.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public HoldingStyle Holding { get; init; }
+
+    /// <summary>For a buy of a format 3 recipe's rule, that recipe's SHA-256 (<see cref="TradeSignal.Recipe"/>); otherwise <c>null</c>.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Recipe { get; init; }
 }

@@ -42,6 +42,14 @@ if (args.Length >= 1 && args[0] == RecipeCommand.Name)
     return RecipeCommand.Run(args[1..], Console.Out, Console.Error);
 }
 
+// "positions close-all" asks the running worker to sell every holding of the program (docs/holding-period.md 6.2).
+// It only writes a request file; the worker sells on its one order road. It never sends an order itself.
+if (args.Length >= 1 && args[0] == Stonk.Worker.Orders.PositionsCommand.Name)
+{
+    Console.OutputEncoding = System.Text.Encoding.UTF8;
+    return Stonk.Worker.Orders.PositionsCommand.Run(args[1..], Console.Out, Console.Error);
+}
+
 // "bar-request verify <file>" checks a list of missing minute bars (docs/bar-request-format.md) and
 // prints one line. It reads no settings, never starts the trading loop and never calls the broker.
 if (args.Length >= 1 && args[0] == BarRequestCommand.Name)

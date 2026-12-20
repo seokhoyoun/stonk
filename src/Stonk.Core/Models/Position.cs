@@ -18,4 +18,7 @@ public sealed record Position(
 
     /// <summary>The holding style the program bought it with, or <c>null</c> when it is not known (a broker's balance).</summary>
     public HoldingStyle? Holding { get; init; }
+
+    /// <summary>The SHA-256 of the format 3 recipe whose rule bought it (<see cref="HoldingInfo.Recipe"/>), or <c>null</c>.</summary>
+    public string? Recipe { get; init; }
 }

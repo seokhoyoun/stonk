@@ -55,6 +55,8 @@ public sealed class TradingHostedService : BackgroundService
     private readonly IMorningBasePriceGate _basePriceGate;
     private DateOnly? _loggedBasePriceBlockDay;
     private readonly HashSet<string> _loggedBasePriceBlocked = new(StringComparer.Ordinal);
+    private readonly CloseAllRequest? _closeAll;
+    private readonly FactorDayQuantityCheck _factorDayCheck;
 
     private IReadOnlyList<string>? _cachedFeedSymbols;
     private IReadOnlyDictionary<string, int>? _cachedFeedRanks;
@@ -95,7 +97,8 @@ public sealed class TradingHostedService : BackgroundService
         IPreviousCloseProvider? previousClose = null,
         VirtualAccount? virtualAccount = null,
         LiveDailyBarHistory? dailyHistory = null,
-        IMorningBasePriceGate? basePriceGate = null)
+        IMorningBasePriceGate? basePriceGate = null,
+        CloseAllRequest? closeAll = null)
     {
         _brokerClient = brokerClient ?? throw new ArgumentNullException(nameof(brokerClient));
         _barClient = barClient ?? throw new ArgumentNullException(nameof(barClient));
@@ -125,6 +128,8 @@ public sealed class TradingHostedService : BackgroundService
         _virtual = virtualAccount;
         _dailyHistory = dailyHistory;
         _basePriceGate = basePriceGate ?? NoMorningBasePriceGate.Instance;
+        _closeAll = closeAll;
+        _factorDayCheck = new FactorDayQuantityCheck(_logger);
     }
 
     /// <summary>DryRun is on and the virtual account is wired: the rule sees it, and DryRun's orders fill in it.</summary>
@@ -349,12 +354,32 @@ public sealed class TradingHostedService : BackgroundService
             _cycleBalance = null;
         }
 
+        // positions close-all (docs/holding-period.md 6.2): while asked for, every holding of the program is sold the
+        // way the flatten sells, and the rule is not asked. Once nothing is left the request is removed.
+        var closingAll = false;
+        if (_closeAll is { IsPending: true })
+        {
+            if (VirtualFills)
+            {
+                _virtual!.OpenDay(MarketDate(now));
+            }
+
+            if (_flattener.NothingLeftToClose())
+            {
+                _closeAll.Complete();
+            }
+            else
+            {
+                closingAll = true;
+            }
+        }
+
         // From the flatten time on the rule is not asked: positions are closed instead.
         // Bars are still taken and recorded.
-        var flattening = _flattener.IsFlattenTime(now);
+        var flattening = closingAll || _flattener.IsFlattenTime(now);
         if (flattening)
         {
-            await FlattenAsync(cancellationToken).ConfigureAwait(false);
+            await FlattenAsync(closingAll, cancellationToken).ConfigureAwait(false);
         }
 
         if (now - minuteClose < TimeSpan.FromSeconds(Math.Max(0, _workerOptions.BarSettleSeconds)))
@@ -370,7 +395,7 @@ public sealed class TradingHostedService : BackgroundService
             return;
         }
 
-        var pending = watchSymbols
+        var pending = WithMultiDayHoldings(watchSymbols)
             .Where(s => !string.IsNullOrWhiteSpace(s) && !_barTracker.HasBarClosedAt(s, minuteClose))
             .ToList();
         if (pending.Count == 0)
@@ -392,6 +417,11 @@ public sealed class TradingHostedService : BackgroundService
             try
             {
                 _cycleBalance = await _brokerClient.GetAccountBalanceAsync(cancellationToken).ConfigureAwait(false);
+                if (!_orderGate.IsDryRun)
+                {
+                    // A factor day's adjusted positions against the broker's quantities (docs/holding-period.md 6.5).
+                    _factorDayCheck.Observe(marketDate, _ledger, _cycleBalance);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -503,6 +533,12 @@ public sealed class TradingHostedService : BackgroundService
                 continue;
             }
 
+            // Real orders only: a factor day's position the broker counts differently is not bought more of (6.5).
+            if (signal.Side == OrderSide.Buy && !_orderGate.IsDryRun && _factorDayCheck.BlocksBuy(symbol, marketDate))
+            {
+                continue;
+            }
+
             await _tradeJournal.RecordSignalAsync(signal, cancellationToken).ConfigureAwait(false);
 
             // Every order takes the one road: RiskGuard, order records, DryRun gate, broker.
@@ -569,8 +605,24 @@ public sealed class TradingHostedService : BackgroundService
         await _orderMonitor.PollAsync(MarketDate(_timeProvider.GetUtcNow()), cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>One pass of the end-of-day flatten. A failure is logged; the next pass tries again.</summary>
-    private async Task FlattenAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// The symbols the rule is asked about: the watch list, then the program's multi-day holdings that are not on it
+    /// (docs/holding-period.md 6.4), in symbol order, as the backtest asks them. A same-day holding was bought from the
+    /// day's list, so with only same-day holdings the list is the watch list as before. Their bars are recorded too.
+    /// </summary>
+    private IReadOnlyList<string> WithMultiDayHoldings(IReadOnlyList<string> watchSymbols)
+    {
+        var holdings = VirtualFills ? _virtual!.Holdings : _ledger.Holdings;
+        var extra = holdings
+            .Where(h => h.Style != HoldingStyle.SameDay && !watchSymbols.Contains(h.Symbol, StringComparer.Ordinal))
+            .Select(h => h.Symbol)
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        return extra.Count == 0 ? watchSymbols : [.. watchSymbols, .. extra];
+    }
+
+    /// <summary>One pass of the end-of-day flatten (or of positions close-all). A failure is logged; the next pass tries again.</summary>
+    private async Task FlattenAsync(bool closeAll, CancellationToken cancellationToken)
     {
         if (VirtualFills)
         {
@@ -580,7 +632,7 @@ public sealed class TradingHostedService : BackgroundService
                 return;
             }
 
-            await _flattener.RunAsync(_virtual.Balance(), cancellationToken).ConfigureAwait(false);
+            await _flattener.RunAsync(_virtual.Balance(), closeAll, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -593,7 +645,7 @@ public sealed class TradingHostedService : BackgroundService
         try
         {
             var balance = WithRealizedPnL(await _brokerClient.GetAccountBalanceAsync(cancellationToken).ConfigureAwait(false));
-            await _flattener.RunAsync(balance, cancellationToken).ConfigureAwait(false);
+            await _flattener.RunAsync(balance, closeAll, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

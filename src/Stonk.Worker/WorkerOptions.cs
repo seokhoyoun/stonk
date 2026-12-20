@@ -35,6 +35,13 @@ public sealed class WorkerOptions
     public string OrderRecordsDirectory { get; set; } = "/var/lib/stonk-worker/orders";
 
     /// <summary>
+    /// The request file of <c>Stonk.Worker positions close-all</c> (docs/holding-period.md 6.2): while it exists and
+    /// the market is open, the trading loop sells every holding of the program and does not ask the rule. The worker
+    /// removes it once nothing is left. Empty: the command cannot be used.
+    /// </summary>
+    public string CloseAllRequestFile { get; set; } = "/var/lib/stonk-worker/commands/close-all.json";
+
+    /// <summary>
     /// How long an order a trading rule asked for may stay unfilled before what is
     /// left of it is cancelled. The default is one minute: the backtest assumes
     /// an order that does not fill on the bar after its signal lapses. 0 never cancels.

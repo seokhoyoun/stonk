@@ -158,9 +158,8 @@ public static class ResearchCommandLine
                               rclone이 없으면 끝 코드 3 (docs/data-sync.md).
           recipe verify [--research] <파일>
                               서버가 레시피를 받을 때 하는 검사를 먼저 해 봅니다 (워커의 recipe verify 와 같음).
-                              "ok id=... sha256=..." 한 줄이면 서버가 받습니다. --research 는 run --recipe 처럼
-                              형식 3(보유 방식, docs/holding-period.md)도 읽습니다. 그 줄은 "research-only" 로
-                              끝나며, 서버는 아직 형식 3을 받지 않습니다 (H8).
+                              "ok id=... sha256=..." 한 줄이면 서버가 받습니다. 형식 3(보유 방식, docs/holding-period.md)은
+                              줄 끝에 " format=3"이 붙습니다 (H8을 담은 서버만 받음). --research 는 예전 이름으로 남겨 둔 같은 검사입니다.
           bar-request verify <파일>
                               서버가 빠진 분봉 목록을 받을 때 하는 검사를 먼저 해 봅니다 (docs/bar-request-format.md).
                               "ok id=... symbols=... pairs=..." 한 줄이면 서버가 받습니다.

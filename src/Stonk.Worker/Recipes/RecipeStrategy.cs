@@ -1,8 +1,10 @@
+using System.Security.Cryptography;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Stonk.Core.Interfaces;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
+using Stonk.Core.Rules.Blocks;
 using Stonk.Core.Trading;
 
 namespace Stonk.Worker.Recipes;
@@ -17,6 +19,14 @@ public sealed class RecipeOptions
     /// recipe, the worker trades nothing.
     /// </summary>
     public string FilePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The worker's own folder where it keeps a copy of every format 3 recipe it trades by, named by the file's SHA-256
+    /// (docs/holding-period.md 6.2, 7). After a restart a holding bought by a recipe that is no longer the current one
+    /// finds its rule there, and that rule goes on selling it by its own exits. Its parent folder must exist (on the
+    /// server: the worker's state directory). Empty: no copies are kept.
+    /// </summary>
+    public string KeepDirectory { get; set; } = "/var/lib/stonk-worker/recipes";
 }
 
 /// <summary>
@@ -25,23 +35,39 @@ public sealed class RecipeOptions
 /// <list type="bullet">
 /// <item>Applied only while DryRun is on (virtual fills). With DryRun off the file is
 /// not even read and nothing is signalled: a recipe for real orders needs an
-/// approval step that does not exist yet.</item>
+/// approval step that does not exist yet. This holds for format 3 too.</item>
 /// <item>No recipe, an unreadable one, an unknown kind, version, rule type or block, a
 /// number out of its range, a block combination that is not allowed, or a day outside
 /// its valid dates: nothing is signalled, and one log line says why (again only when
 /// the reason changes).</item>
 /// <item>Format 1 recipes run their rule type's class; format 2 recipes (a block
-/// combination, docs/rule-blocks.md) run the block interpreter. Both are made by
-/// <see cref="Recipe.CreateRule"/>; this class does not tell them apart.</item>
-/// <item>The file is looked at once a minute and read again when it changed. A new
-/// recipe (or the loss of the current one) takes over only when nothing is held
-/// that the current rule bought. Until then the current rule may still sell, but
-/// it buys nothing.</item>
+/// combination, docs/rule-blocks.md) and format 3 recipes (a block combination with a
+/// holding style, docs/holding-period.md 4.1) run the block interpreter. All are made by
+/// <see cref="Recipe.CreateRule"/>.</item>
+/// <item>The file is looked at once a minute and read again when it changed. While the
+/// current recipe is of format 1 or 2, a new recipe (or the loss of the current one)
+/// takes over only when nothing is held that the current rule bought. Until then the
+/// current rule may still sell, but it buys nothing.</item>
+/// <item>While the current recipe is of format 3 (docs/holding-period.md 6.2), a new one
+/// takes over at once and the current rule <b>retires</b>: it sells what it bought by its
+/// own exits and buys nothing. Each buy of a format 3 rule is tagged with its recipe's
+/// SHA-256, so every holding is asked of the rule that bought it, and the new rule never
+/// buys a symbol the retiring one holds. At most one rule retires: while it still holds
+/// something, a newer recipe waits (and the current rule buys nothing), as before.</item>
+/// <item>A format 3 recipe is kept under <see cref="RecipeOptions.KeepDirectory"/>, so a
+/// restart finds the rule of a holding again. A holding whose rule cannot be found is
+/// sold by no rule (an error line says so); <c>positions close-all</c> sells it.</item>
+/// <item>A format 3 rule that judges by daily bars (a multi-day holding or a daily block)
+/// does not buy, and does not sell a multi-day holding, on a day the symbol's base price
+/// is not known (<see cref="PreviousCloseBasis.LastClose"/>, docs/holding-period.md 5.4):
+/// nothing is bought or sold on what is not known. The backtest has the factor table and
+/// does not skip those days.</item>
 /// </list>
 ///
 /// A recipe chooses a rule and its numbers only. The size of a buy comes from
-/// <c>Risk:MaxSingleOrderAmount</c>, and every signal still takes the one road
-/// (<c>OrderExecutor</c>: RiskGuard, order records, DryRun gate).
+/// <c>Risk:MaxSingleOrderAmount</c> (and a format 3 recipe's <c>targetPositions</c>), and
+/// every signal still takes the one road (<c>OrderExecutor</c>: RiskGuard, order records,
+/// DryRun gate).
 /// </summary>
 public sealed class RecipeStrategy : ITradingStrategy
 {
@@ -52,18 +78,25 @@ public sealed class RecipeStrategy : ITradingStrategy
     private readonly RiskConfig _risk;
     private readonly ILogger<RecipeStrategy> _logger;
     private readonly IRecipeUseLog? _useLog;
-    private (DateOnly Date, string Sha256)? _noted;
+    private readonly HashSet<(DateOnly Date, string Sha256)> _noted = [];
 
     private Loaded? _active;
+    private Loaded? _retiring;
     private RecipeReadResult? _waiting;
     private (bool Exists, DateTime LastWriteUtc, long Length)? _seenStamp;
     private DateTimeOffset _checkedFor = DateTimeOffset.MinValue;
     private string? _lastStatus;
     private bool _loggedDryRunOff;
+    private bool _loggedKeepProblem;
+    private bool _loggedWaitForRetiring;
+    private readonly HashSet<string> _restoreTried = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _loggedOrphans = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _loggedUnknownBase = new(StringComparer.Ordinal);
 
-    // Symbols the current rule asked to buy today, until a later bar shows the buy
-    // filled and sold, or lapsed. A buy that has not filled yet is not in the balance.
-    private readonly Dictionary<string, TimeOnly> _boughtToday = new(StringComparer.Ordinal);
+    // Symbols a rule asked to buy today, until a later bar shows the buy filled and
+    // sold, or lapsed. A buy that has not filled yet is not in the balance. The recipe is
+    // the format 3 recipe's SHA-256 (null for formats 1 and 2), as its holdings are tagged.
+    private readonly Dictionary<string, (TimeOnly Time, string? Recipe)> _boughtToday = new(StringComparer.Ordinal);
     private DateOnly? _day;
 
     public RecipeStrategy(
@@ -84,6 +117,9 @@ public sealed class RecipeStrategy : ITradingStrategy
 
     /// <summary>The recipe whose rule is in use, or null.</summary>
     public Recipe? Active => _active?.Recipe;
+
+    /// <summary>The format 3 recipe whose rule is retiring (sells what it bought, buys nothing), or null.</summary>
+    public Recipe? Retiring => _retiring?.Recipe;
 
     public async Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default)
     {
@@ -108,16 +144,23 @@ public sealed class RecipeStrategy : ITradingStrategy
         {
             _day = date;
             _boughtToday.Clear(); // orders do not outlive their day in the virtual account
+            _loggedUnknownBase.Clear();
         }
 
-        if (_boughtToday.TryGetValue(context.Symbol, out var boughtOn)
-            && context.LastBar.Time > boughtOn
+        if (_boughtToday.TryGetValue(context.Symbol, out var bought)
+            && context.LastBar.Time > bought.Time
             && context.Position is not { Quantity: > 0 })
         {
             _boughtToday.Remove(context.Symbol); // filled and sold, or lapsed
         }
 
         Refresh(context);
+
+        // A holding a format 3 rule bought is asked of that rule only (docs/holding-period.md 6.2).
+        if (context.Position is { Quantity: > 0 } && context.HoldingRecipe is { } owner && owner != _active?.Recipe.Sha256)
+        {
+            return await AskOwnerAsync(context, owner, cancellationToken).ConfigureAwait(false);
+        }
 
         if (_active is null)
         {
@@ -129,12 +172,12 @@ public sealed class RecipeStrategy : ITradingStrategy
         {
             Status($"Recipe: none in use: {outside}. The rule trades nothing.", warn: true);
 
-            // Nothing new is bought. A holding left from a day it was valid (only when the
-            // flatten is off) may still be sold by its own exits.
+            // Nothing new is bought. A holding left from a day it was valid (a multi-day holding, or
+            // a same-day one when the flatten is off) may still be sold by its own exits.
             if (context.Position is { Quantity: > 0 }
-                && await _active.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false) is { Side: OrderSide.Sell } exit)
+                && Guard(_active, context, await _active.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false)) is { Side: OrderSide.Sell } exit)
             {
-                NoteUse(context);
+                NoteUse(context, _active.Recipe);
                 return exit;
             }
 
@@ -142,9 +185,9 @@ public sealed class RecipeStrategy : ITradingStrategy
         }
 
         Status($"Recipe in use: {_active.Recipe.Describe()}, file={_options.FilePath}.", warn: false);
-        NoteUse(context);
+        NoteUse(context, _active.Recipe);
 
-        var signal = await _active.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false);
+        var signal = Guard(_active, context, await _active.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false));
         if (signal is { Side: OrderSide.Buy })
         {
             if (_waiting is not null)
@@ -152,15 +195,76 @@ public sealed class RecipeStrategy : ITradingStrategy
                 return null; // a change is waiting for the current rule's holdings to close: no new ones
             }
 
-            _boughtToday[context.Symbol] = context.LastBar.Time;
+            var tag = _active.IsFormat3 ? _active.Recipe.Sha256 : null;
+            _boughtToday[context.Symbol] = (context.LastBar.Time, tag);
+            if (tag is not null)
+            {
+                signal = signal with { Recipe = tag };
+            }
         }
 
         return signal;
     }
 
+    /// <summary>A holding of a format 3 rule that is not the current one: its rule may sell it, nothing else happens.</summary>
+    private async Task<TradeSignal?> AskOwnerAsync(StrategyContext context, string owner, CancellationToken cancellationToken)
+    {
+        var rule = _retiring is { } retiring && retiring.Recipe.Sha256 == owner ? retiring : Restore(owner);
+        if (rule is null)
+        {
+            if (_loggedOrphans.Add(owner))
+            {
+                _logger.LogError(
+                    "Recipe: holding(s) bought by recipe sha256={Sha} (first: {Symbol}) have no rule: that recipe is neither the current one nor the retiring one, and no copy was found in {Folder}. " +
+                    "No rule sells them. Sell them with 'Stonk.Worker positions close-all' (docs/holding-period.md 6.2).",
+                    owner[..Math.Min(12, owner.Length)], context.Symbol, string.IsNullOrWhiteSpace(_options.KeepDirectory) ? "(no keep folder)" : _options.KeepDirectory);
+            }
+
+            return null;
+        }
+
+        NoteUse(context, rule.Recipe);
+        var signal = Guard(rule, context, await rule.Rule.EvaluateAsync(context, cancellationToken).ConfigureAwait(false));
+        return signal is { Side: OrderSide.Sell } ? signal : null; // a retiring rule buys nothing
+    }
+
+    /// <summary>
+    /// A format 3 rule that judges by daily bars waits out a day whose base price is not known (docs/holding-period.md
+    /// 5.4): no buy, and no sale of a multi-day holding. Same-day exits and every other rule are not touched.
+    /// </summary>
+    private TradeSignal? Guard(Loaded loaded, StrategyContext context, TradeSignal? signal)
+    {
+        if (signal is null || !loaded.JudgesByDailyBars || context.Session.PreviousCloseBasis != PreviousCloseBasis.LastClose)
+        {
+            return signal;
+        }
+
+        var multiDayHolding = context.Holding is { } style && style != HoldingStyle.SameDay;
+        if (signal.Side == OrderSide.Sell && !multiDayHolding)
+        {
+            return signal;
+        }
+
+        if (_loggedUnknownBase.Add(context.Symbol))
+        {
+            _logger.LogWarning(
+                "Recipe: {Side} of {Symbol} by recipe {Id} is not made on {Date:yyyy-MM-dd}: the day's base price is not known (no factor table row and no morning estimate), so a judgment on daily bars waits a day (docs/holding-period.md 5.4).",
+                signal.Side, context.Symbol, loaded.Recipe.Id, context.LastBar.Date);
+        }
+
+        return null;
+    }
+
     /// <summary>Looks at the file at most once per bar minute and takes a change over when it may.</summary>
     private void Refresh(StrategyContext context)
     {
+        // A retiring rule that holds nothing any more is done.
+        if (_retiring is not null && !OwnsOrBuying(_retiring, context))
+        {
+            _logger.LogInformation("Recipe: the retiring rule of recipe {Id} (sha256={Sha}) holds nothing any more; it is done.", _retiring.Recipe.Id, _retiring.Recipe.Sha256[..12]);
+            _retiring = null;
+        }
+
         if (_checkedFor != context.AsOf)
         {
             _checkedFor = context.AsOf;
@@ -168,7 +272,7 @@ public sealed class RecipeStrategy : ITradingStrategy
             if (_seenStamp != stamp)
             {
                 _seenStamp = stamp;
-                var read = RecipeFile.Read(_options.FilePath);
+                var read = RecipeFile.Read(_options.FilePath, acceptHoldingFormat: true);
                 if (read.Recipe is not null && read.Recipe.Sha256 == _active?.Recipe.Sha256)
                 {
                     _waiting = null; // the same recipe again (touched, or changed back)
@@ -178,64 +282,201 @@ public sealed class RecipeStrategy : ITradingStrategy
                     _waiting = read;
                     if (_active is not null)
                     {
-                        _logger.LogInformation(
-                            "Recipe: the file changed ({Change}). It takes over once nothing the current rule ({Current}) bought is held; until then that rule buys nothing.",
-                            read.Recipe?.Describe() ?? read.Problem,
-                            _active.Recipe.Id);
+                        if (_active.IsFormat3)
+                        {
+                            _logger.LogInformation(
+                                "Recipe: the file changed ({Change}). It takes over now; the current rule ({Current}) retires: it sells what it bought by its own exits and buys nothing (docs/holding-period.md 6.2).",
+                                read.Recipe?.Describe() ?? read.Problem,
+                                _active.Recipe.Id);
+                        }
+                        else
+                        {
+                            _logger.LogInformation(
+                                "Recipe: the file changed ({Change}). It takes over once nothing the current rule ({Current}) bought is held; until then that rule buys nothing.",
+                                read.Recipe?.Describe() ?? read.Problem,
+                                _active.Recipe.Id);
+                        }
                     }
                 }
             }
         }
 
-        if (_waiting is null || (_active is not null && !IsFlat(context)))
+        if (_waiting is null)
         {
             return;
         }
 
-        var next = _waiting;
-        if (next.Recipe is null)
+        if (_active is not null)
         {
+            if (!_active.IsFormat3)
+            {
+                if (!IsFlat(context))
+                {
+                    return; // formats 1 and 2: as always, the change waits until the current rule holds nothing
+                }
+            }
+            else if (_retiring is not null)
+            {
+                // At most one rule retires (6.2, 3): while it holds something, the change waits.
+                if (!_loggedWaitForRetiring)
+                {
+                    _loggedWaitForRetiring = true;
+                    _logger.LogInformation(
+                        "Recipe: the new recipe waits until the retiring rule of recipe {Retiring} holds nothing; until then the current rule ({Current}) buys nothing.",
+                        _retiring.Recipe.Id, _active.Recipe.Id);
+                }
+
+                return;
+            }
+        }
+
+        var next = _waiting;
+        var taking = next.Recipe is null ? null : Make(next.Recipe);
+
+        // A format 3 rule that still holds (or is buying) something retires instead of being dropped (6.2, 1).
+        if (_active is { IsFormat3: true } current && OwnsOrBuying(current, context))
+        {
+            _retiring = current;
+            _logger.LogInformation(
+                "Recipe: recipe {Id} (sha256={Sha}) retires: it sells what it bought by its own exits and buys nothing.",
+                current.Recipe.Id, current.Recipe.Sha256[..12]);
+        }
+
+        if (taking is null)
+        {
+            if (next.Recipe is not null)
+            {
+                // RecipeFile checked the recipe, so this is not expected. Should it happen, the
+                // recipe is refused like an unreadable one: no rule, nothing signalled, one line.
+                _waiting = RecipeReadResult.Fail($"recipe {next.Recipe.Id} could not be made into a rule");
+            }
+
             _active = null; // stays as the reason until the file changes
             return;
         }
 
-        ITradingStrategy rule;
+        _active = taking;
+        _waiting = null;
+        _loggedWaitForRetiring = false;
+        foreach (var symbol in _boughtToday.Where(b => b.Value.Recipe is null).Select(b => b.Key).ToList())
+        {
+            _boughtToday.Remove(symbol);
+        }
+
+        if (taking.IsFormat3)
+        {
+            Keep(taking.Recipe);
+        }
+    }
+
+    private Loaded? Make(Recipe recipe)
+    {
         try
         {
-            rule = next.Recipe.CreateRule(RuleSettings.FromRisk(_risk));
+            return new Loaded(recipe, recipe.CreateRule(RuleSettings.FromRisk(_risk)));
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
-            // RecipeFile checked the recipe, so this is not expected. Should it happen, the
-            // recipe is refused like an unreadable one: no rule, nothing signalled, one line.
-            _waiting = RecipeReadResult.Fail($"recipe {next.Recipe.Id} could not be made into a rule: {ex.Message}");
-            _active = null;
+            _logger.LogError("Recipe {Id} could not be made into a rule: {Error}", recipe.Id, ex.Message);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// After a restart: the rule of a holding bought by a recipe that is not the current one, from the kept copy, as
+    /// the retiring rule (docs/holding-period.md 6.2, 7). Tried once per recipe.
+    /// </summary>
+    private Loaded? Restore(string sha)
+    {
+        if (_retiring is not null || !_restoreTried.Add(sha) || string.IsNullOrWhiteSpace(_options.KeepDirectory) || !IsSha(sha))
+        {
+            return null;
+        }
+
+        var read = RecipeFile.Read(Path.Combine(_options.KeepDirectory, sha + ".json"), acceptHoldingFormat: true);
+        if (read.Recipe is not { } recipe || recipe.Sha256 != sha || Make(recipe) is not { } loaded)
+        {
+            return null;
+        }
+
+        _retiring = loaded;
+        _logger.LogInformation(
+            "Recipe: holdings bought by recipe {Id} (sha256={Sha}) are sold by its rule again, read from the kept copy; it retires: it sells by its own exits and buys nothing.",
+            recipe.Id, sha[..12]);
+        return loaded;
+    }
+
+    /// <summary>Keeps a copy of the format 3 recipe in use, named by its SHA-256, for a restart (6.2, 7).</summary>
+    private void Keep(Recipe recipe)
+    {
+        if (string.IsNullOrWhiteSpace(_options.KeepDirectory))
+        {
             return;
         }
 
-        _active = new Loaded(next.Recipe, rule);
-        _waiting = null;
-        _boughtToday.Clear();
+        try
+        {
+            var target = Path.Combine(_options.KeepDirectory, recipe.Sha256 + ".json");
+            if (File.Exists(target))
+            {
+                return;
+            }
+
+            var bytes = File.ReadAllBytes(_options.FilePath);
+            if (bytes.Length > RecipeFile.MaxBytes || Convert.ToHexStringLower(SHA256.HashData(bytes)) != recipe.Sha256)
+            {
+                return; // the file changed again since it was read; the next take-over keeps that one
+            }
+
+            Directory.CreateDirectory(_options.KeepDirectory);
+            var temporary = target + ".tmp";
+            File.WriteAllBytes(temporary, bytes);
+            File.Move(temporary, target, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            if (!_loggedKeepProblem)
+            {
+                _loggedKeepProblem = true;
+                _logger.LogWarning(
+                    "Recipe: a copy of recipe {Id} could not be kept in {Folder} ({Error}). After a restart its holdings would have no rule if the recipe changed meanwhile.",
+                    recipe.Id, _options.KeepDirectory, ex.Message);
+            }
+        }
     }
 
     /// <summary>Tells the use log (the day's virtual result) which recipe trades today, once per day and recipe.</summary>
-    private void NoteUse(StrategyContext context)
+    private void NoteUse(StrategyContext context, Recipe recipe)
     {
-        var recipe = _active!.Recipe;
         var key = (context.LastBar.Date, recipe.Sha256);
-        if (_useLog is null || _noted == key)
+        if (_useLog is null || _noted.Contains(key))
         {
             return;
         }
 
         if (_useLog.RecipeInUse(context.LastBar.Date, recipe, context.LastBar.Time))
         {
-            _noted = key;
+            _noted.Add(key);
         }
     }
 
+    /// <summary>
+    /// Whether the current rule of format 1 or 2 holds nothing: no holding that is not a format 3 rule's, and no buy of
+    /// it waiting. With formats 1 and 2 only, that is "nothing is held and nothing was asked to be bought", as always.
+    /// </summary>
     private bool IsFlat(StrategyContext context) =>
-        _boughtToday.Count == 0 && context.Balance.Positions.All(p => p.Quantity <= 0);
+        _boughtToday.Values.All(b => b.Recipe is not null)
+        && context.Balance.Positions.All(p => p.Quantity <= 0 || p.Recipe is not null);
+
+    /// <summary>Whether a format 3 rule still holds something.</summary>
+    private static bool Owns(Loaded loaded, StrategyContext context) =>
+        context.Balance.Positions.Any(p => p.Quantity > 0 && p.Recipe == loaded.Recipe.Sha256);
+
+    /// <summary>Whether a format 3 rule still holds something, or asked to buy something today that may still fill.</summary>
+    private bool OwnsOrBuying(Loaded loaded, StrategyContext context) =>
+        Owns(loaded, context) || _boughtToday.Values.Any(b => b.Recipe == loaded.Recipe.Sha256);
+
+    private static bool IsSha(string text) => text.Length == 64 && text.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     private void Status(string line, bool warn)
     {
@@ -273,5 +514,13 @@ public sealed class RecipeStrategy : ITradingStrategy
         }
     }
 
-    private sealed record Loaded(Recipe Recipe, ITradingStrategy Rule);
+    private sealed record Loaded(Recipe Recipe, ITradingStrategy Rule)
+    {
+        public bool IsFormat3 => Recipe.FormatVersion == RecipeFile.HoldingFormatVersion;
+
+        /// <summary>A format 3 rule with a multi-day holding or a daily block judges by daily bars (4.2 to 4.4).</summary>
+        public bool JudgesByDailyBars => IsFormat3
+            && Rule is BlockRule { Holding: { } holding } block
+            && (holding.IsMultiDay || block.Entries.Any(e => e is DailyEntryBlock));
+    }
 }

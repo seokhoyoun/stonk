@@ -165,6 +165,7 @@ public sealed class OrderLedger
     private DateOnly? _day;
     private decimal _realizedToday;
     private bool _costBasisMissing;
+    private IReadOnlyList<string> _adjustedToday = [];
     private bool _folderReady;
     private string? _problem;
 
@@ -226,6 +227,22 @@ public sealed class OrderLedger
             lock (_gate)
             {
                 return _book.Positions;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The symbols whose carried position was adjusted for a factor day when today was opened (docs/holding-period.md
+    /// 6.5): split, consolidation or rights day. With real orders on, the broker's quantity of these is compared with
+    /// the records before a buy (the records' quantity is what the flatten sells).
+    /// </summary>
+    public IReadOnlyList<string> AdjustedToday
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _adjustedToday;
             }
         }
     }
@@ -319,12 +336,15 @@ public sealed class OrderLedger
             _ordered.Clear();
             _realizedToday = 0m;
             _costBasisMissing = false;
+            _adjustedToday = [];
             _day = marketDate;
 
             if (!PrepareFolder())
             {
                 _book = new PositionBook(carried ?? [], carriedHoldings);
-                _realizedToday += AdjustCarriedPositions(marketDate, carriedSince).Sum(a => a.Net);
+                var adjustedInMemory = AdjustCarriedPositions(marketDate, carriedSince);
+                _realizedToday += adjustedInMemory.Sum(a => a.Net);
+                _adjustedToday = adjustedInMemory.Select(a => a.Symbol).ToList();
 
                 foreach (var order in carriedOrders ?? [])
                 {
@@ -552,6 +572,7 @@ public sealed class OrderLedger
 
                 // The positions above are already adjusted for the factor days; the fractions paid out are realized today.
                 _realizedToday = (e.Adjustments ?? []).Sum(a => a.Net);
+                _adjustedToday = (e.Adjustments ?? []).Select(a => a.Symbol).ToList();
                 return;
 
             case EventType.Intent:

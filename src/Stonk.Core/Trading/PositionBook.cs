@@ -96,7 +96,8 @@ public sealed class PositionBook
                     Cost = position.Cost,
                     BuyCommission = position.BuyCommission,
                     BoughtOn = holding?.BoughtOn,
-                    Style = holding?.Style ?? HoldingStyle.SameDay
+                    Style = holding?.Style ?? HoldingStyle.SameDay,
+                    Recipe = holding?.Recipe
                 };
             }
         }
@@ -118,27 +119,29 @@ public sealed class PositionBook
     public IReadOnlyList<HoldingInfo> Holdings => _positions
         .Where(p => p.Value.Quantity > 0)
         .OrderBy(p => p.Key, StringComparer.Ordinal)
-        .Select(p => new HoldingInfo(p.Key, p.Value.BoughtOn, p.Value.Style))
+        .Select(p => new HoldingInfo(p.Key, p.Value.BoughtOn, p.Value.Style, p.Value.Recipe))
         .ToList();
 
     /// <summary>When and how the position in <paramref name="symbol"/> was bought, or <c>null</c> when nothing is held.</summary>
     public HoldingInfo? HoldingOf(string symbol) =>
         _positions.TryGetValue(symbol, out var entry) && entry.Quantity > 0
-            ? new HoldingInfo(symbol, entry.BoughtOn, entry.Style)
+            ? new HoldingInfo(symbol, entry.BoughtOn, entry.Style, entry.Recipe)
             : null;
 
     /// <param name="boughtOn">
     /// The trading day the shares filled. It becomes the holding's buy date when nothing was held; buying more of a
     /// held symbol keeps the first buy date and style.
     /// </param>
-    /// <param name="style">The holding style of the buy (<see cref="HoldingStyle.SameDay"/> for every rule today).</param>
+    /// <param name="style">The holding style of the buy (<see cref="HoldingStyle.SameDay"/> for every rule but a format 3 recipe's).</param>
+    /// <param name="recipe">The SHA-256 of the format 3 recipe whose rule bought, or <c>null</c>. Kept with the first buy, like the style.</param>
     public void ApplyBuy(
         string symbol,
         int quantity,
         decimal amount,
         decimal commission,
         DateOnly? boughtOn = null,
-        HoldingStyle style = HoldingStyle.SameDay)
+        HoldingStyle style = HoldingStyle.SameDay,
+        string? recipe = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(symbol);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(quantity);
@@ -153,6 +156,7 @@ public sealed class PositionBook
         {
             entry.BoughtOn = boughtOn;
             entry.Style = style;
+            entry.Recipe = recipe;
         }
 
         entry.Quantity += quantity;
@@ -268,6 +272,9 @@ public sealed class PositionBook
         public DateOnly? BoughtOn;
 
         public HoldingStyle Style;
+
+        /// <summary>The SHA-256 of the format 3 recipe whose rule opened the holding, when known.</summary>
+        public string? Recipe;
 
         /// <summary>Sum of fill amounts of the shares held (no commission).</summary>
         public decimal Cost;

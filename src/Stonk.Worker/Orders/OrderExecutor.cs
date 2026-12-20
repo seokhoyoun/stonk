@@ -198,7 +198,7 @@ public sealed class OrderExecutor
         LedgerOrder record;
         try
         {
-            record = _ledger.RecordIntent(request, purpose, _timeProvider.GetUtcNow(), _gate.IsDryRun, costBasis);
+            record = _ledger.RecordIntent(request, purpose, _timeProvider.GetUtcNow(), _gate.IsDryRun, costBasis, request.Holding);
         }
         catch (OrderLedgerException ex)
         {

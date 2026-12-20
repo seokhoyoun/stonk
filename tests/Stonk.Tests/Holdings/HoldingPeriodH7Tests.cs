@@ -619,7 +619,7 @@ public sealed partial class HoldingPeriodH7Tests
     [InlineData(Hold, HoldingStyle.Open)]
     [InlineData(MfMonthly, HoldingStyle.Rebalance)]
     [InlineData(Intraday, HoldingStyle.SameDay)]
-    public void TheDesignsExamples_AreReadByTheResearchTools_AndRefusedByTheWorkersReader(string json, HoldingStyle kind)
+    public void TheDesignsExamples_AreRead_OnlyByAReaderThatOptsIntoFormat3(string json, HoldingStyle kind)
     {
         var read = RecipeFile.Parse(json, acceptHoldingFormat: true);
         Assert.True(read.Recipe is not null, read.Problem);
@@ -628,7 +628,7 @@ public sealed partial class HoldingPeriodH7Tests
         var rule = Assert.IsType<BlockRule>(read.Recipe.CreateRule(Rules));
         Assert.Equal(kind, rule.Style);
 
-        // The worker reads with the defaults: format 3 is not known yet (H8).
+        // Without opting in, format 3 is refused. The research tools and, since H8, the worker opt in.
         var worker = RecipeFile.Parse(json);
         Assert.Null(worker.Recipe);
         Assert.Contains("format version 3 is not known", worker.Problem, StringComparison.Ordinal);

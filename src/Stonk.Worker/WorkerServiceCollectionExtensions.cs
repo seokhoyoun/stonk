@@ -77,6 +77,8 @@ public static class WorkerServiceCollectionExtensions
         services.AddSingleton<OrderExecutor>();
         services.AddSingleton<OrderMonitor>();
         services.AddSingleton<EndOfDayFlattener>();
+        // positions close-all (docs/holding-period.md 6.2): a request file the trading loop looks at.
+        services.AddSingleton<CloseAllRequest>();
         return services;
     }
 

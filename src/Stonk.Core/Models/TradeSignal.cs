@@ -16,6 +16,12 @@ public sealed record TradeSignal(
     public HoldingStyle Holding { get; init; }
 
     /// <summary>
+    /// For a buy of a format 3 recipe's rule, the SHA-256 of that recipe file (docs/holding-period.md 6.1, 6.2): the
+    /// holding it opens remembers which rule bought it. <c>null</c> for every other buy. Not sent to a broker.
+    /// </summary>
+    public string? Recipe { get; init; }
+
+    /// <summary>
     /// The order a signal asks for. The live loop and the backtest both use this,
     /// so a signal turns into the same order in both.
     ///
@@ -32,7 +38,12 @@ public sealed record TradeSignal(
         Quantity: Quantity,
         Price: LimitPrice ?? 0m,
         ClientOrderId: BuildClientOrderId(),
-        Reason: Reason);
+        Reason: Reason)
+    {
+        // What the holding a buy opens is kept with (docs/holding-period.md 6.1); a sell opens nothing.
+        Holding = Side == OrderSide.Buy ? Holding : HoldingStyle.SameDay,
+        Recipe = Side == OrderSide.Buy ? Recipe : null
+    };
 
     // At most 36 characters of letters, digits, '-' and '_' (the strictest broker rule we know).
     private string BuildClientOrderId() => string.Create(

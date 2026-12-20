@@ -1,6 +1,6 @@
 # 며칠, 몇 주, 몇 달 들고 가는 매매 (보유 기간) 설계
 
-> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md)), H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md)), H3(계수 표 받기 유닛 `stonk-adjustments-fetch`, `IPriceAdjustmentSource` 연결, 서버의 장전 가격제한 조회 기반 아침 기준가 추정(기본 꺼짐)과 하루 묶음 적재·실패 시 새 매수 차단·보유 청산 유지, 연구용 PC의 추정 대조 `mf-history adjustments-compare`, [price-adjustment-format.md](price-adjustment-format.md)), H4(전일 종가 = 기준가: 검증은 `--adjustments`(`run`·`search`), 서버는 `MarketData__PreviousCloseBasePriceEnabled`(기본 꺼짐)로 받아 둔 표와 아침 추정, 같은 `BasePriceBook`, 모를 때 표시와 ±30% 방어선, 보고서의 기준가를 모른 종목·일 수, 탐색 이어 하기 확인값의 `BasePriceBook.Revision`, 5.5), H5(보유의 산 날·보유 방식, 계수 날 보유 조정, `StrategyContext` 확장, 12.1), H6(현금 배당 OpenDART 수집·원장·v2 계수 표 병합, 가상 계좌·검증의 15.4% 원천징수 배당 회계, 배당 보정 일봉·평균 매수가, 12.2), H7(보유 방식 넷·일봉 블록·날을 넘기는 청산·하루 한 번 판단·크기·섞음의 기준 해석기, 검증 엔진의 보유 방식별 정리, 연구 도구의 형식 3 읽기와 `--daily`, 일봉 `LookAheadProbe`, 날마다의 청산 가치와 기간 끝 평가, 갭 몫·보유 일수·배당·연 환산 수익·최대 낙폭 보고서, 빠른 판 `run --engine daily|compare`, 12.3)가 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
+> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md)), H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md)), H3(계수 표 받기 유닛 `stonk-adjustments-fetch`, `IPriceAdjustmentSource` 연결, 서버의 장전 가격제한 조회 기반 아침 기준가 추정(기본 꺼짐)과 하루 묶음 적재·실패 시 새 매수 차단·보유 청산 유지, 연구용 PC의 추정 대조 `mf-history adjustments-compare`, [price-adjustment-format.md](price-adjustment-format.md)), H4(전일 종가 = 기준가: 검증은 `--adjustments`(`run`·`search`), 서버는 `MarketData__PreviousCloseBasePriceEnabled`(기본 꺼짐)로 받아 둔 표와 아침 추정, 같은 `BasePriceBook`, 모를 때 표시와 ±30% 방어선, 보고서의 기준가를 모른 종목·일 수, 탐색 이어 하기 확인값의 `BasePriceBook.Revision`, 5.5), H5(보유의 산 날·보유 방식, 계수 날 보유 조정, `StrategyContext` 확장, 12.1), H6(현금 배당 OpenDART 수집·원장·v2 계수 표 병합, 가상 계좌·검증의 15.4% 원천징수 배당 회계, 배당 보정 일봉·평균 매수가, 12.2), H7(보유 방식 넷·일봉 블록·날을 넘기는 청산·하루 한 번 판단·크기·섞음의 기준 해석기, 검증 엔진의 보유 방식별 정리, 연구 도구의 형식 3 읽기와 `--daily`, 일봉 `LookAheadProbe`, 날마다의 청산 가치와 기간 끝 평가, 갭 몫·보유 일수·배당·연 환산 수익·최대 낙폭 보고서, 빠른 판 `run --engine daily|compare`, 12.3), H8(서버의 형식 3 읽기와 가상 체결 실행, 당일 보유만 정리, 들고 있는 종목 묻기, 물러나는 규칙, `positions close-all`, 계수 날 증권사 수량 견주기, 12.4)가 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
 >
 > **과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.** 들고 가는 매매는 시장이 오른 기간에는 아무 힘이 없어도 돈을 번 것처럼 보인다 (8.2의 "알고 쓸 한계").
 
@@ -524,7 +524,7 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}       "앞 거래일 가격 × r_t = 오�
 
 마법공식 원래의 방식(상위 종목을 사서 오래 들고, 정해진 때 바꾼다)을 블록과 청산만으로 쓴다. 새 코드는 `mf-rank`, `exitRank`, `rebalance`뿐이다.
 
-이 레시피는 파일로 [recipe-examples/holding/mf-monthly.json](recipe-examples/holding/mf-monthly.json)에 있다 (아래와 같은 내용). `stonk-research recipe verify --research <파일>`이 읽고 (줄 끝 `format=3 research-only`: 서버는 H8부터 받는다), `stonk-research run --recipe <파일> --daily <일봉 폴더> --feed-history <과거 피드 폴더> --engine daily`가 빠른 판으로 돌린다. 레시피의 유효 기간은 서버에서만 보므로 `run`은 `--from`/`--to`의 어느 기간이든 돌린다. 둘 다 시험이 있다 (`HoldingRecipeExampleTests`).
+이 레시피는 파일로 [recipe-examples/holding/mf-monthly.json](recipe-examples/holding/mf-monthly.json)에 있다 (아래와 같은 내용). `recipe verify <파일>`이 서버(`Stonk.Worker`)와 연구용 PC(`stonk-research`)에서 같은 줄로 읽고 (줄 끝 ` format=3`: H8을 담은 서버부터 받는다), `stonk-research run --recipe <파일> --daily <일봉 폴더> --feed-history <과거 피드 폴더> --engine daily`가 빠른 판으로 돌린다. 레시피의 유효 기간은 서버에서만 보므로 `run`은 `--from`/`--to`의 어느 기간이든 돌린다. 둘 다 시험이 있다 (`HoldingRecipeExampleTests`).
 
 ```json
 {
@@ -617,7 +617,7 @@ H12·H13은 탐색(H10·H11)을 기다리지 않는다. 손으로 쓴 마법공�
   - 가상 계좌: 단주 대금이 가상 현금에 바로 들어가고, 마지막 가격도 같은 비율로 고쳐 평가 금액이 이어진다. 그날 상태 파일의 `adjustments`에 남는다.
   - 검증 엔진: `BacktestEngine`의 선택 인자, 그리고 `run --adjustments <factors.csv>`. 고친 것은 보고서의 알림(notes)에 남는다. 정리가 켜져 있으면(기본) 넘기는 보유가 없으므로 아무것도 바뀌지 않는다.
   - 서버의 계수 표는 `IPriceAdjustmentSource`로 받는다. 이 인터페이스를 채우는 것(계수 표 받기와 아침 추정)은 H3이다. 등록된 것이 없으면 계수는 모두 1이고 아무것도 고치지 않는다 (H5 전과 같음).
-  - 아직 없는 것: DryRun을 끈 서버에서 계수 날의 증권사 잔고 수량과 견주어 다르면 매수를 막는 것(6.5)은 H8 전에 한다. 실제 주문 경로, 리스크 가드, 정리는 바꾸지 않았다.
+  - DryRun을 끈 서버에서 계수 날의 증권사 잔고 수량과 견주어 다르면 매수를 막는 것(6.5)은 H8에서 했다 (12.4). H5는 실제 주문 경로, 리스크 가드, 정리를 바꾸지 않았다.
 - **`StrategyContext`의 새 칸**: `DailyBars`(어제까지의 끝난 일봉, 오늘 아침 기준으로 고친 값, 규칙이 처음 볼 때 읽음), `Rank`(그날 쓰는 피드의 순위), `BoughtOn`, `DaysHeld`(산 날 0, 다음 거래일 1), `Holding`. `StrategyContextFactory.Create`의 선택 인자 `IStrategyDayData`가 채운다.
   - 검증 엔진: 거래일은 시세 폴더의 날, 순위는 날짜별 피드(`--feed-history`)의 것. 일봉은 `BacktestEngine`의 선택 인자(`DailyBarHistory`)로만 들어가고 명령 줄 옵션(`--daily`)은 H7에서 더한다.
   - 서버: `MarketData:DailyBarsEnabled`가 켜져 있으면 `market-data/daily/`의 일봉과 그 날들을 거래일로 쓴다. 꺼져 있으면 일봉이 없고, 보유 일수는 산 날(0)에만 안다. 실제 계좌의 잔고는 산 날을 말하지 않으므로 주문 기록의 것을 쓴다.
@@ -638,13 +638,13 @@ H12·H13은 탐색(H10·H11)을 기다리지 않는다. 손으로 쓴 마법공�
 
 ### 12.3 H7에서 만든 것 (코드에 있음)
 
-서버는 바뀌지 않는다: 워커의 레시피 읽기(`RecipeFile.Read`의 기본)는 지금처럼 형식 1·2만 받고, 형식 3은 거절한다 (H8). 형식 2의 뜻과 탐색(블록 목록, 탐색 공간, 블록 정의의 판)도 그대로라 지난 탐색 결과와 이어 하기 확인값이 바뀌지 않는다.
+H7에서는 서버가 바뀌지 않았다: 워커의 레시피 읽기는 형식 1·2만 받고 형식 3은 거절했다 (서버의 형식 3은 H8, 12.4). 형식 2의 뜻과 탐색(블록 목록, 탐색 공간, 블록 정의의 판)도 그대로라 지난 탐색 결과와 이어 하기 확인값이 바뀌지 않는다.
 
 - **보유 방식과 형식 3 (4.1)**: `HoldingSetting`(방식, `maxHoldDays`·`decisionMinute`·`targetPositions`, `rebalance`)이 `BlockRuleSetting.Holding`에 실린다. `null`이면 형식 2(당일, 청산 숫자 셋 필수). 방식마다 받는 칸·필수 칸·범위, 방식에 맞지 않는 청산, `exitRank` < `mf-rank`의 `topN`, 일봉만 쓰는 당일 조합의 `exitByMinute` < `decisionMinute` + 3을 `BlockCatalog.Check`가 거절한다. `RecipeFile.Read(path, acceptHoldingFormat: true)`가 형식 3을 읽고, 연구 도구(`run --recipe`)만 그렇게 부른다. 4.1의 예 넷이 그대로 읽힌다.
 - **일봉 블록 (4.2)**: `mf-rank`, `daily-breakout`, `above-ma`, `momentum`, `daily-rsi-rebound`, `pullback` (`BlockCatalog.DailyEntries`, 분봉 블록 목록 `Entries`와 따로 둔다: 형식 2와 탐색은 일봉 블록을 모른다). 블록은 `BlockDay.DailyBars`(어제까지, 아침 기준으로 고친 값)와 `BlockDay.Rank`만 읽는다.
   - **"새로 참이 된 날"의 뜻 (H7에서 정함)**: 그저께의 일봉으로 다시 셀 수 있는 블록(`mf-rank` 말고 모두)이 그저께 모두 참이었으면 사지 않는다. `mf-rank`는 그날 피드만 있어 그저께를 셀 수 없으므로 거르개로만 쓰고, **`mf-rank` 하나뿐인 조합은 참이고 들고 있지 않으면 산다** (8.2의 1 "팔지 않는 후보는 첫날 산다"와 맞음). 리밸런싱 방식은 리밸런싱 날에 참이면 산다.
 - **날을 넘기는 청산 (4.3)**: 손절, 추적 손절, `exitRank`, 목표 수익, 보유 일수, 리밸런싱 날의 순서. 값은 어제의 끝난 일봉 종가(배당까지 고친 값)와 `StrategyContext.DividendAdjustedAveragePrice`로 잰다. 추적 손절의 첫 "가장 높은 값"은 평균 매수가(산 날의 체결가)이고, 산 날부터의 일봉 종가가 그 위에 쌓인다. 산 날에는 보지 않는다. `exitRank`는 그날 피드가 없거나 5일(달력 일)보다 오래되었으면 팔지 않는다 (`StrategyContext.RanksKnown`, `WatchlistSelection.RanksOn`).
-- **하루 한 번 (4.4)**: 여러 날 청산은 `decisionMinute`에 시작한 봉이 끝날 때, 일봉 블록만 쓴 매수는 그 2분 뒤 봉이 끝날 때만 낸다. 그 봉이 없으면 그날은 건너뛴다. 방어선 날(`PreviousCloseBasis.Withheld`, 5.4)에는 일봉 판단과 여러 날 판단을 하지 않는다. 기준가를 모르는 날(`LastClose`)을 건너뛸지는 서버의 일이라 H8에서 정한다 (검증은 계수 표가 덮는 날이 기준가다).
+- **하루 한 번 (4.4)**: 여러 날 청산은 `decisionMinute`에 시작한 봉이 끝날 때, 일봉 블록만 쓴 매수는 그 2분 뒤 봉이 끝날 때만 낸다. 그 봉이 없으면 그날은 건너뛴다. 방어선 날(`PreviousCloseBasis.Withheld`, 5.4)에는 일봉 판단과 여러 날 판단을 하지 않는다. 기준가를 모르는 날(`LastClose`)은 서버가 건너뛴다 (H8에서 정함, 12.4. 검증은 계수 표가 덮는 날이 기준가다).
 - **크기 (4.5)**: 1회 주문 한도, 주문 가능 현금 ÷ 1.003, 평가 금액 ÷ `targetPositions` 가운데 가장 작은 금액. 일봉 블록만 쓴 매수는 그 금액을 **어제의 일봉 종가**로 나눈다 (아침에 알려진 값이라 빠른 판(7.3)과 같은 수가 나오게). 다만 갭 상승 날 주문이 통째로 거절되지 않도록 (1회 주문 한도와 주문 가능 현금 ÷ 1.003 가운데 작은 금액) ÷ 지금 값을 넘지 않는다. 들고 있는 종목이 `targetPositions`이면 사지 않는다.
 - **섞음**: 분봉 블록이 있으면 사는 때는 묶음이 참이 된 봉이고 일봉 블록은 거르개다. 날을 넘기는 방식이면 그 보유는 다음 거래일부터 판단 분에 일봉으로 판다.
 - **검증 엔진 (7.1의 일부)**: 매수 신호의 보유 방식(`TradeSignal.Holding`)이 가상 계좌의 보유에 붙고, 정리(`--flatten-at`)와 장 끝 정리는 **당일 보유만** 판다 (`SimulatedAccount.AddFlattenOrders`·`CloseDay`의 `sameDayOnly`, 서버는 쓰지 않음). 여러 날 보유는 그날 감시 종목에 없어도 규칙에 묻는다 (6.4). `run --daily <폴더>`가 일봉을 넣는다.
@@ -659,6 +659,23 @@ H12·H13은 탐색(H10·H11)을 기다리지 않는다. 손으로 쓴 마법공�
 - **목표와 견주기**: `summary.txt`의 "보유 기간과 목표" 절과 `summary.json`의 `holdingPeriod`에 청산 가치로 센 총수익, **연 환산 수익**((1 + 총수익)^(252 / 거래일) − 1), 연 환산 Sharpe, **최대 낙폭**(정점과 바닥 날)과 "연 20% 이상, 최대 낙폭 30% 이내"를 넘는지(충족/미달)가 나온다. 기간이 짧으면 연 환산이 크게 부풀므로 그 줄에 거래일 수를 함께 적는다.
 - **빠른 판 (7.3)**: `run --engine daily`(일봉만), `run --engine compare`(분봉 엔진 다음에 같은 날들로 빠른 판, `fast/`와 `fast-compare.txt`). 둘 다 `--daily`와 일봉 블록만 쓰고 여러 날 보유인 형식 3 레시피가 있어야 한다 (`DailyBacktest.WhyNot`). 지어낸 시세에서 두 판의 신호가 같고, 장중 움직임이 판단 뒤에 오는 시세에서 빠른 판이 평균 1틱 불리하다는 시험이 있다.
 - **탐색은 그대로**: 탐색의 점수(8.2의 5, 6)와 후보 모양(8.1)은 아직 바꾸지 않았다 (H10). 그래서 탐색 결과 해시와 이어 하기 확인값이 바뀌지 않는다. `summary.json`과 `daily.csv`에는 칸이 늘었다.
+
+### 12.4 H8에서 만든 것 (코드에 있음)
+
+서버가 형식 3을 읽고 **가상 체결(DryRun)에서만** 돌린다. 형식 3 레시피를 올리지 않으면 서버의 동작과 쓰는 파일은 H8 전과 같다 (형식 1·2의 하루가 주문 기록·가상 상태·가상 결과에 새 칸을 하나도 쓰지 않는다는 시험 `ASameDayRecipe_WritesTheSameFilesAsBefore_NoHoldingOrRecipeFieldAnywhere`, 그리고 지금까지의 형식 1·2 시험이 그대로 통과). 리스크 가드의 한도(H9)는 넣지 않았다. 레시피 칸의 쓰임은 [recipes.md](recipes.md#형식-3-보유-방식).
+
+- **읽기와 검사**: 워커의 `RecipeStrategy`, `recipe check`, `recipe verify`(받는 유닛 `stonk-recipe-fetch`가 쓰는 검사)가 `RecipeFile.Read(path, acceptHoldingFormat: true)`로 읽는다. `RecipeFile.Read`의 기본은 그대로 형식 1·2만이다. `recipe verify`의 줄은 형식 3이면 끝에 ` format=3`이 붙고 (연구용 도구도 같은 줄, `--research`는 같은 검사로 남김), 형식 1·2의 줄은 그대로다. `recipe check`는 형식 3에 크기 줄을 더하고, 일봉(`MarketData:DailyBarsEnabled`)이나 아침 기준가 추정이 꺼져 있으면 경고한다. 예제 둘(`recipe-examples/holding/`)이 서버의 `recipe verify`를 통과한다.
+- **보유의 표시 (6.1)**: 형식 3의 매수 신호에 레시피 파일의 SHA-256(`TradeSignal.Recipe` → `OrderRequest.Recipe`)이 붙어 가상 계좌의 보유(`PositionBook`, `virtual-state.json`)에 남고, 주문 기록의 매수 의도에 보유 방식(`holding`)이 남는다. 레시피의 id 대신 SHA-256을 쓴 것은 같은 id의 다른 파일을 가리기 위해서다. 둘 다 기본값이면 JSON에 쓰지 않는다 (형식 1·2의 파일이 바이트까지 같은 까닭). 규칙은 `StrategyContext.HoldingRecipe`로 보유의 주인을 본다.
+- **정리 (6.1)**: `EndOfDayFlattener`와 가상 계좌의 장 끝 정리가 **당일 보유만** 판다 (`SimulatedAccount.CloseDay`의 `sameDayOnly`를 서버도 씀). 장 끝에 남은 당일 보유만 오류로 남기고, 여러 날 보유는 정보 로그(`Holding overnight: …`, 가상은 노출 %까지). 가상 계좌가 아침에 넘겨받는 로그도 당일(지금 그대로 경고)과 여러 날(정보)로 나눴다.
+- **들고 있는 종목 (6.4)**: 매매 루프가 감시 목록 밖의 여러 날 보유도 규칙에 묻는다 (분봉 받기와 기록 포함, 가상이면 가상 보유, 아니면 주문 기록의 보유). 일봉과 아침 기준가는 H3·H4부터 들고 있는 종목을 이미 포함한다. 순위는 피드 전체에서 읽으므로 `exitRank`가 `TopN` 밖의 순위를 본다. 그래서 "일봉과 순위를 `max(TopN, exitRank)`까지 받는 것"은 따로 하지 않았다: 사는 것은 `TopN` 안에서만이고, 파는 것은 들고 있는 종목의 일봉과 피드 전체의 순위로 된다. 거래 정지 종목의 "팔 수 없음, 며칠째" 표시는 H9의 보유 칸과 함께 한다.
+- **물러나는 규칙 (6.2)**: 지금 규칙이 형식 3이고 들고 있거나 사는 중이면 새 레시피가 바로 새 규칙이 되고, 지금 규칙은 물러나 자기 보유에만 불려 매도만 낸다. 새 규칙은 다른 규칙이 든 종목을 사지 않는다. 물러나는 규칙은 하나까지이고, 그 동안의 새 레시피는 기다린다. 지금 규칙이 형식 1·2면 지금 그대로(보유가 없어질 때까지 기다림)다.
+  - **재시작 (6.2의 7)**: 설계의 "`history/`에서 받아 둔 지난 파일" 대신 워커가 쓰는 형식 3 레시피를 자기 상태 폴더 `Recipes:KeepDirectory`(기본 `/var/lib/stonk-worker/recipes`)에 `<sha256>.json`으로 남기고 거기서 다시 읽는다. 받는 유닛과 워커가 서로의 폴더를 보지 않는 지금의 나눔(recipes.md)을 지키기 위해서다.
+  - **규칙을 잃은 보유**: 복사본도 없으면 오류를 한 번 남기고, 어느 규칙도 팔지 않는다. 서버가 `OrphanHoldingMaxDays` 뒤에 파는 것(6.2의 6, 7)은 H9의 한도와 함께 한다. 그 전에는 `positions close-all`로 판다.
+- **기준가를 모르는 날 (5.4)**: 일봉으로 판단하는 형식 3 규칙(여러 날 보유 방식, 또는 일봉 블록을 쓴 매수)은 그 종목의 `PreviousCloseBasis`가 `LastClose`인 날 사지 않고 여러 날 보유를 팔지 않는다. 당일 보유의 청산은 그대로 낸다. 검증 엔진은 바꾸지 않았다 (계수 표가 덮는 날은 기준가다).
+- **`positions close-all` (6.2의 5)**: `Stonk.Worker positions close-all [--cancel]`이 요청 파일(`Worker:CloseAllRequestFile`, 기본 `/var/lib/stonk-worker/commands/close-all.json`)을 쓰거나 지운다. 도는 워커가 요청을 보면 규칙을 부르지 않고, 장 마감 전 정리와 같은 길(`EndOfDayFlattener`, `OrderExecutor`)로 보유 방식과 상관없이 모두 판다. 팔 것과 열린 주문이 없어지면 요청 파일을 지운다. 명령이 직접 주문하지 않는 까닭은 주문의 한 길과 증권사 연결을 하나로 두기 위해서다.
+- **계수 날의 증권사 수량 (6.5)**: DryRun을 끈 서버에서 주문 기록이 그날 분할·병합으로 고친 종목(`OrderLedger.AdjustedToday`)의 수량을 증권사 잔고와 견준다. 다르면 그날 그 종목의 매수를 막고 오류(`BUYS OF … BLOCKED …`)를 한 번 남긴다. 매도는 막지 않는다. 형식 3은 DryRun에서만 돌므로 지금은 이 검사가 레시피 매매에 닿지 않지만, 실제 주문 승인 전에 있어야 하는 것이라 이 단계에 넣었다.
+- **실제 주문 경로**: `OrderExecutor`는 매수 의도의 보유 방식을 주문 기록에 넘기는 인자 하나만 바뀌었다. `RiskGuard`, `OrderSubmissionGate`, DryRun 문은 그대로다.
+- **같은 주문·체결 (완료 기준)**: 같은 여러 날 레시피(일봉 돌파, 2거래일 보유)를 지어낸 4거래일 동안 검증 엔진과 실전 루프의 가상 체결로 돌리면, 재시작 없음·장중 재시작·날 바뀔 때 재시작 세 경우 모두 주문(종목, 방향, 수량, 판단한 분)과 체결(값, 비용, 현금)이 같다. 산 종목이 감시 목록에서 빠진 뒤에도 그 규칙이 판다 (시험 `AMultiDayRecipe_GivesTheSameOrdersAndFills_InTheBacktestAndInVirtualFills_OverDays`). 물러나는 규칙, 재시작 뒤 복사본으로 다시 세우기, 규칙을 잃은 보유, `positions close-all`, DryRun을 끈 서버, 기준가를 모르는 날, 계수 날 수량 견주기도 `HoldingPeriodH8Tests`에 있다.
 
 ## 13. 대표가 정할 것 (제안과 함께)
 
