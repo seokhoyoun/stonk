@@ -331,6 +331,9 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
         /// <summary>Months the latest stands behind the newest public period (P3).</summary>
         public int Behind { get; init; }
+
+        /// <summary>The annual report whose one-year amounts stood as the TTM (fiscal years to 2014); null when four quarters did.</summary>
+        public DartFilings.FilingPeriod? AnnualTtm { get; init; }
     }
 
     /// <summary>The formula's figures of one company on one day, in KRW (ROC and EY in %).</summary>
@@ -584,6 +587,27 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             .ToList();
         var fourQuarters = CrossCheck.TrailingFour(series, latestEnd) is not null;
 
+        // Before the quarterly statements (fiscal years to 2014, annual reports only): the annual amount as TTM.
+        var annualTtm = fourQuarters ? null : AnnualTtmFor(allKnown, latest, latestEnd, series, filings.AccMt);
+        if (annualTtm is not null)
+        {
+            ends = [latestEnd.Previous().Previous().Previous(), latestEnd.Previous().Previous(), latestEnd.Previous(), latestEnd];
+            foreach (var k in IncomeKeys)
+            {
+                var values = new decimal?[4];
+                if (annualTtm.Income!.TryGetValue(k, out var amount))
+                {
+                    values[0] = values[1] = values[2] = 0m;
+                    values[3] = amount;
+                }
+
+                income[WiseCodeOfKey[k]] = values;
+            }
+
+            series = ends.Select((q, i) => new QuarterValue(q, income[WiseReportAccounts.OperatingIncome][i] ?? 0m)).ToList();
+            fourQuarters = true;
+        }
+
         var wiseReport = new WiseReportFinancials(
             new WiseReportStatement(ends, income),
             new WiseReportStatement([latestEnd], balance));
@@ -595,7 +619,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
         var adjusted = outcome.Screened is { HoldingAdjustmentKrw: not 0 };
         var figures = FiguresOf(outcome, wiseReport, series, latestEnd, stock, preferredCap);
-        var holdingLines = quarters.TakeLast(4)
+        var holdingLines = (annualTtm is null ? quarters.TakeLast(4) : [annualTtm])
             .SelectMany(q => q.Lines ?? [])
             .Where(kv => HoldingKeys.Contains(kv.Key))
             .SelectMany(kv => kv.Value)
@@ -606,8 +630,55 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         {
             Figures = figures,
             HoldingLines = holdingLines,
-            Behind = pick.Behind
+            Behind = pick.Behind,
+            AnnualTtm = annualTtm
         };
+    }
+
+    /// <summary>The last fiscal year whose four quarters may stand on an annual report alone (no quarterly statements before 2015).</summary>
+    public const int LastAnnualOnlyFiscalYear = 2014;
+
+    /// <summary>
+    /// The annual report whose one-year amounts stand as the TTM when the four quarters ending at the latest are short
+    /// only by quarters of fiscal years up to <see cref="LastAnnualOnlyFiscalYear"/> (2010–2014 have annual reports
+    /// only, and 2015's first three quarters lack the 2014 quarters before them): the latest known annual report of
+    /// such a fiscal year, of the latest's consolidated/separate kind, ending inside those four quarters, from its own
+    /// filing date. Null otherwise, so nothing from fiscal 2016 on changes.
+    /// </summary>
+    public static DartFilings.FilingPeriod? AnnualTtmFor(
+        IReadOnlyList<DartFilings.FilingPeriod> known,
+        DartFilings.FilingPeriod latest,
+        QuarterEnd latestEnd,
+        IReadOnlyList<QuarterValue> series,
+        int accMt)
+    {
+        var window = new List<QuarterEnd> { latestEnd };
+        for (var i = 0; i < 3; i++)
+        {
+            window.Insert(0, window[0].Previous());
+        }
+
+        var missing = window.Where(q => !series.Any(v => v.Quarter == q)).ToList();
+        if (missing.Count == 0 || missing.Any(q => FiscalYearOf(q, accMt) > LastAnnualOnlyFiscalYear))
+        {
+            return null;
+        }
+
+        var first = window[0];
+        return known
+            .Where(p => p.ReprtCode == "11011" && p.Status == DartFilings.Status.Ok && p.FsDiv == latest.FsDiv
+                && p.Income is not null && p.Income.ContainsKey("OperatingIncome")
+                && p.End.Year <= LastAnnualOnlyFiscalYear && p.End <= latest.End
+                && new QuarterEnd(p.End.Year, p.End.Month).CompareTo(first) >= 0)
+            .OrderBy(p => p.End)
+            .LastOrDefault();
+    }
+
+    /// <summary>The year a quarter's fiscal year ends in, for a fiscal year ending in month <paramref name="accMt"/>.</summary>
+    public static int FiscalYearOf(QuarterEnd quarter, int accMt)
+    {
+        var toYearEnd = ((accMt - quarter.Month) % 12 + 12) % 12;
+        return new DateOnly(quarter.Year, quarter.Month, 1).AddMonths(toYearEnd).Year;
     }
 
     /// <summary>The three income accounts of the holding-company adjustment.</summary>
@@ -909,6 +980,26 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             foreach (var o in behind)
             {
                 md.AppendLine(inv, $"| {o.Company.Stock.Code} | {Cell(o.Company.Stock.Name)} | {o.Latest!.End:yyyy.MM} | {o.Behind} |");
+            }
+        }
+
+        md.AppendLine();
+        var annualTtm = outcomes.Where(o => o.AnnualTtm is not null).OrderBy(o => o.Company.Stock.Code, StringComparer.Ordinal).ToList();
+        md.AppendLine("## 연간 영업이익을 TTM으로 쓴 회사 (2014 사업연도까지)");
+        md.AppendLine();
+        if (annualTtm.Count == 0)
+        {
+            md.AppendLine("없음.");
+        }
+        else
+        {
+            md.AppendLine(inv, $"{annualTtm.Count:N0}개. 2010~2014 사업연도는 사업보고서만 받으므로(분기·반기 없음), 4분기 가운데 빈 분기가 모두 2014 사업연도까지의 것이면 그날 알려진 가장 새 사업보고서의 1년 영업이익을 TTM으로 씁니다.");
+            md.AppendLine();
+            md.AppendLine("| 종목코드 | 이름 | 기준 분기 | TTM의 사업보고서 | 접수일 | 읽은 곳 |");
+            md.AppendLine("| --- | --- | --- | --- | --- | --- |");
+            foreach (var o in annualTtm)
+            {
+                md.AppendLine(inv, $"| {o.Company.Stock.Code} | {Cell(o.Company.Stock.Name)} | {o.Latest!.End:yyyy.MM} | {o.AnnualTtm!.End:yyyy.MM} | {o.AnnualTtm.ValuesFiled:yyyy-MM-dd} | {o.AnnualTtm.Source ?? "api"} |");
             }
         }
 

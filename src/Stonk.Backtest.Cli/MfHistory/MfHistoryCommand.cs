@@ -48,7 +48,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-old, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart");
             }
 
             return args[0] switch
@@ -72,7 +72,7 @@ public static class MfHistoryCommand
                 "daily-compare" => DailyCompare(Options.Parse(args[1..], DailyCompareOptions), safeOutput, environment, redactor),
                 "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-old, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart")
             };
         }
         catch (ResearchUsageException ex)
@@ -132,11 +132,12 @@ public static class MfHistoryCommand
         var dartCompanies = options.Flags.Contains("dart-companies");
         var dartFs = options.Flags.Contains("dart-fs");
         var dartDividends = options.Flags.Contains("dart-dividends");
-        if ((datago ? 1 : 0) + (dartCompanies ? 1 : 0) + (dartFs ? 1 : 0) + (dartDividends ? 1 : 0) != 1)
+        var dartOld = options.Flags.Contains("dart-old");
+        if ((datago ? 1 : 0) + (dartCompanies ? 1 : 0) + (dartFs ? 1 : 0) + (dartDividends ? 1 : 0) + (dartOld ? 1 : 0) != 1)
         {
             throw new ResearchUsageException(
                 "mf-history fetch 에는 받을 것 하나가 필요합니다: --datago (시세), --dart-companies (DART 회사 쪽, 시세를 받은 뒤), " +
-                "--dart-fs (DART 재무제표, 회사 쪽을 받은 뒤) 또는 --dart-dividends (DART 현금배당 결정 공시).");
+                "--dart-fs (DART 재무제표, 회사 쪽을 받은 뒤), --dart-old (2010~2014 사업보고서의 XBRL과 원문, 회사 쪽을 받은 뒤) 또는 --dart-dividends (DART 현금배당 결정 공시).");
         }
 
         if (options.Flags.Contains("no-naver") && !dartCompanies)
@@ -147,6 +148,17 @@ public static class MfHistoryCommand
         if (dartDividends)
         {
             return await FetchDartDividendsAsync(options, output, environment, keyDirectory, dart, redactor, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (dartOld)
+        {
+            if (options.Date("from") is not null || options.Date("to") is not null)
+            {
+                throw new ResearchUsageException("--dart-old 는 --from/--to 를 받지 않습니다 (이은 회사의 2010~2014 사업연도 전부).");
+            }
+
+            return await FetchDartOldAsync(options, output, environment, keyDirectory, dart, redactor, cancellationToken)
                 .ConfigureAwait(false);
         }
 
@@ -365,6 +377,30 @@ public static class MfHistoryCommand
         using (client)
         {
             var fetch = new DartFinancialStatements(store, client, budget, output);
+            return await fetch.RunAsync(MarketFetch.KoreanToday(environment.Time), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<int> FetchDartOldAsync(
+        Options options,
+        TextWriter output,
+        ResearchEnvironment environment,
+        string keyDirectory,
+        ApiKey dart,
+        SecretRedactor redactor,
+        CancellationToken cancellationToken)
+    {
+        var (config, store) = Open(options, environment, redactor);
+        if (!dart.IsUsable)
+        {
+            output.WriteLine("DART 키: " + Describe(dart, keyDirectory));
+            return BacktestCommandLine.ExitFailed;
+        }
+
+        var (client, budget) = OpenDart(config, store, dart, environment, output);
+        using (client)
+        {
+            var fetch = new DartOldReports(store, client, budget, output);
             return await fetch.RunAsync(MarketFetch.KoreanToday(environment.Time), cancellationToken).ConfigureAwait(false);
         }
     }
@@ -834,7 +870,7 @@ public static class MfHistoryCommand
     private static readonly string[] DiagOptions = ["dir", "config"];
     private static readonly string[] FilingsOptions = ["dir", "config", "accounts", "filing-lag-days"];
     private static readonly string[] BuildOptions = ["dir", "config", "from", "to", "filing-lag-days", "probe"];
-    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "dart-dividends", "no-naver"];
+    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "dart-old", "dart-dividends", "no-naver"];
     private static readonly string[] CompareOptions = ["dir", "config", "from", "to", "filing-lag-days", "no-download", "remote", "folder", "rclone"];
     private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "archives", "top-n", "from", "to"];
     private static readonly string[] BarsCoverageOptions = BarsRequestOptions;
@@ -843,7 +879,7 @@ public static class MfHistoryCommand
     private static readonly string[] AdjustmentsCompareOptions = ["dir", "config", "data", "from", "to"];
     private static readonly string[] DailyBarsOptions = ["dir", "config", "from", "to", "force"];
     private static readonly string[] DailyCompareOptions = ["dir", "config", "data", "from", "to"];
-    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "dart-dividends", "no-naver", "no-download", "force" };
+    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "dart-old", "dart-dividends", "no-naver", "no-download", "force" };
 
     private sealed class Options
     {

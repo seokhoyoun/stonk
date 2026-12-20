@@ -64,7 +64,9 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         string? QuarterProblem = null,
         IReadOnlyList<string>? Blank = null,
         SortedDictionary<string, List<string>>? Lines = null,
-        bool? IncomeOutOfOrder = null)
+        bool? IncomeOutOfOrder = null,
+        string? Source = null,
+        long? CommonShares = null)
     {
         [JsonIgnore]
         public IReadOnlyList<(string Part, string AccountId, string Name)> Unmatched { get; init; } = [];
@@ -90,7 +92,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             var periods = company.Filings is null
                 ? []
                 : DartFinancialStatements.PeriodsOf(company.CorpCode, company.AccMt, company.Filings, today, _ => unknownPeriod++);
-            var derived = Derive(company, periods);
+            var derived = DeriveOld(company).Concat(Derive(company, periods)).ToList();
             var file = new CompanyFilings(FileVersion, table.Version, company.CorpCode, company.Code, company.Name, company.AccMt, derived);
             store.WriteAtomic(FilingsPath(company.CorpCode), JsonSerializer.SerializeToUtf8Bytes(file, JsonOptions));
             all.Add(file);
@@ -138,7 +140,6 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                 continue;
             }
 
-            var lines = DartLine.Parse(answer.Body);
             var filed = PointInTime.ValuesFiled(company.Filings!.Where(f => period.ReceiptNumbers.Contains(f.RceptNo)), answer.RceptNo);
             basic = basic with
             {
@@ -148,28 +149,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                 ValuesFiled = filed?.Filed,
                 ValuesFromCorrection = filed?.FromCorrection
             };
-            if (lines.Any(l => l.Currency.Length > 0 && l.Currency != "KRW"))
-            {
-                result.Add(basic with { Status = Status.NotKrw });
-                continue;
-            }
-
-            var reading = table.Read(lines);
-            var income = table.Accounts.Where(a => a.IsIncome).Select(a => a.Key).ToHashSet(StringComparer.Ordinal);
-            var derived = basic with
-            {
-                Status = Status.Ok,
-                IncomeStatement = reading.IncomeStatement,
-                IncomeOutOfOrder = reading.IncomeOutOfOrder ? true : null,
-                BalanceSheetSplit = reading.BalanceSheetSplit,
-                Balance = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => !income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
-                Income = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
-                Cumulative = new SortedDictionary<string, decimal>(reading.Cumulative, StringComparer.Ordinal),
-                Blank = table.Accounts.Where(a => !reading.Amounts.ContainsKey(a.Key)).Select(a => a.Key).ToList(),
-                Lines = new SortedDictionary<string, List<string>>(reading.Lines, StringComparer.Ordinal),
-                Unmatched = reading.Unmatched
-            };
-            result.Add(derived);
+            result.Add(WithValues(basic, answer.Body));
         }
 
         // The quarter's three months: the report's own amount for 1분기, 반기, 3분기 (DART gives three months);
@@ -191,6 +171,100 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             var thirdEnd = new DateOnly(p.End.Year, p.End.Month, 1).AddMonths(-3);
             var third = result.FirstOrDefault(q => q.ReprtCode == "11014" && q.End.Year == thirdEnd.Year && q.End.Month == thirdEnd.Month);
             result[i] = FourthQuarter(p, third);
+        }
+
+        return result;
+    }
+
+    /// <summary>A period with its statements read by the account table (or marked not in won).</summary>
+    private FilingPeriod WithValues(FilingPeriod basic, byte[] body)
+    {
+        var lines = DartLine.Parse(body);
+        if (lines.Any(l => l.Currency.Length > 0 && l.Currency != "KRW"))
+        {
+            return basic with { Status = Status.NotKrw };
+        }
+
+        var reading = table.Read(lines);
+        var income = table.Accounts.Where(a => a.IsIncome).Select(a => a.Key).ToHashSet(StringComparer.Ordinal);
+        return basic with
+        {
+            Status = Status.Ok,
+            IncomeStatement = reading.IncomeStatement,
+            IncomeOutOfOrder = reading.IncomeOutOfOrder ? true : null,
+            BalanceSheetSplit = reading.BalanceSheetSplit,
+            Balance = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => !income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
+            Income = new SortedDictionary<string, decimal>(reading.Amounts.Where(kv => income.Contains(kv.Key)).ToDictionary(), StringComparer.Ordinal),
+            Cumulative = new SortedDictionary<string, decimal>(reading.Cumulative, StringComparer.Ordinal),
+            Blank = table.Accounts.Where(a => !reading.Amounts.ContainsKey(a.Key)).Select(a => a.Key).ToList(),
+            Lines = new SortedDictionary<string, List<string>>(reading.Lines, StringComparer.Ordinal),
+            Unmatched = reading.Unmatched
+        };
+    }
+
+    /// <summary>
+    /// The annual periods of fiscal years 2010–2014 (<c>fetch --dart-old</c>), oldest first. Each version read
+    /// (original, correction, attachments added) is a period entry of its own, its values counting from its own filing
+    /// date; a later entry of the same period end stands for it from its date on (build takes the last known entry of
+    /// a period end). An entry's reports are the versions since the entry before, so a period is public from its first
+    /// version even when that one could not be read (it then waits, P3); versions after the last one read stay with it.
+    /// No version read: one entry with no statements.
+    /// </summary>
+    internal List<FilingPeriod> DeriveOld(DartFinancialStatements.Company company)
+    {
+        var result = new List<FilingPeriod>();
+        if (DartOldReports.ReadList(store, company.CorpCode) is not { } filings)
+        {
+            return result;
+        }
+
+        foreach (var period in DartOldReports.PeriodsOf(company.CorpCode, filings))
+        {
+            var fiscalYearEnd = period.End.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+            FilingPeriod Basic(IEnumerable<DartCompanies.Filing> reports) => new(
+                period.End, "11011", DartFinancialStatements.ReprtName("11011"), fiscalYearEnd,
+                reports.Select(f => new Report(f.RceptNo, f.ReportName, f.Filed, f.Correction)).ToList(), Status.NoStatements);
+
+            var read = Enumerable.Range(0, period.Versions.Count)
+                .Where(i => store.Exists(DartOldReports.AnswerFile(company.CorpCode, period.Versions[i].RceptNo)))
+                .ToList();
+            if (read.Count == 0)
+            {
+                result.Add(Basic(period.Versions));
+                continue;
+            }
+
+            var start = 0;
+            foreach (var i in read)
+            {
+                var version = period.Versions[i];
+                var end = i == read[^1] ? period.Versions.Count : i + 1;
+                var reports = period.Versions.Skip(start).Take(end - start);
+                start = i + 1;
+                var body = store.ReadGzip(DartOldReports.AnswerFile(company.CorpCode, version.RceptNo));
+                string? source = null, fsDiv = null;
+                long? shares = null;
+                using (var json = JsonDocument.Parse(body))
+                {
+                    var root = json.RootElement;
+                    source = root.TryGetProperty("source", out var s) ? s.GetString() : null;
+                    fsDiv = root.TryGetProperty("fs_div", out var f) ? f.GetString() : null;
+                    shares = root.TryGetProperty("common_shares", out var c) && long.TryParse(c.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+                }
+
+                var basic = Basic(reports) with
+                {
+                    FsDiv = fsDiv,
+                    BsnsYear = period.End.Year,
+                    ValuesRceptNo = version.RceptNo,
+                    ValuesFiled = version.Filed,
+                    ValuesFromCorrection = version.Correction,
+                    Source = source,
+                    CommonShares = shares
+                };
+                var derived = WithValues(basic, body);
+                result.Add(derived.Status == Status.Ok ? FourthQuarter(derived, null) : derived);
+            }
         }
 
         return result;
