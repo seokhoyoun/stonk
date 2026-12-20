@@ -1,0 +1,492 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+
+namespace Stonk.Backtest.Cli.MfHistory;
+
+/// <summary>
+/// <c>mf-history fetch --dart-old</c> (docs/magic-formula-history.md, "2015년 앞의 사업보고서"): the annual reports of
+/// fiscal years <see cref="FirstYear"/>–<see cref="LastYear"/>, which the full-statement API does not have (013,
+/// stonk#121), for every company tied in <c>state/symbol-map.json</c>.
+/// <list type="bullet">
+/// <item>The reports: <c>list.json</c> (<c>pblntf_ty=A</c>, <c>pblntf_detail_ty=A001</c>, <c>last_reprt_at=N</c>) from
+/// <see cref="ListFrom"/> to <see cref="ListTo"/>, kept in <c>raw/dart/list-old/</c>. A period is a 사업보고서 whose
+/// name ends in that fiscal year; the original and its later versions (<c>[기재정정]</c>, <c>[첨부추가]</c>, …) are
+/// each a version of it.</item>
+/// <item>Each version: its XBRL (<c>fnlttXbrl.xml</c>) and its original document (<c>document.xml</c>), kept in
+/// <c>raw/dart/old/&lt;corp_code&gt;/</c>; <c>013</c>/<c>014</c> (no file) in <c>state/old-missing.json</c>, not asked
+/// again. The document is fetched even when the XBRL is there: the common shares issued are only in it.</item>
+/// <item>Each version's statements (XBRL first, the document's tables when the XBRL is missing or incomplete) go to
+/// <c>derived/dart-old/&lt;corp_code&gt;/&lt;rcept_no&gt;.json.gz</c>, shaped as a 2015-on answer, for
+/// <c>mf-history filings</c>. Every run reads them again from <c>raw/</c>, so a better reader needs no call.</item>
+/// </list>
+/// What to ask is worked out again every run, so a run stopped by today's share or a refusal is picked up by the next.
+/// </summary>
+public sealed class DartOldReports(MfHistoryStore store, DartClient client, DailyBudget budget, TextWriter output)
+{
+    public const string ReportPath = "reports/dart-old.md";
+    public const string MissingPath = "state/old-missing.json";
+    public const int FirstYear = 2010;
+    public const int LastYear = 2014;
+    public static readonly DateOnly ListFrom = new(FirstYear, 1, 1);
+    public static readonly DateOnly ListTo = new(LastYear + 1, 12, 31);
+    public const int ListPageSize = 100;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private readonly List<string> _failures = [];
+    private SortedDictionary<string, string> _missing = new(StringComparer.Ordinal);
+    private DartAnswer? _stop;
+
+    public static string ListFile(string corpCode, int page) =>
+        Path.Combine(MfHistoryStore.Raw, "dart", "list-old", (page == 1 ? corpCode : $"{corpCode}-p{page}") + ".json.gz");
+
+    public static string XbrlFile(string corpCode, string rceptNo) => Path.Combine(MfHistoryStore.Raw, "dart", "old", corpCode, rceptNo + "-xbrl.zip");
+
+    public static string DocumentFile(string corpCode, string rceptNo) => Path.Combine(MfHistoryStore.Raw, "dart", "old", corpCode, rceptNo + "-document.zip");
+
+    public static string AnswerFile(string corpCode, string rceptNo) => Path.Combine(MfHistoryStore.Derived, "dart-old", corpCode, rceptNo + ".json.gz");
+
+    /// <summary>One annual period of one company: its fiscal year-end and its versions, oldest first.</summary>
+    public sealed record Period(string CorpCode, DateOnly End, IReadOnlyList<DartCompanies.Filing> Versions);
+
+    /// <summary>What one version came to this run.</summary>
+    public enum Outcome
+    {
+        /// <summary>Statements read from the XBRL.</summary>
+        Xbrl,
+
+        /// <summary>Statements read from the document's tables.</summary>
+        Document,
+
+        /// <summary>Both files there (or missing), and neither gave complete statements.</summary>
+        Unreadable,
+
+        /// <summary>DART has neither file (013/014).</summary>
+        NoFile,
+
+        /// <summary>Not asked yet, or a call failed: the next run asks.</summary>
+        Pending
+    }
+
+    private sealed record VersionResult(Period Period, DartCompanies.Filing Version, Outcome Outcome, string? FsDiv, long? Shares, string? Problem, bool XbrlMissing);
+
+    public async Task<int> RunAsync(DateOnly today, CancellationToken ct)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var companies = DartFinancialStatements.ReadCompanies(store);
+        _missing = ReadMissing();
+        output.WriteLine(string.Create(inv,
+            $"DART 2015년 앞 사업보고서 받기: 회사 {companies.Count:N0}개, 회계연도 {FirstYear}~{LastYear}. 오늘 몫 {budget.Remaining(MfApi.Dart):N0}건 남음."));
+
+        var results = new List<VersionResult>();
+        var noList = 0;
+        foreach (var company in companies)
+        {
+            var filings = await ListAsync(company.CorpCode, ct).ConfigureAwait(false);
+            if (filings is null)
+            {
+                noList++;
+                continue;
+            }
+
+            foreach (var period in PeriodsOf(company.CorpCode, filings))
+            {
+                foreach (var version in period.Versions)
+                {
+                    results.Add(await VersionAsync(period, version, ct).ConfigureAwait(false));
+                }
+            }
+        }
+
+        SaveMissing();
+        var report = Report(companies.Count, noList, results);
+        store.WriteAtomic(ReportPath, Encoding.UTF8.GetBytes(report.Markdown));
+        foreach (var line in report.Console)
+        {
+            output.WriteLine(line);
+        }
+
+        output.WriteLine($"보고서: {store.PathOf(ReportPath)}");
+        switch (_stop?.Outcome)
+        {
+            case DartOutcome.NoShareLeft:
+                output.WriteLine(string.Create(inv,
+                    $"DART: 오늘 몫 {budget.Limit(MfApi.Dart):N0}건을 다 썼습니다. 남은 것은 내일 같은 명령으로 이어 받습니다."));
+                return BacktestCommandLine.ExitOk;
+            case DartOutcome.LimitReached:
+                budget.MarkStoppedByProvider(MfApi.Dart);
+                output.WriteLine($"DART가 오늘의 호출 한도로 거절했습니다 ({_stop.Message}). 오늘은 더 부르지 않습니다. 내일 같은 명령으로 이어 받습니다.");
+                return BacktestCommandLine.ExitOk;
+            case DartOutcome.KeyRefused:
+                output.WriteLine($"DART가 키를 받지 않았습니다 ({_stop.Message}). 키 파일의 키(40자)와 OpenDART의 키 상태를 확인하십시오.");
+                return BacktestCommandLine.ExitFailed;
+            case DartOutcome.GaveUp:
+                output.WriteLine($"DART 호출이 {DartClient.GiveUpAfter}번 잇달아 실패해 오늘은 그만둡니다 (마지막: {_stop.Message}).");
+                return BacktestCommandLine.ExitFailed;
+            case DartOutcome.Unexpected:
+                output.WriteLine($"DART가 이 도구가 모르는 답을 했습니다 ({_stop.Message}). 멈춥니다. 받은 것은 그대로 두었습니다.");
+                return BacktestCommandLine.ExitFailed;
+        }
+
+        if (_failures.Count > 0)
+        {
+            output.WriteLine(string.Create(inv, $"DART: 받지 못한 것 {_failures.Count:N0}건은 다음 실행에서 다시 합니다."));
+            return BacktestCommandLine.ExitFailed;
+        }
+
+        output.WriteLine("DART: 2015년 앞 사업보고서를 다 받았습니다 (받을 수 있는 것은). 다음은 'stonk-research mf-history filings'.");
+        return BacktestCommandLine.ExitOk;
+    }
+
+    // ---- the periods ----
+
+    /// <summary>
+    /// The annual periods of fiscal years <see cref="FirstYear"/>–<see cref="LastYear"/> in a report list: one per
+    /// period end, its versions (original, corrections, attachments added) oldest first.
+    /// </summary>
+    public static List<Period> PeriodsOf(string corpCode, IEnumerable<DartCompanies.Filing> filings) =>
+        filings
+            .Where(f => f.Kind == "사업보고서" && f.Period is { Year: >= FirstYear and <= LastYear })
+            .GroupBy(f => f.Period!.Value)
+            .Select(g => new Period(
+                corpCode,
+                new DateOnly(g.Key.Year, g.Key.Month, DateTime.DaysInMonth(g.Key.Year, g.Key.Month)),
+                g.OrderBy(f => f.Filed).ThenBy(f => f.RceptNo, StringComparer.Ordinal).ToList()))
+            .OrderBy(p => p.End)
+            .ToList();
+
+    /// <summary>The kept report list of a company (every page); null when it is not all there.</summary>
+    public static List<DartCompanies.Filing>? ReadList(MfHistoryStore store, string corpCode)
+    {
+        var filings = new List<DartCompanies.Filing>();
+        for (var page = 1; ; page++)
+        {
+            var file = ListFile(corpCode, page);
+            if (!store.Exists(file))
+            {
+                return null;
+            }
+
+            var (rows, pages) = ParseList(store.ReadGzip(file));
+            filings.AddRange(rows);
+            if (page >= pages)
+            {
+                return filings;
+            }
+        }
+    }
+
+    private static (List<DartCompanies.Filing> Rows, int Pages) ParseList(byte[] body)
+    {
+        using var json = JsonDocument.Parse(body);
+        var root = json.RootElement;
+        var rows = new List<DartCompanies.Filing>();
+        if (root.TryGetProperty("list", out var list) && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var row in list.EnumerateArray())
+            {
+                string Field(string n) => row.TryGetProperty(n, out var v) ? v.ToString().Trim() : string.Empty;
+                if (DateOnly.TryParseExact(Field("rcept_dt"), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var filed))
+                {
+                    rows.Add(new DartCompanies.Filing(Field("rcept_no"), Field("report_nm"), filed));
+                }
+            }
+        }
+
+        var pages = root.TryGetProperty("total_page", out var t) && int.TryParse(t.ToString(), out var n) ? n : 1;
+        return (rows, pages);
+    }
+
+    private async Task<List<DartCompanies.Filing>?> ListAsync(string corpCode, CancellationToken ct)
+    {
+        var filings = new List<DartCompanies.Filing>();
+        for (var page = 1; ; page++)
+        {
+            var file = ListFile(corpCode, page);
+            byte[] body;
+            if (store.Exists(file))
+            {
+                body = store.ReadGzip(file);
+            }
+            else
+            {
+                if (_stop is not null)
+                {
+                    return null;
+                }
+
+                var answer = await client.GetAsync(
+                    "list.json",
+                    [
+                        new("corp_code", corpCode),
+                        new("bgn_de", DartClient.Day(ListFrom)),
+                        new("end_de", DartClient.Day(ListTo)),
+                        new("last_reprt_at", "N"),
+                        new("pblntf_ty", "A"),
+                        new("pblntf_detail_ty", "A001"),
+                        new("page_no", page.ToString(CultureInfo.InvariantCulture)),
+                        new("page_count", ListPageSize.ToString(CultureInfo.InvariantCulture))
+                    ],
+                    ct).ConfigureAwait(false);
+                switch (answer.Outcome)
+                {
+                    case DartOutcome.Ok or DartOutcome.NoData:
+                        body = answer.Body!;
+                        store.WriteGzipAtomic(file, body);
+                        break;
+                    case DartOutcome.Failed:
+                        _failures.Add($"공시검색 {corpCode} {page}쪽 ({answer.Message})");
+                        output.WriteLine($"  공시검색 {corpCode} {page}쪽: 받지 못함 ({answer.Message}). 다음 실행에서 다시 합니다.");
+                        return null;
+                    default:
+                        _stop = answer;
+                        return null;
+                }
+            }
+
+            var (rows, pages) = ParseList(body);
+            filings.AddRange(rows);
+            if (page >= pages)
+            {
+                return filings;
+            }
+        }
+    }
+
+    // ---- one version ----
+
+    private async Task<VersionResult> VersionAsync(Period period, DartCompanies.Filing version, CancellationToken ct)
+    {
+        var corp = period.CorpCode;
+        var xbrl = await FileAsync(XbrlFile(corp, version.RceptNo), "xbrl/" + version.RceptNo, "fnlttXbrl.xml",
+            [new("rcept_no", version.RceptNo), new("reprt_code", "11011")], ct).ConfigureAwait(false);
+        var document = await FileAsync(DocumentFile(corp, version.RceptNo), "document/" + version.RceptNo, "document.xml",
+            [new("rcept_no", version.RceptNo)], ct).ConfigureAwait(false);
+
+        var read = Read(period, version, xbrl.Body, document.Body);
+        var answerFile = AnswerFile(corp, version.RceptNo);
+        if (read.Chosen is { } statements)
+        {
+            store.WriteGzipAtomic(answerFile, DartOldParser.ToAnswer(corp, version.RceptNo, period.End.Year, read.Source!, statements, read.Shares));
+            return new VersionResult(period, version, read.Source == DartOldParser.SourceXbrl ? Outcome.Xbrl : Outcome.Document,
+                statements.FsDiv, read.Shares, null, xbrl.Missing);
+        }
+
+        if (store.Exists(answerFile))
+        {
+            File.Delete(store.PathOf(answerFile)); // a reader that no longer reads it leaves no stale answer
+        }
+
+        var outcome = xbrl.Pending || document.Pending ? Outcome.Pending
+            : xbrl.Missing && document.Missing ? Outcome.NoFile
+            : Outcome.Unreadable;
+        return new VersionResult(period, version, outcome, null, read.Shares, read.Problem, xbrl.Missing);
+    }
+
+    /// <summary>What one version's files say: XBRL when it gives complete statements, else the document's tables; the shares from the document.</summary>
+    public static (DartOldParser.Statements? Chosen, string? Source, long? Shares, string? Problem) Read(Period period, DartCompanies.Filing version, byte[]? xbrl, byte[]? document)
+    {
+        var fromDocument = document is null ? null : DartOldParser.ReadDocument(document);
+        var fromXbrl = xbrl is null ? null : DartOldParser.ReadXbrl(xbrl, period.End);
+        var shares = fromDocument?.CommonShares;
+        if (fromXbrl?.Chosen is { } x)
+        {
+            return (x, DartOldParser.SourceXbrl, shares, null);
+        }
+
+        if (fromDocument?.Chosen is { } d)
+        {
+            return (d, DartOldParser.SourceDocument, shares, null);
+        }
+
+        var problems = new List<string>();
+        if (fromXbrl?.Problem is { } px)
+        {
+            problems.Add("XBRL: " + px);
+        }
+
+        if (fromDocument?.Problem is { } pd)
+        {
+            problems.Add("원문: " + pd);
+        }
+
+        return (null, null, shares, problems.Count == 0 ? null : string.Join("; ", problems));
+    }
+
+    private sealed record FileResult(byte[]? Body, bool Missing, bool Pending);
+
+    /// <summary>One file of a version: from disk, known missing, or asked.</summary>
+    private async Task<FileResult> FileAsync(string file, string missingKey, string operation, IReadOnlyList<KeyValuePair<string, string>> query, CancellationToken ct)
+    {
+        if (store.Exists(file))
+        {
+            return new FileResult(File.ReadAllBytes(store.PathOf(file)), false, false);
+        }
+
+        if (_missing.ContainsKey(missingKey))
+        {
+            return new FileResult(null, true, false);
+        }
+
+        if (_stop is not null)
+        {
+            return new FileResult(null, false, true);
+        }
+
+        var answer = await client.GetAsync(operation, query, ct).ConfigureAwait(false);
+        switch (answer.Outcome)
+        {
+            case DartOutcome.Ok when answer.Body is { Length: >= 2 } zip && zip[0] == (byte)'P' && zip[1] == (byte)'K':
+                store.WriteAtomic(file, zip);
+                return new FileResult(zip, false, false);
+            case DartOutcome.Ok:
+                _failures.Add($"{operation} {missingKey}: ZIP이 아닌 정상 응답");
+                return new FileResult(null, false, true);
+            case DartOutcome.NoFile or DartOutcome.NoData:
+                _missing[missingKey] = answer.Outcome == DartOutcome.NoFile ? "014" : "013";
+                return new FileResult(null, true, false);
+            case DartOutcome.Failed:
+                _failures.Add($"{operation} {missingKey} ({answer.Message})");
+                output.WriteLine($"  {operation} {missingKey}: 받지 못함 ({answer.Message}). 다음 실행에서 다시 합니다.");
+                return new FileResult(null, false, true);
+            default:
+                _stop = answer;
+                SaveMissing();
+                return new FileResult(null, false, true);
+        }
+    }
+
+    private SortedDictionary<string, string> ReadMissing()
+    {
+        if (!store.Exists(MissingPath))
+        {
+            return new SortedDictionary<string, string>(StringComparer.Ordinal);
+        }
+
+        using var json = JsonDocument.Parse(File.ReadAllBytes(store.PathOf(MissingPath)));
+        var result = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var entry in json.RootElement.GetProperty("entries").EnumerateObject())
+        {
+            result[entry.Name] = entry.Value.GetString() ?? string.Empty;
+        }
+
+        return result;
+    }
+
+    private void SaveMissing() =>
+        store.WriteAtomic(MissingPath, JsonSerializer.SerializeToUtf8Bytes(new { version = 1, entries = _missing }, JsonOptions));
+
+    // ---- the report ----
+
+    private sealed record ReportText(string Markdown, IReadOnlyList<string> Console);
+
+    private ReportText Report(int companies, int noList, List<VersionResult> results)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var periods = results.GroupBy(r => (r.Period.CorpCode, r.Period.End)).ToList();
+        bool Read(VersionResult r) => r.Outcome is Outcome.Xbrl or Outcome.Document;
+        var withValues = periods.Count(g => g.Any(Read));
+        var pending = results.Count(r => r.Outcome == Outcome.Pending);
+        var tagFirst = periods.Count(g => g.First().Version.Correction);
+        var corrected = periods.Count(g => g.Count() > 1);
+        var noShares = results.Count(r => Read(r) && r.Shares is null);
+        var (files, bytes) = Size();
+
+        var console = new List<string>
+        {
+            string.Create(inv, $"  이번 실행에서 부른 수: {client.Calls:N0}건. 오늘({budget.Day:yyyy-MM-dd}) {budget.Used(MfApi.Dart):N0} / {budget.Limit(MfApi.Dart):N0}건 씀."),
+            string.Create(inv, $"  (회사, 사업연도) {periods.Count:N0}개 가운데 재무를 읽음 {withValues:N0}, 판(원래·정정) {results.Count:N0}개: XBRL {results.Count(r => r.Outcome == Outcome.Xbrl):N0}, 원문 표 {results.Count(r => r.Outcome == Outcome.Document):N0}, 못 읽음 {results.Count(r => r.Outcome == Outcome.Unreadable):N0}, 파일 없음 {results.Count(r => r.Outcome == Outcome.NoFile):N0}, 아직 {pending:N0}"),
+            string.Create(inv, $"  공시검색이 없는 회사 {noList:N0}개, 주식 수를 못 찾은 판 {noShares:N0}개"),
+            pending == 0 && noList == 0 ? "  남은 것: 없음" : string.Create(inv, $"  남은 판 {pending:N0}개 (판마다 2건까지), 공시검색이 남은 회사 {noList:N0}개")
+        };
+
+        var md = new StringBuilder();
+        md.AppendLine("# DART 2015년 앞 사업보고서 받기 보고서");
+        md.AppendLine();
+        md.AppendLine("> 출처: 금융감독원 전자공시시스템 OpenDART (공시검색, 재무제표 원본파일(XBRL), 공시서류원본파일). 이 파일과 원본은 연구용 PC에만 둡니다 (docs/magic-formula-history.md, 1).");
+        md.AppendLine();
+        md.AppendLine(inv, $"- 회사: {companies:N0}개 (`state/symbol-map.json`에서 이은 회사), 회계연도 {FirstYear}~{LastYear}의 사업보고서");
+        md.AppendLine(inv, $"- 이번 실행에서 부른 수: {client.Calls:N0}건; 오늘({budget.Day:yyyy-MM-dd}, 한국 날짜) {budget.Used(MfApi.Dart):N0} / {budget.Limit(MfApi.Dart):N0}건 씀");
+        md.AppendLine(inv, $"- 원본 `raw/dart/old/`: 파일 {files:N0}개, {bytes / 1024.0 / 1024.0:N1}MB");
+        if (_stop is not null)
+        {
+            md.AppendLine(inv, $"- 멈춘 까닭: {_stop.Outcome} {_stop.Message}. 아래 수는 받은 데까지만 센 것입니다.");
+        }
+
+        if (_failures.Count > 0)
+        {
+            md.AppendLine(inv, $"- 받지 못한 것 (다음 실행에서 다시): {_failures.Count:N0}건. {string.Join("; ", _failures.Take(10))}");
+        }
+
+        md.AppendLine();
+        md.AppendLine("## 수");
+        md.AppendLine();
+        md.AppendLine("판은 한 사업연도의 원래 보고서와 그 뒤의 정정·첨부추가 보고서 하나하나입니다. 판마다 그 접수일부터 쓰고, 뒤의 판은 그 접수일부터 앞의 판을 대신합니다 (`filings`).");
+        md.AppendLine();
+        md.AppendLine("| | 수 |");
+        md.AppendLine("| --- | --- |");
+        md.AppendLine(inv, $"| 공시검색이 다 없는 회사 (다음 실행에서 받음) | {noList:N0} |");
+        md.AppendLine(inv, $"| (회사, 사업연도) | {periods.Count:N0} |");
+        md.AppendLine(inv, $"| — 재무를 읽은 판이 하나라도 있음 | {withValues:N0} |");
+        md.AppendLine(inv, $"| — 판이 둘 이상 (정정·첨부추가) | {corrected:N0} |");
+        md.AppendLine(inv, $"| — 목록의 첫 판이 정정·첨부추가본 (원래 보고서가 목록에 없음: 그 접수일부터만 씀) | {tagFirst:N0} |");
+        md.AppendLine(inv, $"| 판 | {results.Count:N0} |");
+        md.AppendLine(inv, $"| — XBRL로 읽음 | {results.Count(r => r.Outcome == Outcome.Xbrl):N0} |");
+        md.AppendLine(inv, $"| — XBRL이 없거나 모자라 원문 표로 읽음 | {results.Count(r => r.Outcome == Outcome.Document):N0} |");
+        md.AppendLine(inv, $"| — 둘 다 있지만 못 읽음 | {results.Count(r => r.Outcome == Outcome.Unreadable):N0} |");
+        md.AppendLine(inv, $"| — 둘 다 파일 없음 (`013`/`014`) | {results.Count(r => r.Outcome == Outcome.NoFile):N0} |");
+        md.AppendLine(inv, $"| — 아직 받지 않음 | {pending:N0} |");
+        md.AppendLine(inv, $"| XBRL 파일 없음 (`014`) | {results.Count(r => r.XbrlMissing):N0} |");
+        md.AppendLine(inv, $"| 연결로 읽음 / 별도로 읽음 | {results.Count(r => r.FsDiv == "CFS"):N0} / {results.Count(r => r.FsDiv == "OFS"):N0} |");
+        md.AppendLine(inv, $"| 재무를 읽었지만 원문에서 보통주 발행주식 수를 못 찾음 | {noShares:N0} |");
+        md.AppendLine();
+
+        md.AppendLine("## 사업연도마다");
+        md.AppendLine();
+        md.AppendLine("| 사업연도 | (회사, 사업연도) | 읽음 | XBRL | 원문 표 | 못 읽음 | 파일 없음 | 아직 |");
+        md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- |");
+        foreach (var year in periods.GroupBy(g => g.Key.End.Year).OrderBy(g => g.Key))
+        {
+            var all = year.SelectMany(g => g).ToList();
+            md.AppendLine(inv,
+                $"| {year.Key} | {year.Count():N0} | {year.Count(g => g.Any(Read)):N0} | {all.Count(r => r.Outcome == Outcome.Xbrl):N0} | {all.Count(r => r.Outcome == Outcome.Document):N0} | {all.Count(r => r.Outcome == Outcome.Unreadable):N0} | {all.Count(r => r.Outcome == Outcome.NoFile):N0} | {all.Count(r => r.Outcome == Outcome.Pending):N0} |");
+        }
+
+        md.AppendLine();
+        var unreadable = results.Where(r => r.Outcome == Outcome.Unreadable).ToList();
+        if (unreadable.Count > 0)
+        {
+            md.AppendLine("## 못 읽은 판 (앞 50개, 읽기 규칙을 고칠 곳)");
+            md.AppendLine();
+            md.AppendLine("| 고유번호 | 사업연도 | 보고서 | 접수일 | 까닭 |");
+            md.AppendLine("| --- | --- | --- | --- | --- |");
+            foreach (var r in unreadable.Take(50))
+            {
+                md.AppendLine(inv, $"| {r.Period.CorpCode} | {r.Period.End:yyyy.MM} | {Cell(r.Version.ReportName)} | {r.Version.Filed:yyyy-MM-dd} | {Cell(r.Problem ?? "-")} |");
+            }
+
+            md.AppendLine();
+        }
+
+        return new ReportText(md.ToString(), console);
+    }
+
+    private (int Files, long Bytes) Size()
+    {
+        var folder = store.PathOf(Path.Combine(MfHistoryStore.Raw, "dart", "old"));
+        if (!Directory.Exists(folder))
+        {
+            return (0, 0);
+        }
+
+        var files = Directory.EnumerateFiles(folder, "*.zip", SearchOption.AllDirectories).Where(f => !AtomicFile.IsTemporary(f)).ToList();
+        return (files.Count, files.Sum(f => new FileInfo(f).Length));
+    }
+
+    private static string Cell(string text) => text.Replace("|", "/", StringComparison.Ordinal).ReplaceLineEndings(" ");
+}

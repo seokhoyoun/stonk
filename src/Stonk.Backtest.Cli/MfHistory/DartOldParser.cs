@@ -1,0 +1,998 @@
+using System.Globalization;
+using System.IO.Compression;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace Stonk.Backtest.Cli.MfHistory;
+
+/// <summary>
+/// Reads the statements of an annual report from before the full-statement API (fiscal years 2010–2014,
+/// docs/magic-formula-history.md "2015년 앞의 사업보고서"): the filing's XBRL (<c>fnlttXbrl.xml</c>) when DART has it,
+/// the original document's tables (<c>document.xml</c>) otherwise, into the lines the 2015-on answers have, so the
+/// account table reads both alike. Also the common shares issued, from the document's "주식의 총수" table.
+/// <list type="bullet">
+/// <item>XBRL: the instance's facts of the period's end (balance sheet) and of the year ending then (income), in the
+/// presentation linkbase's order of the balance-sheet (D2…), income (D3…) and comprehensive-income (D4…) roles; the
+/// names from the Korean label linkbase. Consolidated facts carry no dimension or <c>ConsolidatedMember</c>,
+/// separate ones <c>SeparateMember</c>; a filing with no consolidated role has only separate facts.</item>
+/// <item>Document: the bytes are cp949 whatever the XML declaration says (stonk#121), so text that is not valid
+/// UTF-8 is read as cp949. Consolidated or separate is the section a statement stands in ("연결재무제표",
+/// "재무제표", "별도재무제표", "(개별)재무제표"), not its title (a separate statement's title has no prefix); outside
+/// those sections a "연결" title is consolidated and any other separate. Summaries ("요약…") and notes ("…주석") are
+/// not read. The title (재무상태표, 대차대조표, 손익계산서, 포괄손익계산서; letter-spaced in 2010) stands in a small
+/// table or paragraph before the statement's table, with the unit (원, 천원, 백만원, 억원).</item>
+/// <item>Consolidated first, separate when the filing has no complete consolidated statements (the rule of the
+/// 2015-on statements).</item>
+/// </list>
+/// </summary>
+public static partial class DartOldParser
+{
+    public const string SourceXbrl = "xbrl";
+    public const string SourceDocument = "document";
+
+    /// <summary>One statement line, in the statement's order. Amount in KRW; null for a head with no amount.</summary>
+    public sealed record Line(string Statement, string AccountId, string Name, decimal? Amount);
+
+    public sealed record Statements(string FsDiv, IReadOnlyList<Line> Lines)
+    {
+        public bool HasBalance => Lines.Any(l => l.Statement == "BS" && l.Amount is not null);
+
+        public bool HasIncome => Lines.Any(l => l.Statement is "IS" or "CIS" && l.Amount is not null);
+
+        public bool Complete => HasBalance && HasIncome;
+    }
+
+    /// <summary>What one file gave: the statements chosen (null when none complete), the common shares issued (document only), why not.</summary>
+    public sealed record Reading(Statements? Chosen, long? CommonShares, string? Problem);
+
+    // ---- text ----
+
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    /// <summary>UTF-8 when the bytes are valid UTF-8, cp949 otherwise (DART's 2010–2015 documents declare utf-8 and are cp949).</summary>
+    public static string DecodeText(byte[] bytes)
+    {
+        var offset = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+        try
+        {
+            return StrictUtf8.GetString(bytes, offset, bytes.Length - offset);
+        }
+        catch (DecoderFallbackException)
+        {
+            return Cp949.GetString(bytes);
+        }
+    }
+
+    public static Encoding Cp949 { get; } = CodePagesEncodingProvider.Instance.GetEncoding(949)
+        ?? throw new InvalidOperationException("cp949 인코딩을 쓸 수 없습니다.");
+
+    /// <summary>The files of a ZIP by their own names (DART's names may carry an absolute path), in the ZIP's order.</summary>
+    private static List<(string Name, byte[] Bytes)>? Entries(byte[] zip)
+    {
+        if (zip.Length < 4 || zip[0] != (byte)'P' || zip[1] != (byte)'K')
+        {
+            return null;
+        }
+
+        try
+        {
+            using var archive = new ZipArchive(new MemoryStream(zip, writable: false), ZipArchiveMode.Read);
+            var result = new List<(string, byte[])>();
+            foreach (var entry in archive.Entries.Where(e => e.Length > 0))
+            {
+                using var stream = entry.Open();
+                using var copy = new MemoryStream();
+                stream.CopyTo(copy);
+                result.Add((entry.Name, copy.ToArray()));
+            }
+
+            return result;
+        }
+        catch (InvalidDataException)
+        {
+            return null;
+        }
+    }
+
+    // ---- XBRL ----
+
+    private sealed record Context(DateOnly? Instant, DateOnly? Start, DateOnly? End, IReadOnlyList<string> Members);
+
+    /// <summary>Reads the statements of one filing's XBRL ZIP for the year ending <paramref name="periodEnd"/>.</summary>
+    public static Reading ReadXbrl(byte[] zip, DateOnly periodEnd)
+    {
+        if (Entries(zip) is not { } entries)
+        {
+            return new Reading(null, null, "ZIP을 풀 수 없음");
+        }
+
+        var docs = new List<XDocument>();
+        XDocument? instance = null;
+        foreach (var (name, bytes) in entries)
+        {
+            if (LoadXml(bytes) is not { } doc)
+            {
+                continue;
+            }
+
+            if (name.EndsWith(".xbrl", StringComparison.OrdinalIgnoreCase))
+            {
+                instance ??= doc;
+            }
+            else
+            {
+                docs.Add(doc);
+            }
+        }
+
+        if (instance?.Root is not { } root)
+        {
+            return new Reading(null, null, "XBRL 인스턴스(.xbrl)가 없음");
+        }
+
+        // Contexts.
+        var contexts = new Dictionary<string, Context>(StringComparer.Ordinal);
+        foreach (var c in root.Elements().Where(e => e.Name.LocalName == "context"))
+        {
+            var id = (string?)c.Attribute("id");
+            var period = c.Elements().FirstOrDefault(e => e.Name.LocalName == "period");
+            if (id is null || period is null)
+            {
+                continue;
+            }
+
+            DateOnly? Date(string local) => period.Elements().FirstOrDefault(e => e.Name.LocalName == local) is { } d
+                && DateOnly.TryParseExact(d.Value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) ? day : null;
+            var members = c.Descendants().Where(e => e.Name.LocalName is "explicitMember" or "typedMember")
+                .Select(e => e.Name.LocalName == "typedMember" ? "typed" : e.Value.Trim())
+                .ToList();
+            contexts[id] = new Context(Date("instant"), Date("startDate"), Date("endDate"), members);
+        }
+
+        // Facts: concept key → context id → value (the first one).
+        var facts = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
+        foreach (var e in root.Elements())
+        {
+            if ((string?)e.Attribute("contextRef") is not { } contextRef || e.HasElements)
+            {
+                continue;
+            }
+
+            var nil = e.Attributes().Any(a => a.Name.LocalName == "nil" && a.Value.Trim() == "true");
+            if (nil || !decimal.TryParse(e.Value.Trim(), NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var value))
+            {
+                continue;
+            }
+
+            var prefix = e.GetPrefixOfNamespace(e.Name.Namespace) ?? string.Empty;
+            var key = ConceptKey(Family(prefix, e.Name.NamespaceName), e.Name.LocalName);
+            if (!facts.TryGetValue(key, out var byContext))
+            {
+                facts[key] = byContext = new Dictionary<string, decimal>(StringComparer.Ordinal);
+            }
+
+            byContext.TryAdd(contextRef, value);
+        }
+
+        var labels = Labels(docs);
+        var definitions = RoleDefinitions(docs);
+        var roles = PresentationRoles(docs)
+            .Select(r => (r.Role, r.Concepts, Kind: Classify(r.Role, definitions.GetValueOrDefault(r.Role) ?? string.Empty)))
+            .Where(r => r.Kind.Statement is not null)
+            .ToList();
+        if (roles.Count == 0)
+        {
+            return new Reading(null, null, "재무상태표·손익계산서의 표시 링크(presentation)가 없음");
+        }
+
+        var hasConsolidated = roles.Any(r => r.Kind.FsDiv == "CFS");
+        string? KindOfContext(Context c)
+        {
+            if (c.Members.Count == 0)
+            {
+                return hasConsolidated ? "CFS" : "OFS";
+            }
+
+            if (c.Members.Count == 1 && c.Members[0].EndsWith("SeparateMember", StringComparison.Ordinal))
+            {
+                return "OFS";
+            }
+
+            return c.Members.Count == 1 && c.Members[0].EndsWith("ConsolidatedMember", StringComparison.Ordinal) ? "CFS" : null;
+        }
+
+        bool Current(Context c, string statement) => statement == "BS"
+            ? c.Instant == periodEnd
+            : c.End == periodEnd && c.Start is { } s && (periodEnd.DayNumber - s.DayNumber) is >= 300 and <= 400;
+
+        Statements Build(string fs)
+        {
+            var lines = new List<Line>();
+            foreach (var statement in new[] { "BS", "IS", "CIS" })
+            {
+                var role = roles.Where(r => r.Kind.Statement == statement && (r.Kind.FsDiv == fs || r.Kind.FsDiv is null))
+                    .OrderBy(r => r.Kind.FsDiv is null ? 1 : 0)
+                    .ThenBy(r => r.Role, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (role.Concepts is null)
+                {
+                    continue;
+                }
+
+                foreach (var concept in role.Concepts)
+                {
+                    decimal? amount = null;
+                    if (facts.TryGetValue(concept, out var byContext))
+                    {
+                        foreach (var (contextRef, value) in byContext)
+                        {
+                            if (contexts.TryGetValue(contextRef, out var c) && KindOfContext(c) == fs && Current(c, statement))
+                            {
+                                amount = value;
+                                break;
+                            }
+                        }
+                    }
+
+                    var (family, local) = SplitKey(concept);
+                    lines.Add(new Line(
+                        statement,
+                        family == "entity" ? DartLine.NoStandardId : concept,
+                        labels.GetValueOrDefault(concept) ?? local,
+                        amount));
+                }
+            }
+
+            return new Statements(fs, lines);
+        }
+
+        var consolidated = Build("CFS");
+        var separate = Build("OFS");
+        return Choose(consolidated, separate, null);
+    }
+
+    private static Reading Choose(Statements? consolidated, Statements? separate, long? shares)
+    {
+        if (consolidated is { Complete: true })
+        {
+            return new Reading(consolidated, shares, null);
+        }
+
+        if (separate is { Complete: true })
+        {
+            return new Reading(separate, shares, null);
+        }
+
+        var partial = consolidated is { Lines.Count: > 0 } ? consolidated : separate;
+        var problem = partial is null || partial.Lines.Count == 0
+            ? "재무상태표·손익계산서를 찾지 못함"
+            : !partial.HasBalance ? "재무상태표 금액이 없음" : "손익계산서 금액이 없음";
+        return new Reading(null, shares, problem);
+    }
+
+    private static XDocument? LoadXml(byte[] bytes)
+    {
+        try
+        {
+            using var stream = new MemoryStream(bytes, writable: false);
+            return XDocument.Load(stream);
+        }
+        catch (XmlException)
+        {
+            try
+            {
+                return XDocument.Parse(XmlDeclaration().Replace(DecodeText(bytes), string.Empty, 1));
+            }
+            catch (XmlException)
+            {
+                return null;
+            }
+        }
+    }
+
+    [GeneratedRegex(@"^\s*<\?xml[^>]*\?>")]
+    private static partial Regex XmlDeclaration();
+
+    /// <summary>ifrs and ifrs-full are one family (the account table uses ifrs-full_), dart its own, any other the company's.</summary>
+    private static string Family(string prefix, string namespaceUri = "")
+    {
+        if (prefix.StartsWith("ifrs", StringComparison.OrdinalIgnoreCase) || namespaceUri.Contains("xbrl.ifrs.org", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ifrs-full";
+        }
+
+        return prefix.Equals("dart", StringComparison.OrdinalIgnoreCase)
+            || (prefix.Length == 0 && namespaceUri.Contains("dart.fss.or.kr", StringComparison.OrdinalIgnoreCase) && !namespaceUri.Contains("entity", StringComparison.OrdinalIgnoreCase))
+            ? "dart"
+            : "entity";
+    }
+
+    private static string ConceptKey(string family, string local) => family + "_" + local;
+
+    private static (string Family, string Local) SplitKey(string key)
+    {
+        var at = key.IndexOf('_', StringComparison.Ordinal);
+        return (key[..at], key[(at + 1)..]);
+    }
+
+    /// <summary>The concept key of a linkbase locator's <c>href</c> (<c>…xsd#ifrs_CurrentAssets</c>).</summary>
+    private static string? KeyOfHref(string? href)
+    {
+        if (href is null)
+        {
+            return null;
+        }
+
+        var fragment = href[(href.IndexOf('#', StringComparison.Ordinal) + 1)..];
+        var at = fragment.IndexOf('_', StringComparison.Ordinal);
+        return at <= 0 ? null : ConceptKey(Family(fragment[..at]), fragment[(at + 1)..]);
+    }
+
+    private static readonly XNamespace XLink = "http://www.w3.org/1999/xlink";
+
+    private static Dictionary<string, string> Labels(List<XDocument> docs)
+    {
+        var result = new Dictionary<string, (string Text, int Rank)>(StringComparer.Ordinal);
+        foreach (var link in docs.SelectMany(d => d.Descendants().Where(e => e.Name.LocalName == "labelLink")))
+        {
+            var locs = link.Elements().Where(e => e.Name.LocalName == "loc")
+                .Select(e => ((string?)e.Attribute(XLink + "label"), KeyOfHref((string?)e.Attribute(XLink + "href"))))
+                .Where(x => x.Item1 is not null && x.Item2 is not null)
+                .GroupBy(x => x.Item1!, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First().Item2!, StringComparer.Ordinal);
+            var resources = link.Elements().Where(e => e.Name.LocalName == "label")
+                .Select(e => (Label: (string?)e.Attribute(XLink + "label"), Role: (string?)e.Attribute(XLink + "role") ?? string.Empty,
+                    Lang: (string?)e.Attribute(XNamespace.Xml + "lang") ?? string.Empty, Text: e.Value.Trim()))
+                .Where(x => x.Label is not null)
+                .ToLookup(x => x.Label!, StringComparer.Ordinal);
+            foreach (var arc in link.Elements().Where(e => e.Name.LocalName == "labelArc"))
+            {
+                if ((string?)arc.Attribute(XLink + "from") is not { } from || !locs.TryGetValue(from, out var key))
+                {
+                    continue;
+                }
+
+                foreach (var r in resources[(string?)arc.Attribute(XLink + "to") ?? string.Empty])
+                {
+                    var rank = (r.Lang.StartsWith("ko", StringComparison.OrdinalIgnoreCase) ? 0 : 2) + (r.Role.EndsWith("/role/label", StringComparison.Ordinal) ? 0 : 1);
+                    if (r.Text.Length > 0 && (!result.TryGetValue(key, out var have) || rank < have.Rank))
+                    {
+                        result[key] = (r.Text, rank);
+                    }
+                }
+            }
+        }
+
+        return result.ToDictionary(kv => kv.Key, kv => kv.Value.Text, StringComparer.Ordinal);
+    }
+
+    private static Dictionary<string, string> RoleDefinitions(List<XDocument> docs) =>
+        docs.SelectMany(d => d.Descendants().Where(e => e.Name.LocalName == "roleType"))
+            .Where(e => (string?)e.Attribute("roleURI") is not null)
+            .GroupBy(e => (string)e.Attribute("roleURI")!, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First().Elements().FirstOrDefault(x => x.Name.LocalName == "definition")?.Value ?? string.Empty, StringComparer.Ordinal);
+
+    /// <summary>Each presentation role's concepts, depth first in the arcs' order.</summary>
+    private static List<(string Role, List<string> Concepts)> PresentationRoles(List<XDocument> docs)
+    {
+        var result = new List<(string, List<string>)>();
+        foreach (var link in docs.SelectMany(d => d.Descendants().Where(e => e.Name.LocalName == "presentationLink")))
+        {
+            var role = (string?)link.Attribute(XLink + "role") ?? string.Empty;
+            var locs = link.Elements().Where(e => e.Name.LocalName == "loc")
+                .Select(e => ((string?)e.Attribute(XLink + "label"), KeyOfHref((string?)e.Attribute(XLink + "href"))))
+                .Where(x => x.Item1 is not null && x.Item2 is not null)
+                .GroupBy(x => x.Item1!, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First().Item2!, StringComparer.Ordinal);
+            var arcs = link.Elements().Where(e => e.Name.LocalName == "presentationArc")
+                .Select((e, i) => (From: (string?)e.Attribute(XLink + "from") ?? string.Empty, To: (string?)e.Attribute(XLink + "to") ?? string.Empty,
+                    Order: decimal.TryParse((string?)e.Attribute("order"), NumberStyles.Number, CultureInfo.InvariantCulture, out var o) ? o : i, Index: i))
+                .ToList();
+            var children = arcs.ToLookup(a => a.From, StringComparer.Ordinal);
+            var targets = arcs.Select(a => a.To).ToHashSet(StringComparer.Ordinal);
+            var roots = arcs.Select(a => a.From).Where(f => !targets.Contains(f)).Distinct(StringComparer.Ordinal).ToList();
+            var concepts = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            void Walk(string label, int depth)
+            {
+                if (depth > 50 || !seen.Add(label))
+                {
+                    return;
+                }
+
+                if (locs.TryGetValue(label, out var key))
+                {
+                    concepts.Add(key);
+                }
+
+                foreach (var arc in children[label].OrderBy(a => a.Order).ThenBy(a => a.Index))
+                {
+                    Walk(arc.To, depth + 1);
+                }
+            }
+
+            foreach (var r in roots)
+            {
+                Walk(r, 0);
+            }
+
+            if (concepts.Count > 0)
+            {
+                result.Add((role, concepts));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>The statement (BS, IS, CIS) and the consolidated/separate kind of a presentation role, from its code (D210000 …) and definition.</summary>
+    public static (string? Statement, string? FsDiv) Classify(string roleUri, string definition)
+    {
+        var text = roleUri + " " + definition;
+        var code = RoleCode().Match(text);
+        string? statement = null;
+        if (code.Success)
+        {
+            statement = code.Groups[1].Value[0] switch
+            {
+                '2' => "BS",
+                '3' => "IS",
+                '4' => "CIS",
+                _ => null
+            };
+        }
+        else
+        {
+            var plain = WhiteSpace().Replace(text, string.Empty);
+            statement = plain.Contains("포괄손익", StringComparison.Ordinal) || text.Contains("comprehensive income", StringComparison.OrdinalIgnoreCase) ? "CIS"
+                : plain.Contains("손익계산서", StringComparison.Ordinal) || text.Contains("income statement", StringComparison.OrdinalIgnoreCase) || text.Contains("profit or loss", StringComparison.OrdinalIgnoreCase) ? "IS"
+                : plain.Contains("재무상태표", StringComparison.Ordinal) || plain.Contains("대차대조표", StringComparison.Ordinal) || text.Contains("financial position", StringComparison.OrdinalIgnoreCase) ? "BS"
+                : null;
+        }
+
+        string? fs = text.Contains("별도", StringComparison.Ordinal) || text.Contains("개별", StringComparison.Ordinal) || text.Contains("Separate", StringComparison.OrdinalIgnoreCase) ? "OFS"
+            : text.Contains("연결", StringComparison.Ordinal) || text.Contains("Consolidated", StringComparison.OrdinalIgnoreCase) ? "CFS"
+            : code.Success ? (code.Groups[1].Value[^1] == '5' ? "OFS" : code.Groups[1].Value[^1] == '0' ? "CFS" : null)
+            : null;
+        return (statement, fs);
+    }
+
+    [GeneratedRegex(@"D(\d{6})")]
+    private static partial Regex RoleCode();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex WhiteSpace();
+
+    // ---- the document ----
+
+    private enum Section
+    {
+        None,
+        Consolidated,
+        Separate,
+        Summary,
+        Notes,
+        Other
+    }
+
+    private sealed record Token(bool IsTitle, string Text, List<List<string>>? Grid);
+
+    /// <summary>Reads the statements and the common shares issued of one filing's <c>document.xml</c> ZIP (the report first, then its attachments).</summary>
+    public static Reading ReadDocument(byte[] zip)
+    {
+        if (Entries(zip) is not { } entries)
+        {
+            return new Reading(null, null, "ZIP을 풀 수 없음");
+        }
+
+        var files = entries
+            .Where(e => e.Name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase) || e.Name.EndsWith(".htm", StringComparison.OrdinalIgnoreCase) || e.Name.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(e => e.Name.Contains('_', StringComparison.Ordinal) ? 1 : 0)
+            .ThenBy(e => e.Name, StringComparer.Ordinal)
+            .ToList();
+        if (files.Count == 0)
+        {
+            return new Reading(null, null, "ZIP 안에 문서가 없음");
+        }
+
+        var found = new Dictionary<(string Fs, string Statement), List<Line>>();
+        long? shares = null;
+        foreach (var (_, bytes) in files)
+        {
+            var tokens = Tokens(DecodeText(bytes));
+            shares ??= CommonShares(tokens);
+            foreach (var (key, lines) in StatementsOf(tokens))
+            {
+                found.TryAdd(key, lines);
+            }
+
+            if (Complete("CFS") || (Complete("OFS") && !found.Keys.Any(k => k.Fs == "CFS")))
+            {
+                break;
+            }
+        }
+
+        bool Complete(string fs) => found.ContainsKey((fs, "BS")) && (found.ContainsKey((fs, "IS")) || found.ContainsKey((fs, "CIS")));
+
+        Statements? Of(string fs)
+        {
+            var lines = new[] { "BS", "IS", "CIS" }.SelectMany(s => found.GetValueOrDefault((fs, s)) ?? []).ToList();
+            return lines.Count == 0 ? null : new Statements(fs, lines);
+        }
+
+        return Choose(Of("CFS"), Of("OFS"), shares);
+    }
+
+    /// <summary>The headings (TITLE, short paragraphs) and tables of one document, in order; paragraphs inside tables are the table's.</summary>
+    private static List<Token> Tokens(string text)
+    {
+        var tokens = new List<Token>();
+        foreach (Match m in Blocks().Matches(text))
+        {
+            if (m.Groups["table"].Success)
+            {
+                tokens.Add(new Token(false, CellText(m.Groups["table"].Value), Grid(m.Groups["table"].Value)));
+            }
+            else
+            {
+                var clean = CellText(m.Groups["body"].Value);
+                if (clean.Length > 0)
+                {
+                    tokens.Add(new Token(m.Groups["tag"].Value.Equals("TITLE", StringComparison.OrdinalIgnoreCase), clean, null));
+                }
+            }
+        }
+
+        return tokens;
+    }
+
+    [GeneratedRegex(@"<TABLE(?=[\s>])[^>]*>(?<table>.*?)</TABLE>|<(?<tag>TITLE|P)(?=[\s>])[^>]*>(?<body>.*?)</\k<tag>>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex Blocks();
+
+    [GeneratedRegex(@"<TR(?=[\s>])[^>]*>(.*?)</TR>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex Rows();
+
+    [GeneratedRegex(@"<(?<tag>TD|TH|TE|TU)(?<attrs>(?=[\s>])[^>]*)>(?<body>.*?)</\k<tag>>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    private static partial Regex Cells();
+
+    [GeneratedRegex(@"\b(?<name>COLSPAN|ROWSPAN)\s*=\s*""?(?<n>\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex Span();
+
+    [GeneratedRegex(@"<[^>]+>")]
+    private static partial Regex Tag();
+
+    /// <summary>Text with tags and DART's <c>&amp;cr;</c> gone, entities decoded, runs of white space as one space.</summary>
+    private static string CellText(string html)
+    {
+        var t = Tag().Replace(html.Replace("&cr;", " ", StringComparison.OrdinalIgnoreCase), " ");
+        t = WebUtility.HtmlDecode(t);
+        return WhiteSpace().Replace(t, " ").Trim();
+    }
+
+    /// <summary>A table's cells by row and column, a cell spanning columns or rows repeated in each.</summary>
+    private static List<List<string>> Grid(string tableHtml)
+    {
+        var grid = new List<List<string>>();
+        var carried = new Dictionary<int, (string Text, int Rows)>();
+        foreach (Match tr in Rows().Matches(tableHtml))
+        {
+            var row = new List<string>();
+            var col = 0;
+
+            void Carry()
+            {
+                while (carried.TryGetValue(col, out var c))
+                {
+                    row.Add(c.Text);
+                    if (c.Rows <= 1)
+                    {
+                        carried.Remove(col);
+                    }
+                    else
+                    {
+                        carried[col] = (c.Text, c.Rows - 1);
+                    }
+
+                    col++;
+                }
+            }
+
+            foreach (Match cell in Cells().Matches(tr.Groups[1].Value))
+            {
+                Carry();
+                var text = CellText(cell.Groups["body"].Value);
+                int colspan = 1, rowspan = 1;
+                foreach (Match s in Span().Matches(cell.Groups["attrs"].Value))
+                {
+                    var n = Math.Clamp(int.Parse(s.Groups["n"].Value, CultureInfo.InvariantCulture), 1, 50);
+                    if (s.Groups["name"].Value.Equals("COLSPAN", StringComparison.OrdinalIgnoreCase))
+                    {
+                        colspan = n;
+                    }
+                    else
+                    {
+                        rowspan = n;
+                    }
+                }
+
+                for (var k = 0; k < colspan; k++)
+                {
+                    row.Add(text);
+                    if (rowspan > 1)
+                    {
+                        carried[col] = (text, rowspan - 1);
+                    }
+
+                    col++;
+                }
+            }
+
+            Carry();
+            if (row.Count > 0)
+            {
+                grid.Add(row);
+            }
+        }
+
+        return grid;
+    }
+
+    /// <summary>Text as compared: no white space (also the full-width space DART indents with).</summary>
+    private static string Plain(string text) => WhiteSpace().Replace(text, string.Empty).Replace("　", string.Empty, StringComparison.Ordinal);
+
+    /// <summary>A heading without its numbering (<c>III.</c>, <c>2.</c>, <c>가.</c>, <c>(1)</c>) and parentheses.</summary>
+    private static string HeadingText(string text)
+    {
+        var p = Plain(text);
+        p = HeadingNumber().Replace(p, string.Empty);
+        return p.Replace("(", string.Empty, StringComparison.Ordinal).Replace(")", string.Empty, StringComparison.Ordinal);
+    }
+
+    [GeneratedRegex(@"^(?:[\(（]?(?:[IVXivx]{1,4}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]{1,3}|\d{1,2}|[가나다라마바사아자차카타파하])[\.\)）]+)+")]
+    private static partial Regex HeadingNumber();
+
+    /// <summary>The section a heading opens, or null when it opens none (a paragraph that is not a section heading).</summary>
+    private static Section? SectionOf(string heading, bool isTitle)
+    {
+        var h = HeadingText(heading);
+        if (h.Length > 30)
+        {
+            return isTitle ? Section.Other : null;
+        }
+
+        if (h.Contains("주석", StringComparison.Ordinal))
+        {
+            return Section.Notes;
+        }
+
+        if (h.StartsWith("요약", StringComparison.Ordinal))
+        {
+            return Section.Summary;
+        }
+
+        return h switch
+        {
+            "연결재무제표" => Section.Consolidated,
+            "재무제표" or "별도재무제표" or "개별재무제표" => Section.Separate,
+            _ => isTitle ? Section.Other : null
+        };
+    }
+
+    /// <summary>The statement a title names (BS, IS, CIS) and its prefix (연결, 별도, 개별 or none); null when it names none.</summary>
+    private static (string Statement, string Prefix)? TitleOf(string text)
+    {
+        var m = StatementTitle().Match(Plain(text));
+        if (!m.Success)
+        {
+            return null;
+        }
+
+        var statement = m.Groups["s"].Value switch
+        {
+            "재무상태표" or "대차대조표" => "BS",
+            "손익계산서" => "IS",
+            _ => "CIS"
+        };
+        return (statement, m.Groups["p"].Value);
+    }
+
+    [GeneratedRegex(@"^(?:\d{1,2}[\.\)]|[가-하][\.\)])?(?<p>연결|별도|개별)?(?<s>재무상태표|대차대조표|포괄손익계산서|손익계산서)(?:\(계속\)|\(요약\))?$")]
+    private static partial Regex StatementTitle();
+
+    /// <summary>The multiplier of a unit note (<c>(단위 : 백만원)</c>), or null when the text has none.</summary>
+    private static decimal? UnitOf(string text)
+    {
+        var m = Unit().Match(Plain(text));
+        return m.Success
+            ? m.Groups[1].Value switch
+            {
+                "백만원" => 1_000_000m,
+                "천원" => 1_000m,
+                "억원" => 100_000_000m,
+                _ => 1m
+            }
+            : null;
+    }
+
+    [GeneratedRegex(@"단위[:：]?(백만원|천원|억원|원)")]
+    private static partial Regex Unit();
+
+    /// <summary>The statements of one document: each (consolidated/separate, statement) the first time its title and table are found.</summary>
+    private static List<((string Fs, string Statement) Key, List<Line> Lines)> StatementsOf(List<Token> tokens)
+    {
+        var result = new List<((string, string), List<Line>)>();
+        var section = Section.None;
+        (string Statement, string Prefix)? pending = null;
+        decimal? pendingUnit = null;
+        decimal? lastUnit = null;
+        foreach (var token in tokens)
+        {
+            if (token.Grid is null)
+            {
+                if (SectionOf(token.Text, token.IsTitle) is { } s)
+                {
+                    section = s;
+                    pending = null;
+                }
+
+                if (TitleOf(token.Text) is { } title)
+                {
+                    pending = title;
+                    pendingUnit = null;
+                }
+
+                if (UnitOf(token.Text) is { } u)
+                {
+                    lastUnit = u;
+                    pendingUnit = pending is null ? pendingUnit : u;
+                }
+
+                continue;
+            }
+
+            var grid = token.Grid;
+            if (grid.Count <= 6 && grid.SelectMany(r => r).Distinct().Count() <= 12)
+            {
+                // A small table: a title block (title, periods, unit) or a unit line.
+                var title = grid.SelectMany(r => r).Select(TitleOf).FirstOrDefault(t => t is not null);
+                var unit = UnitOf(token.Text);
+                if (title is not null)
+                {
+                    pending = title;
+                    pendingUnit = unit;
+                }
+                else if (unit is not null && pending is not null)
+                {
+                    pendingUnit ??= unit;
+                }
+
+                if (unit is not null)
+                {
+                    lastUnit = unit;
+                }
+
+                if (title is not null || grid.Count <= 2)
+                {
+                    continue;
+                }
+            }
+
+            if (pending is not { } p || section is Section.Summary or Section.Notes)
+            {
+                continue;
+            }
+
+            var fs = section switch
+            {
+                Section.Consolidated => "CFS",
+                Section.Separate => "OFS",
+                _ => p.Prefix == "연결" ? "CFS" : "OFS"
+            };
+            var lines = TableLines(grid, p.Statement, pendingUnit ?? UnitOf(token.Text) ?? lastUnit);
+            pending = null;
+            if (lines is null)
+            {
+                continue;
+            }
+
+            if (!result.Any(r => r.Item1 == (fs, p.Statement)))
+            {
+                result.Add(((fs, p.Statement), lines));
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// The lines of a statement table: the account names in the first column, the amount of the current period's
+    /// column (the header's 당기, else the largest 제 N 기; a period split over two columns takes whichever is
+    /// filled), times the unit. Null when the table has no amounts or no unit was found.
+    /// </summary>
+    private static List<Line>? TableLines(List<List<string>> grid, string statement, decimal? unit)
+    {
+        if (unit is not { } multiplier)
+        {
+            return null;
+        }
+
+        var firstData = grid.FindIndex(r => r.Skip(1).Any(c => ParseAmount(c) is not null));
+        if (firstData < 0)
+        {
+            return null;
+        }
+
+        var width = grid.Max(r => r.Count);
+        var headers = Enumerable.Range(0, width)
+            .Select(c => string.Join(" ", grid.Take(firstData).Select(r => c < r.Count ? r[c] : string.Empty)))
+            .ToList();
+        var candidates = Enumerable.Range(1, width - 1).Where(c => !Plain(headers[c]).Contains("주석", StringComparison.Ordinal) && !Plain(headers[c]).Contains("비고", StringComparison.Ordinal)).ToList();
+        var current = candidates.Where(c => Plain(headers[c]).Contains("당기", StringComparison.Ordinal)).ToList();
+        if (current.Count == 0)
+        {
+            var terms = candidates.Select(c => (c, n: TermNumber().Match(Plain(headers[c])) is { Success: true } m ? int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : -1)).ToList();
+            var max = terms.Count == 0 ? -1 : terms.Max(t => t.n);
+            current = max >= 0 ? terms.Where(t => t.n == max).Select(t => t.c).ToList() : [];
+        }
+
+        if (current.Count == 0)
+        {
+            current = candidates.Where(c => grid.Skip(firstData).Any(r => c < r.Count && ParseAmount(r[c]) is not null)).Take(1).ToList();
+        }
+
+        var lines = new List<Line>();
+        foreach (var row in grid.Skip(firstData))
+        {
+            var name = row.Count > 0 ? row[0].Trim() : string.Empty;
+            if (name.Length == 0 || ParseAmount(name) is not null)
+            {
+                continue;
+            }
+
+            decimal? amount = null;
+            foreach (var c in current)
+            {
+                if (c < row.Count && ParseAmount(row[c]) is { } v)
+                {
+                    amount = v * multiplier;
+                    break;
+                }
+            }
+
+            lines.Add(new Line(statement, DartLine.NoStandardId, name, amount));
+        }
+
+        return lines.Any(l => l.Amount is not null) ? lines : null;
+    }
+
+    [GeneratedRegex(@"제(\d{1,3})(?:\(당\))?기")]
+    private static partial Regex TermNumber();
+
+    /// <summary>A document amount: thousands commas; <c>(1,234)</c>, <c>△1,234</c>, <c>Δ1,234</c> or a minus are negative; empty or <c>-</c> is none.</summary>
+    public static decimal? ParseAmount(string text)
+    {
+        var t = Plain(text).Replace(",", string.Empty, StringComparison.Ordinal);
+        if (t.Length == 0 || t is "-" or "−" or "–")
+        {
+            return null;
+        }
+
+        var negative = false;
+        if (t.StartsWith('(') && t.EndsWith(')'))
+        {
+            negative = true;
+            t = t[1..^1];
+        }
+
+        if (t.Length > 0 && t[0] is '△' or 'Δ' or '▲' or '-' or '−')
+        {
+            negative = !negative;
+            t = t[1..];
+        }
+
+        return t.Length > 0 && t.All(ch => char.IsAsciiDigit(ch) || ch == '.')
+            && decimal.TryParse(t, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var v)
+                ? (negative ? -v : v)
+                : null;
+    }
+
+    /// <summary>
+    /// The common shares issued at the period end, from "주식의 총수": the 보통주 column of "발행주식의 총수"
+    /// (Ⅳ, issued less retired), else of "현재까지 발행한 주식의 총수" less "현재까지 감소한 주식의 총수". Null when not found.
+    /// </summary>
+    private static long? CommonShares(List<Token> tokens)
+    {
+        var after = false;
+        var tables = 0;
+        foreach (var token in tokens)
+        {
+            if (token.Grid is null)
+            {
+                if (Plain(token.Text).Contains("주식의총수", StringComparison.Ordinal))
+                {
+                    after = true;
+                    tables = 0;
+                }
+
+                continue;
+            }
+
+            if (!after || ++tables > 4)
+            {
+                continue;
+            }
+
+            var grid = token.Grid;
+            var column = grid.Take(4).SelectMany(r => r.Select((c, i) => (c, i))).Where(x => Plain(x.c) == "보통주").Select(x => (int?)x.i).FirstOrDefault();
+            if (column is not { } col)
+            {
+                continue;
+            }
+
+            decimal? Row(Func<string, bool> name) =>
+                grid.FirstOrDefault(r => r.Count > col && r.Take(Math.Min(col, 2)).Any(c => name(HeadingText(c)))) is { } row ? ParseAmount(row[col]) : null;
+
+            var issued = Row(n => n.Contains("발행주식의총수", StringComparison.Ordinal));
+            if (issued is null && Row(n => n.Contains("현재까지발행한주식의총수", StringComparison.Ordinal)) is { } total)
+            {
+                issued = total - (Row(n => n.Contains("현재까지감소한주식의총수", StringComparison.Ordinal)) ?? 0m);
+            }
+
+            if (issued is { } shares && shares > 0)
+            {
+                return (long)shares;
+            }
+        }
+
+        return null;
+    }
+
+    // ---- the answer kept ----
+
+    /// <summary>
+    /// The statements as an answer of the 2015-on full-statement API (<c>fnlttSinglAcntAll.json</c>), so
+    /// <see cref="DartLine.Parse"/> and the account table read it alike: <c>source</c> (xbrl or document),
+    /// <c>fs_div</c> and <c>common_shares</c> added at the top.
+    /// </summary>
+    public static byte[] ToAnswer(string corpCode, string rceptNo, int bsnsYear, string source, Statements statements, long? commonShares)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var ord = new Dictionary<string, int>(StringComparer.Ordinal);
+        var list = statements.Lines.Select(l =>
+        {
+            ord[l.Statement] = ord.GetValueOrDefault(l.Statement) + 1;
+            return new Dictionary<string, string>
+            {
+                ["rcept_no"] = rceptNo,
+                ["reprt_code"] = "11011",
+                ["bsns_year"] = bsnsYear.ToString(inv),
+                ["corp_code"] = corpCode,
+                ["sj_div"] = l.Statement,
+                ["account_id"] = l.AccountId,
+                ["account_nm"] = l.Name,
+                ["thstrm_amount"] = l.Amount is { } a ? decimal.Round(a, 0).ToString("0", inv) : string.Empty,
+                ["ord"] = ord[l.Statement].ToString(inv),
+                ["currency"] = "KRW"
+            };
+        }).ToList();
+        var answer = new Dictionary<string, object?>
+        {
+            ["status"] = "000",
+            ["message"] = "정상",
+            ["source"] = source,
+            ["fs_div"] = statements.FsDiv,
+            ["common_shares"] = commonShares?.ToString(inv),
+            ["list"] = list
+        };
+        return JsonSerializer.SerializeToUtf8Bytes(answer, new JsonSerializerOptions
+        {
+            WriteIndented = false,
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
+    }
+}
