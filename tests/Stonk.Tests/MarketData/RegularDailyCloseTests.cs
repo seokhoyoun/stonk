@@ -116,6 +116,14 @@ public sealed class RegularDailyCloseTests
         var configured = new RiskConfig();
         configured.MarketSession.MarketCloseTime = new TimeOnly(15, 0);
         Assert.Equal(new TimeOnly(15, 0), new ServerRegularSessionCloses(Options.Create(configured)).CloseOf(Tuesday));
+
+        // Days the worker never saw: the table of days with other hours (KrxSessionDays), else 15:30.
+        var table = new ServerRegularSessionCloses(Options.Create(new RiskConfig()));
+        Assert.Equal(new TimeOnly(16, 30), table.CloseOf(new DateOnly(2023, 11, 16))); // a CSAT day
+        Assert.Equal(new TimeOnly(16, 30), table.CloseOf(new DateOnly(2026, 11, 19)));
+        Assert.Equal(Close1530, table.CloseOf(new DateOnly(2027, 1, 4)));               // the year's first day: opens late, closes as usual
+        Assert.Equal(Close1530, table.CloseOf(Tuesday));                                // an ordinary day
+        Assert.Equal(new TimeOnly(15, 0), new ServerRegularSessionCloses(Options.Create(configured)).CloseOf(new DateOnly(2026, 11, 19)));
     }
 
     // ---- storing: daily/ stays Toss's, daily-minute/ gets the regular-session bars
