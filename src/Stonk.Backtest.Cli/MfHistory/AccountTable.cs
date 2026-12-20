@@ -219,7 +219,8 @@ public sealed partial class AccountTable
 
     /// <summary>
     /// A name as compared: no spaces, hyphens or middle dots, no leading numbering (<c>1.</c>, <c>Ⅱ.</c>, <c>(가)</c>)
-    /// and no trailing note marks (<c>(주5)</c>, <c>(주석 5,6)</c>).
+    /// (also with a full-width <c>．</c>) and no trailing note marks (<c>(주5)</c>, <c>(주석 5,6)</c>, <c>(주석 3.4)</c>,
+    /// <c>(주석 5및6)</c>, <c>(*1)</c>).
     /// </summary>
     public static string Normalize(string name)
     {
@@ -232,10 +233,10 @@ public sealed partial class AccountTable
     [GeneratedRegex(@"[\s\-‐–—·ㆍ・]")]
     private static partial Regex WhiteOrDash();
 
-    [GeneratedRegex(@"^[\(（]?(?:\d{1,2}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]{1,4}|[IVX]{1,4}|[가나다라마바사아자차카타파하])[\.\)）]+")]
+    [GeneratedRegex(@"^[\(（]?(?:\d{1,2}|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]{1,4}|[IVX]{1,4}|[가나다라마바사아자차카타파하])[\.\)）．、]+")]
     private static partial Regex Numbering();
 
-    [GeneratedRegex(@"[\(（]주(?:석)?[\d,]+[\)）]$")]
+    [GeneratedRegex(@"(?:[\(（]주(?:석)?[\d,\.~및]+[\)）]|[\(（]\*\d*[\)）])+$")]
     private static partial Regex NoteMark();
 
     /// <summary>What the table read from one period's statements.</summary>

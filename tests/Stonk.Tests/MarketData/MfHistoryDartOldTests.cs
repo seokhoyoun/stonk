@@ -457,6 +457,132 @@ public sealed class MfHistoryDartOldTests : IDisposable
         Assert.Equal(DartOldParser.SharesNoColumn, reading.SharesProblem);
     }
 
+    /// <summary>A made-up "주식의 총수" section: the heading, then the given tables and paragraphs.</summary>
+    private static DartOldParser.Reading SharesOf(string section) =>
+        DartOldParser.ReadDocument(Zip(("/x.xml", Cp949($"<DOCUMENT><BODY><SECTION-2><TITLE ATOC=\"Y\">4. 주식의 총수 등</TITLE>{section}</SECTION-2></BODY></DOCUMENT>"))));
+
+    private const string Unit = "<TABLE><TBODY><TR><TD>(기준일 :</TD><TD>2012년 12월 31일</TD><TD>)</TD><TD>(단위 : 주)</TD></TR></TBODY></TABLE>";
+
+    private static string KindsTable(string common, string issuedLabel = "Ⅳ. 발행주식의 총수 (Ⅱ-Ⅲ)", string issued = "1,000,000") => Table(
+        Row("구 분", common, "우선주", "합계", "비고"),
+        Row("Ⅰ. 발행할 주식의 총수", "5,000,000", "1,000,000", "6,000,000", "-"),
+        Row(issuedLabel, issued, "100,000", "1,100,000", "-"));
+
+    [Theory]
+    [InlineData("기명식 보통주")]
+    [InlineData("기명식보통주식")]
+    [InlineData("보통주 (주)")]
+    [InlineData("의결권 있는 보통주")]
+    public void CommonShares_OtherCommonHeads(string head) =>
+        Assert.Equal(1_000_000L, SharesOf(Unit + KindsTable(head)).CommonShares);
+
+    [Theory]
+    [InlineData("Ⅳ. 발행주식총수", "1,000,000")]
+    [InlineData("IV. 발행주식의 총수(II-III)", "1,000,000주")]
+    [InlineData("Ⅳ. 발행주식의 총수", "1,000,000 (주1)")]
+    [InlineData("Ⅳ. 발행주식의 총수", "1,000,000*")]
+    public void CommonShares_OtherIssuedLabelsAndCounts(string label, string count) =>
+        Assert.Equal(1_000_000L, SharesOf(Unit + KindsTable("보통주", label, count)).CommonShares);
+
+    [Fact]
+    public void CommonShares_OutstandingPlusTreasury_WhenNeitherⅣNorⅡIsThere()
+    {
+        var table = Table(
+            Row("구 분", "보통주", "우선주", "합계"),
+            Row("Ⅴ. 자기주식수", "50,000", "-", "50,000"),
+            Row("Ⅵ. 유통주식수 (Ⅳ-Ⅴ)", "950,000", "100,000", "1,050,000"));
+        Assert.Equal(1_000_000L, SharesOf(table).CommonShares);
+
+        // 유통주식수 alone is not the shares issued (treasury shares unknown).
+        Assert.Null(SharesOf(Table(Row("구 분", "보통주", "우선주"), Row("Ⅵ. 유통주식수", "950,000", "100,000"))).CommonShares);
+    }
+
+    [Fact]
+    public void CommonShares_TheKindsAsRows_ReadTurnedOver()
+    {
+        var table = Table(
+            Row("주식의 종류", "발행할 주식의 총수", "현재까지 발행한 주식의 총수", "현재까지 감소한 주식의 총수", "발행주식의 총수", "자기주식수", "유통주식수"),
+            Row("보통주", "5,000,000", "1,200,000", "200,000", "1,000,000", "50,000", "950,000"),
+            Row("우선주", "1,000,000", "100,000", "-", "100,000", "-", "100,000"),
+            Row("합계", "6,000,000", "1,300,000", "200,000", "1,100,000", "50,000", "1,050,000"));
+        var reading = SharesOf(Unit + table);
+        Assert.Equal(1_000_000L, reading.CommonShares);
+        Assert.Null(reading.SharesProblem);
+    }
+
+    [Fact]
+    public void CommonShares_TableSplitOverAPage_TheSecondPartTakesTheFirstsColumn()
+    {
+        var first = Table(
+            Row("구 분", "보통주", "우선주", "합계", "비고"),
+            Row("Ⅰ. 발행할 주식의 총수", "5,000,000", "1,000,000", "6,000,000", "-"),
+            Row("Ⅱ. 현재까지 발행한 주식의 총수", "-", "-", "-", "-"));
+        var second = Table(
+            Row("Ⅳ. 발행주식의 총수 (Ⅱ-Ⅲ)", "1,000,000", "100,000", "1,100,000", "-"),
+            Row("Ⅴ. 자기주식수", "50,000", "-", "50,000", "-"));
+        Assert.Equal(1_000_000L, SharesOf(Unit + first + second).CommonShares);
+    }
+
+    [Fact]
+    public void CommonShares_OnlyATotal_CountsWhenNoOtherKindIsNamed()
+    {
+        var total = Table(
+            Row("구 분", "주식수", "비고"),
+            Row("Ⅰ. 발행할 주식의 총수", "5,000,000", "-"),
+            Row("Ⅱ. 현재까지 발행한 주식의 총수", "1,200,000", "-"),
+            Row("Ⅲ. 현재까지 감소한 주식의 총수", "200,000", "이익소각"),
+            Row("Ⅳ. 발행주식의 총수 (Ⅱ-Ⅲ)", "1,000,000", "-"));
+        Assert.Equal(1_000_000L, SharesOf(Unit + total).CommonShares);
+
+        var oneColumn = Table(Row("구 분", "", "비고"), Row("Ⅳ. 발행주식의 총수", "1,000,000", "-"));
+        Assert.Equal(1_000_000L, SharesOf(oneColumn).CommonShares);
+
+        // A paragraph naming preferred shares: the total is not the common shares.
+        var reading = SharesOf("<P>당사가 발행한 주식은 보통주 900,000주와 우선주 100,000주입니다.</P>" + Unit + total);
+        Assert.Null(reading.CommonShares);
+        Assert.Equal(DartOldParser.SharesNoColumn, reading.SharesProblem);
+
+        // A preferred column and a total but no common column: not counted either.
+        reading = SharesOf(Table(Row("구 분", "우선주", "합계"), Row("Ⅳ. 발행주식의 총수", "100,000", "1,100,000")));
+        Assert.Null(reading.CommonShares);
+        Assert.Equal(DartOldParser.SharesNoColumn, reading.SharesProblem);
+        Assert.Contains("머리: 구분,우선주,합계", reading.SharesHint, StringComparison.Ordinal);
+        Assert.DoesNotContain("100", reading.SharesHint, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Document_ABalanceSheetSplitOverAPage_ReadsItsLiabilitiesFromTheNextTable()
+    {
+        var body = new StringBuilder();
+        body.Append("""<DOCUMENT><BODY><SECTION-2><TITLE ATOC="Y">4. 재무제표</TITLE>""");
+        body.Append(Table(Row("재무상태표"), Row("제 12 기 2012.12.31 현재"), Row("(단위 : 원)")));
+        body.Append(Table(
+            "<TR><TD>과 목</TD><TD COLSPAN=\"2\">제 12 기</TD><TD COLSPAN=\"2\">제 11 기</TD></TR>",
+            Row("Ⅰ. 유동자산", "", "800", "", "700"),
+            Row("1. 현금", "300", "", "250", ""),
+            Row("Ⅱ. 비유동자산", "", "1,200", "", "1,100"),
+            Row("자산총계", "", "2,000", "", "1,800")));
+        body.Append("<P>- 1 -</P>");
+        body.Append(Table(
+            Row("Ⅰ. 유동부채", "", "500", "", "450"),
+            Row("1. 단기차입금", "90", "", "80", ""),
+            Row("Ⅱ. 비유동부채", "", "300", "", "250"),
+            Row("부채총계", "", "800", "", "700"),
+            Row("자본총계", "", "1,200", "", "1,100")));
+        body.Append(Table(Row("손익계산서"), Row("(단위 : 원)")));
+        body.Append(Table(Row("과 목", "제 12 기", "제 11 기"), Row("매출액", "3,000", "2,800"), Row("영업이익", "120", "150")));
+        body.Append("</SECTION-2></BODY></DOCUMENT>");
+
+        var reading = DartOldParser.ReadDocument(Zip(("/x.xml", Cp949(body.ToString()))));
+
+        var s = reading.Chosen!;
+        Assert.Equal(800m, Amount(s, "BS", "유동자산"));
+        Assert.Equal(500m, Amount(s, "BS", "유동부채")); // the first part's two columns of 제 12 기
+        Assert.Equal(90m, Amount(s, "BS", "단기차입금"));
+        Assert.Equal(120m, Amount(s, "IS", "영업이익"));
+        Assert.Null(Amount(s, "IS", "유동부채"));
+    }
+
     [Fact]
     public void Document_WithNoStatementTables_SaysWhy()
     {
@@ -687,6 +813,87 @@ public sealed class MfHistoryDartOldTests : IDisposable
         using var answer = JsonDocument.Parse(DecompressGzip(File.ReadAllBytes(Path.Combine(Folder, "derived", "dart-old", Corp, "20110331000001.json.gz"))));
         Assert.Equal("CFS", answer.RootElement.GetProperty("fs_div").GetString());
         Assert.Equal("document", answer.RootElement.GetProperty("source").GetString());
+    }
+
+    private void WriteList(params (string RceptNo, string Name, string Filed)[] reports)
+    {
+        var list = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            status = "000",
+            message = "정상",
+            page_no = 1,
+            total_page = 1,
+            list = reports.Select(r => new { corp_code = Corp, report_nm = r.Name, rcept_no = r.RceptNo, rcept_dt = r.Filed })
+        });
+        using var gz = new MemoryStream();
+        using (var z = new GZipStream(gz, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            z.Write(list);
+        }
+
+        Write(Path.Combine(Folder, "raw", "dart", "list-old", Corp + ".json.gz"), gz.ToArray());
+    }
+
+    private JsonElement Answer(string rceptNo)
+    {
+        using var json = JsonDocument.Parse(DecompressGzip(File.ReadAllBytes(Path.Combine(Folder, "derived", "dart-old", Corp, rceptNo + ".json.gz"))));
+        return json.RootElement.Clone();
+    }
+
+    [Fact]
+    public async Task ACorrectionWithoutTheSharesTable_TakesTheCountOfTheEarlierVersion_NeverOfALaterOne()
+    {
+        PlaceCompanies();
+        WriteList(
+            ("20120330000013", "사업보고서 (2011.12)", "20120330"),
+            ("20120601000014", "[기재정정]사업보고서 (2011.12)", "20120601"),
+            ("20130329000011", "사업보고서 (2012.12)", "20130329"),
+            ("20130520000012", "[기재정정]사업보고서 (2012.12)", "20130520"));
+        var withShares = Document(consolidated: false);
+        var withoutShares = withShares.Replace(SharesSection, string.Empty, StringComparison.Ordinal);
+        var old = Path.Combine(Folder, "raw", "dart", "old", Corp);
+        Write(Path.Combine(old, "20120330000013-document.zip"), Zip(("/a.xml", Cp949(withoutShares))));
+        Write(Path.Combine(old, "20120601000014-document.zip"), Zip(("/b.xml", Cp949(withShares))));
+        Write(Path.Combine(old, "20130329000011-document.zip"), Zip(("/c.xml", Cp949(withShares))));
+        Write(Path.Combine(old, "20130520000012-document.zip"), Zip(("/d.xml", Cp949(withoutShares))));
+
+        var (code, output) = await Run("fetch", "--dart-old");
+
+        Assert.True(code == 0, output);
+        Assert.Contains("주식 수를 못 찾은 판 1개 (같은 사업연도의 앞 판에서 가져온 판 1개 뺌)", output, StringComparison.Ordinal);
+        var correction = Answer("20130520000012");
+        Assert.Equal("1000000", correction.GetProperty("common_shares").GetString());
+        Assert.Equal("20130329000011", correction.GetProperty("common_shares_from").GetString());
+        Assert.False(Answer("20130329000011").TryGetProperty("common_shares_from", out _));
+        var original2011 = Answer("20120330000013"); // the later correction's count was not known yet
+        Assert.Equal(JsonValueKind.Null, original2011.GetProperty("common_shares").ValueKind);
+        Assert.False(original2011.TryGetProperty("common_shares_from", out _));
+
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "dart-old.md"));
+        Assert.Contains("| 재무를 읽었지만 보통주 발행주식 수가 없음 (제 원문에도, 같은 사업연도의 앞 판에도 없음) | 1 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 제 원문에 보통주 수가 없어 같은 사업연도의 앞 판에서 가져옴 (값은 그 판의 것, 주식 수만) | 1 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원래 보고서: 원문에 \"주식의 총수\" 글이 없음 | 1 | 0 | 1 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 정정·첨부추가본: 원문에 \"주식의 총수\" 글이 없음 | 1 | 0 | 0 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.DoesNotContain(Corp, report, StringComparison.Ordinal);
+
+        var tsv = File.ReadAllLines(Path.Combine(Folder, "reports", "dart-old-no-shares.tsv"));
+        Assert.Equal("corp_code\tyear\trcept_no\treport\tfiled\treason\tshares_from\ttables", tsv[0]);
+        Assert.Equal(3, tsv.Length);
+        Assert.Contains($"{Corp}\t2012.12\t20130520000012\t[기재정정]사업보고서 (2012.12)\t2013-05-20\t원문에 \"주식의 총수\" 글이 없음\t20130329000011\t-", tsv);
+
+        (code, output) = await Run("filings");
+        Assert.True(code == 0, output);
+        using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Folder, "derived", "filings", Corp + ".json")));
+        var periods = json.RootElement.GetProperty("periods").EnumerateArray().ToList();
+        Assert.Equal(["20120330000013", "20120601000014", "20130329000011", "20130520000012"], periods.Select(p => p.GetProperty("valuesRceptNo").GetString()).ToList());
+        Assert.Equal(1_000_000, periods[3].GetProperty("commonShares").GetInt64());
+        Assert.Equal("20130329000011", periods[3].GetProperty("commonSharesFrom").GetString());
+        Assert.False(periods[2].TryGetProperty("commonSharesFrom", out _));
+
+        var filings = File.ReadAllText(Path.Combine(Folder, "reports", "filings.md"));
+        Assert.Contains("## 필수 줄을 못 찾은 칸과 유동자산·유동부채가 없는 기간 (사업연도·읽은 방식마다)", filings, StringComparison.Ordinal);
+        Assert.Contains("| 2011 | 원문 표 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |", filings, StringComparison.Ordinal);
+        Assert.Contains("| 2012 | 원문 표 | 2 | 0 | 0 | 0 | 0 | 0 | 0 |", filings, StringComparison.Ordinal);
     }
 
     private static byte[] DecompressGzip(byte[] bytes)

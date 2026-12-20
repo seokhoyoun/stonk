@@ -50,9 +50,10 @@ public static partial class DartOldParser
 
     /// <summary>
     /// What one file gave: the statements chosen (null when none complete), the common shares issued (document only),
-    /// why no statements, and why no shares (document only; null when they were found).
+    /// why no statements, and why no shares (document only; null when they were found) with what the tables after
+    /// "주식의 총수" showed (heads and labels, no numbers: for the private list).
     /// </summary>
-    public sealed record Reading(Statements? Chosen, long? CommonShares, string? Problem, string? SharesProblem = null);
+    public sealed record Reading(Statements? Chosen, long? CommonShares, string? Problem, string? SharesProblem = null, string? SharesHint = null);
 
     public const string SharesNoHeading = "원문에 \"주식의 총수\" 글이 없음";
     public const string SharesNoColumn = "\"주식의 총수\" 뒤 표에 보통주 칸이 없음";
@@ -264,23 +265,23 @@ public static partial class DartOldParser
         return Choose(consolidated, separate, null);
     }
 
-    private static Reading Choose(Statements? consolidated, Statements? separate, long? shares, string? sharesProblem = null)
+    private static Reading Choose(Statements? consolidated, Statements? separate, long? shares, string? sharesProblem = null, string? sharesHint = null)
     {
         if (consolidated is { Complete: true })
         {
-            return new Reading(consolidated, shares, null, sharesProblem);
+            return new Reading(consolidated, shares, null, sharesProblem, sharesHint);
         }
 
         if (separate is { Complete: true })
         {
-            return new Reading(separate, shares, null, sharesProblem);
+            return new Reading(separate, shares, null, sharesProblem, sharesHint);
         }
 
         var partial = consolidated is { Lines.Count: > 0 } ? consolidated : separate;
         var problem = partial is null || partial.Lines.Count == 0
             ? "재무상태표·손익계산서를 찾지 못함"
             : !partial.HasBalance ? "재무상태표 금액이 없음" : "손익계산서 금액이 없음";
-        return new Reading(null, shares, problem, sharesProblem);
+        return new Reading(null, shares, problem, sharesProblem, sharesHint);
     }
 
     private static XDocument? LoadXml(byte[] bytes)
@@ -512,16 +513,22 @@ public static partial class DartOldParser
         var found = new Dictionary<(string Fs, string Statement), List<Line>>();
         long? shares = null;
         string? sharesProblem = null;
+        string? sharesHint = null;
         foreach (var (_, bytes) in files)
         {
             var tokens = Tokens(DecodeText(bytes));
             if (shares is null)
             {
-                var (fileShares, why) = CommonShares(tokens);
+                var (fileShares, why, hint) = CommonShares(tokens);
                 shares = fileShares;
-                sharesProblem = fileShares is not null ? null
-                    : why == SharesNoHeading && sharesProblem is not null ? sharesProblem // an attachment without the table says less than the report
-                    : why;
+                if (fileShares is not null)
+                {
+                    (sharesProblem, sharesHint) = (null, null);
+                }
+                else if (why != SharesNoHeading || sharesProblem is null)
+                {
+                    (sharesProblem, sharesHint) = (why, hint); // an attachment without the table says less than the report
+                }
             }
 
             foreach (var (key, lines) in StatementsOf(tokens))
@@ -545,7 +552,7 @@ public static partial class DartOldParser
             return lines.Count == 0 ? null : new Statements(fs, lines);
         }
 
-        return Choose(Of("CFS"), Of("OFS"), shares, sharesProblem);
+        return Choose(Of("CFS"), Of("OFS"), shares, sharesProblem, sharesHint);
     }
 
     /// <summary>The headings (TITLE, short paragraphs) and tables of one document, in order; paragraphs inside tables are the table's.</summary>
@@ -746,7 +753,12 @@ public static partial class DartOldParser
     [GeneratedRegex(@"단위[:：]?(백만원|천원|억원|원)")]
     private static partial Regex Unit();
 
-    /// <summary>The statements of one document: each (consolidated/separate, statement) the first time its title and table are found.</summary>
+    /// <summary>
+    /// The statements of one document: each (consolidated/separate, statement) the first time its title and table are
+    /// found. A balance sheet whose table has no liabilities goes on into the next table that has them when that one
+    /// follows with only short text between, under no title or the same title again ("(계속)"): a balance sheet split
+    /// over a page break (assets, then liabilities and equity).
+    /// </summary>
     private static List<((string Fs, string Statement) Key, List<Line> Lines)> StatementsOf(List<Token> tokens)
     {
         var result = new List<((string, string), List<Line>)>();
@@ -754,6 +766,7 @@ public static partial class DartOldParser
         (string Statement, string Prefix)? pending = null;
         decimal? pendingUnit = null;
         decimal? lastUnit = null;
+        (List<Line> Lines, int Width, List<int> Columns, decimal Unit)? open = null; // a balance sheet without liabilities yet
         foreach (var token in tokens)
         {
             if (token.Grid is null)
@@ -762,12 +775,17 @@ public static partial class DartOldParser
                 {
                     section = s;
                     pending = null;
+                    open = null;
                 }
 
                 if (TitleOf(token.Text) is { } title)
                 {
                     pending = title;
                     pendingUnit = null;
+                }
+                else if (Plain(token.Text).Length > 40)
+                {
+                    open = null;
                 }
 
                 if (UnitOf(token.Text) is { } u)
@@ -808,6 +826,21 @@ public static partial class DartOldParser
                 }
             }
 
+            if (open is { } o && (pending is null || pending.Value.Statement == "BS") && section is not (Section.Summary or Section.Notes)
+                && grid.Any(r => r.Count > 0 && Plain(r[0]).Contains("부채", StringComparison.Ordinal)))
+            {
+                // The rest of a balance sheet split over a page: the columns of its first part when as wide.
+                var rest = TableLines(grid, "BS", pendingUnit ?? UnitOf(token.Text) ?? o.Unit, Width(grid) == o.Width ? o.Columns : null);
+                pending = null;
+                open = null;
+                if (rest is not null)
+                {
+                    o.Lines.AddRange(rest.Value.Lines);
+                    continue;
+                }
+            }
+
+            open = null;
             if (pending is not { } p || section is Section.Summary or Section.Notes)
             {
                 continue;
@@ -819,16 +852,21 @@ public static partial class DartOldParser
                 Section.Separate => "OFS",
                 _ => p.Prefix == "연결" ? "CFS" : "OFS"
             };
-            var lines = TableLines(grid, p.Statement, pendingUnit ?? UnitOf(token.Text) ?? lastUnit);
+            var tableUnit = pendingUnit ?? UnitOf(token.Text) ?? lastUnit;
+            var read = TableLines(grid, p.Statement, tableUnit);
             pending = null;
-            if (lines is null)
+            if (read is not { } table)
             {
                 continue;
             }
 
             if (!result.Any(r => r.Item1 == (fs, p.Statement)))
             {
-                result.Add(((fs, p.Statement), lines));
+                result.Add(((fs, p.Statement), table.Lines));
+                if (p.Statement == "BS" && !table.Lines.Any(l => Plain(l.Name).Contains("부채", StringComparison.Ordinal)))
+                {
+                    open = (table.Lines, Width(grid), table.Columns, tableUnit!.Value);
+                }
             }
         }
 
@@ -838,9 +876,11 @@ public static partial class DartOldParser
     /// <summary>
     /// The lines of a statement table: the account names in the first column, the amount of the current period's
     /// column (the header's 당기, else the largest 제 N 기; a period split over two columns takes whichever is
-    /// filled), times the unit. Null when the table has no amounts or no unit was found.
+    /// filled), times the unit; a table with neither head takes <paramref name="columns"/> when given (the first part of
+    /// a split balance sheet), else its first column with amounts. Null when the table has no amounts or no unit was
+    /// found; else the lines and the columns read.
     /// </summary>
-    private static List<Line>? TableLines(List<List<string>> grid, string statement, decimal? unit)
+    private static (List<Line> Lines, List<int> Columns)? TableLines(List<List<string>> grid, string statement, decimal? unit, List<int>? columns = null)
     {
         if (unit is not { } multiplier)
         {
@@ -864,6 +904,11 @@ public static partial class DartOldParser
             var terms = candidates.Select(c => (c, n: TermNumber().Match(Plain(headers[c])) is { Success: true } m ? int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : -1)).ToList();
             var max = terms.Count == 0 ? -1 : terms.Max(t => t.n);
             current = max >= 0 ? terms.Where(t => t.n == max).Select(t => t.c).ToList() : [];
+        }
+
+        if (current.Count == 0 && columns is not null)
+        {
+            current = columns; // a balance sheet's second part with no head of its own: its first part's columns
         }
 
         if (current.Count == 0)
@@ -893,7 +938,7 @@ public static partial class DartOldParser
             lines.Add(new Line(statement, DartLine.NoStandardId, name, amount));
         }
 
-        return lines.Any(l => l.Amount is not null) ? lines : null;
+        return lines.Any(l => l.Amount is not null) ? (lines, current) : null;
     }
 
     [GeneratedRegex(@"제(\d{1,3})(?:\(당\))?기")]
@@ -928,65 +973,218 @@ public static partial class DartOldParser
     }
 
     /// <summary>
-    /// The common shares issued at the period end, from "주식의 총수": the 보통주 column of "발행주식의 총수"
-    /// (Ⅳ, issued less retired), else of "현재까지 발행한 주식의 총수" less "현재까지 감소한 주식의 총수". Null when not found.
+    /// The common shares issued at the period end, from the tables after "주식의 총수" (docs/magic-formula-history.md,
+    /// "보통주 발행주식 수"). The common column (보통주, 보통주식, 기명식 보통주, …; never one naming 우선·종류·전환·상환
+    /// shares or a total), or the table turned over when the kinds are its rows; then the line "Ⅳ. 발행주식의 총수"
+    /// (also "발행주식총수"), else Ⅱ "현재까지 발행한 주식의 총수" less Ⅲ "현재까지 감소한 주식의 총수", else Ⅵ
+    /// "유통주식수" plus Ⅴ "자기주식수" (both lines there). A table without a common column counts only when nothing
+    /// after the heading names another kind of share (우선주, 종류주식, 전환·상환주식): then its one count column (or
+    /// its 합계) is the common shares. A table without a head after one that had the common column (a table split over
+    /// a page) takes that column when it is as wide. Null when not found, with why and what the tables showed.
     /// </summary>
-    private static (long? Shares, string? Problem) CommonShares(List<Token> tokens)
+    private static (long? Shares, string? Problem, string? Hint) CommonShares(List<Token> tokens)
     {
         var after = false;
         var heading = false;
         var column = false;
         var tables = 0;
+        var otherKinds = false;
+        (int Col, int Width)? carried = null;
+        var hints = new List<string>();
         foreach (var token in tokens)
         {
             if (token.Grid is null)
             {
-                if (Plain(token.Text).Contains("주식의총수", StringComparison.Ordinal))
+                var plain = Plain(token.Text);
+                if (plain.Contains("주식의총수", StringComparison.Ordinal))
                 {
                     after = heading = true;
                     tables = 0;
+                    otherKinds = false;
+                    carried = null;
+                    hints.Clear();
                 }
 
+                otherKinds |= after && NamesOtherKind(plain);
                 continue;
             }
 
-            if (!after || ++tables > 4)
+            if (!after || ++tables > SharesTablesAfterHeading)
             {
                 continue;
             }
 
             var grid = token.Grid;
-            var common = grid.Take(4).SelectMany(r => r.Select((c, i) => (c, i))).Where(x => IsCommonHeader(x.c)).Select(x => (int?)x.i).FirstOrDefault();
-            if (common is not { } col)
+            otherKinds |= grid.SelectMany(r => r).Any(c => NamesOtherKind(Plain(c)));
+            hints.Add(Hint(grid));
+            foreach (var g in new[] { grid, Transpose(grid) })
             {
-                continue;
-            }
+                var common = CommonColumn(g);
+                var viaTotal = false;
+                if (common is null && carried is { } c && g == grid && Width(g) == c.Width && !g.Take(HeaderRows).SelectMany(r => r).Any(x => IsCommonHeader(x)))
+                {
+                    common = c.Col;
+                }
 
-            column = true;
+                if (common is null && !otherKinds)
+                {
+                    common = TotalColumn(g);
+                    viaTotal = common is not null;
+                }
 
-            decimal? Row(Func<string, bool> name) =>
-                grid.FirstOrDefault(r => r.Count > col && r.Take(Math.Min(col, 2)).Any(c => name(HeadingText(c)))) is { } row ? ParseAmount(row[col]) : null;
+                if (common is not { } col)
+                {
+                    continue;
+                }
 
-            var issued = Row(n => n.Contains("발행주식의총수", StringComparison.Ordinal));
-            if (issued is null && Row(n => n.Contains("현재까지발행한주식의총수", StringComparison.Ordinal)) is { } total)
-            {
-                issued = total - (Row(n => n.Contains("현재까지감소한주식의총수", StringComparison.Ordinal)) ?? 0m);
-            }
+                if (!viaTotal)
+                {
+                    column = true;
+                    if (g == grid)
+                    {
+                        carried = (col, Width(g));
+                    }
+                }
 
-            if (issued is { } shares && shares > 0)
-            {
-                return ((long)shares, null);
+                if (IssuedOf(g, col) is { } shares)
+                {
+                    return (shares, null, null);
+                }
             }
         }
 
-        return (null, !heading ? SharesNoHeading : !column ? SharesNoColumn : SharesNoRow);
+        return (null, !heading ? SharesNoHeading : !column ? SharesNoColumn : SharesNoRow, hints.Count == 0 ? null : string.Join(" / ", hints));
     }
 
-    /// <summary>The common shares' column head: 보통주, also 보통주식 and 보통주(주) (spaces dropped), not 우선주 or a total.</summary>
+    private const int SharesTablesAfterHeading = 6;
+
+    /// <summary>Rows (or columns, the table turned over) searched for the kinds' heads.</summary>
+    private const int HeaderRows = 8;
+
+    private static int Width(List<List<string>> grid) => grid.Count == 0 ? 0 : grid.Max(r => r.Count);
+
+    private static List<List<string>> Transpose(List<List<string>> grid)
+    {
+        var width = Width(grid);
+        return Enumerable.Range(0, width).Select(c => grid.Select(r => c < r.Count ? r[c] : string.Empty).ToList()).ToList();
+    }
+
+    /// <summary>The first column headed as the common shares in the table's head rows; null when none.</summary>
+    private static int? CommonColumn(List<List<string>> grid) =>
+        grid.Take(HeaderRows).SelectMany(r => r.Select((c, i) => (c, i)).Skip(1)).Where(x => IsCommonHeader(x.c)).Select(x => (int?)x.i).FirstOrDefault();
+
+    /// <summary>
+    /// With no other kind of share named: the column headed 합계·계·주식수·발행주식수, else the only column (not the first,
+    /// not 비고) with a count on the issued line. Null when there is none or more than one.
+    /// </summary>
+    private static int? TotalColumn(List<List<string>> grid)
+    {
+        var width = Width(grid);
+        var head = Enumerable.Range(1, Math.Max(0, width - 1))
+            .Where(i => grid.Take(HeaderRows).Any(r => i < r.Count && Plain(r[i]).Replace("(주)", string.Empty, StringComparison.Ordinal) is "합계" or "계" or "주식수" or "발행주식수" or "주식수(주)"))
+            .ToList();
+        if (head.Count >= 1)
+        {
+            return head[0];
+        }
+
+        var issuedRow = grid.FirstOrDefault(r => r.Count > 0 && LabelOf(r, r.Count) is { } l && (IsIssuedLabel(l) || IsTotalIssuedLabel(l)));
+        if (issuedRow is null)
+        {
+            return null;
+        }
+
+        var counts = Enumerable.Range(1, issuedRow.Count - 1)
+            .Where(i => SharesAmount(issuedRow[i]) is not null && issuedRow[i] != issuedRow[i - 1])
+            .Where(i => !grid.Take(HeaderRows).Any(r => i < r.Count && Plain(r[i]).Contains("비고", StringComparison.Ordinal)))
+            .ToList();
+        return counts.Count == 1 ? counts[0] : null;
+    }
+
+    /// <summary>Ⅳ; else Ⅱ − Ⅲ; else Ⅵ + Ⅴ: the shares issued in a column, or null.</summary>
+    private static long? IssuedOf(List<List<string>> grid, int col)
+    {
+        (bool Found, decimal? Value) Row(Func<string, bool> name)
+        {
+            foreach (var r in grid)
+            {
+                if (r.Count > col && LabelOf(r, col) is { } label && name(label))
+                {
+                    return (true, SharesAmount(r[col]));
+                }
+            }
+
+            return (false, null);
+        }
+
+        decimal? issued = Row(IsIssuedLabel).Value;
+        if (issued is null && Row(IsTotalIssuedLabel) is { Value: { } total })
+        {
+            issued = total - (Row(n => n.Contains("감소한주식의총수", StringComparison.Ordinal) || n.Contains("감소한주식총수", StringComparison.Ordinal)).Value ?? 0m);
+        }
+
+        if (issued is null && Row(n => n.Contains("유통주식", StringComparison.Ordinal)) is { Value: { } outstanding }
+            && Row(n => n.Contains("자기주식", StringComparison.Ordinal) && !n.Contains("유통", StringComparison.Ordinal)) is { Found: true } treasury)
+        {
+            issued = outstanding + (treasury.Value ?? 0m);
+        }
+
+        return issued is { } shares && shares > 0 && shares < 1_000_000_000_000m && shares == decimal.Truncate(shares) ? (long)shares : null;
+    }
+
+    /// <summary>A row's label: its cells before the column, as headings (no numbering, spaces or parentheses), joined; null when empty.</summary>
+    private static string? LabelOf(List<string> row, int col)
+    {
+        var label = string.Concat(row.Take(col).Where(c => SharesAmount(c) is null).Distinct().Select(HeadingText));
+        return label.Length == 0 ? null : label;
+    }
+
+    /// <summary>Ⅳ "발행주식의 총수" or "발행주식총수" (not Ⅰ "발행할 주식의 총수" nor Ⅱ "발행한 주식의 총수").</summary>
+    private static bool IsIssuedLabel(string label) =>
+        label.Contains("발행주식의총수", StringComparison.Ordinal) || label.Contains("발행주식총수", StringComparison.Ordinal);
+
+    /// <summary>Ⅱ "현재까지 발행한 주식의 총수".</summary>
+    private static bool IsTotalIssuedLabel(string label) =>
+        label.Contains("발행한주식의총수", StringComparison.Ordinal) || label.Contains("발행한주식총수", StringComparison.Ordinal);
+
+    /// <summary>A share count: an amount with no sign or fraction, a trailing 주 and a footnote mark (<c>(주1)</c>, <c>(*1)</c>, <c>*</c>) allowed.</summary>
+    private static decimal? SharesAmount(string cell)
+    {
+        var t = SharesFootnote().Replace(Plain(cell), string.Empty);
+        if (t.EndsWith('주'))
+        {
+            t = t[..^1];
+        }
+
+        return t.Length > 0 && char.IsAsciiDigit(t[0]) && ParseAmount(t) is { } v && v >= 0 ? v : null;
+    }
+
+    [GeneratedRegex(@"(?:\(\*?\d*\)|\(주\d+\)|\*\d*|주\d+\))+$")]
+    private static partial Regex SharesFootnote();
+
+    /// <summary>
+    /// The common shares' column head: 보통주, 보통주식, 보통주(주), 기명식 보통주(식), 의결권 있는 보통주 (spaces
+    /// dropped); not one that names 우선주, 종류주식, 전환·상환주식 or a total.
+    /// </summary>
     private static bool IsCommonHeader(string cell)
     {
         var p = Plain(cell);
-        return p == "보통주" || (p.StartsWith("보통주", StringComparison.Ordinal) && p.Length <= 7 && !p.Contains("우선", StringComparison.Ordinal) && !p.Contains("합계", StringComparison.Ordinal));
+        return p.Contains("보통주", StringComparison.Ordinal) && p.Length <= 12
+            && !NamesOtherKind(p) && !p.Contains("합계", StringComparison.Ordinal) && !p.Contains("총계", StringComparison.Ordinal);
+    }
+
+    /// <summary>Whether a text names a kind of share other than the common (우선주, 종류주식, 전환·상환주식).</summary>
+    private static bool NamesOtherKind(string plain) =>
+        plain.Contains("우선", StringComparison.Ordinal) || plain.Contains("종류주", StringComparison.Ordinal)
+        || plain.Contains("전환주", StringComparison.Ordinal) || plain.Contains("상환주", StringComparison.Ordinal);
+
+    /// <summary>What a table after the heading showed, for the private list: its first column's labels and its head cells, no numbers.</summary>
+    private static string Hint(List<List<string>> grid)
+    {
+        static string Clean(string c) => Plain(c).Length > 16 ? Plain(c)[..16] : Plain(c);
+        var heads = grid.Take(3).SelectMany(r => r).Where(c => SharesAmount(c) is null && ParseAmount(c) is null).Select(Clean).Where(c => c.Length > 0).Distinct().Take(10);
+        var labels = grid.Skip(1).Select(r => r.Count > 0 ? Clean(r[0]) : string.Empty).Where(c => c.Length > 0 && SharesAmount(c) is null).Distinct().Take(10);
+        return $"[{Width(grid)}칸×{grid.Count}줄] 머리: {string.Join(",", heads)}; 줄: {string.Join(",", labels)}";
     }
 
     // ---- the answer kept ----
@@ -994,9 +1192,10 @@ public static partial class DartOldParser
     /// <summary>
     /// The statements as an answer of the 2015-on full-statement API (<c>fnlttSinglAcntAll.json</c>), so
     /// <see cref="DartLine.Parse"/> and the account table read it alike: <c>source</c> (xbrl or document),
-    /// <c>fs_div</c> and <c>common_shares</c> added at the top.
+    /// <c>fs_div</c>, <c>common_shares</c> and, when the count is another version's of the same period, its receipt
+    /// number <c>common_shares_from</c> added at the top.
     /// </summary>
-    public static byte[] ToAnswer(string corpCode, string rceptNo, int bsnsYear, string source, Statements statements, long? commonShares)
+    public static byte[] ToAnswer(string corpCode, string rceptNo, int bsnsYear, string source, Statements statements, long? commonShares, string? commonSharesFrom = null)
     {
         var inv = CultureInfo.InvariantCulture;
         var ord = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -1026,6 +1225,11 @@ public static partial class DartOldParser
             ["common_shares"] = commonShares?.ToString(inv),
             ["list"] = list
         };
+        if (commonSharesFrom is not null)
+        {
+            answer["common_shares_from"] = commonSharesFrom;
+        }
+
         return JsonSerializer.SerializeToUtf8Bytes(answer, new JsonSerializerOptions
         {
             WriteIndented = false,

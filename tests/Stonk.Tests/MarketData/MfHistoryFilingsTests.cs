@@ -173,6 +173,10 @@ public sealed class MfHistoryFilingsTests : IDisposable
     [InlineData("(가) 단기금융상품", "단기금융상품")]
     [InlineData("당기손익-공정가치 측정 금융자산", "당기손익공정가치측정금융자산")]
     [InlineData("영업이익(손실)", "영업이익(손실)")]
+    [InlineData("Ⅰ．유동자산", "유동자산")]
+    [InlineData("유동부채(주석 3.4)", "유동부채")]
+    [InlineData("유동자산(주석5및6)", "유동자산")]
+    [InlineData("단기차입금(*1)", "단기차입금")]
     public void Names_AreComparedWithoutSpacesNumberingAndNoteMarks(string name, string normalized) =>
         Assert.Equal(normalized, AccountTable.Normalize(name));
 

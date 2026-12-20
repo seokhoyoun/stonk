@@ -30,6 +30,12 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
     /// <summary>Every version not read, with its corp code and receipt number: for the private issue only, never the public one.</summary>
     public const string UnreadablePath = "reports/dart-old-unreadable.tsv";
 
+    /// <summary>
+    /// Every version read whose own document gave no common shares, with why, the version the shares came from
+    /// instead and what the tables after "주식의 총수" showed: for the private issue only, never the public one.
+    /// </summary>
+    public const string NoSharesPath = "reports/dart-old-no-shares.tsv";
+
     /// <summary>Why no common shares when there is no document to read them from.</summary>
     public const string SharesNoDocument = "원문 파일 없음";
     public const int FirstYear = 2010;
@@ -79,7 +85,24 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         Pending
     }
 
-    private sealed record VersionResult(Period Period, DartCompanies.Filing Version, Outcome Outcome, string? FsDiv, long? Shares, string? Problem, bool XbrlMissing, string? SharesProblem = null);
+    /// <summary>
+    /// What one version came to. <see cref="Shares"/> is its own document's count, or, when that has none, the
+    /// count of the latest earlier version of the same period that has one (<see cref="SharesFrom"/>, its receipt
+    /// number); <see cref="SharesProblem"/> stays why its own document had none.
+    /// </summary>
+    private sealed record VersionResult(
+        Period Period,
+        DartCompanies.Filing Version,
+        Outcome Outcome,
+        string? FsDiv,
+        long? Shares,
+        string? Problem,
+        bool XbrlMissing,
+        string? SharesProblem = null,
+        string? SharesHint = null,
+        DartOldParser.Statements? Chosen = null,
+        string? Source = null,
+        string? SharesFrom = null);
 
     public async Task<int> RunAsync(DateOnly today, CancellationToken ct)
     {
@@ -102,9 +125,21 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
 
             foreach (var period in PeriodsOf(company.CorpCode, filings))
             {
+                var versions = new List<VersionResult>();
                 foreach (var version in period.Versions)
                 {
-                    results.Add(await VersionAsync(period, version, ct).ConfigureAwait(false));
+                    versions.Add(await VersionAsync(period, version, ct).ConfigureAwait(false));
+                }
+
+                foreach (var r in BorrowShares(versions))
+                {
+                    if (r.Chosen is { } statements)
+                    {
+                        store.WriteGzipAtomic(AnswerFile(period.CorpCode, r.Version.RceptNo),
+                            DartOldParser.ToAnswer(period.CorpCode, r.Version.RceptNo, period.End.Year, r.Source!, statements, r.Shares, r.SharesFrom));
+                    }
+
+                    results.Add(r with { Chosen = null });
                 }
             }
         }
@@ -113,6 +148,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         var report = Report(companies.Count, noList, results);
         store.WriteAtomic(ReportPath, Encoding.UTF8.GetBytes(report.Markdown));
         store.WriteAtomic(UnreadablePath, Encoding.UTF8.GetBytes(UnreadableList(results)));
+        store.WriteAtomic(NoSharesPath, Encoding.UTF8.GetBytes(NoSharesList(results)));
         foreach (var line in report.Console)
         {
             output.WriteLine(line);
@@ -279,9 +315,8 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         var answerFile = AnswerFile(corp, version.RceptNo);
         if (read.Chosen is { } statements)
         {
-            store.WriteGzipAtomic(answerFile, DartOldParser.ToAnswer(corp, version.RceptNo, period.End.Year, read.Source!, statements, read.Shares));
             return new VersionResult(period, version, read.Source == DartOldParser.SourceXbrl ? Outcome.Xbrl : Outcome.Document,
-                statements.FsDiv, read.Shares, null, xbrl.Missing, read.SharesProblem);
+                statements.FsDiv, read.Shares, null, xbrl.Missing, read.SharesProblem, read.SharesHint, statements, read.Source);
         }
 
         if (store.Exists(answerFile))
@@ -292,24 +327,50 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         var outcome = xbrl.Pending || document.Pending ? Outcome.Pending
             : xbrl.Missing && document.Missing ? Outcome.NoFile
             : Outcome.Unreadable;
-        return new VersionResult(period, version, outcome, null, read.Shares, read.Problem, xbrl.Missing, read.SharesProblem);
+        return new VersionResult(period, version, outcome, null, read.Shares, read.Problem, xbrl.Missing, read.SharesProblem, read.SharesHint);
+    }
+
+    /// <summary>
+    /// A version whose own document gives no common shares (a correction that carries only the corrected parts has
+    /// no "주식의 총수") takes the count of the latest version of the same period filed before it whose own document
+    /// gives one, never of a later one (it was not known yet). Its values stay its own.
+    /// </summary>
+    private static List<VersionResult> BorrowShares(List<VersionResult> versions)
+    {
+        var result = new List<VersionResult>(versions.Count);
+        VersionResult? donor = null;
+        foreach (var r in versions)
+        {
+            if (r.Shares is not null)
+            {
+                donor = r;
+                result.Add(r);
+            }
+            else
+            {
+                result.Add(donor is null || r.Chosen is null ? r : r with { Shares = donor.Shares, SharesFrom = donor.Version.RceptNo });
+            }
+        }
+
+        return result;
     }
 
     /// <summary>What one version's files say: XBRL when it gives complete statements, else the document's tables; the shares from the document.</summary>
-    public static (DartOldParser.Statements? Chosen, string? Source, long? Shares, string? Problem, string? SharesProblem) Read(Period period, DartCompanies.Filing version, byte[]? xbrl, byte[]? document)
+    public static (DartOldParser.Statements? Chosen, string? Source, long? Shares, string? Problem, string? SharesProblem, string? SharesHint) Read(Period period, DartCompanies.Filing version, byte[]? xbrl, byte[]? document)
     {
         var fromDocument = document is null ? null : DartOldParser.ReadDocument(document);
         var fromXbrl = xbrl is null ? null : DartOldParser.ReadXbrl(xbrl, period.End);
         var shares = fromDocument?.CommonShares;
         var sharesProblem = fromDocument is null ? SharesNoDocument : fromDocument.CommonShares is null ? fromDocument.SharesProblem ?? fromDocument.Problem : null;
+        var sharesHint = fromDocument?.SharesHint;
         if (fromXbrl?.Chosen is { } x)
         {
-            return (x, DartOldParser.SourceXbrl, shares, null, sharesProblem);
+            return (x, DartOldParser.SourceXbrl, shares, null, sharesProblem, sharesHint);
         }
 
         if (fromDocument?.Chosen is { } d)
         {
-            return (d, DartOldParser.SourceDocument, shares, null, sharesProblem);
+            return (d, DartOldParser.SourceDocument, shares, null, sharesProblem, sharesHint);
         }
 
         var problems = new List<string>();
@@ -323,7 +384,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
             problems.Add("원문: " + pd);
         }
 
-        return (null, null, shares, problems.Count == 0 ? null : string.Join("; ", problems), sharesProblem);
+        return (null, null, shares, problems.Count == 0 ? null : string.Join("; ", problems), sharesProblem, sharesHint);
     }
 
     private sealed record FileResult(byte[]? Body, bool Missing, bool Pending);
@@ -403,13 +464,14 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         var tagFirst = periods.Count(g => g.First().Version.Correction);
         var corrected = periods.Count(g => g.Count() > 1);
         var noShares = results.Count(r => Read(r) && r.Shares is null);
+        var borrowed = results.Count(r => Read(r) && r.SharesFrom is not null);
         var (files, bytes) = Size();
 
         var console = new List<string>
         {
             string.Create(inv, $"  이번 실행에서 부른 수: {client.Calls:N0}건. 오늘({budget.Day:yyyy-MM-dd}) {budget.Used(MfApi.Dart):N0} / {budget.Limit(MfApi.Dart):N0}건 씀."),
             string.Create(inv, $"  (회사, 사업연도) {periods.Count:N0}개 가운데 재무를 읽음 {withValues:N0}, 판(원래·정정) {results.Count:N0}개: XBRL {results.Count(r => r.Outcome == Outcome.Xbrl):N0}, 원문 표 {results.Count(r => r.Outcome == Outcome.Document):N0}, 못 읽음 {results.Count(r => r.Outcome == Outcome.Unreadable):N0}, 파일 없음 {results.Count(r => r.Outcome == Outcome.NoFile):N0}, 아직 {pending:N0}"),
-            string.Create(inv, $"  공시검색이 없는 회사 {noList:N0}개, 주식 수를 못 찾은 판 {noShares:N0}개"),
+            string.Create(inv, $"  공시검색이 없는 회사 {noList:N0}개, 주식 수를 못 찾은 판 {noShares:N0}개 (같은 사업연도의 앞 판에서 가져온 판 {borrowed:N0}개 뺌)"),
             pending == 0 && noList == 0 ? "  남은 것: 없음" : string.Create(inv, $"  남은 판 {pending:N0}개 (판마다 2건까지), 공시검색이 남은 회사 {noList:N0}개")
         };
 
@@ -451,7 +513,8 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         md.AppendLine(inv, $"| — 아직 받지 않음 | {pending:N0} |");
         md.AppendLine(inv, $"| XBRL 파일 없음 (`014`) | {results.Count(r => r.XbrlMissing):N0} |");
         md.AppendLine(inv, $"| 연결로 읽음 / 별도로 읽음 | {results.Count(r => r.FsDiv == "CFS"):N0} / {results.Count(r => r.FsDiv == "OFS"):N0} |");
-        md.AppendLine(inv, $"| 재무를 읽었지만 원문에서 보통주 발행주식 수를 못 찾음 | {noShares:N0} |");
+        md.AppendLine(inv, $"| 재무를 읽었지만 보통주 발행주식 수가 없음 (제 원문에도, 같은 사업연도의 앞 판에도 없음) | {noShares:N0} |");
+        md.AppendLine(inv, $"| 제 원문에 보통주 수가 없어 같은 사업연도의 앞 판에서 가져옴 (값은 그 판의 것, 주식 수만) | {borrowed:N0} |");
         md.AppendLine();
 
         md.AppendLine("## 사업연도마다");
@@ -482,7 +545,19 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         {
             md.AppendLine("## 보통주 수를 못 찾은 판의 까닭별 수 (재무를 읽은 판)");
             md.AppendLine();
+            md.AppendLine(inv, $"제 원문에도 같은 사업연도의 앞 판에도 없는 판. 판마다 \"주식의 총수\" 뒤 표의 머리와 줄 이름(숫자 없음)은 `{NoSharesPath}`에 있습니다 (비공개 자료에만 붙임).");
+            md.AppendLine();
             ReasonTable(md, "까닭", noSharesList.GroupBy(r => (r.Version.Correction ? "정정·첨부추가본: " : "원래 보고서: ") + (r.SharesProblem ?? "-")), years);
+        }
+
+        var borrowedList = results.Where(r => Read(r) && r.SharesFrom is not null).ToList();
+        if (borrowedList.Count > 0)
+        {
+            md.AppendLine("## 보통주 수를 같은 사업연도의 앞 판에서 가져온 판의 까닭별 수");
+            md.AppendLine();
+            md.AppendLine("제 원문에 수가 없던 까닭. 가져온 판의 접수번호는 답 파일의 `common_shares_from`과 `derived/filings`의 `commonSharesFrom`에 있습니다.");
+            md.AppendLine();
+            ReasonTable(md, "까닭", borrowedList.GroupBy(r => (r.Version.Correction ? "정정·첨부추가본: " : "원래 보고서: ") + (r.SharesProblem ?? "-")), years);
         }
 
         if (unreadable.Count > 0)
@@ -525,6 +600,24 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         {
             sb.Append(CultureInfo.InvariantCulture,
                 $"{r.Period.CorpCode}\t{r.Period.End:yyyy.MM}\t{r.Version.RceptNo}\t{Tsv(r.Version.ReportName)}\t{r.Version.Filed:yyyy-MM-dd}\t{Tsv(r.Problem ?? "-")}\n");
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Every version read whose own document gave no common shares: corp code, year, receipt number, report, filed,
+    /// why, the receipt number the count came from (or <c>-</c>), and the heads and labels of the tables after
+    /// "주식의 총수" (no numbers).
+    /// </summary>
+    private static string NoSharesList(List<VersionResult> results)
+    {
+        var sb = new StringBuilder();
+        sb.Append("corp_code\tyear\trcept_no\treport\tfiled\treason\tshares_from\ttables\n");
+        foreach (var r in results.Where(r => r.Outcome is Outcome.Xbrl or Outcome.Document && r.SharesProblem is not null))
+        {
+            sb.Append(CultureInfo.InvariantCulture,
+                $"{r.Period.CorpCode}\t{r.Period.End:yyyy.MM}\t{r.Version.RceptNo}\t{Tsv(r.Version.ReportName)}\t{r.Version.Filed:yyyy-MM-dd}\t{Tsv(r.SharesProblem!)}\t{r.SharesFrom ?? "-"}\t{Tsv(r.SharesHint ?? "-")}\n");
         }
 
         return sb.ToString();

@@ -66,11 +66,24 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         SortedDictionary<string, List<string>>? Lines = null,
         bool? IncomeOutOfOrder = null,
         string? Source = null,
-        long? CommonShares = null)
+        long? CommonShares = null,
+        string? CommonSharesFrom = null)
     {
         [JsonIgnore]
         public IReadOnlyList<(string Part, string AccountId, string Name)> Unmatched { get; init; } = [];
+
+        /// <summary>Whether the balance sheet has a current or non-current line at all (유동자산, 유동부채, 비유동…): false for a statement in order of liquidity.</summary>
+        [JsonIgnore]
+        public bool HasCurrentLines { get; init; }
     }
+
+    /// <summary>How a period's statements were read, for the report: the 2015-on API, or fiscal 2010–2014's XBRL or document tables.</summary>
+    public static string SourceOf(FilingPeriod p) => p.Source switch
+    {
+        DartOldParser.SourceXbrl => "XBRL",
+        DartOldParser.SourceDocument => "원문 표",
+        _ => "API"
+    };
 
     public sealed record CompanyFilings(
         int Version,
@@ -198,7 +211,9 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             Cumulative = new SortedDictionary<string, decimal>(reading.Cumulative, StringComparer.Ordinal),
             Blank = table.Accounts.Where(a => !reading.Amounts.ContainsKey(a.Key)).Select(a => a.Key).ToList(),
             Lines = new SortedDictionary<string, List<string>>(reading.Lines, StringComparer.Ordinal),
-            Unmatched = reading.Unmatched
+            Unmatched = reading.Unmatched,
+            HasCurrentLines = lines.Any(l => l.Statement == "BS" && AccountTable.Normalize(l.AccountName) is var n
+                && (n.StartsWith("유동자산", StringComparison.Ordinal) || n.StartsWith("유동부채", StringComparison.Ordinal) || n.StartsWith("비유동", StringComparison.Ordinal)))
         };
     }
 
@@ -244,12 +259,14 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                 var body = store.ReadGzip(DartOldReports.AnswerFile(company.CorpCode, version.RceptNo));
                 string? source = null, fsDiv = null;
                 long? shares = null;
+                string? sharesFrom = null;
                 using (var json = JsonDocument.Parse(body))
                 {
                     var root = json.RootElement;
                     source = root.TryGetProperty("source", out var s) ? s.GetString() : null;
                     fsDiv = root.TryGetProperty("fs_div", out var f) ? f.GetString() : null;
                     shares = root.TryGetProperty("common_shares", out var c) && long.TryParse(c.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+                    sharesFrom = root.TryGetProperty("common_shares_from", out var from) ? from.GetString() : null;
                 }
 
                 var basic = Basic(reports) with
@@ -260,7 +277,8 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                     ValuesFiled = version.Filed,
                     ValuesFromCorrection = version.Correction,
                     Source = source,
-                    CommonShares = shares
+                    CommonShares = shares,
+                    CommonSharesFrom = sharesFrom
                 };
                 var derived = WithValues(basic, body);
                 result.Add(derived.Status == Status.Ok ? FourthQuarter(derived, null) : derived);
@@ -340,7 +358,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         md.AppendLine(inv, $"- 회사 {all.Count:N0}개, (회사, 기간) {periods.Count:N0}개: 재무제표를 읽음 {ok.Count:N0}, 재무제표 없음 {periods.Count(p => p.Status == Status.NoStatements):N0}, 원화가 아님 {periods.Count(p => p.Status == Status.NotKrw):N0}");
         md.AppendLine(inv, $"- 이름에 `(YYYY.MM)`이 없어 기간을 정하지 못한 보고서 {unknownPeriod:N0}건 (읽지 않음)");
         md.AppendLine(inv, $"- **계정 표 빈칸 비율: {Pct(blankCells, cells)}** ({blankCells:N0} / {cells:N0}칸 = 읽은 기간 × 계정). 매각예정·배출부채·지주사 조정처럼 대개 없는 계정도 셈에 들어 있으므로 아래 계정마다의 비율과 함께 봅니다");
-        md.AppendLine(inv, $"- 필수 줄을 못 찾은 칸: {blankRequired:N0}. 유동자산이나 유동부채가 없는 기간 {notSplit:N0}개 (지금 스크리너처럼 \"미구분 재무제표\"로 빠짐)");
+        md.AppendLine(inv, $"- 필수 줄을 못 찾은 칸: {blankRequired:N0}. 유동자산이나 유동부채가 없는 기간 {notSplit:N0}개 (지금 스크리너처럼 \"미구분 재무제표\"로 빠짐; 그 가운데 재무상태표에 유동·비유동 줄이 하나도 없는 기간 {ok.Count(p => p.BalanceSheetSplit == false && !p.HasCurrentLines):N0}). 사업연도·읽은 방식마다는 아래 표");
         md.AppendLine(inv, $"- 손익을 포괄손익계산서(CIS)에서 읽은 기간: {cis:N0}");
         md.AppendLine(inv, $"- 손익 줄이 본문 순서가 아닌 기간 (영업이익 줄 뒤에 매출액·매출원가 머리 줄; OpenDART `ord`가 본문 순서가 아님): {outOfOrder.Count:N0}, 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.IncomeOutOfOrder == true)):N0}. 줄의 자리로 매출액 안인지 알 수 없어 지주사 조정 줄을 읽지 않습니다 (영업이익은 그대로)");
         md.AppendLine(inv, $"- 값이 정정본의 것인 기간: {fromCorrection:N0} (P3: 그 기간은 정정 접수일부터 씀, 그전에는 앞 분기까지)");
@@ -353,6 +371,23 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         md.AppendLine(inv, $"  - 그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 (`fetch --dart-old`의 사업보고서, 분기보고서는 받지 않음: 예상된 것이고 `build`는 연간 영업이익을 TTM으로 씀): {annualOnly:N0}; 그 뒤: {noQuarter.Count - annualOnly:N0}");
 
         md.AppendLine(inv, $"- 오늘({today:yyyy-MM-dd})의 피드에 쓸 수 있는 최근 기간은 접수일 규칙 `--filing-lag-days {filingLagDays}`(접수일 ≤ 그날 − {filingLagDays}일)로 셉니다");
+        md.AppendLine();
+
+        md.AppendLine("## 필수 줄을 못 찾은 칸과 유동자산·유동부채가 없는 기간 (사업연도·읽은 방식마다)");
+        md.AppendLine();
+        md.AppendLine("사업연도는 `bsns_year`(없으면 기간 끝의 해). 읽은 방식: API는 2015년부터의 전체 재무제표, XBRL과 원문 표는 2010~2014 사업보고서(`fetch --dart-old`). \"유동·비유동 줄 없음\"은 재무상태표에 유동자산·유동부채·비유동… 줄이 하나도 없는 기간(유동성 순서로 적는 금융업 꼴이거나 표를 잘못 읽음)이고, 나머지는 줄은 있으나 계정 표가 맞추지 못한 것입니다.");
+        md.AppendLine();
+        md.AppendLine("| 사업연도 | 읽은 방식 | 읽은 기간 | 필수 줄 못 찾은 칸 | 영업이익 없음 | 유동자산 없음 | 유동부채 없음 | 유동자산·유동부채가 없는 기간 | 그 가운데 유동·비유동 줄 없음 |");
+        md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+        foreach (var g in ok.GroupBy(p => (Year: p.BsnsYear ?? p.End.Year, Source: SourceOf(p))).OrderBy(g => g.Key.Year).ThenBy(g => g.Key.Source, StringComparer.Ordinal))
+        {
+            var split = g.Where(p => p.BalanceSheetSplit == false).ToList();
+            md.AppendLine(inv,
+                $"| {g.Key.Year} | {g.Key.Source} | {g.Count():N0} | {g.Sum(p => p.Blank!.Count(required.Contains)):N0} | {g.Count(p => p.Blank!.Contains("OperatingIncome")):N0} | {g.Count(p => p.Blank!.Contains("CurrentAssets")):N0} | {g.Count(p => p.Blank!.Contains("CurrentLiabilities")):N0} | {split.Count:N0} | {split.Count(p => !p.HasCurrentLines):N0} |");
+        }
+
+        md.AppendLine(inv,
+            $"| 합계 | | {ok.Count:N0} | {blankRequired:N0} | {ok.Count(p => p.Blank!.Contains("OperatingIncome")):N0} | {ok.Count(p => p.Blank!.Contains("CurrentAssets")):N0} | {ok.Count(p => p.Blank!.Contains("CurrentLiabilities")):N0} | {notSplit:N0} | {ok.Count(p => p.BalanceSheetSplit == false && !p.HasCurrentLines):N0} |");
         md.AppendLine();
 
         md.AppendLine("## 계정마다");
