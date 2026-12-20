@@ -353,6 +353,84 @@ public sealed class DailyBarsTests
         Assert.Equal(DailyBarFile.SourceTossDaily, sources.Read(Wednesday)[A].Source);
     }
 
+    /// <summary>
+    /// Issue #85: the research PC's day folders had no import.json, so every version 3 archive was kept out ("둠") and
+    /// no daily.csv reached the folder. A folder that is the archive's own files (an earlier copy without import.json)
+    /// is taken as the archive's and replaced; a folder with anything of its own keeps every file and only gets the
+    /// side files it lacks.
+    /// </summary>
+    [Fact]
+    public void ImportDays_ADayFolderWithoutImportJson_ThatIsACopyOfTheArchive_IsReplaced_AndGetsItsDailyBars()
+    {
+        using var h = Server();
+        var archives = Path.Combine(h.Root, "archives-copy");
+        var data = Path.Combine(h.Root, "data-copy");
+        var (v2, _) = MakeArchive(h, Wednesday, withDaily: false);
+        var (v3, daily) = MakeArchive(h, Wednesday, withDaily: true);
+
+        // The day as an older copy left it: the version 2 archive's files, no import.json.
+        Unpack(h, v2, out var unpacked);
+        var day = Path.Combine(data, "2026-12-16");
+        Directory.CreateDirectory(day);
+        foreach (var file in Directory.EnumerateFiles(Path.Combine(unpacked, "bars", "2026-12-16")))
+        {
+            File.Copy(file, Path.Combine(day, Path.GetFileName(file)));
+        }
+
+        Assert.False(File.Exists(Path.Combine(day, DailyArchiveImporter.ImportFileName)));
+        Directory.CreateDirectory(archives);
+        File.Copy(v3, Path.Combine(archives, DailyArchive.FileName(Wednesday)));
+
+        var output = new StringWriter();
+        Assert.Equal(Stonk.Backtest.Cli.BacktestCommandLine.ExitOk, Stonk.Backtest.Cli.BacktestCommandLine.ImportDays(archives, data, null, output));
+        Assert.Contains("바꿈  stonk-day-2026-12-16.tar.gz", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("바꿈 1,", output.ToString(), StringComparison.Ordinal);
+        Assert.Equal(daily, new DailyBarSources(data, null).Toss(Wednesday)!.Bars);
+        Assert.True(File.Exists(Path.Combine(day, DailyArchiveImporter.ImportFileName)));
+
+        // From now on it is the archive's day: the next run finds it unchanged.
+        var again = DailyArchiveImporter.Import(archives, data);
+        Assert.Equal(DailyArchiveOutcome.Unchanged, Assert.Single(again.Results).Outcome);
+    }
+
+    [Fact]
+    public void ImportDays_ADayFolderWithoutImportJson_WithFilesOfItsOwn_KeepsThem_AndGetsOnlyTheDailyFile()
+    {
+        using var h = Server();
+        var archives = Path.Combine(h.Root, "archives-own");
+        var data = Path.Combine(h.Root, "data-own");
+        var (v3, daily) = MakeArchive(h, Wednesday, withDaily: true);
+
+        // A day folder put together by hand: A's bars from elsewhere (other bytes) and a symbol the archive does not have.
+        var store = new MinuteBarStore(data);
+        store.Write(Wednesday, A, MinuteBarFile.SourceTossCandles, Day(A, Wednesday, count: 2));
+        store.Write(Wednesday, B, MinuteBarFile.SourceTossCandles, Day(B, Wednesday));
+        var day = Path.Combine(data, "2026-12-16");
+        var before = Directory.EnumerateFiles(day).ToDictionary(f => Path.GetFileName(f), File.ReadAllBytes);
+        Directory.CreateDirectory(archives);
+        File.Copy(v3, Path.Combine(archives, DailyArchive.FileName(Wednesday)));
+
+        var output = new StringWriter();
+        Assert.Equal(Stonk.Backtest.Cli.BacktestCommandLine.ExitOk, Stonk.Backtest.Cli.BacktestCommandLine.ImportDays(archives, data, null, output));
+        Assert.Contains("일봉만 더함  stonk-day-2026-12-16.tar.gz", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("일봉만 더함 1,", output.ToString(), StringComparison.Ordinal);
+
+        // Every file of its own is as it was; daily.csv is beside them; it is still not the archive's day.
+        foreach (var (fileName, bytes) in before)
+        {
+            Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(day, fileName)));
+        }
+
+        Assert.Equal(before.Keys.Append(DailyBarFile.DayFolderFileName).Order(StringComparer.Ordinal),
+            Directory.EnumerateFiles(day).Select(f => Path.GetFileName(f)!).Order(StringComparer.Ordinal));
+        Assert.Equal(daily, new DailyBarSources(data, null).Toss(Wednesday)!.Bars);
+        Assert.Equal(2, store.TryRead(Wednesday, A)!.Bars.Count);
+
+        // The next run has nothing to add and leaves the folder alone.
+        var again = DailyArchiveImporter.Import(archives, data);
+        Assert.Equal(DailyArchiveOutcome.Kept, Assert.Single(again.Results).Outcome);
+    }
+
     [Fact]
     public void ADamagedDailyFile_RefusesTheWholeArchive_AndTheDataFolderIsUntouched()
     {

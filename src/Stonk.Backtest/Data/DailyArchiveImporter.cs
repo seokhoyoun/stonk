@@ -17,11 +17,20 @@ public enum DailyArchiveOutcome
     /// <summary>The data folder already holds this very archive's day.</summary>
     Unchanged,
 
-    /// <summary>The data folder holds the day from the same or a newer archive, or from somewhere else; it is not touched.</summary>
+    /// <summary>
+    /// The data folder holds the day from the same or a newer archive, or from somewhere else with every side file
+    /// already there; it is not touched.
+    /// </summary>
     Kept,
 
     /// <summary>The archive is damaged or not what its name says; nothing was changed for it.</summary>
-    Refused
+    Refused,
+
+    /// <summary>
+    /// The day folder did not come from an archive (no <c>import.json</c>) and holds files of its own; its minute bars
+    /// were left as they are and only the archive's <c>daily.csv</c> / <c>base-prices.csv</c> it lacked were added.
+    /// </summary>
+    SideFilesAdded
 }
 
 public sealed record DailyArchiveResult(string FileName, DateOnly Date, DailyArchiveOutcome Outcome, string Detail);
@@ -169,17 +178,27 @@ public static class DailyArchiveImporter
                 return new DailyArchiveResult(name, date, DailyArchiveOutcome.Added, summary);
             }
 
+            var adopted = false;
             if (local is null)
             {
-                return new DailyArchiveResult(name, date, DailyArchiveOutcome.Kept,
-                    "이 날의 폴더가 묶음에서 온 것이 아니라 건드리지 않았습니다");
-            }
+                // A day folder without import.json: put there by hand, or by a copy that left import.json out.
+                // When every file in it is byte for byte the archive's, nothing in it is the operator's own: the
+                // day is taken as the archive's and swapped below like a newer archive. Otherwise the minute bars
+                // stay as they are and only the side files the folder lacks (daily.csv, base-prices.csv, which
+                // the minute-bar readers skip) are added (issue #85).
+                if (!IsCopyOf(dayDirectory, unpackedDay))
+                {
+                    return AddSideFiles(name, date, unpackedDay, dayDirectory, summary);
+                }
 
-            var onlyExtras = local.ArchiveSha256 is null;
-            if (!onlyExtras && manifest.CreatedAt <= local.CreatedAt)
+                adopted = true;
+            }
+            else if (local.ArchiveSha256 is not null && manifest.CreatedAt <= local.CreatedAt)
             {
                 return new DailyArchiveResult(name, date, DailyArchiveOutcome.Kept, "있는 것이 같거나 더 새 묶음에서 왔습니다");
             }
+
+            var onlyExtras = local is not null && local.ArchiveSha256 is null;
 
             // A newer archive of a day already here (the server re-wrote it after the backfill
             // added a symbol or final bars), or the first daily archive of a day that so far held only
@@ -198,14 +217,68 @@ public static class DailyArchiveImporter
             }
 
             DeleteQuietly(old);
-            return onlyExtras
-                ? new DailyArchiveResult(name, date, DailyArchiveOutcome.Added, summary + " (더하는 묶음만 있던 날)")
-                : new DailyArchiveResult(name, date, DailyArchiveOutcome.Updated, summary + " (더 새 묶음으로 바꿈)");
+            return adopted
+                ? new DailyArchiveResult(name, date, DailyArchiveOutcome.Updated, summary + " (import.json 없던 폴더가 묶음과 같은 파일뿐이라 묶음으로 바꿈)")
+                : onlyExtras
+                    ? new DailyArchiveResult(name, date, DailyArchiveOutcome.Added, summary + " (더하는 묶음만 있던 날)")
+                    : new DailyArchiveResult(name, date, DailyArchiveOutcome.Updated, summary + " (더 새 묶음으로 바꿈)");
         }
         finally
         {
             DeleteQuietly(temporary);
         }
+    }
+
+    /// <summary>The side files of a day that the minute-bar readers skip and a version 3 archive may carry.</summary>
+    private static readonly string[] SideFiles = [DailyBarFile.DayFolderFileName, BasePriceEstimateFile.DayFolderFileName];
+
+    /// <summary>
+    /// Whether every file in <paramref name="dayDirectory"/> is in <paramref name="unpackedDay"/> with the same bytes
+    /// (so replacing the folder with the archive's day loses nothing). A sub-folder means no.
+    /// </summary>
+    private static bool IsCopyOf(string dayDirectory, string unpackedDay)
+    {
+        if (Directory.EnumerateDirectories(dayDirectory).Any())
+        {
+            return false;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(dayDirectory))
+        {
+            var fileName = Path.GetFileName(file);
+            var twin = Path.Combine(unpackedDay, fileName);
+            if (fileName == ImportFileName || !File.Exists(twin) || Sha256OfFile(file) != Sha256OfFile(twin))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// For a day folder that did not come from an archive: leaves every file in it as it is and only moves in the
+    /// archive's side files (<see cref="SideFiles"/>) that the folder does not have. No import.json is written, so the
+    /// folder stays the operator's.
+    /// </summary>
+    private static DailyArchiveResult AddSideFiles(string name, DateOnly date, string unpackedDay, string dayDirectory, string summary)
+    {
+        var added = new List<string>();
+        foreach (var side in SideFiles)
+        {
+            var source = Path.Combine(unpackedDay, side);
+            var target = Path.Combine(dayDirectory, side);
+            if (File.Exists(source) && !File.Exists(target))
+            {
+                File.Move(source, target, overwrite: false);
+                added.Add(side);
+            }
+        }
+
+        return added.Count == 0
+            ? new DailyArchiveResult(name, date, DailyArchiveOutcome.Kept, "이 날의 폴더가 묶음에서 온 것이 아니라 건드리지 않았습니다")
+            : new DailyArchiveResult(name, date, DailyArchiveOutcome.SideFilesAdded,
+                $"이 날의 폴더가 묶음에서 온 것이 아니라 분봉은 그대로 두고 {string.Join(", ", added)}만 더했습니다 ({summary})");
     }
 
     /// <summary>The archive must hold exactly the day its name says, with that day's record.</summary>
