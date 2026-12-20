@@ -472,7 +472,7 @@ public sealed class MarketDataService
     {
         var session = _riskConfig.MarketSession;
         if (IsWeekend(today)
-            || local.TimeOfDay < session.MarketCloseTime.ToTimeSpan() + TimeSpan.FromMinutes(Math.Max(0, _options.AfterCloseDelayMinutes)))
+            || local.TimeOfDay < session.HoursOn(today).Close.ToTimeSpan() + TimeSpan.FromMinutes(Math.Max(0, _options.AfterCloseDelayMinutes)))
         {
             return false;
         }

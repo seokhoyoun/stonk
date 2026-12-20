@@ -62,7 +62,7 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
         Kind.NoBars => "토스에 없음: 봉 없음 (그날 정규장 봉이 하나도 없다는 답)",
         Kind.UnknownSymbol => "토스에 없음: 없는 종목 (상장폐지 등)",
         Kind.FetchedNotAdded => "남음: 서버가 받았지만 아직 더하지 않음 (sync 전, 종가 없음이나 어긋남)",
-        Kind.FetchedNoClosingBar => "남음: 서버가 받았지만 마감 봉이 없음 (16:30에 끝난 수능 날, 서버가 15:30까지만 받음)",
+        Kind.FetchedNoClosingBar => "남음: 서버가 받았지만 마감 봉이 없음 (16:30에 끝난 수능 날, 예전 서버가 15:30까지만 받음)",
         Kind.OnServer => "남음: 서버의 하루 묶음에 있음 (sync 전)",
         Kind.Failed => "남음: 서버가 받지 못함 (다섯 번 실패, 새 목록에서 다시)",
         _ => "남음: 아직 (서버가 받는 중이거나 목록에 없었음)"
@@ -157,7 +157,8 @@ public sealed class BarsCoverage(MfHistoryStore store, MinuteBarStore bars, Extr
             report.AppendLine();
             report.AppendLine(string.Create(inv,
                 $"정규장이 15:30 뒤에 끝난 날(수능 날, 16:30 마감: {string.Join(", ", lateDays)})에 분봉이 있는 종목·날 {lateClosePairs:N0}개 가운데 " +
-                $"마감 봉이 없는 것(파일이 16:29 전에 끝남) {cutCount:N0}개. 서버가 15:30까지만 받으므로, 그날 마지막 한 시간과 종가 단일가가 없습니다 (docs/market-data.md \"장 시간이 다른 날\")."));
+                $"마감 봉이 없는 것(파일이 16:29 전에 끝남) {cutCount:N0}개. 예전 서버가 15:30까지만 받아 그날 마지막 한 시간과 종가 단일가가 없습니다. " +
+                $"`bars-request` 가 이 쌍을 다시 넣고, 고친 서버가 16:30까지 받아 오면 `sync` 가 파일을 바꿉니다 (docs/market-data.md \"장 시간이 다른 날\")."));
         }
 
         foreach (var kind in Enum.GetValues<Kind>().Where(k => k is not (Kind.InDaily or Kind.Extra or Kind.Halted)))

@@ -243,6 +243,140 @@ public sealed class ExtraBarsTests
         Assert.True(File.Exists(ExtraArchiveOf(on, released, 1)));
     }
 
+    // ---- days that close after 15:30 (KrxSessionDays: a CSAT day closes at 16:30)
+
+    private static readonly DateOnly Csat = new(2025, 11, 13);
+    private static readonly DateOnly RecentCsat = new(2026, 11, 19);
+
+    /// <summary>A day's bars from <paramref name="first"/> to <paramref name="last"/>, one a minute.</summary>
+    private static IReadOnlyList<MinuteBar> Session(string symbol, DateOnly date, TimeOnly first, TimeOnly last)
+    {
+        var bars = new List<MinuteBar>();
+        for (var t = first; t <= last; t = t.AddMinutes(1))
+        {
+            bars.Add(Bar(symbol, date, t.Hour, t.Minute, 10_000m));
+        }
+
+        return bars;
+    }
+
+    /// <summary>The state file as a version without the day's own hours wrote it: no <c>through</c> on any pair.</summary>
+    private static void ForgetThrough(MarketDataHarness h)
+    {
+        var path = Path.Combine(h.Storage.StateDirectory, ExtraBarsState.FileName);
+        var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+        foreach (var (_, dates) in node["pairs"]!.AsObject())
+        {
+            foreach (var (_, entry) in dates!.AsObject())
+            {
+                entry!.AsObject().Remove("through");
+            }
+        }
+
+        File.WriteAllText(path, node.ToJsonString());
+    }
+
+    [Fact]
+    public async Task ACsatPairFetchedWithTheOld1530Cut_IsFetchedAgainWhenANewListNamesIt_AndGoesOutInANewArchive()
+    {
+        using var h = Server();
+        WriteList(h, "r1", (X, [Csat, D1]));
+        h.Client.Bars[(X, Csat)] = Session(X, Csat, new TimeOnly(10, 0), new TimeOnly(15, 30)); // what the old server kept
+        Script(h, X, D1);
+        h.Time.SetKst(2026, 12, 16, 20, 0);
+        await h.TickUntilIdleAsync();
+        var oldArchive = ExtraArchiveOf(h, Csat, 1);
+        DataSyncTests.WriteReceipts(h, oldArchive, ExtraArchiveOf(h, D1, 1));
+        h.Time.Advance(TimeSpan.FromMinutes(1));
+        await h.TickUntilIdleAsync();
+        Assert.False(ExtraStore(h).Exists(Csat, X)); // uploaded and freed, as on the real server
+
+        // The state as the old version left it, then a new list that names the pairs again.
+        ForgetThrough(h);
+        h.Restart();
+        h.Client.Bars[(X, Csat)] = Session(X, Csat, new TimeOnly(10, 0), new TimeOnly(16, 30));
+        WriteList(h, "r2", (X, [Csat, D1]));
+        h.Time.Advance(TimeSpan.FromMinutes(1));
+        await h.TickUntilIdleAsync();
+
+        Assert.Equal(2, h.Client.Requests.Count(r => r == (X, Csat)));
+        Assert.Equal(1, h.Client.Requests.Count(r => r == (X, D1))); // an ordinary day stays answered
+        Assert.Contains(h.ExtraLog.Entries, e => e.Message.Contains("1 of them are fetched again", StringComparison.Ordinal));
+        var again = Unpack(h, ExtraArchiveOf(h, Csat, 2));
+        Assert.Equal([X], again.Files.Select(f => f.Symbol));
+        Assert.Equal(new TimeOnly(16, 30), ExtraStore(h).TryRead(Csat, X)!.Bars[^1].Time);
+        Assert.False(File.Exists(ExtraArchiveOf(h, D1, 2)));
+        Assert.Equal("fetched", StatusOf(h, X, Csat));
+        var state = File.ReadAllText(Path.Combine(h.Storage.StateDirectory, ExtraBarsState.FileName));
+        Assert.Contains("\"through\": \"16:30\"", state, StringComparison.Ordinal);
+        Assert.DoesNotContain("refetch", state, StringComparison.OrdinalIgnoreCase); // archived: nothing left to carry
+
+        // Answered to 16:30 now: a third list asks nothing.
+        var asked = h.Client.Requests.Count;
+        WriteList(h, "r3", (X, [Csat, D1]));
+        h.Time.Advance(TimeSpan.FromMinutes(1));
+        await h.TickUntilIdleAsync();
+        Assert.Equal(asked, h.Client.Requests.Count);
+        Assert.False(File.Exists(ExtraArchiveOf(h, Csat, 3)));
+    }
+
+    [Fact]
+    public async Task ACsatFetchedAgainBeforeTheOldArchiveIsConfirmed_KeepsItsNewFile_WhenTheOldReceiptComes()
+    {
+        using var h = Server();
+        WriteList(h, "r1", (X, [Csat]));
+        h.Client.Bars[(X, Csat)] = Session(X, Csat, new TimeOnly(10, 0), new TimeOnly(15, 30));
+        h.Time.SetKst(2026, 12, 16, 20, 0);
+        await h.TickUntilIdleAsync();
+        var oldArchive = ExtraArchiveOf(h, Csat, 1);
+        var oldCopy = Path.Combine(h.Root, "old-copy", ExtraArchive.FileName(Csat, 1));
+        Directory.CreateDirectory(Path.GetDirectoryName(oldCopy)!);
+        File.Copy(oldArchive, oldCopy);
+
+        ForgetThrough(h);
+        h.Restart();
+        h.Client.Bars[(X, Csat)] = Session(X, Csat, new TimeOnly(10, 0), new TimeOnly(16, 30));
+        WriteList(h, "r2", (X, [Csat]));
+        h.Time.Advance(TimeSpan.FromMinutes(1));
+        await h.TickUntilIdleAsync();
+        Assert.True(File.Exists(ExtraArchiveOf(h, Csat, 2)));
+
+        // The receipt of the old archive deletes the old archive, not the new file that the new archive carries.
+        DataSyncTests.WriteReceipts(h, oldCopy);
+        h.Time.Advance(TimeSpan.FromMinutes(1));
+        await h.TickUntilIdleAsync();
+        Assert.False(File.Exists(oldArchive));
+        Assert.True(ExtraStore(h).Exists(Csat, X));
+
+        DataSyncTests.WriteReceipts(h, ExtraArchiveOf(h, Csat, 2));
+        h.Time.Advance(TimeSpan.FromMinutes(1));
+        await h.TickUntilIdleAsync();
+        Assert.False(ExtraStore(h).Exists(Csat, X));
+    }
+
+    [Fact]
+    public async Task OnACsatDay_AMinuteFileCutAt1530_IsNotTheServersAnswer_OneToTheCloseIs()
+    {
+        using var h = Server();
+        Assert.Null(h.Storage.TryPrepare());
+        h.Store.Write(RecentCsat, X, MinuteBarFile.SourceTossCandles, Session(X, RecentCsat, new TimeOnly(10, 0), new TimeOnly(15, 30)));
+        h.Store.Write(RecentCsat, Y, MinuteBarFile.SourceTossCandles, Session(Y, RecentCsat, new TimeOnly(10, 0), new TimeOnly(16, 30)));
+        h.Store.Write(Tuesday, A, MinuteBarFile.SourceTossCandles, Day(A, Tuesday)); // an ordinary day: any file counts, as before
+        h.Client.Bars[(X, RecentCsat)] = Session(X, RecentCsat, new TimeOnly(10, 0), new TimeOnly(16, 30));
+        WriteList(h, "r1", (X, [RecentCsat]), (Y, [RecentCsat]), (A, [Tuesday]));
+        h.Time.SetKst(2026, 12, 16, 20, 0);
+        await h.TickUntilIdleAsync();
+
+        Assert.Contains((X, RecentCsat), h.Client.Requests);
+        Assert.DoesNotContain((Y, RecentCsat), h.Client.Requests);
+        Assert.DoesNotContain((A, Tuesday), h.Client.Requests);
+        Assert.Equal("fetched", StatusOf(h, X, RecentCsat));
+        Assert.Equal("on-server", StatusOf(h, Y, RecentCsat));
+        Assert.Equal("on-server", StatusOf(h, A, Tuesday));
+        Assert.True(ExtraStore(h).Exists(RecentCsat, X));
+        Assert.Equal(new TimeOnly(15, 30), h.Store.TryRead(RecentCsat, X)!.Bars[^1].Time); // minute/ is not touched
+    }
+
     private static string ReadManifestText(MarketDataHarness h, string archive)
     {
         var target = Path.Combine(h.Root, "manifest-text", Guid.NewGuid().ToString("N"));

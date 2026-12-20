@@ -119,9 +119,10 @@ public sealed class TossMinuteBarClient : IMinuteBarClient
         }
 
         // Candles are stamped with their end: the session's bars are the candles
-        // stamped 09:01 to 15:31 of that date.
-        var firstEnd = MarketTimeZone.ToInstant(MarketTimeZone.Seoul, date, TossCandleConverter.SessionFirstBar).AddMinutes(1);
-        var lastEnd = MarketTimeZone.ToInstant(MarketTimeZone.Seoul, date, TossCandleConverter.SessionLastBar).AddMinutes(1);
+        // stamped 09:01 to 15:31 of that date (on a CSAT day 10:01 to 16:31).
+        var (firstBar, lastBar) = TossCandleConverter.SessionBars(date);
+        var firstEnd = MarketTimeZone.ToInstant(MarketTimeZone.Seoul, date, firstBar).AddMinutes(1);
+        var lastEnd = MarketTimeZone.ToInstant(MarketTimeZone.Seoul, date, lastBar).AddMinutes(1);
 
         var bars = new SortedDictionary<DateTimeOffset, MinuteBar>();
         var before = lastEnd.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);

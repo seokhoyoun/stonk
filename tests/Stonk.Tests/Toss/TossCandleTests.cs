@@ -296,6 +296,62 @@ public sealed class TossCandleTests
         Assert.All(queries, q => Assert.Contains("adjusted=false", q, StringComparison.Ordinal));
     }
 
+    [Theory]
+    // a CSAT day: the regular session is 10:00 to 16:30 (KrxSessionDays), its closing auction in the candle stamped 16:31
+    [InlineData("2025-11-13", "10:00", "16:30", 391, "2025-11-13T16:31:00%2B09:00")]
+    [InlineData("2023-11-16", "10:00", "16:30", 391, "2023-11-16T16:31:00%2B09:00")]
+    // the year's first trading day: opens at 10:00, closes at 15:30 as usual
+    [InlineData("2026-01-02", "10:00", "15:30", 331, "2026-01-02T15:31:00%2B09:00")]
+    // an ordinary day, as before
+    [InlineData("2025-11-12", "09:00", "15:30", 391, "2025-11-12T15:31:00%2B09:00")]
+    public async Task AWholeDay_KeepsThatDaysOwnRegularSession(string date, string first, string last, int count, string firstBefore)
+    {
+        using var h = new TossHarness();
+        var day = DateOnly.ParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        h.Time.SetKst(2026, 12, 16, 20, 0, 0);
+
+        var candles = new List<TimeOnly>();
+        for (var t = new TimeOnly(20, 0); t >= new TimeOnly(8, 1); t = t.AddMinutes(-1))
+        {
+            candles.Add(t);
+        }
+
+        h.Server.On("GET", "/api/v1/candles", request =>
+        {
+            var query = request.Query.Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => p[1]);
+            var before = DateTimeOffset.Parse(Uri.UnescapeDataString(query["before"]), CultureInfo.InvariantCulture);
+            var page = candles
+                .Where(t => new DateTimeOffset(day.ToDateTime(t), TimeSpan.FromHours(9)) <= before)
+                .Take(int.Parse(query["count"], CultureInfo.InvariantCulture))
+                .ToList();
+            return FakeTossServer.Result(Page(page.Select(t => CandleEndingAt(day, t.Hour, t.Minute)), Stamp(day, page[^1].Hour, page[^1].Minute)));
+        });
+
+        var bars = await h.Bars().GetMinuteBarsAsync(Symbol, day, Ct);
+
+        Assert.Equal(count, bars.Count);
+        Assert.Equal(TimeOnly.ParseExact(first, "HH\\:mm", CultureInfo.InvariantCulture), bars[0].Time);
+        Assert.Equal(TimeOnly.ParseExact(last, "HH\\:mm", CultureInfo.InvariantCulture), bars[^1].Time);
+        Assert.Equal("symbol=005930&interval=1m&count=200&adjusted=false&before=" + firstBefore, h.Server.ApiRequests[0].Query);
+    }
+
+    [Theory]
+    [InlineData("2026-11-19", "09:59", false)] // CSAT day: opens at 10:00
+    [InlineData("2026-11-19", "10:00", true)]
+    [InlineData("2026-11-19", "15:31", true)]
+    [InlineData("2026-11-19", "16:30", true)]  // its closing auction (a symbol that trades on NXT)
+    [InlineData("2026-11-19", "16:31", false)]
+    [InlineData("2027-01-04", "09:00", false)] // the year's first trading day: opens at 10:00
+    [InlineData("2027-01-04", "10:00", true)]
+    [InlineData("2027-01-04", "15:30", true)]
+    [InlineData("2027-01-04", "15:31", false)]
+    public void OnADayWithOtherHours_TheRegularSessionIsThatDays(string date, string startTime, bool expected)
+    {
+        var bar = new MinuteBar(Symbol, DateOnly.ParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture), TimeOnly.ParseExact(startTime, "HH\\:mm", CultureInfo.InvariantCulture), 1m, 1m, 1m, 1m, 1);
+
+        Assert.Equal(expected, TossCandleConverter.IsRegularSession(bar));
+    }
+
     [Fact]
     public async Task ADayBeforeTheApisFirstMinuteCandle_IsNotAskedFor()
     {

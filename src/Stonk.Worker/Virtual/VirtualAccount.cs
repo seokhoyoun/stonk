@@ -773,7 +773,7 @@ public sealed class VirtualAccount : IRecipeUseLog
 
             var local = TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), _zone).DateTime;
             var today = DateOnly.FromDateTime(local);
-            var over = _state.Day < today || (_state.Day == today && TimeOnly.FromDateTime(local) > _session.MarketCloseTime);
+            var over = _state.Day < today || (_state.Day == today && TimeOnly.FromDateTime(local) > _session.HoursOn(today).Close);
             return over ? CloseDayCore() : null;
         }
     }
@@ -825,7 +825,7 @@ public sealed class VirtualAccount : IRecipeUseLog
         var account = _account!;
         // Only the same-day holdings are sold at the last close; a multi-day one is carried (docs/holding-period.md 6.1).
         // With nothing but same-day holdings this is the flatten it always was.
-        Record(account.CloseDay(state.Day, _session.MarketCloseTime, _session.FlattenBeforeClose, sameDayOnly: true));
+        Record(account.CloseDay(state.Day, _session.HoursOn(state.Day).Close, _session.FlattenBeforeClose, sameDayOnly: true));
         state.DayClosed = true;
 
         var multiDay = MultiDaySymbols(account);

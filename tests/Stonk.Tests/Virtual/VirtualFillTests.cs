@@ -69,6 +69,35 @@ public sealed partial class VirtualFillTests : IDisposable
     private static OrderRequest Sell(string id, int quantity, string symbol = A) =>
         new(symbol, OrderSide.Sell, OrderType.Market, quantity, 0m, id, "test");
 
+    [Theory]
+    // an ordinary day closes at 15:30, as before
+    [InlineData(2026, 12, 16, 15, 31, true)]
+    // a CSAT day (KrxSessionDays) closes at 16:30: the virtual day is not closed at 15:30
+    [InlineData(2026, 11, 19, 15, 31, false)]
+    [InlineData(2026, 11, 19, 16, 30, false)]
+    [InlineData(2026, 11, 19, 16, 31, true)]
+    // the year's first trading day opens late but closes at 15:30
+    [InlineData(2027, 1, 4, 15, 31, true)]
+    public void TheVirtualDayCloses_AfterThatDaysOwnClose(int year, int month, int day, int hour, int minute, bool closed)
+    {
+        var date = new DateOnly(year, month, day);
+        var time = FakeTimeProvider.FromKst(year, month, day, 10, 1, 5);
+        var account = NewAccount(time);
+        account.OpenDay(date);
+        account.OnBars([BacktestTestKit.Flat(A, date, "10:00", 10_000m)]);
+        Assert.True(account.Submit(Buy("buy-1", 3), OrderPurpose.Signal, time.GetUtcNow()).Accepted);
+
+        time.SetKst(year, month, day, hour, minute);
+        var result = account.CloseDayIfOver();
+
+        Assert.Equal(closed, result is not null);
+        if (result is not null)
+        {
+            Assert.Equal(date, result.Date);
+            Assert.Equal(1, result.Orders.Lapsed); // no later bar came: the order lapsed at the day's close
+        }
+    }
+
     [Fact]
     public void ARestart_KeepsVirtualCashPositionsRealizedProfitAndWaitingOrders()
     {

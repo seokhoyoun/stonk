@@ -1,3 +1,5 @@
+using Stonk.Core.Interfaces;
+using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Tests.TestDoubles;
@@ -282,5 +284,80 @@ public sealed class RiskGuardTests
 
         var zeroLimitPrice = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 0m);
         Assert.False(guard.EvaluateOrder(zeroLimitPrice, 70_000m, 0m, 0m).IsAllowed);
+    }
+
+    // Days of KrxSessionDays: 2026-11-19 is a CSAT day (10:00-16:30), 2027-01-04 the year's first trading day
+    // (10:00-15:30), 2026-12-16 an ordinary Wednesday (09:00-15:30). The clock goes to the day's close; a late open is
+    // the exchange calendar's to give (here as the broker's calendar would report the day).
+    [Theory]
+    [InlineData("2026-12-16", 8, 59, false, false)]
+    [InlineData("2026-12-16", 9, 0, true, true)]
+    [InlineData("2026-12-16", 15, 30, true, true)]
+    [InlineData("2026-12-16", 15, 31, false, false)]
+    [InlineData("2026-12-16", 16, 0, false, false)]
+    [InlineData("2026-11-19", 9, 30, true, false)]
+    [InlineData("2026-11-19", 10, 0, true, true)]
+    [InlineData("2026-11-19", 15, 31, true, true)]
+    [InlineData("2026-11-19", 16, 30, true, true)]
+    [InlineData("2026-11-19", 16, 31, false, false)]
+    [InlineData("2027-01-04", 9, 0, true, false)]
+    [InlineData("2027-01-04", 9, 59, true, false)]
+    [InlineData("2027-01-04", 10, 0, true, true)]
+    [InlineData("2027-01-04", 15, 30, true, true)]
+    [InlineData("2027-01-04", 15, 31, false, false)]
+    public void SessionHours_FollowTheDaysOwnHours_OrdinaryCsatAndFirstDayOfTheYear(string date, int hour, int minute, bool clock, bool open)
+    {
+        var day = DateOnly.Parse(date, System.Globalization.CultureInfo.InvariantCulture);
+        var hours = KrxSessionDays.For(day);
+        var calendar = new FakeCalendar();
+        calendar.Days[day] = new TradingDay(day, TradingDayStatus.Open, hours.Open, hours.Close);
+        var time = FakeTimeProvider.FromKst(day.Year, day.Month, day.Day, hour, minute);
+        var guard = new RiskGuard(CreateDefaultConfig(), time, calendar);
+        var sell = new OrderRequest("005930", OrderSide.Sell, OrderType.Limit, 1, 70_000m);
+
+        Assert.Equal(clock, guard.IsWithinSessionHours());
+        Assert.Equal(open, guard.IsMarketOpen());
+        Assert.Equal(open, guard.EvaluateOrder(sell, 70_000m, 0m, 0m).IsAllowed);
+
+        // Without a calendar (a backtest) only the clock counts: the close moves, the open does not.
+        Assert.Equal(clock, new RiskGuard(CreateDefaultConfig(), time).IsMarketOpen());
+    }
+
+    [Fact]
+    public void OnACsatDay_TheCutoffStaysAt1510_AndTheClosedMessageNamesTheDaysHours()
+    {
+        var time = FakeTimeProvider.FromKst(2026, 11, 19, 15, 20);
+        var guard = new RiskGuard(CreateDefaultConfig(), time);
+        var buy = new OrderRequest("005930", OrderSide.Buy, OrderType.Limit, 1, 70_000m);
+
+        // New buys stop at the configured 15:10 as on any day (the backtest keeps it too); sells go on to 16:30.
+        Assert.Contains("cutoff 15:10", guard.EvaluateOrder(buy, 70_000m, 0m, 0m).RejectionReason, StringComparison.Ordinal);
+        Assert.True(guard.EvaluateOrder(buy with { Side = OrderSide.Sell }, 70_000m, 0m, 0m).IsAllowed);
+
+        time.SetKst(2026, 11, 19, 16, 45);
+        Assert.Contains("Regular session is 10:00-16:30", guard.EvaluateOrder(buy with { Side = OrderSide.Sell }, 70_000m, 0m, 0m).RejectionReason, StringComparison.Ordinal);
+        time.SetKst(2026, 12, 16, 16, 45);
+        Assert.Contains("Regular session is 09:00-15:30", guard.EvaluateOrder(buy with { Side = OrderSide.Sell }, 70_000m, 0m, 0m).RejectionReason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OnACsatDay_TheExchangeCalendarStillNarrows_AndOtherConfiguredHoursAreKept()
+    {
+        var calendar = new FakeCalendar();
+        var csat = new DateOnly(2026, 11, 19);
+        var time = FakeTimeProvider.FromKst(2026, 11, 19, 16, 0);
+
+        calendar.Days[csat] = new TradingDay(csat, TradingDayStatus.Open, new TimeOnly(10, 0), new TimeOnly(16, 30));
+        Assert.True(new RiskGuard(CreateDefaultConfig(), time, calendar).IsMarketOpen());
+
+        // The calendar's hours narrow the day's hours, never widen them.
+        calendar.Days[csat] = new TradingDay(csat, TradingDayStatus.Open, new TimeOnly(9, 0), new TimeOnly(15, 30));
+        Assert.False(new RiskGuard(CreateDefaultConfig(), time, calendar).IsMarketOpen());
+
+        // Someone who configured other hours meant them: the table is not used.
+        var config = CreateDefaultConfig();
+        config.MarketSession.MarketCloseTime = new TimeOnly(15, 0);
+        Assert.False(new RiskGuard(config, time).IsWithinSessionHours());
+        Assert.Equal((new TimeOnly(9, 0), new TimeOnly(15, 0)), config.MarketSession.HoursOn(csat));
     }
 }

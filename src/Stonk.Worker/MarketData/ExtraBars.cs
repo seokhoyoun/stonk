@@ -29,6 +29,11 @@ namespace Stonk.Worker.MarketData;
 ///   the outbox once no pair of that day is left to fetch, with <c>stonk-extra-status.json</c> next to them.
 /// - Only when the upload receipts confirm an archive by name, size and SHA-256 are it and its files in
 ///   <c>extra/</c> deleted. Above <see cref="MarketDataOptions.ExtraMaxMegabytes"/> fetching waits for that.
+/// - A day that closes after 15:30 (<see cref="KrxSessionDays"/>, a CSAT day) is fetched to its own close. A pair of
+///   such a day answered before with the old 15:30 cut (<c>fetched</c> or <c>on-server</c> without
+///   <see cref="ExtraBarsState.PairEntry.Through"/>) is fetched again when a new list names it, and a file of
+///   <c>minute/</c> or <c>extra/</c> that stops before the close does not count as an answer (docs/market-data.md,
+///   "장 시간이 다른 날").
 /// </summary>
 public sealed class ExtraBars
 {
@@ -239,7 +244,7 @@ public sealed class ExtraBars
         state.RequestId = request.RequestId;
         _requestId = request.RequestId;
         var extra = ExtraStore;
-        int done = 0, unknown = 0;
+        int done = 0, unknown = 0, refetch = 0;
         var pairs = new List<(DateOnly Date, string Symbol)>();
         foreach (var item in request.Items)
         {
@@ -255,6 +260,16 @@ public sealed class ExtraBars
                     continue;
                 }
 
+                // Answered with the old 15:30 cut on a day that closes later: asked again, to the day's close.
+                if (AnsweredBeforeLateClose(entry, date))
+                {
+                    state.Set(item.Symbol, date, ExtraBarsState.Pending);
+                    state.MarkRefetch(item.Symbol, date);
+                    refetch++;
+                    pairs.Add((date, item.Symbol));
+                    continue;
+                }
+
                 // A failed pair is tried again when a new list names it; anything else answered stays answered.
                 if (entry is { Status: not ExtraBarsState.Pending } && !(newList && entry.Status == ExtraBarsState.Failed))
                 {
@@ -263,9 +278,10 @@ public sealed class ExtraBars
                 }
 
                 // The file is the record of a fetch (the state may not have been saved before a restart).
-                if (extra.Exists(date, item.Symbol) && entry?.Status != ExtraBarsState.Fetched)
+                if (extra.Exists(date, item.Symbol) && entry?.Status != ExtraBarsState.Fetched
+                    && !state.RefetchSymbols(date).Contains(item.Symbol) && !CutShort(extra, date, item.Symbol))
                 {
-                    state.Set(item.Symbol, date, ExtraBarsState.Fetched);
+                    state.Set(item.Symbol, date, ExtraBarsState.Fetched, through: Through(date));
                     done++;
                     continue;
                 }
@@ -293,6 +309,58 @@ public sealed class ExtraBars
             "Extra minute bars: list {RequestId} has {Pairs} symbol-day(s) for {Symbols} symbol(s); {ToFetch} to fetch, {Done} already answered, {Unknown} of symbols the broker does not know. " +
             "Fetched only while the market is closed and the backfill is idle; continues after a restart.",
             request.RequestId, request.PairCount, request.Items.Count, _queue.Count, done, unknown);
+        if (refetch > 0)
+        {
+            _logger.LogInformation(
+                "Extra minute bars: {Count} of them are fetched again: days that close after 15:30 (CSAT days), answered before with the old 15:30 cut.",
+                refetch);
+        }
+    }
+
+    /// <summary>
+    /// A pair of a day that closes after 15:30 (<see cref="KrxSessionDays"/>) answered with bars before the server kept
+    /// that day's own close: no <see cref="ExtraBarsState.PairEntry.Through"/>, or an earlier one.
+    /// </summary>
+    private static bool AnsweredBeforeLateClose(ExtraBarsState.PairEntry? entry, DateOnly date)
+    {
+        if (entry is not { Status: ExtraBarsState.Fetched or ExtraBarsState.OnServer })
+        {
+            return false;
+        }
+
+        var hours = KrxSessionDays.For(date);
+        return hours.ClosesLate
+               && !(TimeOnly.TryParseExact(entry.Through, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var through)
+                    && through >= hours.Close);
+    }
+
+    /// <summary>The close an answer of <paramref name="date"/> covers, written only for a day that closes after 15:30.</summary>
+    private static string? Through(DateOnly date)
+    {
+        var hours = KrxSessionDays.For(date);
+        return hours.ClosesLate ? hours.Close.ToString("HH:mm", CultureInfo.InvariantCulture) : null;
+    }
+
+    /// <summary>
+    /// Whether the file of the pair stops before the close of a day that closes after 15:30 (cut at 15:30 by the old
+    /// fixed hours). Read only on such a day; any other day is never cut short.
+    /// </summary>
+    private static bool CutShort(MinuteBarStore store, DateOnly date, string symbol)
+    {
+        var hours = KrxSessionDays.For(date);
+        if (!hours.ClosesLate)
+        {
+            return false;
+        }
+
+        try
+        {
+            return store.TryRead(date, symbol) is not { } content || hours.LacksLateClose(content.Bars);
+        }
+        catch (MinuteBarFormatException)
+        {
+            return true;
+        }
     }
 
     /// <summary>
@@ -326,8 +394,9 @@ public sealed class ExtraBars
                 continue;
             }
 
-            // The server's own recording has it: the daily archive carries it, nothing to ask.
-            if (server.Exists(date, symbol))
+            // The server's own recording has it: the daily archive carries it, nothing to ask. Not a file of a CSAT
+            // day that stops at 15:30: that day is fetched again, to its close.
+            if (server.Exists(date, symbol) && !CutShort(server, date, symbol))
             {
                 Record(symbol, date, ExtraBarsState.OnServer);
                 progressed = true;
@@ -462,7 +531,12 @@ public sealed class ExtraBars
 
     private void Record(string symbol, DateOnly date, string status)
     {
-        _state!.Set(symbol, date, status);
+        _state!.Set(symbol, date, status, through: status is ExtraBarsState.Fetched or ExtraBarsState.OnServer ? Through(date) : null);
+        if (status != ExtraBarsState.Fetched)
+        {
+            _state.ClearRefetch(date, [symbol]); // no new file to archive
+        }
+
         Settle(date);
         Changed();
     }
@@ -531,7 +605,10 @@ public sealed class ExtraBars
         {
             _readyDates.Remove(date);
             var archived = state.ArchivedSymbols(date);
-            var fresh = extra.ListSymbols(date).Where(s => !archived.Contains(s)).ToHashSet(StringComparer.Ordinal);
+            var refetched = state.RefetchSymbols(date);
+            var fresh = extra.ListSymbols(date)
+                .Where(s => refetched.Contains(s) ? state.IsSettled(s, date) : !archived.Contains(s))
+                .ToHashSet(StringComparer.Ordinal);
             if (fresh.Count == 0)
             {
                 continue;
@@ -573,6 +650,7 @@ public sealed class ExtraBars
                 Bytes = info.Length,
                 Sha256 = Sha256OfFile(path)
             });
+            state.ClearRefetch(date, manifest.Files.Select(f => f.Symbol));
             state.Save();
             _unsaved = 0;
             _savedAt = _timeProvider.GetUtcNow();
@@ -635,9 +713,17 @@ public sealed class ExtraBars
                 File.Delete(path);
             }
 
+            // A file fetched again after this archive was written (a CSAT day, KrxSessionDays) is not this archive's:
+            // it waits for the receipt of the newer archive that carries it, or of the one still to be written.
+            var refetching = state.RefetchSymbols(date);
+            var newer = state.Archives.Values
+                .Where(a => KrxSessionDays.For(date).ClosesLate
+                            && a.Date == archive.Date && a.Number > archive.Number && !a.Uploaded && !a.Lost)
+                .SelectMany(a => a.Symbols ?? [])
+                .ToHashSet(StringComparer.Ordinal);
             foreach (var symbol in archive.Symbols ?? [])
             {
-                if (MinuteBarFile.IsValidSymbol(symbol) && extra.Exists(date, symbol))
+                if (MinuteBarFile.IsValidSymbol(symbol) && extra.Exists(date, symbol) && !refetching.Contains(symbol) && !newer.Contains(symbol))
                 {
                     File.Delete(extra.GetPath(date, symbol));
                 }
