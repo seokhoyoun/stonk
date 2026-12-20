@@ -341,6 +341,122 @@ public sealed class MfHistoryDartOldTests : IDisposable
         Assert.True(table.BalanceSheetSplit);
     }
 
+    /// <summary>
+    /// A made-up 2010 report in the layout of DART's 2010 template (stonk#123): "XI. 재무제표 등" with the separate
+    /// statements only, each title alone ("재무상태표(대차대조표)", "손익계산서") before a heading block of three
+    /// periods and the unit, three 제 N 기 columns. With <paramref name="consolidatedAttachment"/>, the attached
+    /// 연결감사보고서 in the audit report's layout: letter-spaced TITLEs, a heading block of two periods and a row of
+    /// the company and the unit, a period over two columns. No shares table.
+    /// </summary>
+    private static byte[] Document2010Zip(bool consolidatedAttachment)
+    {
+        var body = new StringBuilder();
+        body.Append("""<?xml version="1.0" encoding="utf-8"?><DOCUMENT><BODY><SECTION-1><TITLE ATOC="Y">XI. 재무제표 등</TITLE>""");
+        body.Append("""<TABLE-GROUP><TITLE ATOC="Y">재무상태표(대차대조표)</TITLE>""");
+        body.Append(Table(Row("제24기 2010년 12월 31일 현재"), Row("제23기 2009년 12월 31일 현재"), Row("제22기 2008년 12월 31일 현재"), Row("(단위 : 원)")));
+        body.Append(Table(
+            Row("<TH>과 목</TH>", "<TH>제24기</TH>", "<TH>제23기</TH>", "<TH>제22기</TH>"),
+            Row("자산", "", "", ""),
+            Row("유동자산", "12,500,000", "19,200,000", "24,400,000"),
+            Row("　당좌자산", "10,600,000", "18,200,000", "23,200,000"),
+            Row("비유동자산", "49,100,000", "41,800,000", "12,500,000"),
+            Row("자산총계", "61,600,000", "61,000,000", "36,900,000"),
+            Row("유동부채", "8,000,000", "7,000,000", "6,000,000"),
+            Row("부채총계", "9,000,000", "8,000,000", "7,000,000")));
+        body.Append("""</TABLE-GROUP><TABLE-GROUP><TITLE ATOC="Y">손익계산서</TITLE>""");
+        body.Append(Table(Row("제24기 2010년 01월 01일 부터 2010년 12월 31일 까지"), Row("제23기 2009년 01월 01일 부터 2009년 12월 31일 까지"), Row("제22기 2008년 01월 01일 부터 2008년 12월 31일 까지"), Row("(단위 : 원)")));
+        body.Append(Table(
+            Row("<TH>과 목</TH>", "<TH>제24기</TH>", "<TH>제23기</TH>", "<TH>제22기</TH>"),
+            Row("매출액", "30,000,000", "28,000,000", "27,000,000"),
+            Row("매출원가", "25,000,000", "23,000,000", "22,000,000"),
+            Row("영업이익(손실)", "(1,500,000)", "2,000,000", "3,000,000"),
+            Row("당기순이익(손실)", "(2,000,000)", "1,000,000", "2,500,000")));
+        body.Append("""</TABLE-GROUP><TABLE-GROUP><TITLE ATOC="Y">이익잉여금처분계산서/결손금처리계산서</TITLE>""");
+        body.Append(Table(Row("제24기"), Row("제23기"), Row("(단위 : 원)")));
+        body.Append(Table(Row("과 목", "제24기", "제23기"), Row("미처분이익잉여금", "5", "6"), Row("차기이월", "5", "6")));
+        body.Append("</TABLE-GROUP></SECTION-1></BODY></DOCUMENT>");
+
+        var audit = new StringBuilder();
+        audit.Append("""<?xml version="1.0" encoding="utf-8"?><DOCUMENT><BODY><TITLE>감   사   보   고   서</TITLE><TITLE>외부감사인의 감사보고서</TITLE><P>본 감사인은 첨부된 연결재무제표를 감사하였습니다.</P>""");
+        audit.Append("""<TITLE ATOC="Y">연 결 재 무 제 표</TITLE><TABLE-GROUP><TITLE ATOC="Y">연 결 재 무 상 태 표</TITLE>""");
+        audit.Append(Table(Row("<TD COLSPAN=\"2\">제 34 기 2010년 12월 31일 현재</TD>"), Row("<TD COLSPAN=\"2\">제 33 기 2009년 12월 31일 현재</TD>"), Row("가상전기주식회사 및 종속회사", "(단위 : 원)")));
+        audit.Append(Table(
+            "<TR><TH>과 목</TH><TH COLSPAN=\"2\">제 34(당) 기</TH><TH COLSPAN=\"2\">제 33(전) 기</TH></TR>",
+            Row("자 산", "", "", "", ""),
+            Row("Ⅰ. 유 동 자 산", "", "107,000,000", "　", "100,000,000"),
+            Row("1. 현금및현금성자산(주석2)", "7,000,000", "", "4,900,000", "　"),
+            Row("Ⅰ. 유 동 부 채", "", "60,000,000", "", "55,000,000")));
+        audit.Append("""</TABLE-GROUP><TABLE-GROUP><TITLE ATOC="Y">연 결 손 익 계 산 서</TITLE>""");
+        audit.Append(Table(Row("<TD COLSPAN=\"2\">제 34 기 2010년 1월 1일부터 2010년 12월 31일까지</TD>"), Row("<TD COLSPAN=\"2\">제 33 기 2009년 1월 1일부터 2009년 12월 31일까지</TD>"), Row("가상전기주식회사 및 종속회사", "(단위 : 원)")));
+        audit.Append(Table(
+            "<TR><TH>과 목</TH><TH COLSPAN=\"2\">제 34(당) 기</TH><TH COLSPAN=\"2\">제 33(전) 기</TH></TR>",
+            Row("Ⅰ. 매 출 액", "", "300,000,000", "", "280,000,000"),
+            Row("Ⅴ. 영 업 이 익", "", "21,000,000", "", "19,000,000")));
+        audit.Append("""</TABLE-GROUP><TITLE ATOC="Y">연결재무제표에 대한 주석</TITLE>""");
+        audit.Append(Table(Row("연결재무상태표"), Row("(단위 : 원)")));
+        audit.Append(Table(Row("구 분", "당기", "전기"), Row("유동자산", "1", "1"), Row("유동부채", "1", "1"), Row("영업이익", "1", "1")));
+        audit.Append("</BODY></DOCUMENT>");
+
+        return consolidatedAttachment
+            ? Zip(("/20110331000001.xml", Cp949(body.ToString())), ("/20110331000001_00761.xml", Cp949(audit.ToString())))
+            : Zip(("/20110331000001.xml", Cp949(body.ToString())));
+    }
+
+    [Fact]
+    public void Document_2010Template_TheOldNameInParentheses_AndTheHeadingBlockBetweenTitleAndTable()
+    {
+        var reading = DartOldParser.ReadDocument(Document2010Zip(consolidatedAttachment: false));
+
+        Assert.Null(reading.Problem);
+        var s = reading.Chosen!;
+        Assert.Equal("OFS", s.FsDiv);
+        Assert.Equal(12_500_000m, Amount(s, "BS", "유동자산")); // 제24기, the latest of three
+        Assert.Equal(8_000_000m, Amount(s, "BS", "유동부채"));
+        Assert.Equal(-1_500_000m, Amount(s, "IS", "영업이익(손실)"));
+        Assert.DoesNotContain(s.Lines, l => l.Name == "미처분이익잉여금"); // 이익잉여금처분계산서 is no statement read
+        Assert.Null(reading.CommonShares);
+        Assert.Equal(DartOldParser.SharesNoHeading, reading.SharesProblem);
+    }
+
+    [Fact]
+    public void Document_2010_TheConsolidatedStatementsOfTheAttachedAuditReport_StandBeforeTheBodysSeparateOnes()
+    {
+        var reading = DartOldParser.ReadDocument(Document2010Zip(consolidatedAttachment: true));
+
+        var s = reading.Chosen!;
+        Assert.Equal("CFS", s.FsDiv);
+        Assert.Equal(107_000_000m, Amount(s, "BS", "Ⅰ. 유 동 자 산")); // the total's column of 제 34(당) 기
+        Assert.Equal(7_000_000m, Amount(s, "BS", "현금및현금성자산(주석2)"));
+        Assert.Equal(60_000_000m, Amount(s, "BS", "유동부채"));
+        Assert.Equal(21_000_000m, Amount(s, "IS", "영업이익"));
+        Assert.DoesNotContain(s.Lines, l => l.Amount == 1m); // the notes' table
+    }
+
+    [Theory]
+    [InlineData("재무상태표(대차대조표)", "BS", "")]
+    [InlineData("연결재무상태표(연결대차대조표)", "BS", "연결")]
+    [InlineData("손 익 계 산 서", "IS", "")]
+    [InlineData("연 결 포 괄 손 익 계 산 서", "CIS", "연결")]
+    [InlineData("이익잉여금처분계산서/결손금처리계산서", null, null)]
+    [InlineData("재무상태표(대차대조표) 주석", null, null)]
+    public void StatementTitle(string text, string? statement, string? prefix) =>
+        Assert.Equal(statement is null ? null : (statement, prefix!), DartOldParser.TitleOf(text));
+
+    [Fact]
+    public void CommonShares_UnderA보통주식Head_AndWhyNotWhenMissing()
+    {
+        var withHead = SharesSection.Replace("<TD>보통주</TD>", "<TD>보통주식</TD>", StringComparison.Ordinal);
+        var zip = Zip(("/x.xml", Cp949($"<DOCUMENT><BODY>{withHead}</BODY></DOCUMENT>")));
+        var reading = DartOldParser.ReadDocument(zip);
+        Assert.Equal(1_000_000L, reading.CommonShares);
+        Assert.Null(reading.SharesProblem);
+
+        var noColumn = SharesSection.Replace("<TD>보통주</TD>", "<TD>기명식</TD>", StringComparison.Ordinal);
+        reading = DartOldParser.ReadDocument(Zip(("/x.xml", Cp949($"<DOCUMENT><BODY>{noColumn}</BODY></DOCUMENT>"))));
+        Assert.Null(reading.CommonShares);
+        Assert.Equal(DartOldParser.SharesNoColumn, reading.SharesProblem);
+    }
+
     [Fact]
     public void Document_WithNoStatementTables_SaysWhy()
     {
@@ -509,6 +625,76 @@ public sealed class MfHistoryDartOldTests : IDisposable
         Assert.True(periods[2].GetProperty("valuesFromCorrection").GetBoolean());
         Assert.All(periods, p => Assert.Equal("ok", p.GetProperty("status").GetString()));
         Assert.All(periods, p => Assert.Equal("같은 회계연도의 3분기보고서가 없음", p.GetProperty("quarterProblem").GetString()));
+    }
+
+    [Fact]
+    public async Task Report_CountsEveryUnreadableVersionByReasonAndYear_TheFullListOnlyInTheTsv()
+    {
+        PlaceCompanies();
+
+        // Files already fetched (as the operators have them): a list of four reports, three documents; DART answers
+        // 014 for every XBRL. Read again from disk, nothing fetched but the XBRL answers.
+        (string RceptNo, string Name, string Filed)[] reports =
+        [
+            ("20110331000001", "사업보고서 (2010.12)", "20110331"),
+            ("20110415000002", "[기재정정]사업보고서 (2010.12)", "20110415"),
+            ("20120330000003", "사업보고서 (2011.12)", "20120330"),
+            ("20130329000004", "사업보고서 (2012.12)", "20130329")
+        ];
+        var list = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            status = "000",
+            message = "정상",
+            page_no = 1,
+            total_page = 1,
+            list = reports.Select(r => new { corp_code = Corp, report_nm = r.Name, rcept_no = r.RceptNo, rcept_dt = r.Filed })
+        });
+        using (var gz = new MemoryStream())
+        {
+            using (var z = new GZipStream(gz, CompressionLevel.Fastest, leaveOpen: true))
+            {
+                z.Write(list);
+            }
+
+            Write(Path.Combine(Folder, "raw", "dart", "list-old", Corp + ".json.gz"), gz.ToArray());
+        }
+
+        var empty = Zip(("/x.xml", Cp949("""<DOCUMENT><BODY><TITLE>I. 회사의 개요</TITLE></BODY></DOCUMENT>""")));
+        var old = Path.Combine(Folder, "raw", "dart", "old", Corp);
+        Write(Path.Combine(old, "20110331000001-document.zip"), Document2010Zip(consolidatedAttachment: true));
+        Write(Path.Combine(old, "20110415000002-document.zip"), empty);
+        Write(Path.Combine(old, "20120330000003-document.zip"), empty);
+        Write(Path.Combine(old, "20130329000004-document.zip"), [1, 2, 3]);
+
+        var (code, output) = await Run("fetch", "--dart-old");
+
+        Assert.True(code == 0, output);
+        Assert.DoesNotContain(_handler.Requests, r => r.RequestUri!.AbsolutePath.Contains("document", StringComparison.Ordinal));
+        Assert.Contains("판(원래·정정) 4개: XBRL 0, 원문 표 1, 못 읽음 3", output, StringComparison.Ordinal);
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "dart-old.md"));
+        Assert.Contains("## 못 읽은 판의 까닭별 수 (전체)", report, StringComparison.Ordinal);
+        Assert.Contains("| 까닭 | 전체 | 2010 | 2011 | 2012 | 2013 | 2014 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원문: 재무상태표·손익계산서를 찾지 못함 | 2 | 1 | 1 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원문: ZIP을 풀 수 없음 | 1 | 0 | 0 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원래 보고서: 원문에 \"주식의 총수\" 글이 없음 | 1 | 1 | 0 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 2010 | 1 | 1 | 0 | 1 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
+
+        var tsv = File.ReadAllLines(Path.Combine(Folder, "reports", "dart-old-unreadable.tsv"));
+        Assert.Equal("corp_code\tyear\trcept_no\treport\tfiled\treason", tsv[0]);
+        Assert.Equal(4, tsv.Length);
+        Assert.Contains($"{Corp}\t2010.12\t20110415000002\t[기재정정]사업보고서 (2010.12)\t2011-04-15\t원문: 재무상태표·손익계산서를 찾지 못함", tsv);
+
+        using var answer = JsonDocument.Parse(DecompressGzip(File.ReadAllBytes(Path.Combine(Folder, "derived", "dart-old", Corp, "20110331000001.json.gz"))));
+        Assert.Equal("CFS", answer.RootElement.GetProperty("fs_div").GetString());
+        Assert.Equal("document", answer.RootElement.GetProperty("source").GetString());
+    }
+
+    private static byte[] DecompressGzip(byte[] bytes)
+    {
+        using var input = new GZipStream(new MemoryStream(bytes), CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        input.CopyTo(output);
+        return output.ToArray();
     }
 
     [Fact]
