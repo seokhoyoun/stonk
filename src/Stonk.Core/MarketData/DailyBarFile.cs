@@ -45,6 +45,9 @@ public static partial class DailyBarFile
     /// <summary>data.go.kr's stock prices (금융위원회_주식시세정보), written on the research PC.</summary>
     public const string SourceDataGoKr = "data-go-kr";
 
+    /// <summary>A day's regular-session (09:00~15:30) minute bars folded into one daily bar, for a day data.go.kr does not have yet.</summary>
+    public const string SourceMinuteBars = "minute-bars";
+
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public static DailyBarFileContent Read(string path)
