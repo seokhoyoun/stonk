@@ -200,8 +200,9 @@ public sealed class BacktestWatchlistTests : IDisposable
         var result = await RunAsync(data, new ScriptedStrategy(_ => null), Settings(), watchlist);
 
         var daily = ReportWriter.FormatDaily(result).Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        Assert.EndsWith(",3,2,feed 2026-12-15 (stonk-pit)", daily[1], StringComparison.Ordinal);
-        Assert.EndsWith(",3,3,feed 2026-12-15 (stonk-pit)", daily[2], StringComparison.Ordinal);
+        // The watchlist columns, then the holding-period columns (liquidation value, gap, dividends: H7).
+        Assert.EndsWith(",3,2,feed 2026-12-15 (stonk-pit),1000000,0,0", daily[1], StringComparison.Ordinal);
+        Assert.EndsWith(",3,3,feed 2026-12-15 (stonk-pit),1000000,0,0", daily[2], StringComparison.Ordinal);
 
         var coverage = WatchlistCoverage.Of(result.Days.Select(d => new WatchlistDay(d.Date, d.WatchedSymbols, d.WatchedSymbolsWithData, d.WatchlistOrigin)));
         Assert.Equal((2, 6L, 5L, 1), (coverage.Days, coverage.Watched, coverage.WithData, coverage.DaysWithMissing));

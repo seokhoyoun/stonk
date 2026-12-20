@@ -1,6 +1,6 @@
 # 며칠, 몇 주, 몇 달 들고 가는 매매 (보유 기간) 설계
 
-> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md)), H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md)), H3(계수 표 받기 유닛 `stonk-adjustments-fetch`, `IPriceAdjustmentSource` 연결, 서버의 장전 가격제한 조회 기반 아침 기준가 추정(기본 꺼짐)과 하루 묶음 적재·실패 시 새 매수 차단·보유 청산 유지, 연구용 PC의 추정 대조 `mf-history adjustments-compare`, [price-adjustment-format.md](price-adjustment-format.md)), H4(전일 종가 = 기준가: 검증은 `--adjustments`(`run`·`search`), 서버는 `MarketData__PreviousCloseBasePriceEnabled`(기본 꺼짐)로 받아 둔 표와 아침 추정, 같은 `BasePriceBook`, 모를 때 표시와 ±30% 방어선, 보고서의 기준가를 모른 종목·일 수, 탐색 이어 하기 확인값의 `BasePriceBook.Revision`, 5.5), H5(보유의 산 날·보유 방식, 계수 날 보유 조정, `StrategyContext` 확장, 12.1), H6(현금 배당 OpenDART 수집·원장·v2 계수 표 병합, 가상 계좌·검증의 15.4% 원천징수 배당 회계, 배당 보정 일봉·평균 매수가, 12.2), H7의 앞 절반(보유 방식 넷·일봉 블록·날을 넘기는 청산·하루 한 번 판단·크기·섞음의 기준 해석기, 검증 엔진의 보유 방식별 정리, 연구 도구의 형식 3 읽기와 `--daily`, 일봉 `LookAheadProbe`, 12.3)가 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
+> **상태: 설계 문서다. 코드는 H1(가격 조정 계수 표와 그 읽기, [price-adjustment-format.md](price-adjustment-format.md)), H2(일봉 파일, 서버의 토스 일봉 받기(기본 꺼짐), 하루 묶음 형식 3, 연구용 PC의 공공데이터포털 일봉과 대조, [daily-bar-format.md](daily-bar-format.md)), H3(계수 표 받기 유닛 `stonk-adjustments-fetch`, `IPriceAdjustmentSource` 연결, 서버의 장전 가격제한 조회 기반 아침 기준가 추정(기본 꺼짐)과 하루 묶음 적재·실패 시 새 매수 차단·보유 청산 유지, 연구용 PC의 추정 대조 `mf-history adjustments-compare`, [price-adjustment-format.md](price-adjustment-format.md)), H4(전일 종가 = 기준가: 검증은 `--adjustments`(`run`·`search`), 서버는 `MarketData__PreviousCloseBasePriceEnabled`(기본 꺼짐)로 받아 둔 표와 아침 추정, 같은 `BasePriceBook`, 모를 때 표시와 ±30% 방어선, 보고서의 기준가를 모른 종목·일 수, 탐색 이어 하기 확인값의 `BasePriceBook.Revision`, 5.5), H5(보유의 산 날·보유 방식, 계수 날 보유 조정, `StrategyContext` 확장, 12.1), H6(현금 배당 OpenDART 수집·원장·v2 계수 표 병합, 가상 계좌·검증의 15.4% 원천징수 배당 회계, 배당 보정 일봉·평균 매수가, 12.2), H7(보유 방식 넷·일봉 블록·날을 넘기는 청산·하루 한 번 판단·크기·섞음의 기준 해석기, 검증 엔진의 보유 방식별 정리, 연구 도구의 형식 3 읽기와 `--daily`, 일봉 `LookAheadProbe`, 날마다의 청산 가치와 기간 끝 평가, 갭 몫·보유 일수·배당·연 환산 수익·최대 낙폭 보고서, 빠른 판 `run --engine daily|compare`, 12.3)가 있다.** 이 문서의 숫자 가운데 "초안"이라고 적은 것은 만들면서 시험으로 확인하고 바꿀 수 있다. 실제 시세로 얻은 결과는 하나도 없고, 어느 규칙이 돈을 번다는 뜻도 아니다. 이 설계는 실제 주문을 켜지 않는다: 들고 가는 매매도 처음에는 **가상 체결(DryRun)에서만** 돈다.
 >
 > **과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.** 들고 가는 매매는 시장이 오른 기간에는 아무 힘이 없어도 돈을 번 것처럼 보인다 (8.2의 "알고 쓸 한계").
 
@@ -452,6 +452,7 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}       "앞 거래일 가격 × r_t = 오�
 - 판단은 분봉 엔진과 **같은 규칙 코드**가 같은 입력(일봉, 순위, 보유)으로 낸다. 4.4대로 여러 날 규칙의 판단은 오늘의 분봉을 읽지 않으므로 같은 신호가 나온다. 시험이 같은 시세에서 두 판의 신호를 바이트까지 견준다 (가속 해석기가 기준 해석기와 신호가 같아야 하는 것과 같은 약속, rule-blocks 4.2).
 - **다른 것은 체결 값뿐이다.** 분봉 엔진은 `decisionMinute`+1분 봉의 시가에서 1틱 불리하게, 빠른 판은 그날의 시가에서 **2틱** 불리하게 (모르는 장중 움직임 몫으로 1틱 더, 초안). 이 차이가 실제로 얼마인지는 분봉이 있는 날에서 두 판을 함께 돌려 재고(H7), 재 본 값으로 틱 수를 정한다.
 - 분봉 블록이 있거나 보유 방식이 당일인 후보는 빠른 판으로 돌릴 수 없다 (분봉이 판단의 입력이다).
+- **만든 방법 (H7)**: 빠른 판은 따로 짠 엔진이 아니라 **같은 `BacktestEngine`과 같은 규칙**을 일봉으로 만든 뼈대 분봉 위에서 돌린다 (`DailyBacktest`). 종목·날마다 09:00, 판단 봉, 그 뒤 세 봉에 그날 시가, 마지막 분(15:29)에 그날 종가를 두는 봉 여섯 개다. 판단은 4.4대로 이 봉들의 값을 읽지 않으므로 신호가 같고, 체결은 그날 시가에 `--fast-extra-ticks`(기본 1)틱을 더 불리하게, 청산 가치는 분봉 엔진과 같은 틱으로 잰다. `run --engine compare`가 같은 기간에 두 판을 돌려 신호(날, 종목, 매수·매도, 사유)가 같은지와 같은 신호의 체결이 평균 몇 틱 다른지를 `fast-compare.txt`에 적는다. 평균 매수가로 재는 청산(손절, 추적 손절, 목표 수익)은 체결 값이 달라 경계에서 갈릴 수 있고, 분봉이 빠진 판단 분은 분봉 엔진만 건너뛴다. 실제 시세에서 잰 틱 수는 아직 없다.
 
 ### 7.4 비용
 
@@ -523,6 +524,8 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}       "앞 거래일 가격 × r_t = 오�
 
 마법공식 원래의 방식(상위 종목을 사서 오래 들고, 정해진 때 바꾼다)을 블록과 청산만으로 쓴다. 새 코드는 `mf-rank`, `exitRank`, `rebalance`뿐이다.
 
+이 레시피는 파일로 [recipe-examples/holding/mf-monthly.json](recipe-examples/holding/mf-monthly.json)에 있다 (아래와 같은 내용). `stonk-research recipe verify --research <파일>`이 읽고 (줄 끝 `format=3 research-only`: 서버는 H8부터 받는다), `stonk-research run --recipe <파일> --daily <일봉 폴더> --feed-history <과거 피드 폴더> --engine daily`가 빠른 판으로 돌린다. 레시피의 유효 기간은 서버에서만 보므로 `run`은 `--from`/`--to`의 어느 기간이든 돌린다. 둘 다 시험이 있다 (`HoldingRecipeExampleTests`).
+
 ```json
 {
   "kind": "stonk-recipe",
@@ -543,7 +546,7 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}       "앞 거래일 가격 × r_t = 오�
       "numbers": { "stopLossPercent": 30.0, "exitRank": 40 }
     }
   },
-  "evidence": { "note": "EXAMPLE ONLY. 숫자는 지어낸 것이다." }
+  "evidence": { "note": "EXAMPLE ONLY, made-up numbers: the magic formula bought and held, rebalanced monthly (docs/holding-period.md 9)." }
 }
 ```
 
@@ -633,7 +636,7 @@ H12·H13은 탐색(H10·H11)을 기다리지 않는다. 손으로 쓴 마법공�
   - 배당락일 보유 수량(동일 분할 시 분할 전 수량) × 주당 배당금에서 15.4% 원천징수(`CostSettings.DividendTaxRate`)를 뺀 세후 금액을 인식일(`ex_date`, 깜깜이 배당은 `disclosed_date + 1일`)부터 평가 금액(`ReceivableDividends`)에 반영하고, 지급일(미기재 시 `ex_date + 30일`, 인식일 이후)에 주문 가능 현금으로 입금한다. 배당락일 뒤 매도해도 지급일에 입금된다.
   - 서버의 `VirtualAccount`(DryRun 전용)는 `IPriceAdjustmentSource`에서 받은 계수 표로 같은 회계를 수행하며 재시작 뒤에도 미수 배당금을 유지한다(`MarketData:BasePriceEstimateEnabled` 기본 `false`이므로 서버 기본 동작은 변하지 않는다). 실제 `OrderLedger`는 현금 배당을 건드리지 않으며, 상태 페이지(`site/status-view.js`)의 실제 계좌 당일 실현손익 옆에 "배당은 실현손익에 없음"을 표시한다.
 
-### 12.3 H7에서 만든 것 (앞 절반: 기준 해석기와 정리, 코드에 있음)
+### 12.3 H7에서 만든 것 (코드에 있음)
 
 서버는 바뀌지 않는다: 워커의 레시피 읽기(`RecipeFile.Read`의 기본)는 지금처럼 형식 1·2만 받고, 형식 3은 거절한다 (H8). 형식 2의 뜻과 탐색(블록 목록, 탐색 공간, 블록 정의의 판)도 그대로라 지난 탐색 결과와 이어 하기 확인값이 바뀌지 않는다.
 
@@ -642,11 +645,20 @@ H12·H13은 탐색(H10·H11)을 기다리지 않는다. 손으로 쓴 마법공�
   - **"새로 참이 된 날"의 뜻 (H7에서 정함)**: 그저께의 일봉으로 다시 셀 수 있는 블록(`mf-rank` 말고 모두)이 그저께 모두 참이었으면 사지 않는다. `mf-rank`는 그날 피드만 있어 그저께를 셀 수 없으므로 거르개로만 쓰고, **`mf-rank` 하나뿐인 조합은 참이고 들고 있지 않으면 산다** (8.2의 1 "팔지 않는 후보는 첫날 산다"와 맞음). 리밸런싱 방식은 리밸런싱 날에 참이면 산다.
 - **날을 넘기는 청산 (4.3)**: 손절, 추적 손절, `exitRank`, 목표 수익, 보유 일수, 리밸런싱 날의 순서. 값은 어제의 끝난 일봉 종가(배당까지 고친 값)와 `StrategyContext.DividendAdjustedAveragePrice`로 잰다. 추적 손절의 첫 "가장 높은 값"은 평균 매수가(산 날의 체결가)이고, 산 날부터의 일봉 종가가 그 위에 쌓인다. 산 날에는 보지 않는다. `exitRank`는 그날 피드가 없거나 5일(달력 일)보다 오래되었으면 팔지 않는다 (`StrategyContext.RanksKnown`, `WatchlistSelection.RanksOn`).
 - **하루 한 번 (4.4)**: 여러 날 청산은 `decisionMinute`에 시작한 봉이 끝날 때, 일봉 블록만 쓴 매수는 그 2분 뒤 봉이 끝날 때만 낸다. 그 봉이 없으면 그날은 건너뛴다. 방어선 날(`PreviousCloseBasis.Withheld`, 5.4)에는 일봉 판단과 여러 날 판단을 하지 않는다. 기준가를 모르는 날(`LastClose`)을 건너뛸지는 서버의 일이라 H8에서 정한다 (검증은 계수 표가 덮는 날이 기준가다).
-- **크기 (4.5)**: 1회 주문 한도, 주문 가능 현금 ÷ 1.003, 평가 금액 ÷ `targetPositions` 가운데 가장 작은 금액. 일봉 블록만 쓴 매수는 그 금액을 **어제의 일봉 종가**로 나눈다 (아침에 알려진 값이라 빠른 판(7.3)과 같은 수가 나오게). 들고 있는 종목이 `targetPositions`이면 사지 않는다.
+- **크기 (4.5)**: 1회 주문 한도, 주문 가능 현금 ÷ 1.003, 평가 금액 ÷ `targetPositions` 가운데 가장 작은 금액. 일봉 블록만 쓴 매수는 그 금액을 **어제의 일봉 종가**로 나눈다 (아침에 알려진 값이라 빠른 판(7.3)과 같은 수가 나오게). 다만 갭 상승 날 주문이 통째로 거절되지 않도록 (1회 주문 한도와 주문 가능 현금 ÷ 1.003 가운데 작은 금액) ÷ 지금 값을 넘지 않는다. 들고 있는 종목이 `targetPositions`이면 사지 않는다.
 - **섞음**: 분봉 블록이 있으면 사는 때는 묶음이 참이 된 봉이고 일봉 블록은 거르개다. 날을 넘기는 방식이면 그 보유는 다음 거래일부터 판단 분에 일봉으로 판다.
 - **검증 엔진 (7.1의 일부)**: 매수 신호의 보유 방식(`TradeSignal.Holding`)이 가상 계좌의 보유에 붙고, 정리(`--flatten-at`)와 장 끝 정리는 **당일 보유만** 판다 (`SimulatedAccount.AddFlattenOrders`·`CloseDay`의 `sameDayOnly`, 서버는 쓰지 않음). 여러 날 보유는 그날 감시 종목에 없어도 규칙에 묻는다 (6.4). `run --daily <폴더>`가 일봉을 넣는다.
 - **일봉 `LookAheadProbe`**: `LookAheadProbe.RunDailyAsync`가 자른 날 이후의 일봉·자른 날 다음부터의 피드와 분봉을 바꿔도 자른 날까지의 신호가 같은지 본다. 일봉 블록 여섯이 모두 통과한다.
-- **남은 것 (H7의 뒤 절반)**: 날마다의 청산 가치와 기간 끝 평가(8.2), 갭 몫·보유 일수·배당 보고서와 연 환산 수익·최대 낙폭, 빠른 판(7.3)과 분봉 엔진과의 대조.
+
+뒤 절반 (보고서와 빠른 판):
+
+- **날마다의 청산 가치 (8.2의 2)**: `SimulatedAccount.LiquidationValue(ticks)` = 현금 + 결제 전 매도 대금 + 받을 배당(세후) + 보유마다 (마지막 값에서 `ticks`틱 아래 × 수량 − 매도 수수료 − 거래세). 틱은 `BacktestSettings.ValuationTicks`(없으면 체결의 불리한 틱 수, 기본 1). `DayResult.LiquidationValue`와 `daily.csv`의 `liquidation_value`.
+- **기간 끝 평가 (8.2의 4)**: 남은 보유는 팔지 않고 `BacktestResult.EndingHoldings`(종목, 보유 방식, 산 날, 수량, 평균 매수가, 마지막 값, 청산 가치, 평가 손익)로 남고 `summary.txt`의 "보유 기간과 목표" 절과 `summary.json`의 `endingHoldings`에 적힌다. 보유 구간 하나하나(산 날, 판 날, 보유 거래일 수, 실현 손익)는 `holdings.csv`다. 분할(수량·평균 매수가 고침)과 배당(받을 배당)을 넘긴 팔지 않는 후보의 끝 청산 가치가 손으로 셈한 값과 원 단위까지 같다는 시험이 있다.
+- **갭 몫·배당 (7.2)**: 날마다 넘긴 수량 × (그날 첫 시가 − 넘긴 마지막 값, 계수 날은 고친 값)이 `GapPnL`, 그날 인식한 세후 배당이 `DividendNet`, 나머지(평가 금액 변화 − 갭 − 배당, 비용 포함)가 장중 몫이다.
+- **보유 일수**: 산 때부터 판 때(또는 기간 끝)까지가 보유 구간 하나 (`BacktestResult.HoldingIntervals`, 거래일 수). 요약에 구간 수, 밤을 넘긴 구간, 끝에 남은 구간, 종목 수, 보유가 있던 날, 최소·중앙값·평균·최대와 0, 1, 2-5, 6-20, 21-60, 61+일 칸이 나온다.
+- **목표와 견주기**: `summary.txt`의 "보유 기간과 목표" 절과 `summary.json`의 `holdingPeriod`에 청산 가치로 센 총수익, **연 환산 수익**((1 + 총수익)^(252 / 거래일) − 1), 연 환산 Sharpe, **최대 낙폭**(정점과 바닥 날)과 "연 20% 이상, 최대 낙폭 30% 이내"를 넘는지(충족/미달)가 나온다. 기간이 짧으면 연 환산이 크게 부풀므로 그 줄에 거래일 수를 함께 적는다.
+- **빠른 판 (7.3)**: `run --engine daily`(일봉만), `run --engine compare`(분봉 엔진 다음에 같은 날들로 빠른 판, `fast/`와 `fast-compare.txt`). 둘 다 `--daily`와 일봉 블록만 쓰고 여러 날 보유인 형식 3 레시피가 있어야 한다 (`DailyBacktest.WhyNot`). 지어낸 시세에서 두 판의 신호가 같고, 장중 움직임이 판단 뒤에 오는 시세에서 빠른 판이 평균 1틱 불리하다는 시험이 있다.
+- **탐색은 그대로**: 탐색의 점수(8.2의 5, 6)와 후보 모양(8.1)은 아직 바꾸지 않았다 (H10). 그래서 탐색 결과 해시와 이어 하기 확인값이 바뀌지 않는다. `summary.json`과 `daily.csv`에는 칸이 늘었다.
 
 ## 13. 대표가 정할 것 (제안과 함께)
 

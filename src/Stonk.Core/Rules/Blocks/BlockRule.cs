@@ -342,6 +342,15 @@ public sealed class BlockRule : ITradingStrategy
         }
 
         var quantity = budget <= 0m || price <= 0m ? 0 : (int)Math.Floor(budget / price);
+
+        // Sized at yesterday's close, but never more than the one-order limit or the cash pays for at today's price:
+        // after a gap up the order would otherwise be refused whole.
+        if (price != context.LastPrice && context.LastPrice > 0m)
+        {
+            var cap = Math.Min(Settings.BudgetPerBuy, context.Balance.OrderableCash / CostAllowance);
+            quantity = Math.Min(quantity, (int)Math.Floor(cap / context.LastPrice));
+        }
+
         return quantity <= 0
             ? null
             : new TradeSignal(context.Symbol, OrderSide.Buy, OrderType.Market, quantity, null, Reason(why), context.AsOf) { Holding = Style };

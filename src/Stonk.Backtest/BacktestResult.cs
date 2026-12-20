@@ -113,7 +113,52 @@ public sealed record DayResult(
     int OpenPositions,
     int WatchedSymbols,
     int WatchedSymbolsWithData,
-    string WatchlistOrigin);
+    string WatchlistOrigin)
+{
+    /// <summary>
+    /// What everything would bring if sold at the day's end (docs/holding-period.md 8.2, 청산 가치): cash and recognized
+    /// dividends plus each holding at its last price moved the valuation ticks down, less sell commission and tax.
+    /// <c>null</c> on a day made outside the engine; then the end equity stands in.
+    /// </summary>
+    public decimal? LiquidationValue { get; init; }
+
+    /// <summary>
+    /// The over-night part of the day's result (7.2): for each holding carried into the day, its shares times the day's
+    /// first open less the last price it was carried with (after any factor-day adjustment).
+    /// </summary>
+    public decimal GapPnL { get; init; }
+
+    /// <summary>After-tax cash dividends recognized into equity this day (5.6).</summary>
+    public decimal DividendNet { get; init; }
+}
+
+/// <summary>
+/// One holding from the fill that opened it to the fill that closed it, or to the end of the run (docs/holding-period.md
+/// 8.2, 보유 구간). A same-day trade is one interval.
+/// </summary>
+/// <param name="SoldOn">The trading day the last share was sold, or <c>null</c> when it was still held at the end.</param>
+/// <param name="TradingDaysHeld">Trading days of the run from the buy day to the sell day (or the last day): 0 for a same-day trade.</param>
+/// <param name="RealizedPnL">Net realized result of its sales (after costs); for one still held, of its sales so far.</param>
+public sealed record HoldingInterval(
+    string Symbol,
+    HoldingStyle Style,
+    DateOnly BoughtOn,
+    DateOnly? SoldOn,
+    int TradingDaysHeld,
+    decimal RealizedPnL);
+
+/// <summary>A holding still held at the end of the run, valued without selling it (docs/holding-period.md 8.2, 4).</summary>
+/// <param name="LiquidationValue">Its shares at the last price moved the valuation ticks down, less sell commission and tax.</param>
+/// <param name="UnrealizedPnL"><see cref="LiquidationValue"/> less what is left of its cost (buy commission included).</param>
+public sealed record EndingHolding(
+    string Symbol,
+    HoldingStyle Style,
+    DateOnly? BoughtOn,
+    int Quantity,
+    decimal AveragePrice,
+    decimal LastPrice,
+    decimal LiquidationValue,
+    decimal UnrealizedPnL);
 
 /// <summary>One cash dividend recognized or paid during a backtest run (docs/holding-period.md 5.6).</summary>
 /// <param name="EventKind"><c>"accrued"</c>, <c>"recognized"</c>, or <c>"paid"</c>.</param>
@@ -155,6 +200,15 @@ public sealed record BacktestResult(
 
     /// <summary>Recognized net cash dividends still awaiting their payment date at the end of the run (included in final equity).</summary>
     public decimal EndingReceivableDividends { get; init; }
+
+    /// <summary>Every holding interval of the run, in the order they were opened (docs/holding-period.md 8.2).</summary>
+    public IReadOnlyList<HoldingInterval> HoldingIntervals { get; init; } = [];
+
+    /// <summary>The holdings left at the end, valued at their liquidation value (8.2, 4).</summary>
+    public IReadOnlyList<EndingHolding> EndingHoldings { get; init; } = [];
+
+    /// <summary>Which engine made the result: <c>minute</c> or <c>daily</c> (the daily-only fast engine, 7.3).</summary>
+    public string Engine { get; init; } = "minute";
 }
 
 /// <summary>

@@ -192,6 +192,14 @@ public sealed class BacktestEngine
         private readonly List<ClosedTrade> _trades = [];
         private readonly List<RejectedOrder> _rejections = [];
         private readonly List<CashDividendEvent> _dividends = [];
+        private readonly List<HoldingInterval> _intervals = [];
+        private readonly Dictionary<string, int> _openInterval = new(StringComparer.Ordinal);
+        private readonly List<DateOnly> _runDates = [];
+
+        // Shares and price each holding was carried into today with, until its first bar of the day (7.2).
+        private readonly Dictionary<string, (int Quantity, decimal Price)> _carried = new(StringComparer.Ordinal);
+        private decimal _gapToday;
+        private decimal _dividendsToday;
         private readonly List<string> _notes = [];
         private readonly SortedSet<string> _dataSources = new(StringComparer.Ordinal);
 
@@ -261,7 +269,9 @@ public sealed class BacktestEngine
             {
                 PreviousCloses = _previousCloses.ToCounts(),
                 Dividends = _dividends.AsReadOnly(),
-                EndingReceivableDividends = _account.ReceivableDividends
+                EndingReceivableDividends = _account.ReceivableDividends,
+                HoldingIntervals = _intervals.AsReadOnly(),
+                EndingHoldings = EndingHoldings()
             };
         }
 
@@ -269,9 +279,20 @@ public sealed class BacktestEngine
         {
             // Money from yesterday's sales is usable today under either proceeds rule.
             _account.StartDay();
+            _runDates.Add(date);
             var startEquity = _account.Equity;
+            _dividendsToday = 0m;
+            _gapToday = 0m;
             ApplyCashDividends(date);
             AdjustCarriedPositions(date);
+            _carried.Clear();
+            foreach (var position in _account.Positions)
+            {
+                if (_account.LastPriceOf(position.Symbol) is { } last)
+                {
+                    _carried[position.Symbol] = (position.Quantity, last);
+                }
+            }
 
             var fillsBefore = _fills.Count;
             var tradesBefore = _trades.Count;
@@ -354,6 +375,10 @@ public sealed class BacktestEngine
                     {
                         session.High = bar.High;
                         session.Low = bar.Low;
+                        if (_carried.Remove(symbol, out var carried))
+                        {
+                            _gapToday += carried.Quantity * (bar.Open - carried.Price);
+                        }
                     }
 
                     session.Bars.Add(bar);
@@ -461,7 +486,82 @@ public sealed class BacktestEngine
                 OpenPositions: _account.Positions.Count,
                 WatchedSymbols: selection.Symbols.Count,
                 WatchedSymbolsWithData: watchedWithData,
-                WatchlistOrigin: selection.Origin));
+                WatchlistOrigin: selection.Origin)
+            {
+                LiquidationValue = _account.LiquidationValue(_settings.EffectiveValuationTicks),
+                GapPnL = _gapToday,
+                DividendNet = _dividendsToday
+            });
+        }
+
+        /// <summary>The holdings left at the end of the run, at their liquidation value (docs/holding-period.md 8.2, 4).</summary>
+        private IReadOnlyList<EndingHolding> EndingHoldings()
+        {
+            var ticks = _settings.EffectiveValuationTicks;
+            var ending = new List<EndingHolding>();
+            foreach (var position in _account.Positions)
+            {
+                var last = _account.LastPriceOf(position.Symbol) ?? position.AveragePrice;
+                var amount = KrxTickSize.StepDown(last, ticks) * position.Quantity;
+                var value = amount - _account.Costs.Commission(amount) - _account.Costs.SellTax(amount);
+                var info = _account.Holdings.FirstOrDefault(h => h.Symbol == position.Symbol);
+                ending.Add(new EndingHolding(
+                    position.Symbol,
+                    info?.Style ?? HoldingStyle.SameDay,
+                    info?.BoughtOn,
+                    position.Quantity,
+                    position.AveragePrice,
+                    last,
+                    value,
+                    value - position.Cost - position.BuyCommission));
+            }
+
+            // Intervals still open end on the last day.
+            foreach (var (symbol, index) in _openInterval.ToList())
+            {
+                var open = _intervals[index];
+                _intervals[index] = open with { TradingDaysHeld = DaysBetween(open.BoughtOn, _runDates.Count == 0 ? open.BoughtOn : _runDates[^1]) };
+            }
+
+            return ending.AsReadOnly();
+        }
+
+        private int DaysBetween(DateOnly from, DateOnly to)
+        {
+            var start = _runDates.BinarySearch(from);
+            var end = _runDates.BinarySearch(to);
+            return start < 0 || end < 0 ? 0 : end - start;
+        }
+
+        /// <summary>Opens and closes holding intervals as fills change a symbol's shares from and to zero.</summary>
+        private void TrackInterval(SimulatedFill fill)
+        {
+            var symbol = fill.Order.Request.Symbol;
+            if (fill.Order.Request.Side == OrderSide.Buy)
+            {
+                if (!_openInterval.ContainsKey(symbol))
+                {
+                    _openInterval[symbol] = _intervals.Count;
+                    _intervals.Add(new HoldingInterval(symbol, fill.Order.Holding, fill.Date, null, 0, 0m));
+                }
+
+                return;
+            }
+
+            if (!_openInterval.TryGetValue(symbol, out var index))
+            {
+                return;
+            }
+
+            var interval = _intervals[index];
+            interval = interval with { RealizedPnL = interval.RealizedPnL + (fill.Sale?.Net ?? 0m) };
+            if (_account.QuantityOf(symbol) == 0)
+            {
+                interval = interval with { SoldOn = fill.Date, TradingDaysHeld = DaysBetween(interval.BoughtOn, fill.Date) };
+                _openInterval.Remove(symbol);
+            }
+
+            _intervals[index] = interval;
         }
 
         /// <summary>
@@ -480,6 +580,7 @@ public sealed class BacktestEngine
             var result = _account.ApplyCashDividends(_adjustments.AsOf(date), _lastRunDate);
             foreach (var div in result.Recognized)
             {
+                _dividendsToday += div.NetAmount;
                 _dividends.Add(new CashDividendEvent(
                     date, "recognized", div.Symbol, div.ExDate, div.PayDate, div.RecognizedOn,
                     div.Quantity, div.DividendPerShare, div.GrossAmount, div.Tax, div.NetAmount, div.DisclosedAfterExDate));
@@ -635,6 +736,7 @@ public sealed class BacktestEngine
 
                 var fill = (SimulatedFill)outcome;
                 _holding = null;
+                TrackInterval(fill);
                 var kind = fill.Kind switch
                 {
                     SimulatedFillKind.Flatten => FillKind.Flatten,
