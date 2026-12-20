@@ -34,6 +34,12 @@ public interface IStrategyDayData
     /// prices for multi-day exits; never used for <c>SessionSummary.PreviousClose</c>.
     /// </summary>
     decimal CumulativeDividendFactor(string symbol, DateOnly since) => 1m;
+
+    /// <summary>True when a feed is used today (a <c>null</c> <see cref="Rank"/> then means "not in it").</summary>
+    bool RanksKnown => false;
+
+    /// <summary>The trading day before <see cref="Day"/>, or <c>null</c> when none is known.</summary>
+    DateOnly? PreviousTradingDay => null;
 }
 
 /// <summary>The usual <see cref="IStrategyDayData"/>: given lists and lookups, each daily-bar list read once per symbol.</summary>
@@ -97,6 +103,17 @@ public sealed class StrategyDayData : IStrategyDayData
 
     public int? Rank(string symbol) => _ranks is not null && _ranks.TryGetValue(symbol, out var rank) ? rank : null;
 
+    public bool RanksKnown => _ranks is not null;
+
+    public DateOnly? PreviousTradingDay
+    {
+        get
+        {
+            var days = SortedDaysBefore();
+            return days.Length == 0 ? null : days[^1];
+        }
+    }
+
     public int? TradingDaysSince(DateOnly since)
     {
         if (since > Day)
@@ -109,13 +126,7 @@ public sealed class StrategyDayData : IStrategyDayData
             return 0;
         }
 
-        // Sorted when first needed: most contexts hold nothing and never ask.
-        var days = _tradingDays;
-        if (days is null)
-        {
-            days = _tradingDaysGiven.Where(d => d < Day).Distinct().Order().ToArray();
-            _tradingDays = days;
-        }
+        var days = SortedDaysBefore();
 
         // Without a known trading day at or before the buy date, the days in between cannot be told.
         if (days.Length == 0 || days[0] > since)
@@ -129,6 +140,19 @@ public sealed class StrategyDayData : IStrategyDayData
     }
 
     public HoldingInfo? Holding(string symbol) => _holdings?.Invoke(symbol);
+
+    // Sorted when first needed: most contexts hold nothing and never ask.
+    private DateOnly[] SortedDaysBefore()
+    {
+        var days = _tradingDays;
+        if (days is null)
+        {
+            days = _tradingDaysGiven.Where(d => d < Day).Distinct().Order().ToArray();
+            _tradingDays = days;
+        }
+
+        return days;
+    }
 
     public decimal CumulativeDividendFactor(string symbol, DateOnly since) =>
         _adjustments is null || since >= Day ? 1m : _adjustments.AsOf(Day).CumulativeDividend(symbol, since);

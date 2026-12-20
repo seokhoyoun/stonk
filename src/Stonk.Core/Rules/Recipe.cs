@@ -76,9 +76,12 @@ public sealed record Recipe(
 
         var entry = string.Join(" & ", blocks.Entry.Select(e => $"{e.Block}{{{Numbers(e.Numbers)}}}"));
         var optional = blocks.OptionalExits.Count == 0 ? "none" : string.Join(", ", blocks.OptionalExits);
+        var holding = blocks.Holding is not { } h
+            ? string.Empty
+            : $"holding={HoldingCatalog.NameOf(h.Kind)}{(h.Rebalance is { } c ? "/" + HoldingCatalog.NameOf(c) : string.Empty)}{{{Numbers(h.Numbers)}}}, ";
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"id={Id}, rule={RuleType}, entry=[{entry}], exit=[{Numbers(blocks.ExitNumbers)}], optionalExits=[{optional}], " +
+            $"id={Id}, rule={RuleType}, {holding}entry=[{entry}], exit=[{Numbers(blocks.ExitNumbers)}], optionalExits=[{optional}], " +
             $"valid={ValidFrom:yyyy-MM-dd}..{ValidTo:yyyy-MM-dd}, sha256={Sha256[..12]}");
     }
 }
@@ -100,13 +103,20 @@ public static partial class RecipeFile
     /// <summary>The format of a block combination (docs/rule-blocks.md 4.1).</summary>
     public const int BlocksFormatVersion = 2;
 
+    /// <summary>
+    /// The format of a block combination with a holding (docs/holding-period.md 4.1). Only the research tools read it
+    /// (<c>acceptHoldingFormat</c>); the worker learns it in H8 and refuses it until then.
+    /// </summary>
+    public const int HoldingFormatVersion = 3;
+
     /// <summary>A recipe is a few hundred bytes; a much larger file is not one.</summary>
     public const int MaxBytes = 64 * 1024;
 
     private static readonly string[] TopLevel = ["kind", "formatVersion", "id", "createdAt", "validFrom", "validTo", "rule", "evidence"];
 
     /// <summary>Reads the recipe at <paramref name="path"/>. Never throws for a bad or missing file.</summary>
-    public static RecipeReadResult Read(string path)
+    /// <param name="acceptHoldingFormat">Also read format 3 (the research tools; the worker does not, H8).</param>
+    public static RecipeReadResult Read(string path, bool acceptHoldingFormat = false)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -137,11 +147,12 @@ public static partial class RecipeFile
             return RecipeReadResult.Fail($"recipe file {path} could not be read: {ex.Message}");
         }
 
-        return Parse(bytes);
+        return Parse(bytes, acceptHoldingFormat);
     }
 
     /// <summary>Parses and checks a recipe from the file's bytes.</summary>
-    public static RecipeReadResult Parse(byte[] bytes)
+    /// <param name="acceptHoldingFormat">Also read format 3 (the research tools; the worker does not, H8).</param>
+    public static RecipeReadResult Parse(byte[] bytes, bool acceptHoldingFormat = false)
     {
         ArgumentNullException.ThrowIfNull(bytes);
         if (bytes.Length > MaxBytes)
@@ -158,7 +169,7 @@ public static partial class RecipeFile
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 16
             });
-            return ParseRoot(document.RootElement, sha);
+            return ParseRoot(document.RootElement, sha, acceptHoldingFormat);
         }
         catch (JsonException ex)
         {
@@ -166,9 +177,10 @@ public static partial class RecipeFile
         }
     }
 
-    public static RecipeReadResult Parse(string json) => Parse(Encoding.UTF8.GetBytes(json ?? throw new ArgumentNullException(nameof(json))));
+    public static RecipeReadResult Parse(string json, bool acceptHoldingFormat = false) =>
+        Parse(Encoding.UTF8.GetBytes(json ?? throw new ArgumentNullException(nameof(json))), acceptHoldingFormat);
 
-    private static RecipeReadResult ParseRoot(JsonElement root, string sha)
+    private static RecipeReadResult ParseRoot(JsonElement root, string sha, bool acceptHoldingFormat)
     {
         if (root.ValueKind != JsonValueKind.Object)
         {
@@ -196,10 +208,12 @@ public static partial class RecipeFile
             return RecipeReadResult.Fail("recipe has no whole-number formatVersion");
         }
 
-        if (formatVersion != FormatVersion && formatVersion != BlocksFormatVersion)
+        if (formatVersion != FormatVersion && formatVersion != BlocksFormatVersion
+            && !(acceptHoldingFormat && formatVersion == HoldingFormatVersion))
         {
-            return RecipeReadResult.Fail(
-                $"recipe format version {formatVersion} is not known (this program reads versions {FormatVersion} and {BlocksFormatVersion})");
+            return RecipeReadResult.Fail(acceptHoldingFormat
+                ? $"recipe format version {formatVersion} is not known (this program reads versions {FormatVersion}, {BlocksFormatVersion} and {HoldingFormatVersion})"
+                : $"recipe format version {formatVersion} is not known (this program reads versions {FormatVersion} and {BlocksFormatVersion})");
         }
 
         if (!props.TryGetValue("id", out var idElement) || idElement.ValueKind != JsonValueKind.String || !IdPattern().IsMatch(idElement.GetString()!))
@@ -239,9 +253,9 @@ public static partial class RecipeFile
         // Evidence is kept as text for the log and the reports only.
         var evidence = props.TryGetValue("evidence", out var evidenceElement) ? evidenceElement.GetRawText() : null;
 
-        if (formatVersion == BlocksFormatVersion)
+        if (formatVersion is BlocksFormatVersion or HoldingFormatVersion)
         {
-            return ParseBlocks(ruleProps, id, createdAt, validFrom, validTo, evidence, sha);
+            return ParseBlocks(ruleProps, formatVersion, id, createdAt, validFrom, validTo, evidence, sha);
         }
 
         var unknownRule = ruleProps.Keys.Where(k => k is not ("type" or "numbers")).Order(StringComparer.Ordinal).ToList();
@@ -295,6 +309,7 @@ public static partial class RecipeFile
     /// </summary>
     private static RecipeReadResult ParseBlocks(
         Dictionary<string, JsonElement> ruleProps,
+        int formatVersion,
         string id,
         DateTimeOffset createdAt,
         DateOnly validFrom,
@@ -311,11 +326,15 @@ public static partial class RecipeFile
         if (typeName != BlockCatalog.RuleType)
         {
             return RecipeReadResult.Fail(
-                $"recipe format version {BlocksFormatVersion} is not known with rule type {typeName}: " +
-                $"version {BlocksFormatVersion} carries only rule type \"{BlockCatalog.RuleType}\" (a rule type and its numbers are version {FormatVersion})");
+                $"recipe format version {formatVersion} is not known with rule type {typeName}: " +
+                $"version {formatVersion} carries only rule type \"{BlockCatalog.RuleType}\" (a rule type and its numbers are version {FormatVersion})");
         }
 
-        var unknownRule = ruleProps.Keys.Where(k => k is not ("type" or "entry" or "exit")).Order(StringComparer.Ordinal).ToList();
+        var withHolding = formatVersion == HoldingFormatVersion;
+        var unknownRule = ruleProps.Keys
+            .Where(k => k is not ("type" or "entry" or "exit") && !(withHolding && k == "holding"))
+            .Order(StringComparer.Ordinal)
+            .ToList();
         if (unknownRule.Count > 0)
         {
             return RecipeReadResult.Fail($"recipe rule has unknown field(s) {string.Join(", ", unknownRule)}");
@@ -357,10 +376,12 @@ public static partial class RecipeFile
             }
 
             var blockName = blockElement.GetString()!;
-            if (!BlockCatalog.TryGetEntry(blockName, out _))
+            var knownBlock = withHolding ? BlockCatalog.TryGetAnyEntry(blockName, out _) : BlockCatalog.TryGetEntry(blockName, out _);
+            if (!knownBlock)
             {
+                var names = withHolding ? BlockCatalog.Entries.Concat(BlockCatalog.DailyEntries) : BlockCatalog.Entries;
                 return RecipeReadResult.Fail(
-                    $"entry block {blockName} is not known (this program knows {string.Join(", ", BlockCatalog.Entries.Select(t => t.Name))})");
+                    $"entry block {blockName} is not known (this program knows {string.Join(", ", names.Select(t => t.Name))})");
             }
 
             if (!itemProps.TryGetValue("numbers", out var blockNumbers))
@@ -376,12 +397,36 @@ public static partial class RecipeFile
             entries.Add(new EntryBlockSetting(blockName, numbers));
         }
 
-        if (!ruleProps.TryGetValue("exit", out var exitElement) || exitElement.ValueKind != JsonValueKind.Object)
+        HoldingSetting? holding = null;
+        if (withHolding)
+        {
+            if (!ruleProps.TryGetValue("holding", out var holdingElement))
+            {
+                return RecipeReadResult.Fail($"recipe format version {HoldingFormatVersion} needs rule holding");
+            }
+
+            if (ParseHolding(holdingElement, out holding) is { } holdingProblem)
+            {
+                return RecipeReadResult.Fail(holdingProblem);
+            }
+        }
+
+        // Format 3's exit is optional: without one, nothing but time sells (and an open holding is never sold).
+        Dictionary<string, JsonElement> exitProps;
+        if (!ruleProps.TryGetValue("exit", out var exitElement))
+        {
+            if (!withHolding)
+            {
+                return RecipeReadResult.Fail("recipe rule has no exit object");
+            }
+
+            exitProps = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        }
+        else if (exitElement.ValueKind != JsonValueKind.Object)
         {
             return RecipeReadResult.Fail("recipe rule has no exit object");
         }
-
-        if (Properties(exitElement, out var exitProps) is { } exitDuplicate)
+        else if (Properties(exitElement, out exitProps) is { } exitDuplicate)
         {
             return RecipeReadResult.Fail(exitDuplicate);
         }
@@ -397,12 +442,17 @@ public static partial class RecipeFile
             return RecipeReadResult.Fail($"recipe rule exit has unknown field(s) {string.Join(", ", unknownExit)}");
         }
 
+        Dictionary<string, decimal> exitNumbers;
         if (!exitProps.TryGetValue("numbers", out var exitNumbersElement))
         {
-            return RecipeReadResult.Fail("recipe rule exit has no numbers");
-        }
+            if (!withHolding)
+            {
+                return RecipeReadResult.Fail("recipe rule exit has no numbers");
+            }
 
-        if (ReadNumbers(exitNumbersElement, "recipe rule exit numbers", out var exitNumbers) is { } exitProblem)
+            exitNumbers = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        }
+        else if (ReadNumbers(exitNumbersElement, "recipe rule exit numbers", out exitNumbers) is { } exitProblem)
         {
             return RecipeReadResult.Fail(exitProblem);
         }
@@ -426,7 +476,7 @@ public static partial class RecipeFile
             }
         }
 
-        var setting = new BlockRuleSetting(entries, exitNumbers, optional);
+        var setting = new BlockRuleSetting(entries, exitNumbers, optional) { Holding = holding };
         if (BlockCatalog.Check(setting) is { } combinationProblem)
         {
             return RecipeReadResult.Fail(combinationProblem);
@@ -447,9 +497,68 @@ public static partial class RecipeFile
             flat[name] = value;
         }
 
+        if (holding is not null)
+        {
+            foreach (var (name, value) in holding.Numbers)
+            {
+                flat[$"holding.{name}"] = value;
+            }
+        }
+
         return new RecipeReadResult(
-            new Recipe(BlocksFormatVersion, id, createdAt, validFrom, validTo, BlockCatalog.RuleType, flat, evidence, sha) { Blocks = setting },
+            new Recipe(formatVersion, id, createdAt, validFrom, validTo, BlockCatalog.RuleType, flat, evidence, sha) { Blocks = setting },
             null);
+    }
+
+    /// <summary>
+    /// Format 3's <c>rule.holding</c> (docs/holding-period.md 4.1): <c>kind</c>, optional <c>numbers</c> and, for
+    /// <c>rebalance</c>, <c>rebalance</c>. Which numbers each kind takes is checked by <see cref="BlockCatalog.Check"/>.
+    /// </summary>
+    private static string? ParseHolding(JsonElement element, out HoldingSetting? holding)
+    {
+        holding = null;
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return "recipe rule holding must be an object";
+        }
+
+        if (Properties(element, out var props) is { } duplicate)
+        {
+            return duplicate;
+        }
+
+        var unknown = props.Keys.Where(k => k is not ("kind" or "numbers" or "rebalance")).Order(StringComparer.Ordinal).ToList();
+        if (unknown.Count > 0)
+        {
+            return $"recipe rule holding has unknown field(s) {string.Join(", ", unknown)}";
+        }
+
+        if (!props.TryGetValue("kind", out var kindElement) || kindElement.ValueKind != JsonValueKind.String
+            || HoldingCatalog.StyleOf(kindElement.GetString()) is not { } kind)
+        {
+            return "recipe rule holding kind must be one of \"same-day\", \"days\", \"rebalance\", \"open\"";
+        }
+
+        var numbers = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        if (props.TryGetValue("numbers", out var numbersElement)
+            && ReadNumbers(numbersElement, "recipe rule holding numbers", out numbers) is { } numbersProblem)
+        {
+            return numbersProblem;
+        }
+
+        RebalanceCadence? cadence = null;
+        if (props.TryGetValue("rebalance", out var cadenceElement))
+        {
+            if (cadenceElement.ValueKind != JsonValueKind.String || HoldingCatalog.CadenceOf(cadenceElement.GetString()) is not { } known)
+            {
+                return "recipe rule holding rebalance must be \"monthly\" or \"weekly\"";
+            }
+
+            cadence = known;
+        }
+
+        holding = new HoldingSetting(kind, numbers, cadence);
+        return null;
     }
 
     /// <summary>A JSON object of numbers by name; a message when it is not one.</summary>

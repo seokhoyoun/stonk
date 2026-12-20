@@ -10,6 +10,12 @@ public sealed record TradeSignal(
     DateTimeOffset GeneratedAt)
 {
     /// <summary>
+    /// For a buy, the holding style of the holding it opens (docs/holding-period.md 4.1): a block combination of
+    /// recipe format 3 says it. <see cref="HoldingStyle.SameDay"/> for every other rule. Not part of the order.
+    /// </summary>
+    public HoldingStyle Holding { get; init; }
+
+    /// <summary>
     /// The order a signal asks for. The live loop and the backtest both use this,
     /// so a signal turns into the same order in both.
     ///

@@ -61,6 +61,89 @@ public static class LookAheadProbe
         return new LookAheadProbeResult(differences.Count == 0, differences.AsReadOnly());
     }
 
+    /// <summary>
+    /// The daily probe (docs/holding-period.md 4.2): runs the rule twice, on the data as it is and on a copy in which
+    /// every daily bar dated on or after <paramref name="cutDate"/>, every feed rank of a day after it and every minute
+    /// bar of a day after it is changed. A rule that judges from yesterday's finished daily bars and the morning's feed
+    /// cannot tell the two apart up to the cut date, so its signals on and before it are the same.
+    /// </summary>
+    public static async Task<LookAheadProbeResult> RunDailyAsync(
+        InMemoryMinuteBarSource data,
+        IReadOnlyDictionary<DateOnly, IReadOnlyList<DailyBar>> dailyBars,
+        IReadOnlyDictionary<DateOnly, IReadOnlyDictionary<string, int>> ranks,
+        int topN,
+        DateOnly cutDate,
+        Func<ITradingStrategy> createStrategy,
+        BacktestSettings settings,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        ArgumentNullException.ThrowIfNull(dailyBars);
+        ArgumentNullException.ThrowIfNull(ranks);
+        ArgumentNullException.ThrowIfNull(createStrategy);
+
+        var changedData = data.Transform(bar => bar.Date > cutDate ? Change(bar) : bar);
+        var changedDaily = dailyBars.ToDictionary(
+            d => d.Key,
+            d => (IReadOnlyList<DailyBar>)d.Value.Select(b => b.Date >= cutDate ? Change(b) : b).ToList());
+        var changedRanks = ranks.ToDictionary(
+            d => d.Key,
+            d => d.Key > cutDate ? Reverse(d.Value) : d.Value);
+
+        var original = await RunDaily(data, dailyBars, ranks, topN, createStrategy(), settings, cancellationToken).ConfigureAwait(false);
+        var altered = await RunDaily(changedData, changedDaily, changedRanks, topN, createStrategy(), settings, cancellationToken).ConfigureAwait(false);
+
+        var before = original.Signals.Where(s => s.Date <= cutDate).ToList();
+        var after = altered.Signals.Where(s => s.Date <= cutDate).ToList();
+        var differences = new List<string>();
+        for (var i = 0; i < Math.Max(before.Count, after.Count); i++)
+        {
+            var a = i < before.Count ? before[i] : null;
+            var b = i < after.Count ? after[i] : null;
+            if (a != b)
+            {
+                differences.Add($"signal #{i + 1} up to the cut day: [{Describe(a)}] with the real later days, [{Describe(b)}] with changed later days");
+            }
+        }
+
+        return new LookAheadProbeResult(differences.Count == 0, differences.AsReadOnly());
+    }
+
+    private static Task<BacktestResult> RunDaily(
+        InMemoryMinuteBarSource data,
+        IReadOnlyDictionary<DateOnly, IReadOnlyList<DailyBar>> dailyBars,
+        IReadOnlyDictionary<DateOnly, IReadOnlyDictionary<string, int>> ranks,
+        int topN,
+        ITradingStrategy strategy,
+        BacktestSettings settings,
+        CancellationToken cancellationToken)
+    {
+        var history = new Core.Strategies.DailyBarHistory(
+            dailyBars.Keys,
+            date => dailyBars.TryGetValue(date, out var bars) ? bars.ToDictionary(b => b.Symbol, StringComparer.Ordinal) : null);
+        return new BacktestEngine(data, new RankedWatchlist(ranks, topN), settings, history).RunAsync(strategy, cancellationToken);
+    }
+
+    private static IReadOnlyDictionary<string, int> Reverse(IReadOnlyDictionary<string, int> ranks)
+    {
+        var worst = ranks.Count == 0 ? 0 : ranks.Values.Max();
+        return ranks.ToDictionary(r => r.Key, r => worst + 1 - r.Value, StringComparer.Ordinal);
+    }
+
+    // A different but still valid daily bar.
+    private static DailyBar Change(DailyBar bar)
+    {
+        var ticks = 3 + bar.Date.Day % 5;
+        return bar with
+        {
+            Open = KrxTickSize.StepUp(bar.Close, ticks),
+            Close = KrxTickSize.StepUp(bar.Open, ticks),
+            High = KrxTickSize.StepUp(bar.High, ticks),
+            Low = KrxTickSize.StepUp(bar.Low, ticks),
+            Volume = bar.Volume + 1000
+        };
+    }
+
     private static bool IsFromCut(DateOnly date, TimeOnly time, DateOnly cutDate, TimeOnly cutTime) =>
         date > cutDate || (date == cutDate && time >= cutTime);
 

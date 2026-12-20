@@ -303,12 +303,21 @@ public sealed class BacktestEngine
             }
 
             var watched = selection.Symbols.Where(dayBars.ContainsKey).ToList();
+            var watchedWithData = watched.Count;
+
+            // A multi-day holding is asked every day whether it is in today's list or not (docs/holding-period.md 6.4);
+            // a same-day one is bought from the list the same day, so nothing changes for it.
+            var watchedSet = new HashSet<string>(watched, StringComparer.Ordinal);
+            watched.AddRange(_account.Positions
+                .Select(p => p.Symbol)
+                .Where(s => dayBars.ContainsKey(s) && !watchedSet.Contains(s) && _account.HoldingStyleOf(s) is { } style && style != HoldingStyle.SameDay)
+                .Order(StringComparer.Ordinal));
             var dailyBars = _dailyBars;
             var dayData = new StrategyDayData(
                 date,
                 allDates,
                 dailyBars is null ? null : symbol => dailyBars.Before(symbol, date),
-                selection.Ranks,
+                selection.RanksOn(date),
                 adjustments: _adjustments);
             var cursors = dayBars.Keys.ToDictionary(s => s, _ => 0, StringComparer.Ordinal);
             var timeline = Timeline(dayBars.Values.ToArray());
@@ -415,7 +424,7 @@ public sealed class BacktestEngine
                     // As in the live worker: a sell over the single-order limit goes as several orders under it.
                     foreach (var part in SellSplitter.Split(signal.ToOrderRequest(), context.LastPrice, _settings.Risk.MaxSingleOrderAmount))
                     {
-                        if (SubmitSignalOrder(part, context.LastPrice, currentBalance, date, closeTime)
+                        if (SubmitSignalOrder(part, context.LastPrice, currentBalance, date, closeTime, signal.Holding)
                             && part.Side == OrderSide.Buy)
                         {
                             balance = null;
@@ -424,7 +433,8 @@ public sealed class BacktestEngine
                 }
             }
 
-            Record(_account.CloseDay(date, _session.MarketCloseTime, _settings.FlattenAt is not null));
+            // The flatten sells only same-day holdings: a multi-day one is carried over night (docs/holding-period.md 7.1).
+            Record(_account.CloseDay(date, _session.MarketCloseTime, _settings.FlattenAt is not null, sameDayOnly: true));
 
             if (_account.Cash < 0m)
             {
@@ -450,7 +460,7 @@ public sealed class BacktestEngine
                 EndCash: _account.Cash + _account.UnsettledProceeds,
                 OpenPositions: _account.Positions.Count,
                 WatchedSymbols: selection.Symbols.Count,
-                WatchedSymbolsWithData: watched.Count,
+                WatchedSymbolsWithData: watchedWithData,
                 WatchlistOrigin: selection.Origin));
         }
 
@@ -575,7 +585,8 @@ public sealed class BacktestEngine
             decimal riskReferencePrice,
             AccountBalance balance,
             DateOnly date,
-            TimeOnly closeTime)
+            TimeOnly closeTime,
+            HoldingStyle holding)
         {
             // Same call, same arguments as the live loop. The simulated account always
             // knows its realized profit and loss, so the fallback never applies here.
@@ -590,7 +601,7 @@ public sealed class BacktestEngine
             _riskGuard.RecordOrderSubmission(request.Symbol, request.Side);
 
             // What a broker does for a cash account, then a fill on the next bar.
-            if (_account.Submit(request, date, closeTime, out _) is { } refusal)
+            if (_account.Submit(request, date, closeTime, out _, holding: request.Side == OrderSide.Buy ? holding : HoldingStyle.SameDay) is { } refusal)
             {
                 Reject(date, closeTime, request, RejectionStage.Submission, refusal);
                 return false;
@@ -606,7 +617,7 @@ public sealed class BacktestEngine
         private void Flatten(DateOnly date, TimeOnly closeTime)
         {
             Record(_account.CancelPending(date, closeTime, "Cancelled by the end-of-day flatten."));
-            _account.AddFlattenOrders(date, closeTime);
+            _account.AddFlattenOrders(date, closeTime, sameDayOnly: true);
         }
 
         /// <summary>Turns what happened in the account into the report's rows.</summary>
