@@ -237,6 +237,36 @@ public sealed class RuleSearchHoldingTests : IDisposable
             return bars;
         });
 
+    /// <summary>
+    /// Noise with days that move inside: every symbol-day wanders from its open to its close in 78 five-minute bars, with
+    /// the volume up and down, so the minute blocks (RSI, VWAP, the opening range, a volume surge) answer on some bars.
+    /// </summary>
+    private static Market Choppy(int salt) => Build(
+        (s, d, previous) =>
+        {
+            var open = previous * (decimal)(1 + 0.01 * Noise(s, d, salt));
+            return (open, open * (decimal)(1 + 0.02 * Noise(s, d, salt + 1)));
+        },
+        (symbol, date, open, close, s) =>
+        {
+            const int count = 78;
+            var bars = new List<MinuteBar>(count);
+            var previous = open;
+            var day = date.DayNumber;
+            for (var i = 0; i < count; i++)
+            {
+                var drift = open + (close - open) * (i + 1) / count;
+                var next = i == count - 1 ? close : Tick(drift * (decimal)(1 + 0.006 * Noise(s, day * 100 + i, salt + 2)));
+                var high = Tick(Math.Max(previous, next) * (decimal)(1 + 0.002 * Math.Abs(Noise(s, day * 100 + i, salt + 3))));
+                var low = Tick(Math.Min(previous, next) * (decimal)(1 - 0.002 * Math.Abs(Noise(s, day * 100 + i, salt + 4))));
+                var volume = 20_000L + (long)(30_000 * (1 + Noise(s, day * 100 + i, salt + 5)));
+                bars.Add(new MinuteBar(symbol, date, new TimeOnly(9, 0).AddMinutes(5 * i), previous, Math.Max(high, Math.Max(previous, next)), Math.Min(low, Math.Min(previous, next)), next, volume));
+                previous = next;
+            }
+
+            return bars;
+        });
+
     // ---- the method ----
 
     [Fact]
@@ -313,6 +343,53 @@ public sealed class RuleSearchHoldingTests : IDisposable
         Assert.True(rest.BacktestsReused > 0);
         Assert.Equal(SearchReportWriter.FormatRanking(whole), SearchReportWriter.FormatRanking(outcome));
         Assert.Equal(SearchReportWriter.FormatRecipe(whole, Stamp()), SearchReportWriter.FormatRecipe(outcome, Stamp()));
+    }
+
+    [Fact]
+    public async Task WithTheFastInterpreter_EveryBacktestOfTheSearch_IsTheReferenceInterpreters_ToTheByte()
+    {
+        // Issue #129: with a holding the search now runs the fast interpreter (FastBlockRule) and skips the bars on which
+        // it surely makes no signal. Every backtest it saves, the ranking and the recipe must be what the reference
+        // interpreter (BlockRule, on every bar) gives.
+        var markets = new[] { Choppy(41), NDays() };
+        for (var m = 0; m < markets.Length; m++)
+        {
+            var market = markets[m];
+            var settings = Settings(seed: 9) with { Population = 16, Generations = 3 };
+            var fingerprint = new RuleSearch(market.Minutes, market.Watchlist, Backtest(), settings, dailyBars: market.Daily).Fingerprint();
+            async Task<(SearchOutcome Outcome, string Backtests)> Run(bool screen, string name)
+            {
+                var path = Path.Combine(_root, name, SearchCheckpoint.FileName);
+                var checkpoint = SearchCheckpoint.Create(path, fingerprint);
+                var outcome = await new RuleSearch(market.Minutes, market.Watchlist, Backtest(), settings with { ScreenEntries = screen }, checkpoint, dailyBars: market.Daily)
+                    .RunAsync(null, Ct);
+                checkpoint.Save();
+                using var saved = JsonDocument.Parse(await File.ReadAllTextAsync(path, Ct));
+                var entries = saved.RootElement.GetProperty("Entries").EnumerateArray()
+                    .Select(e => e.GetRawText())
+                    .Order(StringComparer.Ordinal)
+                    .ToList();
+                return (outcome, string.Join("\n", entries));
+            }
+
+            var fast = await Run(screen: true, $"fast-{m}");
+            var reference = await Run(screen: false, $"reference-{m}");
+
+            Assert.Equal(reference.Backtests, fast.Backtests);
+            Assert.Equal(SearchReportWriter.FormatRanking(reference.Outcome), SearchReportWriter.FormatRanking(fast.Outcome));
+            Assert.Equal(SearchReportWriter.FormatRecipe(reference.Outcome, Stamp()), SearchReportWriter.FormatRecipe(fast.Outcome, Stamp()));
+
+            // The comparison is not empty: many backtests, among them minute-engine ones that held, same-day and over night.
+            var backtests = fast.Backtests.Split('\n').Select(e => JsonDocument.Parse(e).RootElement).ToList();
+            var held = backtests
+                .Where(e => e.GetProperty("Result").GetProperty("Engine").GetString() == "minute" && e.GetProperty("Result").GetProperty("HoldingIntervals").GetInt32() > 0)
+                .Select(e => e.GetProperty("Candidate").GetString()!)
+                .ToList();
+            TestContext.Current.TestOutputHelper?.WriteLine($"market {m}: {backtests.Count} backtests, {held.Count} minute-engine ones with a holding");
+            Assert.True(backtests.Count >= 40, $"only {backtests.Count} backtests compared");
+            Assert.Contains(held, c => c.EndsWith("|holding=same-day", StringComparison.Ordinal) || !c.Contains("|holding=", StringComparison.Ordinal));
+            Assert.Contains(held, c => c.Contains("|holding=days", StringComparison.Ordinal) || c.Contains("|holding=open", StringComparison.Ordinal) || c.Contains("|holding=rebalance", StringComparison.Ordinal));
+        }
     }
 
     [Fact]

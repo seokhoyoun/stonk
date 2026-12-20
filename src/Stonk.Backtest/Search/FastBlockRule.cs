@@ -23,6 +23,14 @@ namespace Stonk.Backtest.Search;
 /// rule, which writes the sell.</item>
 /// </list>
 ///
+/// <para>With a holding (recipe format 3, docs/holding-period.md 4) it reads only the minute entry blocks: a daily
+/// block gives the same answer on every bar of a day, so the combination can turn true only on a bar on which its
+/// minute blocks turn true, and it is the reference rule that then asks the daily blocks, the withheld previous close,
+/// the target positions and the rebalance day. A combination of daily blocks only can buy only on its buy bar, and a
+/// multi-day holding is sold only on its decision bar: on every other bar the answer is "no signal" without the
+/// reference rule, and for a held symbol without a context (<see cref="IHeldScreen"/>). Issue #129: the holding
+/// search ran the reference rule, which reads the whole day again, on every bar of every candidate.</para>
+///
 /// So every signal it hands over is one the reference rule made itself, to the
 /// byte. Its own work is only "no signal" on the bars where its figures say the
 /// reference would make none, and every figure is the reference block's own
@@ -32,7 +40,7 @@ namespace Stonk.Backtest.Search;
 /// The server never runs it: the worker runs <see cref="BlockRule"/> (one call per
 /// symbol per minute, where simple matters more than fast).
 /// </summary>
-public sealed class FastBlockRule : ITradingStrategy, IFlatScreen
+public sealed class FastBlockRule : ITradingStrategy, IFlatScreen, IHeldScreen
 {
     private static readonly Task<TradeSignal?> NoSignal = Task.FromResult<TradeSignal?>(null);
 
@@ -42,14 +50,25 @@ public sealed class FastBlockRule : ITradingStrategy, IFlatScreen
     private readonly TimeOnly _marketOpen;
     private readonly Dictionary<string, SymbolDay> _days = new(StringComparer.Ordinal);
 
+    // With a holding: a combination of daily blocks only buys on this bar alone (BlockRule.Enter), else null.
+    private readonly TimeOnly? _dailyOnlyBuyBar;
+
+    // With a multi-day holding: what is held is sold only on the decision bar (BlockRule.ExitMultiDay).
+    private readonly bool _multiDay;
+
     private FastBlockRule(BlockRule rule, Func<EntryFigure>[] newEntries, ExitTest[] exits, string entryKey)
     {
         _rule = rule;
         _newEntries = newEntries;
         _exits = exits;
         _marketOpen = rule.Settings.MarketOpen;
+        _multiDay = rule.Holding is { IsMultiDay: true };
+        _dailyOnlyBuyBar = rule.Holding is not null && !rule.HasMinuteEntry ? rule.BuyBar ?? TimeOnly.MaxValue : null;
         EntryKey = entryKey;
     }
+
+    /// <summary>True when a daily-only combination may buy on a bar that starts at <paramref name="time"/>.</summary>
+    private bool IsDailyOnlyBuyBar(TimeOnly time) => _dailyOnlyBuyBar is { } buyBar && time == buyBar;
 
     /// <summary>The reference rule it stands for.</summary>
     public BlockRule Reference => _rule;
@@ -69,12 +88,21 @@ public sealed class FastBlockRule : ITradingStrategy, IFlatScreen
     public static FastBlockRule? TryCreate(BlockRule rule)
     {
         ArgumentNullException.ThrowIfNull(rule);
-        var entries = new Func<EntryFigure>[rule.Entries.Count];
+
+        // With a holding the daily blocks are left to the reference rule (see the class remarks); without one there are none.
+        var minuteEntries = rule.Entries.Where(e => rule.Holding is null || e is not DailyEntryBlock).ToList();
+        var entries = new Func<EntryFigure>[minuteEntries.Count];
         var key = new StringBuilder("open=").Append(rule.Settings.MarketOpen.Ticks);
+        if (rule.Holding is not null && !rule.HasMinuteEntry)
+        {
+            // Daily blocks only: MayEnter reads the buy bar alone.
+            key.Append("&buy=").Append(rule.BuyBar?.Ticks.ToString(CultureInfo.InvariantCulture) ?? "none");
+        }
+
         for (var i = 0; i < entries.Length; i++)
         {
             // Every number a figure reads goes into the key, so equal keys are equal figures.
-            (Func<EntryFigure>? figure, string what) = rule.Entries[i] switch
+            (Func<EntryFigure>? figure, string what) = minuteEntries[i] switch
             {
                 OpeningRangeBreakoutBlock b => (() => new BreakoutFigure(b.RangeEnd), Key("orb", b.RangeEnd.Ticks)),
                 OversoldReboundBlock b => (() => new ReboundFigure(b.DropPercent, b.ReboundPercent), Key("rebound", b.DropPercent, b.ReboundPercent)),
@@ -133,8 +161,21 @@ public sealed class FastBlockRule : ITradingStrategy, IFlatScreen
         var day = CatchUp(last.Symbol, bars, previousClose);
         return last.Time >= _marketOpen
             && last.Close > 0m
-            && day.AllTrueNow && (day.Count == 1 || !day.AllTrueBefore);
+            && (_dailyOnlyBuyBar is null ? TurnedTrue(day) : IsDailyOnlyBuyBar(last.Time));
     }
+
+    /// <summary>
+    /// Holding, with a multi-day holding: nothing is sold off the decision bar (BlockRule.ExitMultiDay), so the engine
+    /// need not build a context. The figures catch up on the skipped bars at the next call.
+    /// </summary>
+    public bool KeepsWithoutSignal(IReadOnlyList<MinuteBar> bars)
+    {
+        ArgumentNullException.ThrowIfNull(bars);
+        return _multiDay && !(_rule.DecisionBar is { } decision && bars[^1].Time == decision);
+    }
+
+    /// <summary>The (minute) entry blocks are all true on the last bar read and were not all true on the bar before it.</summary>
+    private static bool TurnedTrue(SymbolDay day) => day.AllTrueNow && (day.Count == 1 || !day.AllTrueBefore);
 
     public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default)
     {
@@ -143,6 +184,14 @@ public sealed class FastBlockRule : ITradingStrategy, IFlatScreen
 
         if (context.Position is { Quantity: > 0 } held)
         {
+            if (_multiDay)
+            {
+                // BlockRule.ExitMultiDay: nothing is sold off the decision bar; on it the reference rule decides.
+                return _rule.DecisionBar is { } decision && context.LastBar.Time == decision
+                    ? _rule.EvaluateAsync(context, cancellationToken)
+                    : NoSignal;
+            }
+
             // BlockRule.Exit: the first exit that answers sells. None answers: no signal.
             foreach (var exit in _exits)
             {
@@ -162,8 +211,8 @@ public sealed class FastBlockRule : ITradingStrategy, IFlatScreen
         }
 
         // The last bar is at or after the open, so it is the last of the day's bars the figures read.
-        var turnedTrue = day.AllTrueNow && (day.Count == 1 || !day.AllTrueBefore);
-        return turnedTrue ? _rule.EvaluateAsync(context, cancellationToken) : NoSignal;
+        var mayBuy = _dailyOnlyBuyBar is null ? TurnedTrue(day) : IsDailyOnlyBuyBar(context.LastBar.Time);
+        return mayBuy ? _rule.EvaluateAsync(context, cancellationToken) : NoSignal;
     }
 
     /// <summary>

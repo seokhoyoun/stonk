@@ -33,6 +33,21 @@ public interface IFlatScreen
     bool MayEnter(IReadOnlyList<MinuteBar> bars, decimal? previousClose);
 }
 
+/// <summary>
+/// A rule that can tell, from a symbol's bars alone, that it makes no signal on a bar while the symbol is held: the
+/// search's fast block interpreter with a multi-day holding, which sells only on its decision bar
+/// (<see cref="Search.FastBlockRule"/>, issue #129). The engine then moves on without building the balance and the
+/// context. As with <see cref="IFlatScreen"/>, the answer must be the rule's own, or results change (tests compare).
+/// </summary>
+public interface IHeldScreen
+{
+    /// <summary>
+    /// <c>true</c> when the rule surely makes no signal on the last of <paramref name="bars"/> for a symbol it holds.
+    /// </summary>
+    /// <param name="bars">The symbol's bars of the day so far, the last one just closed.</param>
+    bool KeepsWithoutSignal(IReadOnlyList<MinuteBar> bars);
+}
+
 public static class FlatScreen
 {
     /// <summary>

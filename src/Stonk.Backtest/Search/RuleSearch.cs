@@ -664,6 +664,8 @@ public sealed class RuleSearch
     // stretch, and the result of a backtest without a signal on each stretch (docs/rule-blocks.md 5.2).
     private readonly ConcurrentDictionary<(IMinuteBarSource Source, DateOnly From, DateOnly To, string Entry), Lazy<TimeOnly?>> _entryCloses = new();
     private readonly ConcurrentDictionary<(IMinuteBarSource Source, DateOnly From, DateOnly To), Lazy<Task<BacktestResult>>> _noSignalResults = new();
+    // Backtest time per structure so far, for starting the longest first (it changes the order, never a result).
+    private readonly ConcurrentDictionary<string, (double Seconds, int Count)> _costs = new(StringComparer.Ordinal);
     private int _skippedWithoutSignal;
     private int _backtestsRun;
     private int _reused;
@@ -1024,6 +1026,7 @@ public sealed class RuleSearch
                 SearchEventKind.FoldCheckStarted, fold.Number, null, 0,
                 $"접기 {fold.Number}/{folds.Count}: 확인 기간 {Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)"));
             var checkSource = new DateLimitedMinuteBarSource(_source, rankingEnd);
+            var checkMeter = CpuMeter.Start();
             var checks = await EvaluateAllAsync(kept.Select(k => k.Genome).ToList(), checkSource, fold.CheckFrom, fold.CheckTo, cancellationToken)
                 .ConfigureAwait(false);
             _checkpoint?.Save();
@@ -1058,7 +1061,8 @@ public sealed class RuleSearch
 
             _checkpoint?.Save();
 
-            progress?.Invoke(new SearchEvent(SearchEventKind.FoldCheckFinished, fold.Number, null, 0, $"접기 {fold.Number}/{folds.Count}: 확인 끝"));
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldCheckFinished, fold.Number, null, 0, $"접기 {fold.Number}/{folds.Count}: 확인 끝" + checkMeter.Stop().Describe(_settings.Threads)));
         }
 
         // The trial ledger (docs/rule-blocks.md 3.1): every candidate tried on these days by any
@@ -1340,8 +1344,10 @@ public sealed class RuleSearch
             }
 
             var started = _clock.GetTimestamp();
+            var meter = CpuMeter.Start();
             var fresh = population.Where(g => !evaluated.ContainsKey(g.Key)).DistinctBy(g => g.Key).ToList();
             var results = await EvaluateAllAsync(fresh, searchSource, fold.SearchFrom, fold.SearchTo, cancellationToken).ConfigureAwait(false);
+            var used = meter.Stop();
             // A structure's leader among the candidates that could go on to the check rising
             // (or a structure getting its first such candidate) is progress too.
             var structureRose = false;
@@ -1385,7 +1391,8 @@ public sealed class RuleSearch
                 string.Create(
                     CultureInfo.InvariantCulture,
                     $"접기 {fold.Number}/{foldCount} {space.Name} 세대 {generation}/{_settings.Generations}: " +
-                    $"시도 {evaluated.Count}개{StructuresText(evaluated)}, 찾는 기간의 1등 {leader.Result.TotalReturnRate:P2} (거래 {leader.Result.Trades}번){LeaderText(leader)}")));
+                    $"시도 {evaluated.Count}개{StructuresText(evaluated)}, 찾는 기간의 1등 {leader.Result.TotalReturnRate:P2} (거래 {leader.Result.Trades}번){LeaderText(leader)}") +
+                used.Describe(_settings.Threads)));
 
             if (generation == _settings.Generations)
             {
@@ -1520,14 +1527,20 @@ public sealed class RuleSearch
             }
         }
 
+        // The longest first, so the last backtests of a batch do not run alone while the other threads wait
+        // (issue #129). Each result goes to its own place, so the order changes the time only.
+        var ordered = LongestFirst(genomes, toRun);
         var options = new ParallelOptions { MaxDegreeOfParallelism = _settings.Threads, CancellationToken = cancellationToken };
         try
         {
-            await Parallel.ForEachAsync(toRun, options, async (i, ct) =>
+            await Parallel.ForEachAsync(ordered, options, async (i, ct) =>
             {
+                var started = Stopwatch.GetTimestamp();
                 var (result, synthetic) = await EvaluateAsync(genomes[i], source, from, to, ct).ConfigureAwait(false);
                 results[i] = result;
                 _checkpoint?.Add(genomes[i].Key, result, synthetic);
+                var seconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
+                _costs.AddOrUpdate(genomes[i].Structure, (seconds, 1), (_, c) => (c.Seconds + seconds, c.Count + 1));
             }).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -1539,6 +1552,35 @@ public sealed class RuleSearch
 
         return results;
     }
+
+    /// <summary>
+    /// <paramref name="toRun"/> in the order to start them: structures not timed yet first (minute-engine ones before
+    /// fast daily-engine ones), then the rest by their structure's mean time so far, longest first; ties keep their order.
+    /// </summary>
+    private List<int> LongestFirst(IReadOnlyList<Genome> genomes, List<int> toRun)
+    {
+        if (toRun.Count < 2 || _settings.Threads < 2)
+        {
+            return toRun;
+        }
+
+        return toRun
+            .Select((index, position) =>
+            {
+                var genome = genomes[index];
+                var known = _costs.TryGetValue(genome.Structure, out var cost) && cost.Count > 0;
+                return (index, position, known, mean: known ? cost.Seconds / cost.Count : 0.0, minute: !RunsOnDailyEngine(genome));
+            })
+            .OrderBy(c => c.known)
+            .ThenByDescending(c => c.known ? 0 : c.minute ? 1 : 0)
+            .ThenByDescending(c => c.mean)
+            .ThenBy(c => c.position)
+            .Select(c => c.index)
+            .ToList();
+    }
+
+    private bool RunsOnDailyEngine(Genome genome) =>
+        _settings.Holding && _dailyBars is not null && genome.IsValid && DailyBacktest.WhyNot(genome.CreateRule(_ruleSettings)) is null;
 
     /// <summary>One candidate on one stretch of days: an ordinary backtest, nothing calculated twice.</summary>
     private async Task<(PartResult Result, bool Synthetic)> EvaluateAsync(
@@ -1631,4 +1673,28 @@ public sealed class RuleSearch
     private static string Day(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     private sealed record Scored(Genome Genome, PartResult Result, decimal Score);
+
+    /// <summary>
+    /// The wall time and the process's CPU time of one batch of backtests, for the log line (issue #129): CPU time over
+    /// wall time is how many cores the batch really kept busy. It is never part of a result.
+    /// </summary>
+    private readonly record struct CpuMeter(long StartedAt, TimeSpan CpuAtStart)
+    {
+        public static CpuMeter Start() => new(Stopwatch.GetTimestamp(), Environment.CpuUsage.TotalTime);
+
+        public CpuUse Stop() => new(Stopwatch.GetElapsedTime(StartedAt), Environment.CpuUsage.TotalTime - CpuAtStart);
+    }
+
+    private readonly record struct CpuUse(TimeSpan Wall, TimeSpan Cpu)
+    {
+        /// <summary>
+        /// <c> · 벽시계 12.3초, CPU 45.6초, 실효 코어 3.7/4</c>. A batch of well under a second (taken from a saved state)
+        /// shows no core figure.
+        /// </summary>
+        public string Describe(int threads) => string.Create(
+            CultureInfo.InvariantCulture,
+            $" · 벽시계 {Wall.TotalSeconds:0.0}초, CPU {Cpu.TotalSeconds:0.0}초, 실효 코어 ") +
+            (Wall.TotalSeconds < 0.5 ? "-" : string.Create(CultureInfo.InvariantCulture, $"{Cpu.TotalSeconds / Wall.TotalSeconds:0.0}")) +
+            string.Create(CultureInfo.InvariantCulture, $"/{threads}");
+    }
 }

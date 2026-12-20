@@ -574,8 +574,11 @@ public static partial class BacktestCommandLine
         var loading = System.Diagnostics.Stopwatch.StartNew();
         var bars = PreloadedMinuteBarSource.Load(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), from, to);
         var frozen = FrozenWatchlist.Freeze(watchlist, bars);
+        // The managed heap after loading (a full collection first): the bars are held as struct arrays (issue #129).
+        var heapMb = GC.GetTotalMemory(forceFullCollection: true) / (1024.0 * 1024.0);
         output.WriteLine(
-            $"시세를 메모리에 올렸습니다: 파일 {bars.FileCount.ToString(Invariant)}개, 봉 {bars.BarCount.ToString(Invariant)}개 " +
+            $"시세를 메모리에 올렸습니다: 파일 {bars.FileCount.ToString(Invariant)}개 (구조체 배열 {bars.PackedFileCount.ToString(Invariant)}개), " +
+            $"봉 {bars.BarCount.ToString(Invariant)}개, 힙 {heapMb.ToString("0", Invariant)}MB " +
             $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개 " +
             (threadsGiven ? "(--threads)." : $"({cpu.Reason}. 다르게 하려면 --threads)."));
         output.WriteLine($"감시 종목: {frozen.Describe()}");
