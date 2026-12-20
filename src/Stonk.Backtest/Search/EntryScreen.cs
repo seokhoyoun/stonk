@@ -33,8 +33,6 @@ public static class EntryScreen
     /// </summary>
     public static ITradingStrategy Wrap(ITradingStrategy rule) => rule switch
     {
-        // A format 3 holding (docs/holding-period.md 4.1) is not what the fast interpreter does: the reference one runs it.
-        BlockRule { Holding: not null } => rule,
         BlockRule blocks => FastBlockRule.TryCreate(blocks) ?? rule,
         OpeningRangeBreakoutRule breakout => new Screened(
             breakout, () => new BreakoutDay(breakout.RangeEnd), Key("orb", breakout.Settings.MarketOpen.Ticks, breakout.RangeEnd.Ticks)),

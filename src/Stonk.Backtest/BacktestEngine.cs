@@ -220,6 +220,9 @@ public sealed class BacktestEngine
         // A rule that can say "no signal" for a symbol not held without a context (the search's).
         private readonly IFlatScreen? _screen;
 
+        // A rule that can say "no signal" for a symbol it holds without a context (the search's, multi-day holdings).
+        private readonly IHeldScreen? _heldScreen;
+
         // Whether anything is held; null after a fill until asked again. Holdings change only by fills.
         private bool? _holding;
 
@@ -239,6 +242,7 @@ public sealed class BacktestEngine
             _settings = settings;
             _strategy = strategy;
             _screen = strategy as IFlatScreen;
+            _heldScreen = strategy as IHeldScreen;
             _session = settings.Risk.MarketSession;
             _zone = MarketTimeZone.Resolve(_session.TimeZoneId);
 
@@ -428,12 +432,16 @@ public sealed class BacktestEngine
 
                     var session = sessions[symbol];
 
-                    // Not held and the rule surely says nothing on this bar: skip the context.
-                    if (_screen is not null
-                        && _account.QuantityOf(session.Bars[^1].Symbol) == 0
-                        && _screen.CannotEnter(session.Bars, session.PreviousClose))
+                    // Not held (or held) and the rule surely says nothing on this bar: skip the context.
+                    if (_screen is not null || _heldScreen is not null)
                     {
-                        continue;
+                        var isHeld = _account.QuantityOf(session.Bars[^1].Symbol) != 0;
+                        if (isHeld
+                            ? _heldScreen is not null && _heldScreen.KeepsWithoutSignal(session.Bars)
+                            : _screen is not null && _screen.CannotEnter(session.Bars, session.PreviousClose))
+                        {
+                            continue;
+                        }
                     }
 
                     var currentBalance = balance ??= Balance();

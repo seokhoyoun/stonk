@@ -373,6 +373,42 @@ public sealed class FastBlockRuleTests
         Assert.Same(unknown, EntryScreen.Wrap(unknown));
     }
 
+    [Fact]
+    public void WithAHolding_TheWrapperGivesTheFastInterpreter_WhichSkipsOnlyTheBarsTheReferenceSkips()
+    {
+        // Issue #129: a format 3 combination gets the fast interpreter too; its daily blocks are left to the reference.
+        var ruleSettings = RuleSettings.FromRisk(new RiskConfig());
+        var minute = new RsiReboundBlock(5, 45m);
+        var daily = new MomentumBlock(20, 1m);
+        BlockRule Rule(HoldingStyle kind, params EntryBlock[] entries) => new(
+            entries,
+            new HoldingSetting(kind, new Dictionary<string, decimal> { ["decisionMinute"] = 10, ["targetPositions"] = 3, ["maxHoldDays"] = 5 }.Where(n => kind != HoldingStyle.SameDay || n.Key != "maxHoldDays").ToDictionary()),
+            kind == HoldingStyle.SameDay ? new Dictionary<string, decimal> { ["exitByMinute"] = 300 } : new Dictionary<string, decimal>(),
+            [],
+            ruleSettings);
+
+        var days = Rule(HoldingStyle.Days, minute, daily);
+        var fast = Assert.IsType<FastBlockRule>(EntryScreen.Wrap(days));
+        Assert.Same(days, fast.Reference);
+
+        // The entry key reads the minute block only (the daily one is the same on every bar of a day) ...
+        Assert.Equal(FastBlockRule.TryCreate(Rule(HoldingStyle.Days, minute))!.EntryKey, fast.EntryKey);
+
+        // ... and a daily-only combination's reads its buy bar (decision minute + 2).
+        var dailyOnly = FastBlockRule.TryCreate(Rule(HoldingStyle.Days, daily))!;
+        Assert.Contains("buy=", dailyOnly.EntryKey, StringComparison.Ordinal);
+        var open = ruleSettings.MarketOpen;
+        var bar = (int minutes) => new List<MinuteBar> { new(A, Wednesday, open.AddMinutes(minutes), 100m, 100m, 100m, 100m, 1) };
+        Assert.True(dailyOnly.MayEnter(bar(12), 100m));
+        Assert.False(dailyOnly.MayEnter(bar(11), 100m));
+
+        // Held over night: only the decision bar can sell. Same-day: every bar may (the exits read the price).
+        Assert.False(fast.KeepsWithoutSignal(bar(10)));
+        Assert.True(fast.KeepsWithoutSignal(bar(11)));
+        Assert.True(fast.KeepsWithoutSignal(bar(200)));
+        Assert.False(FastBlockRule.TryCreate(Rule(HoldingStyle.SameDay, minute))!.KeepsWithoutSignal(bar(11)));
+    }
+
     // ---- entry signals counted first (step 8) ----
 
     /// <summary>The fast interpreter, hidden behind a plain rule: the engine cannot skip a bar with it.</summary>
