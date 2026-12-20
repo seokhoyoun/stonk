@@ -93,7 +93,7 @@ symbol,date,previous_date,previous_close,base_price,factor,share_ratio,cash_divi
 | `pay-date-missing` | 배당금 지급 예정일 미기재. 엔진이 `배당락일 + 30일` 대체 |
 | `revised-amount` | `[기재정정]`으로 주당 배당금 또는 배당기준일이 바뀜 |
 | `differential-dividend` | 차등배당(`해당`). `review`와 함께 붙음 |
-| `ex-date-estimated` | 배당기준일이 받아 둔 거래일 달력 뒤라 평일 규칙으로 배당락일을 어림함 |
+| `ex-date-estimated` | 배당기준일에서 배당락일까지 거친 평일 중 받아 둔 거래일 달력이 모르는 날이 있어(달력 앞·뒤나 받지 않은 기간) 평일·고정 공휴일 규칙으로 배당락일을 어림함 |
 | `review` | 사람이 보고 나서 믿을 줄. `relisting`, `other`, 차등배당, 그리고 위의 이상 표시가 있는 줄 |
 
 읽는 쪽은 모르는 표시를 받아야 합니다 (뒤의 판이 표시를 더할 수 있습니다). 종류는 모르는 값이면 표 전체를 거절합니다.

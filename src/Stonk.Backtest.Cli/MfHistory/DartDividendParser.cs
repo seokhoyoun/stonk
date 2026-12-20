@@ -61,17 +61,25 @@ public static partial class DartDividendParser
         !string.IsNullOrWhiteSpace(reportName) && reportName.Contains("기재정정", StringComparison.Ordinal);
 
     /// <summary>Parses a raw <c>document.xml</c> ZIP byte array.</summary>
-    public static ParsedDividendFiling? ParseZip(byte[] zipBytes, out string? error)
+    public static ParsedDividendFiling? ParseZip(byte[] zipBytes, out string? error) =>
+        ParseZip(zipBytes, out error, out _);
+
+    /// <summary>
+    /// Parses a raw <c>document.xml</c> ZIP byte array; <paramref name="encoding"/> says how the chosen document was
+    /// read (<c>declared → read</c>, e.g. <c>euc-kr → utf-8</c>), so a report can count documents by encoding (stonk#89).
+    /// </summary>
+    public static ParsedDividendFiling? ParseZip(byte[] zipBytes, out string? error, out string? encoding)
     {
         ArgumentNullException.ThrowIfNull(zipBytes);
         error = null;
+        encoding = null;
         if (zipBytes.Length < 4 || zipBytes[0] != (byte)'P' || zipBytes[1] != (byte)'K')
         {
             error = "ZIP 형식이 아닙니다.";
             return null;
         }
 
-        List<(string Name, string Content)> docs = [];
+        List<(string Name, string Content, string Encoding)> docs = [];
         try
         {
             using var stream = new MemoryStream(zipBytes, writable: false);
@@ -94,14 +102,15 @@ public static partial class DartDividendParser
                 using var entryStream = entry.Open();
                 using var buffer = new MemoryStream();
                 entryStream.CopyTo(buffer);
-                var text = DecodeText(buffer.ToArray(), out var encError);
+                var text = DecodeText(buffer.ToArray(), out var encError, out var encodingNote);
                 if (text is null)
                 {
                     error ??= encError;
+                    encoding ??= encodingNote;
                     continue;
                 }
 
-                docs.Add((entry.FullName, text));
+                docs.Add((entry.FullName, text, encodingNote));
             }
         }
         catch (InvalidDataException ex)
@@ -125,6 +134,7 @@ public static partial class DartDividendParser
             chosen = docs.OrderByDescending(d => d.Content.Length).First();
         }
 
+        encoding = chosen.Encoding;
         return ParseDocument(chosen.Content, out error);
     }
 
@@ -148,6 +158,16 @@ public static partial class DartDividendParser
         // In [기재정정] filings, the first table(s) are the correction header (정정전/정정후) and the revised main
         // disclosure table appears afterward. Pick the last non-correction table that contains dividend fields.
         var mainTable = SelectMainDividendTable(tables);
+        if (mainTable is null || !HasRecordDateAndAmount(mainTable))
+        {
+            // No single table holds both the record date and the amount: try every row of the document as one table.
+            var whole = SelectWholeDocumentRows(documentText);
+            if (whole is not null && (mainTable is null || HasRecordDateAndAmount(whole)))
+            {
+                mainTable = whole;
+            }
+        }
+
         if (mainTable is null)
         {
             error = "배당 결정 항목 표를 찾지 못했습니다.";
@@ -311,38 +331,13 @@ public static partial class DartDividendParser
 
         foreach (var table in tables)
         {
-            var flat = string.Join(" ", table.SelectMany(r => r));
             // Skip [기재정정] correction summary tables (they list 정정전/정정후 side-by-side).
             if (IsCorrectionSummaryTable(table))
             {
                 continue;
             }
 
-            var score = 0;
-            if (flat.Contains("배당기준일", StringComparison.Ordinal))
-            {
-                score += 4;
-            }
-
-            if (flat.Contains("1주당 배당금", StringComparison.Ordinal) || flat.Contains("1주당배당금", StringComparison.Ordinal) || flat.Contains("주당 배당금", StringComparison.Ordinal))
-            {
-                score += 4;
-            }
-
-            if (flat.Contains("배당구분", StringComparison.Ordinal))
-            {
-                score += 2;
-            }
-
-            if (flat.Contains("배당종류", StringComparison.Ordinal))
-            {
-                score += 2;
-            }
-
-            if (flat.Contains("지급", StringComparison.Ordinal))
-            {
-                score += 1;
-            }
+            var score = ScoreDividendTable(table);
 
             // Use >= so if the same table appears after a correction preamble, the later (revised) table wins.
             if (score >= 4 && score >= bestScore)
@@ -353,6 +348,63 @@ public static partial class DartDividendParser
         }
 
         return best;
+    }
+
+    /// <summary>
+    /// How much a table looks like the dividend decision table. Labels are compared without spaces and punctuation,
+    /// so "배당 기준일", "1 주당 배당금" or a label broken by a line tag still count.
+    /// </summary>
+    private static int ScoreDividendTable(List<List<string>> table)
+    {
+        var flat = CompactLabel(string.Concat(table.SelectMany(r => r)));
+        var score = 0;
+        if (flat.Contains("배당기준일", StringComparison.Ordinal))
+        {
+            score += 4;
+        }
+
+        if (flat.Contains("주당배당금", StringComparison.Ordinal))
+        {
+            score += 4;
+        }
+
+        if (flat.Contains("배당구분", StringComparison.Ordinal))
+        {
+            score += 2;
+        }
+
+        if (flat.Contains("배당종류", StringComparison.Ordinal))
+        {
+            score += 2;
+        }
+
+        if (flat.Contains("지급", StringComparison.Ordinal))
+        {
+            score += 1;
+        }
+
+        return score;
+    }
+
+    private static bool HasRecordDateAndAmount(List<List<string>> table)
+    {
+        var flat = CompactLabel(string.Concat(table.SelectMany(r => r)));
+        return flat.Contains("배당기준일", StringComparison.Ordinal) && flat.Contains("주당배당금", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// When no single table holds the dividend fields (a layout that nests the items in tables inside a table), every
+    /// row of the document, [기재정정] summary tables left out, read as one table.
+    /// </summary>
+    private static List<List<string>>? SelectWholeDocumentRows(string documentText)
+    {
+        var withoutCorrections = TableRegex().Replace(documentText, m =>
+        {
+            var rows = ExtractRows(m.Value);
+            return rows.Count > 0 && IsCorrectionSummaryTable(rows) ? string.Empty : m.Value;
+        });
+        var all = ExtractRows(withoutCorrections);
+        return all.Count > 0 && ScoreDividendTable(all) >= 4 ? all : null;
     }
 
     private static bool IsCorrectionSummaryTable(List<List<string>> table)
@@ -602,48 +654,85 @@ public static partial class DartDividendParser
         return null;
     }
 
-    private static string? DecodeText(byte[] bytes, out string? error)
+    /// <summary>
+    /// Reads a document's bytes. Bytes that are valid UTF-8 and not plain ASCII are UTF-8 whatever the document
+    /// declares: a cp949 Korean text is practically never valid UTF-8, and DART's newer documents declare euc-kr
+    /// while being UTF-8, which read as cp949 lose every Korean label (stonk#89). Otherwise the declared encoding
+    /// (Korean names as cp949), and cp949 under a utf-8 declaration (stonk#121). <paramref name="encoding"/> is
+    /// <c>declared → read</c>.
+    /// </summary>
+    internal static string? DecodeText(byte[] bytes, out string? error, out string encoding)
     {
         error = null;
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
         {
+            encoding = "bom → utf-8";
             return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
         }
 
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
         {
+            encoding = "bom → utf-16le";
             return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
         }
 
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
         {
+            encoding = "bom → utf-16be";
             return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
         }
 
-        // Check XML/HTML encoding declaration in ASCII head.
+        // The XML/HTML encoding declaration in the ASCII head.
         var headLen = Math.Min(bytes.Length, 512);
         var head = Encoding.ASCII.GetString(bytes, 0, headLen);
         var encMatch = EncodingDeclRegex().Match(head);
-        if (encMatch.Success)
-        {
-            var name = encMatch.Groups[1].Value.Trim();
-            if (!name.Equals("utf-8", StringComparison.OrdinalIgnoreCase)
-                && !name.Equals("utf8", StringComparison.OrdinalIgnoreCase))
-            {
-                var encoding = EncodingNamed(name);
-                if (encoding is null)
-                {
-                    error = $"지원하지 않는 인코딩 '{name}' 입니다.";
-                    return null;
-                }
+        var declared = encMatch.Success ? encMatch.Groups[1].Value.Trim().ToLowerInvariant() : "(없음)";
 
-                return encoding.GetString(bytes);
-            }
+        var utf8 = TryStrictUtf8(bytes, out var hasNonAscii);
+        if (utf8 is not null && hasNonAscii)
+        {
+            encoding = $"{declared} → utf-8";
+            return utf8;
         }
 
-        // No declaration or a utf-8 one: UTF-8 when the bytes are valid UTF-8, cp949 otherwise (DART's older
-        // documents declare utf-8 and are cp949, stonk#121).
-        return DartOldParser.DecodeText(bytes);
+        if (encMatch.Success && declared is not ("utf-8" or "utf8"))
+        {
+            var named = EncodingNamed(declared);
+            if (named is null)
+            {
+                encoding = $"{declared} → ?";
+                error = $"지원하지 않는 인코딩 '{encMatch.Groups[1].Value.Trim()}' 입니다.";
+                return null;
+            }
+
+            encoding = $"{declared} → {(ReferenceEquals(named, DartOldParser.Cp949) ? "cp949" : named.WebName)}";
+            return named.GetString(bytes);
+        }
+
+        // No declaration or a utf-8 one: plain ASCII as it is, cp949 when the bytes are not UTF-8 (stonk#121).
+        if (utf8 is not null)
+        {
+            encoding = $"{declared} → utf-8";
+            return utf8;
+        }
+
+        encoding = $"{declared} → cp949";
+        return DartOldParser.Cp949.GetString(bytes);
+    }
+
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private static string? TryStrictUtf8(byte[] bytes, out bool hasNonAscii)
+    {
+        hasNonAscii = bytes.Any(b => b >= 0x80);
+        try
+        {
+            return StrictUtf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

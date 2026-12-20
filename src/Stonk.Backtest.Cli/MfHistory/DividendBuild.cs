@@ -5,92 +5,112 @@ using Stonk.Core.MarketData;
 
 namespace Stonk.Backtest.Cli.MfHistory;
 
+/// <summary>
+/// The KRX days the research PC knows: a weekday is open, closed (a holiday), or unknown (not fetched). A record
+/// date in a stretch with no fetched days must not be measured against the nearest fetched day years away (stonk#89:
+/// a few fetched 2020-10 days and nothing until 2022-11 put 2,609 ex-dates on 2020-10-06).
+/// </summary>
+public sealed class TradingCalendar
+{
+    private readonly HashSet<DateOnly> _open;
+    private readonly HashSet<DateOnly> _closed;
+
+    public TradingCalendar(IEnumerable<DateOnly> openDays, IEnumerable<DateOnly> closedDays)
+    {
+        ArgumentNullException.ThrowIfNull(openDays);
+        ArgumentNullException.ThrowIfNull(closedDays);
+        _open = [.. openDays];
+        _closed = [.. closedDays];
+        _closed.ExceptWith(_open);
+        var known = _open.Concat(_closed).ToList();
+        FirstKnown = known.Count == 0 ? null : known.Min();
+        LastKnown = known.Count == 0 ? null : known.Max();
+    }
+
+    public static TradingCalendar Empty { get; } = new([], []);
+
+    public int OpenDays => _open.Count;
+
+    public int ClosedDays => _closed.Count;
+
+    public DateOnly? FirstKnown { get; }
+
+    public DateOnly? LastKnown { get; }
+
+    /// <summary>True open, false closed (weekends always), null when the weekday was not fetched.</summary>
+    public bool? IsOpen(DateOnly day)
+    {
+        if (day.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
+        {
+            return false;
+        }
+
+        if (_open.Contains(day))
+        {
+            return true;
+        }
+
+        return _closed.Contains(day) ? false : null;
+    }
+}
+
 /// <summary>KRX ex-dividend date calculation from record date (배당기준일) and KRX market trading days (docs/holding-period.md 5.6).</summary>
 public static class DividendCalendar
 {
     /// <summary>
     /// Computes the KRX ex-dividend date for a record date <paramref name="recordDate"/> under KRX T+2 settlement:
     /// <c>L</c> = largest trading day &lt;= <paramref name="recordDate"/>; <c>ex_date</c> = trading day immediately before <c>L</c>.
-    /// When <paramref name="recordDate"/> lies after the latest fetched trading day with intervening weekdays, falls
-    /// back to weekday estimation (excluding weekends and Dec 31 KRX year-end holiday) and sets <paramref name="estimated"/> = true.
+    /// Each day on the way back is looked up in <paramref name="calendar"/>; a weekday it does not know is guessed
+    /// (open unless a fixed-date public holiday — 1/1, 3/1, 5/5, 6/6, 8/15, 10/3, 10/9, 12/25 — or the year-end closing day) and
+    /// <paramref name="estimated"/> is set. Lunar holidays (설날, 추석) and substitute holidays are not guessed.
     /// </summary>
-    public static DateOnly? ExDateFor(DateOnly recordDate, IReadOnlyList<DateOnly> sortedTradingDays, out bool estimated)
+    public static DateOnly ExDateFor(DateOnly recordDate, TradingCalendar calendar, out bool estimated)
     {
+        ArgumentNullException.ThrowIfNull(calendar);
         estimated = false;
-        if (sortedTradingDays.Count >= 2)
-        {
-            var last = sortedTradingDays[^1];
-            if (recordDate <= last || !HasOpenWeekdayBetween(last, recordDate))
-            {
-                var idx = BinarySearch(sortedTradingDays, recordDate);
-                var lIdx = idx >= 0 ? idx : (~idx) - 1;
-                if (lIdx >= 1)
-                {
-                    return sortedTradingDays[lIdx - 1];
-                }
-
-                return null;
-            }
-        }
-
-        // Fallback for future record dates past the fetched trading calendar.
-        estimated = true;
-        var l = PreviousLikelyTradingDay(recordDate, inclusive: true);
-        return PreviousLikelyTradingDay(l, inclusive: false);
+        var l = PreviousTradingDay(recordDate, inclusive: true, calendar, ref estimated);
+        return PreviousTradingDay(l, inclusive: false, calendar, ref estimated);
     }
 
-    private static bool HasOpenWeekdayBetween(DateOnly afterDay, DateOnly upToDay)
-    {
-        for (var d = afterDay.AddDays(1); d <= upToDay; d = d.AddDays(1))
-        {
-            if (IsLikelyTradingWeekday(d))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static DateOnly PreviousLikelyTradingDay(DateOnly date, bool inclusive)
+    private static DateOnly PreviousTradingDay(DateOnly date, bool inclusive, TradingCalendar calendar, ref bool estimated)
     {
         var d = inclusive ? date : date.AddDays(-1);
-        while (!IsLikelyTradingWeekday(d))
+        while (true)
+        {
+            var open = calendar.IsOpen(d);
+            if (open is null)
+            {
+                estimated = true;
+                open = IsLikelyTradingWeekday(d);
+            }
+
+            if (open.Value)
+            {
+                return d;
+            }
+
+            d = d.AddDays(-1);
+        }
+    }
+
+    /// <summary>
+    /// A guess for a weekday the calendar does not know: open unless a fixed-date public holiday or the KRX year-end
+    /// closing day, the last weekday of December (12-31, or 12-30/12-29 when the 31st falls on a weekend).
+    /// </summary>
+    public static bool IsLikelyTradingWeekday(DateOnly day) =>
+        day.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday)
+        && (day.Month, day.Day) is not ((1, 1) or (3, 1) or (5, 5) or (6, 6) or (8, 15) or (10, 3) or (10, 9) or (12, 25))
+        && day != LastWeekdayOfYear(day.Year);
+
+    private static DateOnly LastWeekdayOfYear(int year)
+    {
+        var d = new DateOnly(year, 12, 31);
+        while (d.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday)
         {
             d = d.AddDays(-1);
         }
 
         return d;
-    }
-
-    private static bool IsLikelyTradingWeekday(DateOnly day) =>
-        day.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday)
-        && !(day.Month == 12 && day.Day == 31);
-
-    private static int BinarySearch(IReadOnlyList<DateOnly> sorted, DateOnly target)
-    {
-        var lo = 0;
-        var hi = sorted.Count - 1;
-        while (lo <= hi)
-        {
-            var mid = lo + ((hi - lo) >> 1);
-            var cmp = sorted[mid].CompareTo(target);
-            if (cmp == 0)
-            {
-                return mid;
-            }
-
-            if (cmp < 0)
-            {
-                lo = mid + 1;
-            }
-            else
-            {
-                hi = mid - 1;
-            }
-        }
-
-        return ~lo;
     }
 }
 
@@ -229,6 +249,9 @@ public static class DividendLedgerFile
             : throw new FormatException($"{source}:{line}: invalid {col} '{text}'.");
 }
 
+/// <summary>One document <c>mf-history dividends</c> could not read: its receipt number, stock, disclosure day and why.</summary>
+public sealed record DividendParseError(string RceptNo, string StockCode, DateOnly DisclosedDate, string Message);
+
 /// <summary>Magic Formula Top-N ex-dividend coverage summary (docs/holding-period.md 5.6, H6: compare against 30~50/year estimate).</summary>
 public sealed record TopNDividendCoverage(
     int TopN,
@@ -278,11 +301,57 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
 
         public int RevisionsMerged { get; set; }
 
-        public int ExDateUnavailable { get; set; }
+        public List<DividendParseError> ParseErrors { get; } = [];
 
-        public List<string> ParseErrors { get; } = [];
+        /// <summary>Filings by disclosure year (<c>rcept_dt</c>).</summary>
+        public SortedDictionary<int, YearCount> ByYear { get; } = [];
+
+        /// <summary>Parsed documents by <c>declared → read</c> encoding.</summary>
+        public SortedDictionary<string, EncodingCount> ByEncoding { get; } = new(StringComparer.Ordinal);
+
+        public TradingCalendar Calendar { get; set; } = TradingCalendar.Empty;
 
         public TopNDividendCoverage? TopNCoverage { get; set; }
+
+        public YearCount Year(int year)
+        {
+            if (!ByYear.TryGetValue(year, out var count))
+            {
+                count = new YearCount();
+                ByYear[year] = count;
+            }
+
+            return count;
+        }
+
+        public EncodingCount Encoding(string label)
+        {
+            if (!ByEncoding.TryGetValue(label, out var count))
+            {
+                count = new EncodingCount();
+                ByEncoding[label] = count;
+            }
+
+            return count;
+        }
+    }
+
+    public sealed class YearCount
+    {
+        public int Filings { get; set; }
+
+        public int Parsed { get; set; }
+
+        public int MissingZip { get; set; }
+
+        public int Errors { get; set; }
+    }
+
+    public sealed class EncodingCount
+    {
+        public int Parsed { get; set; }
+
+        public int Errors { get; set; }
     }
 
     public Result? LastResult { get; private set; }
@@ -312,8 +381,9 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
         }
 
         result.FilingsMatched = filings.Count;
-        var tradingDays = LoadTradingDays(store);
-        if (tradingDays.Count == 0)
+        var calendar = LoadTradingCalendar(store);
+        result.Calendar = calendar;
+        if (calendar.OpenDays == 0)
         {
             output.WriteLine("경고: 받아 둔 거래일 달력(raw/datago/stock-price 또는 derived/market-days.json)이 없어 평일 기준으로 배당락일을 추정합니다.");
         }
@@ -323,23 +393,31 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
                      .OrderBy(f => f.DisclosedDate)
                      .ThenBy(f => f.RceptNo, StringComparer.Ordinal))
         {
+            var year = result.Year(filing.DisclosedDate.Year);
+            year.Filings++;
             var docRel = DartDividends.DocPath(filing.RceptNo);
             if (!store.Exists(docRel))
             {
                 result.DocsMissingZip++;
+                year.MissingZip++;
                 continue;
             }
 
             var bytes = File.ReadAllBytes(store.PathOf(docRel));
-            var parsed = DartDividendParser.ParseZip(bytes, out var error);
+            var parsed = DartDividendParser.ParseZip(bytes, out var error, out var encoding);
+            var encodingCount = result.Encoding(encoding ?? "(문서 없음)");
             if (parsed is null)
             {
                 result.DocsUnparseable++;
-                result.ParseErrors.Add($"{filing.RceptNo} ({filing.StockCode}, {filing.DisclosedDate:yyyy-MM-dd}): {error}");
+                year.Errors++;
+                encodingCount.Errors++;
+                result.ParseErrors.Add(new DividendParseError(filing.RceptNo, filing.StockCode, filing.DisclosedDate, error ?? "알 수 없는 오류"));
                 continue;
             }
 
             result.DocsParsed++;
+            year.Parsed++;
+            encodingCount.Parsed++;
             if (parsed.IsInKindOnly)
             {
                 result.InKindOnlySkipped++;
@@ -357,8 +435,14 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
 
             if (parsed.RecordDate is null)
             {
+                // Parsed, but no record date (cannot happen today: the parser reports it as an error). Counted as an error.
+                result.DocsParsed--;
+                year.Parsed--;
+                encodingCount.Parsed--;
                 result.DocsUnparseable++;
-                result.ParseErrors.Add($"{filing.RceptNo} ({filing.StockCode}): 배당기준일 없음");
+                year.Errors++;
+                encodingCount.Errors++;
+                result.ParseErrors.Add(new DividendParseError(filing.RceptNo, filing.StockCode, filing.DisclosedDate, "배당기준일 없음"));
                 continue;
             }
 
@@ -387,20 +471,14 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
                 continue;
             }
 
-            var exDate = DividendCalendar.ExDateFor(recordDate, tradingDays, out var estimated);
-            if (exDate is null)
-            {
-                result.ExDateUnavailable++;
-                continue;
-            }
-
-            if ((from is not null && exDate.Value < from.Value) || (to is not null && exDate.Value > to.Value))
+            var exDate = DividendCalendar.ExDateFor(recordDate, calendar, out var estimated);
+            if ((from is not null && exDate < from.Value) || (to is not null && exDate > to.Value))
             {
                 continue;
             }
 
             var flags = new List<string>();
-            if (entry.DisclosedDate > exDate.Value)
+            if (entry.DisclosedDate > exDate)
             {
                 flags.Add(PriceAdjustmentFlags.DisclosedAfterExDate);
             }
@@ -429,7 +507,7 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
             result.Rows.Add(new DividendLedgerRow(
                 entry.Symbol,
                 entry.ShareClass,
-                exDate.Value,
+                exDate,
                 recordDate,
                 entry.PayDate,
                 entry.DisclosedDate,
@@ -460,6 +538,17 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
             $"원장 {result.Rows.Count:N0}행 (보통주 {commonRows.Count:N0}, 우선주 {result.Rows.Count - commonRows.Count:N0}) → {LedgerPath}"));
         output.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"  보통주: 배당락일 뒤 공시(깜깜이) {lateCount:N0}건, 지급일 미기재(+30일 대체) {payMissing:N0}건, 정정 병합 {result.RevisionsMerged:N0}건"));
+        var estimatedCount = result.Rows.Count(r => r.Flags.Contains(PriceAdjustmentFlags.ExDateEstimated));
+        if (estimatedCount > 0)
+        {
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture,
+                $"  배당락일 추정(받아 둔 거래일 달력 밖) {estimatedCount:N0}행 — 보고서의 '날짜 분포'를 보십시오."));
+        }
+
+        foreach (var (message, count) in ErrorCounts(result).Take(5))
+        {
+            output.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  파싱 오류 {count:N0}건: {message}"));
+        }
         if (result.TopNCoverage is { } cov)
         {
             output.WriteLine(string.Create(CultureInfo.InvariantCulture,
@@ -599,32 +688,39 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
         return list.OrderBy(x => x.Rank).Take(topN).Select(x => x.Symbol).ToList();
     }
 
-    /// <summary>Loads sorted KRX market trading days from <c>derived/market-days.json</c> or <c>raw/datago/stock-price/</c>.</summary>
-    public static List<DateOnly> LoadTradingDays(MfHistoryStore store)
+    /// <summary>
+    /// The KRX calendar from <c>derived/market-days.json</c> (open and closed days), else from
+    /// <c>raw/datago/stock-price/</c> (a day with rows is open, a day with none is closed).
+    /// </summary>
+    public static TradingCalendar LoadTradingCalendar(MfHistoryStore store)
     {
         var summaries = MarketFetch.ReadSummaries(store);
-        if (summaries is not null)
+        if (summaries is { Count: > 0 })
         {
-            var days = summaries
-                .Where(kv => !kv.Value.Closed)
-                .Select(kv => DateOnly.TryParseExact(kv.Key, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d) ? d : (DateOnly?)null)
-                .Where(d => d.HasValue)
-                .Select(d => d!.Value)
-                .Order()
-                .ToList();
-            if (days.Count > 0)
+            var open = new List<DateOnly>();
+            var closed = new List<DateOnly>();
+            foreach (var (key, day) in summaries)
             {
-                return days;
+                if (DateOnly.TryParseExact(key, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
+                {
+                    (day.Closed ? closed : open).Add(d);
+                }
+            }
+
+            if (open.Count > 0)
+            {
+                return new TradingCalendar(open, closed);
             }
         }
 
         var folder = store.PathOf(Path.Combine(MfHistoryStore.Raw, "datago", DataGoApi.StockPrice.Name));
         if (!Directory.Exists(folder))
         {
-            return [];
+            return TradingCalendar.Empty;
         }
 
-        var found = new List<DateOnly>();
+        var foundOpen = new List<DateOnly>();
+        var foundClosed = new List<DateOnly>();
         foreach (var file in Directory.EnumerateFiles(folder, "*.json.gz", SearchOption.AllDirectories))
         {
             if (AtomicFile.IsTemporary(file))
@@ -636,15 +732,11 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
             if (DateOnly.TryParseExact(name, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
             {
                 var rel = Path.GetRelativePath(store.Root, file);
-                if (DataGoRows.Read(store.ReadGzip(rel)).Count > 0)
-                {
-                    found.Add(day);
-                }
+                (DataGoRows.Read(store.ReadGzip(rel)).Count > 0 ? foundOpen : foundClosed).Add(day);
             }
         }
 
-        found.Sort();
-        return found;
+        return new TradingCalendar(foundOpen, foundClosed);
     }
 
     private sealed record RawDividendEntry(
@@ -837,13 +929,32 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
             b.AppendLine();
         }
 
+        AppendYearTable(b, result);
+        AppendDateDistribution(b, result);
+        AppendEncodingTable(b, result);
+
         if (result.ParseErrors.Count > 0)
         {
-            b.AppendLine("## 파싱 오류 (상위 50건)");
+            b.AppendLine("## 파싱 오류 문구별 건수 (전체)");
             b.AppendLine();
+            b.AppendLine("| 오류 문구 | 건수 | 공시 연도별 |");
+            b.AppendLine("| --- | ---: | --- |");
+            foreach (var (message, count) in ErrorCounts(result))
+            {
+                var byYear = result.ParseErrors.Where(e => e.Message == message)
+                    .GroupBy(e => e.DisclosedDate.Year).OrderBy(g => g.Key)
+                    .Select(g => string.Create(CultureInfo.InvariantCulture, $"{g.Key}: {g.Count():N0}"));
+                b.AppendLine(string.Create(CultureInfo.InvariantCulture, $"| {EscapeCell(message)} | {count:N0} | {string.Join(", ", byYear)} |"));
+            }
+
+            b.AppendLine();
+            b.AppendLine($"## 파싱 오류 (공시일 순 앞 {ReportExamples}건, 전체 {result.ParseErrors.Count:N0}건)");
+            b.AppendLine();
+            b.AppendLine("| rcept_no | 연도 | 종목 | 공시일 | 오류 |");
+            b.AppendLine("| --- | --- | --- | --- | --- |");
             foreach (var e in result.ParseErrors.Take(ReportExamples))
             {
-                b.AppendLine("- " + e);
+                b.AppendLine($"| {e.RceptNo} | {e.DisclosedDate.Year} | {e.StockCode} | {e.DisclosedDate:yyyy-MM-dd} | {EscapeCell(e.Message)} |");
             }
 
             b.AppendLine();
@@ -851,4 +962,94 @@ public sealed class DividendBuild(MfHistoryStore store, TextWriter output)
 
         return b.ToString();
     }
+
+    /// <summary>Parse errors by message, most first (ties by message).</summary>
+    public static IReadOnlyList<(string Message, int Count)> ErrorCounts(Result result) =>
+        result.ParseErrors.GroupBy(e => e.Message, StringComparer.Ordinal)
+            .Select(g => (g.Key, g.Count()))
+            .OrderByDescending(x => x.Item2)
+            .ThenBy(x => x.Key, StringComparer.Ordinal)
+            .ToList();
+
+    private static void AppendYearTable(StringBuilder b, Result result)
+    {
+        if (result.ByYear.Count == 0)
+        {
+            return;
+        }
+
+        b.AppendLine("## 공시 연도별 파싱 (`rcept_dt` 기준)");
+        b.AppendLine();
+        b.AppendLine("| 공시 연도 | 공시 | 파싱 성공 | ZIP 없음/014 | 파싱 오류 |");
+        b.AppendLine("| --- | ---: | ---: | ---: | ---: |");
+        foreach (var (year, c) in result.ByYear)
+        {
+            b.AppendLine(string.Create(CultureInfo.InvariantCulture,
+                $"| {year} | {c.Filings:N0} | {c.Parsed:N0} | {c.MissingZip:N0} | {c.Errors:N0} |"));
+        }
+
+        b.AppendLine();
+    }
+
+    private static void AppendDateDistribution(StringBuilder b, Result result)
+    {
+        b.AppendLine("## 원장 날짜 분포 (전체 행, 보통주·우선주)");
+        b.AppendLine();
+        var cal = result.Calendar;
+        b.AppendLine(cal.FirstKnown is { } first && cal.LastKnown is { } last
+            ? string.Create(CultureInfo.InvariantCulture,
+                $"- 받아 둔 거래일 달력: {first:yyyy-MM-dd} ~ {last:yyyy-MM-dd} (개장 {cal.OpenDays:N0}일, 휴장 {cal.ClosedDays:N0}일). 달력이 모르는 평일을 거친 배당락일은 평일·고정 공휴일로 추정하고 `{PriceAdjustmentFlags.ExDateEstimated}`를 붙입니다 (설날·추석·대체공휴일은 모름).")
+            : $"- 받아 둔 거래일 달력이 없습니다. 모든 배당락일을 평일·고정 공휴일로 추정하고 `{PriceAdjustmentFlags.ExDateEstimated}`를 붙입니다.");
+        var estimated = result.Rows.Count(r => r.Flags.Contains(PriceAdjustmentFlags.ExDateEstimated));
+        b.AppendLine(string.Create(CultureInfo.InvariantCulture, $"- 배당락일 추정(`{PriceAdjustmentFlags.ExDateEstimated}`): {estimated:N0}행 / {result.Rows.Count:N0}행"));
+        b.AppendLine();
+        if (result.Rows.Count == 0)
+        {
+            return;
+        }
+
+        var years = result.Rows.Select(r => r.ExDate.Year)
+            .Concat(result.Rows.Select(r => r.DisclosedDate.Year))
+            .Concat(result.Rows.Select(r => r.RecordDate.Year))
+            .Distinct().Order().ToList();
+        b.AppendLine("| 연도 | `ex_date` 행 | 그중 추정 | `record_date` 행 | `disclosed_date` 행 |");
+        b.AppendLine("| --- | ---: | ---: | ---: | ---: |");
+        foreach (var y in years)
+        {
+            var ex = result.Rows.Where(r => r.ExDate.Year == y).ToList();
+            b.AppendLine(string.Create(CultureInfo.InvariantCulture,
+                $"| {y} | {ex.Count:N0} | {ex.Count(r => r.Flags.Contains(PriceAdjustmentFlags.ExDateEstimated)):N0} | {result.Rows.Count(r => r.RecordDate.Year == y):N0} | {result.Rows.Count(r => r.DisclosedDate.Year == y):N0} |"));
+        }
+
+        b.AppendLine();
+        b.AppendLine("가장 많은 `ex_date` 5개 (한 날짜에 몰리면 달력이나 기준일 읽기를 의심할 것. 12월 결산 배당은 해마다 한 날짜에 모이는 것이 정상):");
+        b.AppendLine();
+        foreach (var g in result.Rows.GroupBy(r => r.ExDate).OrderByDescending(g => g.Count()).ThenBy(g => g.Key).Take(5))
+        {
+            b.AppendLine(string.Create(CultureInfo.InvariantCulture, $"- {g.Key:yyyy-MM-dd}: {g.Count():N0}행"));
+        }
+
+        b.AppendLine();
+    }
+
+    private static void AppendEncodingTable(StringBuilder b, Result result)
+    {
+        if (result.ByEncoding.Count == 0)
+        {
+            return;
+        }
+
+        b.AppendLine("## 원문 인코딩 (선언 → 읽은 것)");
+        b.AppendLine();
+        b.AppendLine("| 인코딩 | 파싱 성공 | 파싱 오류 |");
+        b.AppendLine("| --- | ---: | ---: |");
+        foreach (var (label, c) in result.ByEncoding)
+        {
+            b.AppendLine(string.Create(CultureInfo.InvariantCulture, $"| `{label}` | {c.Parsed:N0} | {c.Errors:N0} |"));
+        }
+
+        b.AppendLine();
+    }
+
+    private static string EscapeCell(string text) => text.Replace("|", "\\|", StringComparison.Ordinal).Replace('\n', ' ');
 }
