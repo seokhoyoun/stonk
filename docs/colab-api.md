@@ -15,7 +15,7 @@
   1. 런타임 찾기 / 없으면 하나 만들기 (둘은 안 만듦)  ─▶  /content/stonk/
   2. 릴리스 받기 (런타임이 GitHub에서, SHA-256 확인) ─▶    tool/   stonk-research (리눅스용)
   3. drive.readonly 짧은 토큰만 넘기기 → 런타임이    ─▶    drive/  드라이브에서 받은 묶음·조각 (Drive API)
-     드라이브에서 받아 풀고 파일마다 SHA-256 확인     ─▶    input/  data/ risk/ feeds/ adjustments/
+     드라이브에서 받아 풀고 파일마다 SHA-256 확인     ─▶    input/  data/ risk/ feeds/ adjustments/ daily/
      + PC에 있는 체크포인트·시도 장부 올리기          ─▶    out/    search-checkpoint.json, search-ledger.json
   4. search 를 백그라운드로 띄우기 (nohup)            ─▶    run/    search.log, search.exit
   5. 60초마다 짧게 들여다보기, 5분마다 체크포인트 받기 ◀─
@@ -93,7 +93,7 @@ stonk-research colab search -- --data <시세 폴더> --out <결과 폴더> --ca
 ```
 
 - `--` 앞은 이 명령의 옵션, 뒤는 `search`의 옵션이다. `--threads`를 주지 않으면 8을 붙인다.
-- `--data`, `--risk-settings`, `--feed-history`, `--adjustments`는 연구용 PC의 경로를 준다. 명령이 그 파일을 런타임으로 옮기고 런타임의 경로로 바꿔 넘긴다. `--out`은 **연구용 PC의 폴더**이고 결과와 체크포인트가 여기로 온다.
+- `--data`, `--risk-settings`, `--feed-history`, `--adjustments`, `--daily`(일봉 폴더)는 연구용 PC의 경로를 준다. 명령이 그 파일을 런타임으로 옮기고 런타임의 경로로 바꿔 넘긴다. `--out`은 **연구용 PC의 폴더**이고 결과와 체크포인트가 여기로 온다.
 - 입력을 보내는 길: `--inputs drive`(기본, 아래 "데이터 전달") 또는 `--inputs upload`(예전처럼 런타임 주소로 직접). 드라이브 길은 `sync`와 같은 설정을 쓴다: 설정 파일의 `"remote"`, `"folder"`(기본 `stonk-data`), `"archives"`(받은 묶음 폴더), `"rclone"`. 옵션 `--remote`, `--folder`, `--archives`, `--rclone`이 설정보다 먼저다.
 - 이 명령의 옵션: `--poll 60s`(들여다보는 간격, 10m 이하), `--checkpoint-every 5m`(체크포인트를 받는 간격), `--max-replacements 2`(런타임이 사라졌을 때 새로 만들어 이어 갈 횟수), `--keep-runtime`(끝나도 지우지 않음. 다 보면 `colab delete`), `--tool-version <태그>`(런타임에 받을 릴리스. 기본은 이 명령의 판과 같다. 이어 하기는 같은 판끼리만 되므로 바꾸지 않는다).
 
@@ -118,7 +118,7 @@ stonk-research colab delete --all
 
 기본(`--inputs drive`)은 **구글 드라이브를 거친다** (#105, 대표 결정). 런타임 주소로 직접 올리는 길은 호출마다 붙는 지연이 커서(1KB 받기에 25초, 9.7MB 올리기에 63초) 느리다. 런타임은 `drive.mount()`를 쓰지 않는다 (API로 만든 런타임에는 승인 창이 없다). **Drive API로 필요한 파일만 직접 받는다.**
 
-**무엇을 보내는가**는 예전과 같다: `--from`~`--to` 안의 거래일과 `--from` 바로 앞 거래일 하나(탐색이 전날 종가에 읽는다). `--from`/`--to`가 없으면 시세 폴더의 모든 날. 시세 폴더 맨 위의 파일들과 `--risk-settings`, `--adjustments`, `--feed-history` 폴더도 함께. 연구용 PC와 **똑같은 파일**이라 체크포인트를 PC와 Colab이 서로 이어 쓸 수 있다 (`sync`가 더한 `extra/` 묶음과 data.go.kr 종가까지 이미 들어 있다).
+**무엇을 보내는가**는 예전과 같다: `--from`~`--to` 안의 거래일과 `--from` 바로 앞 거래일 하나(탐색이 전날 종가에 읽는다). `--from`/`--to`가 없으면 시세 폴더의 모든 날. 시세 폴더 맨 위의 파일들과 `--risk-settings`, `--adjustments`, `--feed-history` 폴더, `--daily` 폴더도 함께(일봉 폴더는 통째로 `input/daily/`로, 시세 폴더 밖이라 서버 묶음에서는 오지 않고 연구용 PC의 조각으로 가며 바뀐 조각만 올라간다). `--daily`를 주지 않으면 예전과 같다. 연구용 PC와 **똑같은 파일**이라 체크포인트를 PC와 Colab이 서로 이어 쓸 수 있다 (`sync`가 더한 `extra/` 묶음과 data.go.kr 종가까지 이미 들어 있다).
 
 **어디서 오는가**:
 

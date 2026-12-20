@@ -361,6 +361,9 @@ public sealed class ColabSearchInputsTests : IDisposable
         Directory.CreateDirectory(Path.Combine(_root, "feeds"));
         File.WriteAllText(Path.Combine(_root, "feeds", "2026-01-05.json"), "{}");
         File.WriteAllText(Path.Combine(_root, "risk.json"), "{}");
+        Directory.CreateDirectory(Path.Combine(_root, "daily", "sub"));
+        File.WriteAllText(Path.Combine(_root, "daily", "005930.csv"), "d");
+        File.WriteAllText(Path.Combine(_root, "daily", "sub", "000660.csv"), "e");
     }
 
     public void Dispose()
@@ -404,6 +407,33 @@ public sealed class ColabSearchInputsTests : IDisposable
                 "--blocks", "on", "--param", "x=1", "--threads", "8"
             ],
             args);
+    }
+
+    [Fact]
+    public void RemoteArgs_ReplaceDailyFolder_AndWithoutItNothingChanges()
+    {
+        var withDaily = SearchInputs.Parse(
+            ["--data", Path.Combine(_root, "data"), "--out", "o", "--cash", "5", "--daily", Path.Combine(_root, "daily")]);
+        Assert.Equal(
+            ["search", "--data", "/content/stonk/input/data", "--out", "/content/stonk/out", "--cash", "5", "--daily", "/content/stonk/input/daily", "--threads", "8"],
+            withDaily.RemoteArgs(new RemoteLayout()));
+
+        var without = SearchInputs.Parse(["--data", Path.Combine(_root, "data"), "--out", "o", "--cash", "5"]);
+        Assert.DoesNotContain("--daily", without.RemoteArgs(new RemoteLayout()));
+        Assert.DoesNotContain(without.Select().Entries, e => e.Name.StartsWith("daily/", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Select_CarriesTheDailyFolder_UnderDaily()
+    {
+        var inputs = SearchInputs.Parse(
+            ["--data", Path.Combine(_root, "data"), "--out", "o", "--cash", "5", "--from", "2026-01-07", "--to", "2026-01-07", "--daily", Path.Combine(_root, "daily")]);
+
+        var names = inputs.Select().Entries.Select(e => e.Name).ToList();
+
+        Assert.Contains("daily/005930.csv", names);
+        Assert.Contains("daily/sub/000660.csv", names);
+        Assert.Equal(2, names.Count(n => n.StartsWith("daily/", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -464,6 +494,8 @@ public sealed class ColabSearchInputsTests : IDisposable
             SearchInputs.Parse(["--data", Path.Combine(_root, "nope"), "--out", "o", "--cash", "1"]).CheckLocalPaths());
         Assert.Throws<ResearchUsageException>(() =>
             SearchInputs.Parse(["--data", Path.Combine(_root, "data"), "--out", "o", "--cash", "1", "--risk-settings", "missing.json"]).CheckLocalPaths());
+        Assert.Throws<ResearchUsageException>(() =>
+            SearchInputs.Parse(["--data", Path.Combine(_root, "data"), "--out", "o", "--cash", "1", "--daily", Path.Combine(_root, "no-daily")]).CheckLocalPaths());
     }
 }
 
