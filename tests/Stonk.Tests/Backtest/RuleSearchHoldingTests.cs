@@ -463,6 +463,11 @@ public sealed class RuleSearchHoldingTests : IDisposable
         Assert.Equal(chosen.Check!.Days, chosen.Check.HeldDays);
         Assert.True(chosen.Check.HoldingIntervals <= chosen.Check.HeldSymbols, report); // nothing sold and bought again
         Assert.Null(chosen.Baseline); // the baselines buy the falling half too
+
+        // Nothing sold: zero closed trades, yet the holdings count toward the minimum, and the report says so.
+        Assert.True(chosen.Check.OpenIntervals > 0, report);
+        Assert.Contains("(끝난 매도만)", report, StringComparison.Ordinal);
+        Assert.Contains($"보유 중 {chosen.Check.OpenIntervals}개", report, StringComparison.Ordinal);
     }
 
     [Fact]
