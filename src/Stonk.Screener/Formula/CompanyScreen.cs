@@ -80,7 +80,7 @@ public static class CompanyScreen
         var equityIncome = SumLastFour(income, WiseReportAccounts.EquityMethodIncomeInRevenue);
         var equityLoss = SumLastFour(income, WiseReportAccounts.EquityMethodLossInCost);
         var financialIncome = SumLastFour(income, WiseReportAccounts.FinancialIncomeInRevenue);
-        var holding = MagicFormula.IsHoldingCompany(stock.Name,
+        var holding = MagicFormula.IsHoldingCompany(stock.Code, stock.Name,
             AnyLastFour(income, WiseReportAccounts.EquityMethodIncomeInRevenue)
             || AnyLastFour(income, WiseReportAccounts.EquityMethodLossInCost));
         var ignoredFinancialIncome = holding ? 0m : financialIncome;

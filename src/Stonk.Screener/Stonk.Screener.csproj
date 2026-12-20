@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Formula\holding-companies.csv" LogicalName="Stonk.Screener.Formula.holding-companies.csv" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="Stonk.Tests" />
   </ItemGroup>
 

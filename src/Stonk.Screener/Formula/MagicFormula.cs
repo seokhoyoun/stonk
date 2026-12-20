@@ -57,15 +57,18 @@ public static class MagicFormula
         => -equityMethodIncomeInRevenue - financialIncomeInRevenue + equityMethodLossInCost;
 
     /// <summary>
-    /// Whether the company is a holding company for the adjustment: WiseReport books an
-    /// equity-method line inside revenue or cost of sales in the four quarters, or the name
-    /// says so (<c>홀딩스</c>, <c>지주</c>). Financial income inside revenue comes off only for
-    /// a holding company. WiseReport sometimes files a non-holding company's financial income
-    /// (non-operating in its statements) under revenue for a few quarters; taking that off
-    /// shrank the EBIT of an operating company (a shipbuilder, stonk#56).
+    /// Whether the company is a holding company for the adjustment: it is in the holding-company
+    /// table by stock code (<see cref="HoldingCompanyList"/>: the Fair Trade Commission's list and
+    /// holding companies in fact, such as a group's parent that is just under the legal bar), or
+    /// WiseReport books an equity-method line inside revenue or cost of sales in the four quarters,
+    /// or the name says so (<c>홀딩스</c>, <c>지주</c>). Financial income inside revenue comes off only
+    /// for a holding company. WiseReport sometimes files a non-holding company's financial income
+    /// (non-operating in its statements) under revenue for a few quarters; taking that off shrank
+    /// the EBIT of an operating company (a shipbuilder, stonk#56).
     /// </summary>
-    public static bool IsHoldingCompany(string name, bool booksEquityMethodInRevenueOrCost)
-        => booksEquityMethodInRevenueOrCost
+    public static bool IsHoldingCompany(string code, string name, bool booksEquityMethodInRevenueOrCost)
+        => HoldingCompanyList.Find(code) is not null
+           || booksEquityMethodInRevenueOrCost
            || name.Contains("홀딩스", StringComparison.Ordinal)
            || name.Contains("지주", StringComparison.Ordinal);
 }

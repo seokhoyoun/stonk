@@ -152,12 +152,53 @@ public sealed class MagicFormulaTests
     }
 
     [Theory]
-    [InlineData("가상중공업", false, false)]
-    [InlineData("가상중공업", true, true)]
-    [InlineData("가상홀딩스", false, true)]
-    [InlineData("가상지주", false, true)]
-    public void IsHoldingCompany_ByEquityMethodLinesOrName(string name, bool booksEquityMethod, bool expected)
-        => Assert.Equal(expected, MagicFormula.IsHoldingCompany(name, booksEquityMethod));
+    [InlineData("900021", "가상중공업", false, false)]
+    [InlineData("900021", "가상중공업", true, true)]
+    [InlineData("900021", "가상홀딩스", false, true)]
+    [InlineData("900021", "가상지주", false, true)]
+    // In the table: on the Fair Trade Commission's list, and a holding company in fact.
+    [InlineData("003550", "가상회사", false, true)]
+    [InlineData("000880", "가상회사", false, true)]
+    public void IsHoldingCompany_ByTableEquityMethodLinesOrName(string code, string name, bool booksEquityMethod, bool expected)
+        => Assert.Equal(expected, MagicFormula.IsHoldingCompany(code, name, booksEquityMethod));
+
+    [Fact]
+    public void HoldingCompanyList_BuiltIn_HasTheFtcListAndTheDeFactoHoldingCompanies()
+    {
+        var entries = HoldingCompanyList.Entries;
+        Assert.Equal(HoldingCompanyBasis.FairTradeCommission, entries["003550"].Basis);
+        Assert.Equal(HoldingCompanyBasis.DeFacto, entries["000880"].Basis);
+        Assert.All(entries, kv => Assert.Equal(kv.Key, kv.Value.Code));
+        // Financial holding companies are left out as financial anyway and are not in the table.
+        Assert.DoesNotContain(entries.Values, e => e.Name.Contains("금융지주", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("code,name,basis\n123456,가상,unknown")]
+    [InlineData("12345,가상,ftc")]
+    [InlineData("123456,가상")]
+    [InlineData("123456,가상,ftc\n123456,가상2,de-facto")]
+    public void HoldingCompanyList_Parse_RefusesABadTable(string text)
+        => Assert.Throws<FormatException>(() => HoldingCompanyList.Parse(text));
+
+    [Fact]
+    public void HoldingCompanyList_Parse_SkipsCommentsBlankLinesAndTheHeader()
+    {
+        var entries = HoldingCompanyList.Parse("# note\r\ncode,name,basis\r\n\r\n123456,가상,ftc\r\n654321,가상2,de-facto\r\n");
+        Assert.Equal(2, entries.Count);
+        Assert.Equal(HoldingCompanyBasis.DeFacto, entries["654321"].Basis);
+    }
+
+    [Fact]
+    public void CompanyScreen_TakesOffFinancialIncomeInRevenue_OfAHoldingCompanyInFactFromTheTable()
+    {
+        // No equity-method line and no holding word in the name: only the table says so.
+        var sources = WithIncome(new Company("000880", "가상회사"),
+            new WiseRow(WiseReportAccounts.FinancialIncomeInRevenue, "....금융수익", 0, 10, 10, 10, 10, null));
+        var s = CompanyScreen.Evaluate(sources, "복합기업", 0).Screened!;
+        Assert.Equal(-40m * Eok, s.HoldingAdjustmentKrw);
+        Assert.Equal(0m, s.IgnoredFinancialIncomeKrw);
+    }
 
     private static CompanySources WithIncome(Company c, params WiseRow[] rows)
     {
