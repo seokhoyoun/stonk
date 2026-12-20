@@ -5,11 +5,12 @@ using Stonk.Core.Models;
 namespace Stonk.Backtest.Data;
 
 /// <summary>
-/// The research PC's daily bars of one day (docs/daily-bar-format.md, docs/holding-period.md 5.7): the server's
-/// Toss daily bars where the day's archive brought them (<c>&lt;data&gt;/YYYY-MM-DD/daily.csv</c>), and for every
-/// other symbol and day the data.go.kr daily bars written by <c>mf-history daily-bars</c>
-/// (<c>derived/daily/YYYY-MM-DD.csv</c>, delisted symbols included). Per symbol, the server's bar wins: the
-/// check runs on what the server sees in live trading. Prices are as they traded (not adjusted).
+/// The research PC's daily bars of one day (docs/daily-bar-format.md, docs/holding-period.md 5.7): the regular-session
+/// bars. data.go.kr's daily bars written by <c>mf-history daily-bars</c> (<c>derived/daily/YYYY-MM-DD.csv</c>,
+/// delisted symbols included) where the day has them, otherwise the day's regular-session minute bars folded into one
+/// bar. The server's Toss daily bars (<c>&lt;data&gt;/YYYY-MM-DD/daily.csv</c>) are read by <see cref="Toss"/> only:
+/// their close reflects trades after the regular session, so it is not the regular-session close (issue #85).
+/// Prices are as they traded (not adjusted).
 /// </summary>
 public sealed class DailyBarSources
 {
@@ -45,27 +46,62 @@ public sealed class DailyBarSources
     /// <summary>The data.go.kr daily-bar file of the day, or <c>null</c>.</summary>
     public DailyBarFileContent? DataGo(DateOnly date) => _dataGo?.TryRead(date);
 
-    /// <summary>Every symbol's bar of the day: the server's where it has one, data.go.kr's otherwise.</summary>
+    /// <summary>
+    /// Every symbol's regular-session bar of the day: data.go.kr's where the day has one; on a day data.go.kr does
+    /// not have yet, the day's regular-session minute bars folded into one bar (<see cref="DailyBarFile.SourceMinuteBars"/>).
+    /// The Toss daily close is not used: it reflects trades after the regular session (issue #85).
+    /// </summary>
     public IReadOnlyDictionary<string, (DailyBar Bar, string Source)> Read(DateOnly date)
     {
         var bars = new Dictionary<string, (DailyBar, string)>(StringComparer.Ordinal);
-        if (Toss(date) is { } toss)
-        {
-            foreach (var bar in toss.Bars)
-            {
-                bars[bar.Symbol] = (bar, toss.Source);
-            }
-        }
-
-        if (DataGo(date) is { } dataGo)
+        if (DataGo(date) is { } dataGo && dataGo.Bars.Count > 0)
         {
             foreach (var bar in dataGo.Bars)
             {
                 bars.TryAdd(bar.Symbol, (bar, dataGo.Source));
             }
+
+            return bars;
+        }
+
+        foreach (var bar in FromMinutes(date))
+        {
+            bars[bar.Symbol] = (bar, DailyBarFile.SourceMinuteBars);
         }
 
         return bars;
+    }
+
+    /// <summary>The day's minute bars of every symbol (the folder <c>import-days</c> fills) as one daily bar each.</summary>
+    public IReadOnlyList<DailyBar> FromMinutes(DateOnly date)
+    {
+        var result = new List<DailyBar>();
+        if (_minuteData is null || !Directory.Exists(_minuteData))
+        {
+            return result;
+        }
+
+        var store = new MinuteBarStore(_minuteData);
+        foreach (var symbol in store.ListSymbols(date))
+        {
+            var content = store.TryRead(date, symbol);
+            if (content is null || content.Bars.Count == 0)
+            {
+                continue;
+            }
+
+            var minutes = content.Bars.OrderBy(m => m.Time).ToList();
+            result.Add(new DailyBar(
+                symbol,
+                date,
+                minutes[0].Open,
+                minutes.Max(m => m.High),
+                minutes.Min(m => m.Low),
+                minutes[^1].Close,
+                minutes.Sum(m => m.Volume)));
+        }
+
+        return result;
     }
 
     /// <summary>Where <c>import-days</c> leaves a day's Toss daily bars.</summary>

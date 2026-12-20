@@ -278,18 +278,27 @@ public sealed class MfHistoryDailyBarsTests : IDisposable
     }
 
     [Fact]
-    public void TheSources_PreferTheServersBar_AndFillTheRestFromDataGo()
+    public void TheSources_GiveTheRegularSessionBar_NeverTheTossClose()
     {
         PlaceDataGo();
         PlaceServerDay(Monday);
+        var wednesday = new DateOnly(2024, 4, 10); // no data.go.kr day yet
+        PlaceServerDay(wednesday);
         new DailyBarsBuild(Store(), TextWriter.Null).Build(null, null, force: false);
 
         var sources = new DailyBarSources(Data, Path.Combine(Folder, "derived", "daily"));
         var monday = sources.Read(Monday);
-        Assert.Equal(DailyBarFile.SourceTossDaily, monday[Nxt].Source);
-        Assert.Equal(20_250m, monday[Nxt].Bar.Close);
+        Assert.Equal(DailyBarFile.SourceDataGoKr, monday[Nxt].Source);
+        Assert.Equal(20_100m, monday[Nxt].Bar.Close); // Toss's 20,250 is an after-market close
         Assert.Equal(DailyBarFile.SourceDataGoKr, monday[Delisted].Source);
         Assert.Equal(4, monday.Count);
         Assert.All(sources.Read(Tuesday).Values, v => Assert.Equal(DailyBarFile.SourceDataGoKr, v.Source));
+
+        // A day data.go.kr does not have: the regular-session minute bars folded into one bar.
+        var fresh = sources.Read(wednesday);
+        Assert.Equal(2, fresh.Count);
+        Assert.All(fresh.Values, v => Assert.Equal(DailyBarFile.SourceMinuteBars, v.Source));
+        Assert.Equal(new DailyBar(Same, wednesday, 10_000, 10_200, 9_950, 10_200, 1_000), fresh[Same].Bar);
+        Assert.Equal(20_100m, fresh[Nxt].Bar.Close);
     }
 }

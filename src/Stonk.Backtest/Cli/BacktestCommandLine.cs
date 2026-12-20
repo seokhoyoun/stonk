@@ -431,8 +431,8 @@ public static partial class BacktestCommandLine
 
     /// <summary>
     /// The daily bars of <c>--daily</c> (docs/holding-period.md 5.7, 7.1): the data.go.kr files of the folder
-    /// (<c>mf-history daily-bars</c>), and the server's Toss daily bars where <c>import-days</c> brought them (they win
-    /// per symbol). Read when a rule first looks, adjusted to each morning by the factor table.
+    /// (<c>mf-history daily-bars</c>), and for a day without one the regular-session minute bars of the price folder.
+    /// The server's Toss daily close is not used: it reflects trades after the regular session (issue #85). Read when a rule first looks, adjusted to each morning by the factor table.
     /// </summary>
     private static DailyBarHistory LoadDailyBars(string minuteData, string dailyFolder, PriceAdjustments? adjustments, TextWriter output)
     {
@@ -440,18 +440,15 @@ public static partial class BacktestCommandLine
         var dates = new DailyBarStore(dailyFolder, DailyBarFile.SourceDataGoKr).ListDates().ToHashSet();
         if (Directory.Exists(minuteData))
         {
-            foreach (var folder in Directory.EnumerateDirectories(minuteData))
+            // A day data.go.kr does not have yet is folded from that day's regular-session minute bars.
+            foreach (var date in new MinuteBarStore(minuteData).ListDates())
             {
-                if (DateOnly.TryParseExact(Path.GetFileName(folder), "yyyy-MM-dd", Invariant, DateTimeStyles.None, out var date)
-                    && File.Exists(DailyBarSources.TossPath(minuteData, date)))
-                {
-                    dates.Add(date);
-                }
+                dates.Add(date);
             }
         }
 
         output.WriteLine(
-            $"일봉: {dailyFolder} 와 시세 폴더의 서버 일봉, {dates.Count:N0}일. 규칙은 그날 아침 기준으로 고친 어제까지의 일봉을 봅니다" +
+            $"일봉(정규장 종가): {dailyFolder} 와, 그 날이 없으면 시세 폴더의 정규장 분봉, {dates.Count:N0}일. 규칙은 그날 아침 기준으로 고친 어제까지의 일봉을 봅니다" +
             (adjustments is null ? " (--adjustments 가 없어 분할·배당을 고치지 않습니다)." : "."));
         return new DailyBarHistory(
             dates,

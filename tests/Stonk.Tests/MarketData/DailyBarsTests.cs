@@ -350,7 +350,8 @@ public sealed class DailyBarsTests
         Assert.False(File.Exists(DailyBarSources.TossPath(data, Tuesday)));
         var sources = new DailyBarSources(data, null);
         Assert.Equal(daily, sources.Toss(Wednesday)!.Bars);
-        Assert.Equal(DailyBarFile.SourceTossDaily, sources.Read(Wednesday)[A].Source);
+        // The Toss close is not the regular-session close (issue #85): with no data.go.kr day, the minute bars are the bar.
+        Assert.Equal(DailyBarFile.SourceMinuteBars, sources.Read(Wednesday)[A].Source);
     }
 
     /// <summary>
