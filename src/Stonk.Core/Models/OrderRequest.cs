@@ -25,7 +25,7 @@ public sealed record OrderRequest(
     /// <summary>
     /// For a buy, the holding style of the holding it opens (docs/holding-period.md 6.1); <see cref="HoldingStyle.SameDay"/>
     /// for every other order. The order records and the virtual account keep it with the holding. It is never sent to a
-    /// broker, and RiskGuard does not read it.
+    /// broker. RiskGuard reads it for the limits of a multi-day buy (docs/holding-period.md 6.3, H9).
     /// </summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public HoldingStyle Holding { get; init; }

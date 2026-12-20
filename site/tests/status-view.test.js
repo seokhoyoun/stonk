@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { freshness, modeSummary, money, signedMoney, render, valuation, percentText, niceTicks, chartSeries, changes, changesText, scopeDays, dayEvents, holdingsTotal, minuteOf, DEFAULT_RANGE } from "../status-view.js";
+import { freshness, modeSummary, money, signedMoney, render, valuation, percentText, niceTicks, chartSeries, changes, changesText, scopeDays, dayEvents, holdingsTotal, holdingStyleText, minuteOf, DEFAULT_RANGE } from "../status-view.js";
 import { sampleSnapshot, nextSampleSnapshot } from "../dev/sample-snapshot.js";
 import { fakeRoot } from "./fake-dom.js";
 
@@ -536,4 +536,30 @@ test("holdings: the columns sort, the choice is kept", () => {
   click(sort);
   assert.deepEqual(names(), ["예시화학1000101", "예시전자000001"]);
   assert.deepEqual(root.viewState.holdingSort, { key: "value", dir: "asc" });
+});
+
+test("holdings: a multi-day holding adds 보유 방식, 매수일, 보유일수 and 전일종가, a halt says 매도 불가, and the overnight line shows the limits", () => {
+  const root = fakeRoot(900);
+  const snapshot = sampleSnapshot({ now: NOW });
+  snapshot.account.positions.push({
+    symbol: "000005", name: "예시중공업", quantity: 20, averagePrice: 10000, lastPrice: 9500,
+    boughtOn: "2026-12-14", daysHeld: 3, holding: "days", recipeSha: "aaaaaaaaaaaa", previousClose: 9800, daysWithoutBar: 2,
+  });
+  snapshot.account.overnight = { positions: 1, amount: 190000, percentOfEquity: 1.9, limitPercent: 100, heldPositions: 2, heldPositionsLimit: 30, positionWeightLimitPercent: 10 };
+  render(snapshot, root, NOW);
+  const heads = sectionOf(root, "Holdings").findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").map((e) => e.textContent);
+  assert.deepEqual(heads, ["종목", "보유수량", "평균단가", "현재가", "평가금액", "평가손익", "수익률(%)", "보유 방식", "매수일", "보유일수", "전일종가"]);
+  const row = root.findAll((e) => e.tagName === "TR" && e.textContent.startsWith("예시중공업"))[0];
+  assert.deepEqual(row.childNodes.map((c) => c.textContent).slice(7), ["기간 보유 · 거래정지 2일째 · 매도 불가", "2026-12-14", "3일", "9,800"]);
+  const same = root.findAll((e) => e.tagName === "TR" && e.textContent.startsWith("예시전자"))[0];
+  assert.deepEqual(same.childNodes.map((c) => c.textContent).slice(7), ["당일", "-", "-", "-"]);
+  const line = sectionOf(root, "Holdings").findAll((e) => e.tagName === "P" && e.textContent.startsWith("익일 이월 보유"))[0];
+  assert.equal(line.textContent, "익일 이월 보유 1종목 · 평가금액 190,000원 (총평가금액의 1.90% · 한도 100%) · 보유 종목 수 2/30 · 종목당 비중 한도 10%");
+  assert.equal(holdingStyleText({ holding: "open" }), "기한 없음");
+
+  // Same-day holdings only: the columns and the line are as before.
+  const plain = fakeRoot(900);
+  render(sampleSnapshot({ now: NOW }), plain, NOW);
+  assert.equal(sectionOf(plain, "Holdings").findAll((e) => e.tagName === "TH" && e.attributes.scope === "col").length, 7);
+  assert.equal(sectionOf(plain, "Holdings").findAll((e) => e.tagName === "P" && e.textContent.startsWith("익일 이월 보유")).length, 0);
 });

@@ -35,7 +35,24 @@ public sealed class RiskGuard : IRiskGuard
         OrderRequest request,
         decimal referencePrice,
         decimal dailyRealizedPnL,
-        decimal dailyUnrealizedPnL)
+        decimal dailyUnrealizedPnL) =>
+        Evaluate(request, referencePrice, dailyRealizedPnL, dailyUnrealizedPnL, 0m, balance: null);
+
+    public RiskCheckResult EvaluateOrder(OrderRequest request, decimal referencePrice, AccountBalance balance)
+    {
+        ArgumentNullException.ThrowIfNull(balance);
+        return Evaluate(request, referencePrice, balance.RealizedPnL ?? 0m, balance.UnrealizedPnL, balance.PnLBeforeToday, balance);
+    }
+
+    /// <param name="pnlBeforeToday">The part of realized + unrealized earned before today (<see cref="AccountBalance.PnLBeforeToday"/>).</param>
+    /// <param name="balance">The account, for the limits of multi-day buys; <c>null</c>: those limits are not asked.</param>
+    private RiskCheckResult Evaluate(
+        OrderRequest request,
+        decimal referencePrice,
+        decimal dailyRealizedPnL,
+        decimal dailyUnrealizedPnL,
+        decimal pnlBeforeToday,
+        AccountBalance? balance)
     {
         ArgumentNullException.ThrowIfNull(request);
 
@@ -91,14 +108,25 @@ public sealed class RiskGuard : IRiskGuard
                 $"Single order amount {orderAmount:N0} KRW exceeds cap {_config.MaxSingleOrderAmount:N0} KRW.");
         }
 
-        // 5. Max daily realized + unrealized loss limit. It stops new buys only: past
-        // the limit a position must still be closable, so a sell is never refused here.
-        var totalDailyPnL = dailyRealizedPnL + dailyUnrealizedPnL;
+        // 5. Max daily loss limit: today's realized profit and loss plus the holdings against their value at the day's
+        // start (a multi-day holding carried over counts from yesterday's close, docs/holding-period.md 6.3). With
+        // same-day holdings only nothing was earned before today, so this is realized + unrealized as it always was.
+        // It stops new buys only: past the limit a position must still be closable, so a sell is never refused here.
+        var totalDailyPnL = dailyRealizedPnL + dailyUnrealizedPnL - pnlBeforeToday;
         if (request.Side == OrderSide.Buy && _config.MaxDailyLoss > 0m && totalDailyPnL <= -_config.MaxDailyLoss)
         {
+            var beforeToday = pnlBeforeToday == 0m ? string.Empty : $", of which before today (multi-day holdings up to yesterday's close): {pnlBeforeToday:N0}";
             return RiskCheckResult.Reject(
-                $"Daily loss limit breached (Realized: {dailyRealizedPnL:N0}, Unrealized: {dailyUnrealizedPnL:N0}, " +
+                $"Daily loss limit breached (Realized: {dailyRealizedPnL:N0}, Unrealized: {dailyUnrealizedPnL:N0}{beforeToday}, " +
                 $"Total: {totalDailyPnL:N0} KRW <= limit -{_config.MaxDailyLoss:N0} KRW). New buys are blocked; sells are not.");
+        }
+
+        // 5b. The limits of a buy that opens a multi-day holding (docs/holding-period.md 6.3). Buys only: a sell, and a
+        // same-day buy, never meet them.
+        if (request.Side == OrderSide.Buy && request.Holding != HoldingStyle.SameDay && balance is not null
+            && MultiDayBuyLimit(request, orderAmount, balance) is { } refusal)
+        {
+            return RiskCheckResult.Reject(refusal);
         }
 
         // 6. Order-count limits (buys and sells are counted; only buys are refused).
@@ -138,6 +166,69 @@ public sealed class RiskGuard : IRiskGuard
 
         return RiskCheckResult.Allow();
     }
+
+    /// <summary>Why a multi-day buy of <paramref name="amount"/> must not be made, or <c>null</c>.</summary>
+    private string? MultiDayBuyLimit(OrderRequest request, decimal amount, AccountBalance balance)
+    {
+        var symbol = NormalizeSymbol(request.Symbol);
+        var held = balance.Positions.Where(p => p.Quantity > 0).ToList();
+        var pending = balance.PendingBuys ?? [];
+
+        if (_config.MaxHeldPositions > 0)
+        {
+            var symbols = held.Select(p => NormalizeSymbol(p.Symbol))
+                .Concat(pending.Select(p => NormalizeSymbol(p.Symbol)))
+                .ToHashSet(StringComparer.Ordinal);
+            if (!symbols.Contains(symbol) && symbols.Count + 1 > _config.MaxHeldPositions)
+            {
+                return $"Held positions limit reached ({symbols.Count} symbols held or being bought, limit {_config.MaxHeldPositions}). " +
+                       "This multi-day buy of a new symbol is blocked; sells are not.";
+            }
+        }
+
+        var weightLimit = _config.MaxPositionWeightPercent;
+        var exposureLimit = _config.MaxOvernightExposurePercent;
+        if (weightLimit <= 0m && exposureLimit <= 0m)
+        {
+            return null;
+        }
+
+        var equity = balance.TotalEvaluationAmount;
+        if (equity <= 0m)
+        {
+            return $"The account's evaluation amount is {equity:N0} KRW, so the weight of a multi-day buy cannot be measured. It is blocked; sells are not.";
+        }
+
+        if (weightLimit > 0m)
+        {
+            var value = held.Where(p => NormalizeSymbol(p.Symbol) == symbol).Sum(ValueOf)
+                        + pending.Where(p => NormalizeSymbol(p.Symbol) == symbol).Sum(p => p.Amount)
+                        + amount;
+            if (value > equity * weightLimit / 100m)
+            {
+                return $"Position weight limit: {symbol} would be {value:N0} KRW, {value / equity * 100m:0.##}% of the evaluation amount {equity:N0} KRW " +
+                       $"(limit {weightLimit:0.##}%). This multi-day buy is blocked; sells are not.";
+            }
+        }
+
+        if (exposureLimit > 0m)
+        {
+            var overnight = held.Where(p => p.Holding is { } style && style != HoldingStyle.SameDay).Sum(ValueOf)
+                            + pending.Where(p => p.Holding != HoldingStyle.SameDay).Sum(p => p.Amount)
+                            + amount;
+            if (overnight > equity * exposureLimit / 100m)
+            {
+                return $"Overnight exposure limit: multi-day holdings would be {overnight:N0} KRW, {overnight / equity * 100m:0.##}% of the evaluation amount {equity:N0} KRW " +
+                       $"(limit {exposureLimit:0.##}%). This multi-day buy is blocked; sells are not.";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>A holding's value now: its evaluation amount, or quantity × current price when that is not given.</summary>
+    private static decimal ValueOf(Position position) =>
+        position.EvaluationAmount != 0m ? position.EvaluationAmount : position.CurrentPrice * position.Quantity;
 
     public void RecordOrderSubmission(string symbol, OrderSide side, DateTimeOffset? submittedAt = null)
     {

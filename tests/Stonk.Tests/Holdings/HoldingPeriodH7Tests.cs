@@ -92,14 +92,17 @@ public sealed partial class HoldingPeriodH7Tests
             new BacktestEngine(Minutes(), new RankedWatchlist(Ranks, topN), Settings(cash), History(adjustments), adjustments).RunAsync(rule, Token);
     }
 
-    /// <summary>One tick against every fill, the usual costs, the 15:15 flatten on, and a daily-loss limit out of the way.</summary>
+    /// <summary>
+    /// One tick against every fill, the usual costs, the 15:15 flatten on, and a daily-loss limit out of the way. The
+    /// one-symbol weight limit of H9 (10% by default) is off: these rules hold one or two symbols with all the money.
+    /// </summary>
     private static BacktestSettings Settings(decimal cash = 1_000_000m) => new()
     {
         InitialCash = cash,
         Costs = new CostSettings { CommissionRate = 0.0005m, SellTaxRate = 0.0020m, Rounding = CostRounding.Ceiling },
         Fills = new FillSettings { SpreadTicks = 1, SlippageTicks = 0 },
         FlattenAt = new TimeOnly(15, 15),
-        Risk = new RiskConfig { MaxDailyLoss = 1_000_000_000m, MaxSingleOrderAmount = 10_000_000m }
+        Risk = new RiskConfig { MaxDailyLoss = 1_000_000_000m, MaxSingleOrderAmount = 10_000_000m, MaxPositionWeightPercent = 0m }
     };
 
     private static readonly RuleSettings Rules = new(10_000_000m, new TimeOnly(9, 0));

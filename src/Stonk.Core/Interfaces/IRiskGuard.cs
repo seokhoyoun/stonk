@@ -11,6 +11,16 @@ public interface IRiskGuard
         decimal dailyUnrealizedPnL);
 
     /// <summary>
+    /// The check every order of the program takes (the live order road and the backtest): the checks above with today's
+    /// profit and loss taken from <paramref name="balance"/> (<see cref="AccountBalance.PnLBeforeToday"/> left out), and,
+    /// for a buy that opens a multi-day holding, the limits of docs/holding-period.md 6.3: symbols held
+    /// (<see cref="RiskConfig.MaxHeldPositions"/>), one symbol's weight (<see cref="RiskConfig.MaxPositionWeightPercent"/>)
+    /// and the multi-day holdings' total (<see cref="RiskConfig.MaxOvernightExposurePercent"/>). A sell is never refused by
+    /// any of them, and a same-day buy is checked exactly as before.
+    /// </summary>
+    RiskCheckResult EvaluateOrder(OrderRequest request, decimal referencePrice, AccountBalance balance);
+
+    /// <summary>
     /// Notes that an order was submitted: it starts the duplicate-order cooldown for
     /// the symbol and side, and counts toward the per-day and per-minute order limits.
     /// </summary>

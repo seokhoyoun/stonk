@@ -25,7 +25,7 @@ namespace Stonk.Tests.Holdings;
 /// changes); the flatten sells only same-day holdings; held symbols are asked when they leave the list; a changed recipe
 /// lets the old rule retire; <c>positions close-all</c> sells everything. Every price here is made up.
 /// </summary>
-public sealed class HoldingPeriodH8Tests : IDisposable
+public sealed partial class HoldingPeriodH8Tests : IDisposable
 {
     private const string A = "005930";
     private const string B = "000660";
@@ -178,10 +178,10 @@ public sealed class HoldingPeriodH8Tests : IDisposable
         public void Dispose() => Orders.Dispose();
     }
 
-    private Loop NewLoop(FakeTimeProvider time, string recipePath, LogCollector logs, OrderSubmissionGate? gate = null, decimal cash = 10_000_000m, CloseAllRequest? closeAll = null)
+    private Loop NewLoop(FakeTimeProvider time, string recipePath, LogCollector logs, OrderSubmissionGate? gate = null, decimal cash = 10_000_000m, CloseAllRequest? closeAll = null, RiskConfig? risk = null)
     {
         gate ??= OrderSubmissionGate.DryRun;
-        var risk = new RiskConfig();
+        risk ??= new RiskConfig();
         var calendar = new FakeCalendar();
         var orders = new OrderPathKit(time, gate, risk, calendar: calendar, folder: Path.Combine(_root, "orders"),
             virtualTrading: new VirtualTradingOptions { InitialCash = cash, RecordsDirectory = Path.Combine(_root, "virtual") });
