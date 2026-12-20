@@ -294,7 +294,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 | `fills.csv` | 체결 전부: 신호 시각, 체결 시각, 기준가(다음 봉 시가), 체결가, 수수료, 세금, 체결 뒤 현금, 그 봉의 거래량 |
 | `trades.csv` | 끝난 거래: 매도 하나가 한 줄. 평균 매수가, 매도가, 비용 전 손익, 항목별 비용, 비용 후 손익 |
 | `rejected-orders.csv` | 받아들여지지 않은 주문과 이유, 어느 단계에서 걸렸는지 |
-| `holdings.csv` | 기간 끝에 팔지 않고 남은 보유: 종목, 보유 방식, 산 날, 수량, 평균 매수가, 마지막 값, 청산 가치, 평가 손익 |
+| `holdings.csv` | 보유 구간: 산 때부터 판 때(또는 기간 끝)까지가 한 줄. 종목, 보유 방식, 산 날, 판 날(기간 끝에 남았으면 빈칸), 보유 거래일 수, 실현 손익. 기간 끝에 남은 보유의 수량·평균 매수가·청산 가치·평가 손익은 `summary.txt`의 "보유 기간과 목표" 절과 `summary.json`의 `endingHoldings`에 있습니다 |
 | `fast-compare.txt`, `fast/` | `--engine compare`일 때만. 두 판의 대조와 빠른 판의 보고서 |
 
 지표의 뜻:

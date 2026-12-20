@@ -1,0 +1,21 @@
+{
+  "kind": "stonk-recipe",
+  "formatVersion": 3,
+  "id": "example-mf-monthly-0001",
+  "createdAt": "2026-12-28T18:00:00+09:00",
+  "validFrom": "2027-01-04",
+  "validTo": "2027-06-30",
+  "rule": {
+    "type": "blocks",
+    "holding": {
+      "kind": "rebalance",
+      "rebalance": "monthly",
+      "numbers": { "decisionMinute": 30, "targetPositions": 20 }
+    },
+    "entry": [ { "block": "mf-rank", "numbers": { "topN": 20 } } ],
+    "exit": {
+      "numbers": { "stopLossPercent": 30.0, "exitRank": 40 }
+    }
+  },
+  "evidence": { "note": "EXAMPLE ONLY, made-up numbers: the magic formula bought and held, rebalanced monthly (docs/holding-period.md 9)." }
+}

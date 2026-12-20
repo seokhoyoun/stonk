@@ -216,7 +216,7 @@ search → recipe.json                       <폴더>/recipes/                  
 
 `search`가 쓴 `recipe.json`을 올린다 ([rule-search.md](rule-search.md)). `--blocks on`으로 찾은 레시피는 형식 2이므로 **서버의 워커가 v0.14.0 이상인지 먼저 확인한다** (서버에서 `/opt/stonk/current/Stonk.Worker recipe verify <파일>`이 그 파일에 `ok … rule=blocks`를 찍으면 된다. 옛 워커는 `refused: recipe format version 2 is not known`을 찍고, 받는 유닛도 그 파일을 놓지 않아 지금의 레시피가 그대로 남는다). 먼저 `history/`에 날짜를 붙여 남기고, 그다음 `current.json`을 바꾼다. 그래서 지난 레시피는 원격에 그대로 남는다. `<remote>`는 [data-sync.md](data-sync.md#한-번-rclone-설치와-로그인)에서 만든 이름이고 폴더는 기본 `stonk-data`다.
 
-검사는 릴리스의 `stonk-research recipe verify`로 한다 ([release.md](release.md#연구용-pc-도구)). 워커의 `recipe verify`와 같은 검사, 같은 한 줄이고, 증권사 코드가 없는 도구라 연구용 PC에서 그대로 돈다. 소스에서 돌리려면 `dotnet run --project src/Stonk.Backtest.Cli -- recipe verify <파일>`(또는 서버 쪽 `dotnet run --project src/Stonk.Worker -- recipe verify <파일>`)이다.
+검사는 릴리스의 `stonk-research recipe verify`로 한다 ([release.md](release.md#연구용-pc-도구)). 워커의 `recipe verify`와 같은 검사, 같은 한 줄이고, 증권사 코드가 없는 도구라 연구용 PC에서 그대로 돈다. `recipe verify --research <파일>`은 `run --recipe`처럼 형식 3(보유 방식, [holding-period.md](holding-period.md) 4.1, 예: [holding/mf-monthly.json](recipe-examples/holding/mf-monthly.json))도 읽는 연구용 검사다. 그 줄은 `format=3 research-only`로 끝나고, 서버는 H8 전에는 형식 3을 받지 않는다. 소스에서 돌리려면 `dotnet run --project src/Stonk.Backtest.Cli -- recipe verify <파일>`(또는 서버 쪽 `dotnet run --project src/Stonk.Worker -- recipe verify <파일>`)이다.
 
 윈도우 (PowerShell):
 

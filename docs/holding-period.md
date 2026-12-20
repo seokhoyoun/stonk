@@ -524,6 +524,8 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}       "앞 거래일 가격 × r_t = 오�
 
 마법공식 원래의 방식(상위 종목을 사서 오래 들고, 정해진 때 바꾼다)을 블록과 청산만으로 쓴다. 새 코드는 `mf-rank`, `exitRank`, `rebalance`뿐이다.
 
+이 레시피는 파일로 [recipe-examples/holding/mf-monthly.json](recipe-examples/holding/mf-monthly.json)에 있다 (아래와 같은 내용). `stonk-research recipe verify --research <파일>`이 읽고 (줄 끝 `format=3 research-only`: 서버는 H8부터 받는다), `stonk-research run --recipe <파일> --daily <일봉 폴더> --feed-history <과거 피드 폴더> --engine daily`가 빠른 판으로 돌린다. 레시피의 유효 기간은 서버에서만 보므로 `run`은 `--from`/`--to`의 어느 기간이든 돌린다. 둘 다 시험이 있다 (`HoldingRecipeExampleTests`).
+
 ```json
 {
   "kind": "stonk-recipe",
@@ -544,7 +546,7 @@ r_t = (clpr_t − vs_t) / clpr_{t−1}       "앞 거래일 가격 × r_t = 오�
       "numbers": { "stopLossPercent": 30.0, "exitRank": 40 }
     }
   },
-  "evidence": { "note": "EXAMPLE ONLY. 숫자는 지어낸 것이다." }
+  "evidence": { "note": "EXAMPLE ONLY, made-up numbers: the magic formula bought and held, rebalanced monthly (docs/holding-period.md 9)." }
 }
 ```
 
@@ -651,7 +653,7 @@ H12·H13은 탐색(H10·H11)을 기다리지 않는다. 손으로 쓴 마법공�
 뒤 절반 (보고서와 빠른 판):
 
 - **날마다의 청산 가치 (8.2의 2)**: `SimulatedAccount.LiquidationValue(ticks)` = 현금 + 결제 전 매도 대금 + 받을 배당(세후) + 보유마다 (마지막 값에서 `ticks`틱 아래 × 수량 − 매도 수수료 − 거래세). 틱은 `BacktestSettings.ValuationTicks`(없으면 체결의 불리한 틱 수, 기본 1). `DayResult.LiquidationValue`와 `daily.csv`의 `liquidation_value`.
-- **기간 끝 평가 (8.2의 4)**: 남은 보유는 팔지 않고 `BacktestResult.EndingHoldings`(종목, 보유 방식, 산 날, 수량, 평균 매수가, 마지막 값, 청산 가치, 평가 손익)로 남고 `holdings.csv`에 적힌다. 분할(수량·평균 매수가 고침)과 배당(받을 배당)을 넘긴 팔지 않는 후보의 끝 청산 가치가 손으로 셈한 값과 원 단위까지 같다는 시험이 있다.
+- **기간 끝 평가 (8.2의 4)**: 남은 보유는 팔지 않고 `BacktestResult.EndingHoldings`(종목, 보유 방식, 산 날, 수량, 평균 매수가, 마지막 값, 청산 가치, 평가 손익)로 남고 `summary.txt`의 "보유 기간과 목표" 절과 `summary.json`의 `endingHoldings`에 적힌다. 보유 구간 하나하나(산 날, 판 날, 보유 거래일 수, 실현 손익)는 `holdings.csv`다. 분할(수량·평균 매수가 고침)과 배당(받을 배당)을 넘긴 팔지 않는 후보의 끝 청산 가치가 손으로 셈한 값과 원 단위까지 같다는 시험이 있다.
 - **갭 몫·배당 (7.2)**: 날마다 넘긴 수량 × (그날 첫 시가 − 넘긴 마지막 값, 계수 날은 고친 값)이 `GapPnL`, 그날 인식한 세후 배당이 `DividendNet`, 나머지(평가 금액 변화 − 갭 − 배당, 비용 포함)가 장중 몫이다.
 - **보유 일수**: 산 때부터 판 때(또는 기간 끝)까지가 보유 구간 하나 (`BacktestResult.HoldingIntervals`, 거래일 수). 요약에 구간 수, 밤을 넘긴 구간, 끝에 남은 구간, 종목 수, 보유가 있던 날, 최소·중앙값·평균·최대와 0, 1, 2-5, 6-20, 21-60, 61+일 칸이 나온다.
 - **목표와 견주기**: `summary.txt`의 "보유 기간과 목표" 절과 `summary.json`의 `holdingPeriod`에 청산 가치로 센 총수익, **연 환산 수익**((1 + 총수익)^(252 / 거래일) − 1), 연 환산 Sharpe, **최대 낙폭**(정점과 바닥 날)과 "연 20% 이상, 최대 낙폭 30% 이내"를 넘는지(충족/미달)가 나온다. 기간이 짧으면 연 환산이 크게 부풀므로 그 줄에 거래일 수를 함께 적는다.
