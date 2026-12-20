@@ -24,8 +24,12 @@ namespace Stonk.Broker.Toss;
 ///   - a domestic daily bar is KRX and NXT together: the volume counts every kind of trade, and the
 ///     close is the last trade of either market, which can differ from KRX's official close;
 ///   - a delisted symbol answers <c>404 stock-not-found</c> (thrown to the caller as a <see cref="TossApiException"/>).
+///
+/// <see cref="GetDailyHistoryPageAsync"/> is one page of the long history (docs/long-history.md L3) for the one-off
+/// command a person runs on the server; it may ask for <c>adjusted=true</c> as well (5.1 of that document). The worker
+/// itself only calls <see cref="GetDailyBarsAsync"/>.
 /// </summary>
-public sealed class TossDailyBarClient : IDailyBarClient
+public sealed class TossDailyBarClient : IDailyBarClient, IDailyHistoryClient
 {
     private const int MaxCandlesPerCall = 200;
 
@@ -63,7 +67,7 @@ public sealed class TossDailyBarClient : IDailyBarClient
         {
             // A following page may begin with the candle the page before ended with: ask for one more.
             var ask = Math.Min(MaxCandlesPerCall, count - bars.Count + (page == 0 ? 0 : 1));
-            var (candles, nextBefore) = await RequestAsync(normalized, ask, before, cancellationToken).ConfigureAwait(false);
+            var (candles, nextBefore) = await RequestAsync(normalized, ask, before, adjusted: false, cancellationToken).ConfigureAwait(false);
             if (candles.Count == 0)
             {
                 break;
@@ -99,6 +103,47 @@ public sealed class TossDailyBarClient : IDailyBarClient
 
         return bars.Values.TakeLast(count).ToList().AsReadOnly();
     }
+
+    public async Task<DailyHistoryPage> GetDailyHistoryPageAsync(
+        string symbol,
+        DateOnly through,
+        bool adjusted,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(symbol);
+        var normalized = symbol.Trim();
+        var before = BeforeOf(through);
+        var (candles, nextBefore) = await RequestAsync(normalized, MaxCandlesPerCall, before, adjusted, cancellationToken).ConfigureAwait(false);
+        var bars = new SortedDictionary<DateOnly, DailyBar>();
+        foreach (var candle in candles)
+        {
+            if (ToBar(normalized, candle) is { } bar && bar.Date <= through)
+            {
+                bars[bar.Date] = bar;
+            }
+        }
+
+        DateOnly? next = null;
+        if (nextBefore is not null
+            && DateTimeOffset.TryParse(nextBefore, CultureInfo.InvariantCulture, DateTimeStyles.None, out var stamp))
+        {
+            var day = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(stamp, MarketTimeZone.Seoul).DateTime);
+            // "before" is inclusive and may repeat the oldest candle of this page: never ask for a day not older than
+            // the oldest one read, so the pages always move back in time.
+            if (bars.Count > 0 && day >= bars.Keys.First())
+            {
+                day = bars.Keys.First().AddDays(-1);
+            }
+
+            next = bars.Count == 0 || day >= through ? null : day;
+        }
+
+        return new DailyHistoryPage(bars.Values.ToList().AsReadOnly(), next);
+    }
+
+    private static string BeforeOf(DateOnly through) =>
+        MarketTimeZone.ToInstant(MarketTimeZone.Seoul, through, TimeOnly.MinValue)
+            .ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
 
     /// <summary>
     /// The bar of a daily candle, or <c>null</c> when it is unusable. The day is the candle's timestamp read in
@@ -138,10 +183,10 @@ public sealed class TossDailyBarClient : IDailyBarClient
     }
 
     private async Task<(List<JsonElement> Candles, string? NextBefore)> RequestAsync(
-        string symbol, int count, string before, CancellationToken cancellationToken)
+        string symbol, int count, string before, bool adjusted, CancellationToken cancellationToken)
     {
         // "+" of the offset must travel as %2B (OpenAPI, parameter "before").
-        var query = $"/api/v1/candles?symbol={Uri.EscapeDataString(symbol)}&interval=1d&count={count.ToString(CultureInfo.InvariantCulture)}&adjusted=false"
+        var query = $"/api/v1/candles?symbol={Uri.EscapeDataString(symbol)}&interval=1d&count={count.ToString(CultureInfo.InvariantCulture)}&adjusted={(adjusted ? "true" : "false")}"
                     + "&before=" + before.Replace("+", "%2B", StringComparison.Ordinal);
         var response = await _api
             .GetAsync(TossRateLimitGroup.MarketDataChart, "daily candle query", query, accountSeq: null, cancellationToken)

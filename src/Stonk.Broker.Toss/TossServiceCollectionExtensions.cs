@@ -92,6 +92,13 @@ public static class TossServiceCollectionExtensions
             sp.GetRequiredService<TossApiClient>(),
             sp.GetRequiredService<ILogger<TossDailyBarClient>>()));
 
+        // The long daily history (docs/long-history.md L3): the same client class and the same API client (one token,
+        // the same candle rate limit group). Only the one-off command `market-data daily-history` a person runs asks for
+        // it; no service of the worker does.
+        services.AddSingleton<IDailyHistoryClient>(sp => new TossDailyBarClient(
+            sp.GetRequiredService<TossApiClient>(),
+            sp.GetRequiredService<ILogger<TossDailyBarClient>>()));
+
         // Daily price limits (docs/holding-period.md 5.4, H3): the same API client, so the same one token
         // and the MARKET_DATA rate limit group. Only runs before the open when MarketData:BasePriceEstimateEnabled.
         services.AddSingleton<IPriceLimitClient>(sp => new TossPriceLimitClient(

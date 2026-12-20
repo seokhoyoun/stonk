@@ -306,6 +306,55 @@ sudo systemd-run --pty --wait --collect --uid=stonk --gid=stonk \
 - 장이 열렸을 수 있는 시간에는 돌지 않고 멈춥니다. `--allow-market-hours`로 풀 수 있지만, 매매 루프와 호출 한도를 나눠 쓰게 됩니다.
 - **매매 프로그램의 토큰을 함께 씁니다.** 토큰 파일을 쓸 수 없는 곳에서는 돌지 않고 멈춥니다 (따로 토큰을 받으면 매매 프로그램의 토큰이 끊기기 때문입니다). 그래서 위처럼 매매 프로그램의 계정(`--uid=stonk`)으로 돌려야 합니다. 매매 프로그램이 멈춰 있을 때 그래도 돌리려면 `--allow-separate-token`을 붙입니다.
 
+## 긴 일봉 받기 (`daily-history`, 사람이 한 번 돌림)
+
+[long-history.md](long-history.md)의 관문(L3, 대표 결정 2026-12-20)에 쓸 토스 일봉을 **2000년부터** 종목마다 받는 명령입니다. 워커의 서비스·설정·타이머는 바뀌지 않고, 워커는 이 명령을 부르지 않습니다. 주문을 내는 코드가 없습니다. 토스는 허용 IP(서버)에서만 답하므로 서버에서 돌립니다.
+
+- **지금 상장된 종목만** 받을 수 있습니다(상장폐지 종목은 토스가 `404`). 이 일봉으로 잰 성적에는 **생존 편향**이 있고, 연구용 PC의 관문 보고서가 그것을 표시합니다 (long-history.md 2.3).
+- 종목마다 원래 가격(`adjusted=false`)과 수정 가격(`adjusted=true`) 두 벌을 받습니다. 수정 가격은 계수를 추정하는 데만 씁니다 (long-history.md 5.1).
+- **호출 한도**: 이 명령은 초당 `--per-second`회(기본 5, 최대 6) 이하로 묻고, 그 위에 API 클라이언트의 간격(캔들 조회 묶음의 절반)을 지납니다. 워커의 시세 기록은 장 밖에 한 번에 한 일씩, 사이에 300ms(`FetchPauseMilliseconds`)를 쉬며 묻으므로(대개 초당 약 3회) 둘을 합쳐 초당 10회 아래에 머뭅니다. 워커의 몫은 이 명령이 재지 않으므로, 처음 돌릴 때 `429` 경고가 늘지 않는지 봅니다(체크리스트 4).
+- **시간**: 장이 열렸을 수 있는 시간과, 평일 **[장 시작 60분 전, 20:30)** 에는 묻지 않습니다(매매 루프, 장 마감 뒤 분봉 다시 받기, 하루 묶음, 워커의 일봉이 먼저). 실행 중에 그 시간이 되면 다음 조회 앞에서 멈추고 끝 코드 3으로 끝납니다. 주말은 하루 종일 됩니다.
+- **이어 받기**: 종목의 파일은 그 종목의 마지막 쪽이 온 뒤에 통째로 씁니다. 같은 `--out`으로 다시 돌리면 파일이 없는 종목부터 이어 받습니다. 목록과 기간은 `<폴더>/state.json`에 남습니다.
+- **실패**: `404`는 `state.json`에 적고 다시 묻지 않습니다. 다른 실패는 30초 쉬고 세 번까지, 그래도 안 되면 그 종목을 다음 실행으로 미룹니다. 다섯 종목이 잇달아 실패하면 멈춥니다. 디스크 여유가 `LowDiskFreeMegabytes`(최소 1GB) 아래면 멈춥니다.
+- 어림: 2,700종목이면 약 18만 4천 번(두 벌), 초당 5회로 약 10시간. 파일은 약 1.4GB, 묶음은 수백 MB (long-history.md 6절, 잰 값이 아님).
+
+### 운영 체크리스트
+
+아래 명령은 **서버에서 돌려 보지 않았습니다.** 처음 돌릴 때 출력과 로그를 확인하십시오.
+
+1. **연구용 PC에서 종목 목록을 만듭니다.** 공공데이터포털 일봉(`mf-history daily-bars`)의 가장 최근 날 파일에서 종목 코드만 뽑습니다. 시세 값은 넣지 않습니다.
+   ```bash
+   tail -n +3 <mfHistory>/derived/daily/<가장 최근 날>.csv | cut -d, -f1 > symbols.txt
+   ```
+   이 파일을 서버의 `/var/lib/stonk-worker/daily-history-symbols.txt`로 옮기고 `stonk` 계정이 읽을 수 있게 합니다.
+2. **장 밖에 시작합니다** (금요일 20:30 뒤나 주말이 좋습니다: 주말 내내 돌 수 있어 한 번에 끝날 수 있습니다). 매매 프로그램과 같은 계정, 같은 환경 파일로 돌려야 토큰을 함께 씁니다. 터미널을 닫아도 돌도록 `systemd-run`의 별도 유닛으로 돌립니다.
+   ```bash
+   sudo systemd-run --unit=stonk-daily-history --collect --uid=stonk --gid=stonk \
+     -p EnvironmentFile=/etc/stonk/stonk.env \
+     --working-directory=/opt/stonk/current \
+     /opt/stonk/current/Stonk.Worker market-data daily-history fetch \
+       --out /var/lib/stonk-worker/daily-history \
+       --symbols-file /var/lib/stonk-worker/daily-history-symbols.txt
+   journalctl -u stonk-daily-history -f
+   ```
+3. **멈췄으면** (끝 코드 3, 마지막 줄 `멈춤: …`) 다음 밤에 `--symbols-file` 없이 같은 명령을 다시 돌립니다. 마지막 줄이 `끝: …`이면 다 받은 것입니다.
+4. **실행 중에 매매 프로그램이 평소대로 도는지** 다음 날 아침 로그로 봅니다 (`429` 경고가 늘지 않았는지, 아침 일이 제때 됐는지). 멈추려면 `sudo systemctl stop stonk-daily-history`.
+5. **묶습니다** (파일만 읽음):
+   ```bash
+   sudo -u stonk /opt/stonk/current/Stonk.Worker market-data daily-history pack \
+     --out /var/lib/stonk-worker/daily-history
+   ```
+   `<폴더>/stonk-daily-history-2000-01-04_<끝날>.tar.gz`가 생깁니다. 묶음에는 일봉 파일과 `manifest.json`만 들어갑니다(키, 계좌, 주문 기록 없음).
+6. **연구용 PC로 옮깁니다.** 하루 묶음 폴더(`daily/`)에 넣지 마십시오 (연구용 PC의 `import-days`가 모르는 파일입니다). 서버의 rclone 로그인으로 따로 올립니다:
+   ```bash
+   sudo install -m 0644 /var/lib/stonk-worker/daily-history/stonk-daily-history-*.tar.gz /tmp/
+   sudo -u stonk-sync rclone copy /tmp/stonk-daily-history-*.tar.gz <remote>:<folder>/long-history \
+     --config /var/lib/stonk-sync/rclone.conf
+   ```
+   연구용 PC에서는 `rclone copy <remote>:<folder>/long-history <받는 폴더>`로 받습니다.
+7. 다 옮긴 것을 확인한 뒤 서버의 `/var/lib/stonk-worker/daily-history`와 `/tmp`의 묶음을 지워도 됩니다(약 2GB).
+8. 결과(받은 종목 수, 404 수, 걸린 시간, 가장 이른 날)를 이슈에 남깁니다 (long-history.md L1·L3). 시세 값은 남기지 않습니다.
+
 ## 묶음으로 내보내고 가져오기
 
 서버와 검증하는 곳 사이의 경계는 **묶음 파일 하나**입니다. 아래는 사람이 기간을 골라 손으로 만드는 묶음입니다. 서버가 날마다 하루씩 같은 형식(버전 2, 그날의 감시 종목과 장 시간을 더함)으로 만들어 구글 드라이브로 올리고 연구용 PC가 받아 맞추는 길은 [data-sync.md](data-sync.md)에 있습니다.

@@ -16,7 +16,7 @@ namespace Stonk.Worker.MarketData;
 /// loop, and have no order code path. <c>status</c> and <c>export</c> touch only
 /// files; <c>fetch</c> makes read-only price queries to the broker.
 /// </summary>
-public static class MarketDataCommand
+public static partial class MarketDataCommand
 {
     public const string Name = "market-data";
 
@@ -37,6 +37,12 @@ public static class MarketDataCommand
         ArgumentNullException.ThrowIfNull(output);
         ArgumentNullException.ThrowIfNull(error);
 
+        if (args.Length >= 1 && args[0] == DailyHistoryName && (args.Length == 1 || args[1] is "help" or "--help" or "-h"))
+        {
+            output.Write(DailyHistoryHelpText);
+            return args.Length == 1 ? ExitUsage : ExitOk;
+        }
+
         if (args.Length == 0 || args[0] is "help" or "--help" or "-h")
         {
             output.Write(HelpText);
@@ -46,7 +52,7 @@ public static class MarketDataCommand
         IHost? ownHost = null;
         try
         {
-            var options = Arguments.Parse(args.Skip(1));
+            var options = Arguments.Parse(args.Skip(args[0] == DailyHistoryName ? 2 : 1));
             if (services is null)
             {
                 ownHost = WorkerCommandHost.Build();
@@ -62,6 +68,8 @@ public static class MarketDataCommand
                     return Export(services, options, output);
                 case "fetch":
                     return await FetchAsync(services, options, output, error, cancellationToken).ConfigureAwait(false);
+                case DailyHistoryName:
+                    return await DailyHistoryAsync(services, args.Skip(1).FirstOrDefault(), options, output, error, cancellationToken).ConfigureAwait(false);
                 default:
                     throw new UsageException($"알 수 없는 명령 '{args[0]}'.");
             }
@@ -253,7 +261,7 @@ public static class MarketDataCommand
 
     private sealed class Arguments
     {
-        private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "overwrite", "allow-market-hours", "allow-separate-token" };
+        private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "overwrite", "allow-market-hours", "allow-separate-token", "allow-partial" };
 
         private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
         private readonly HashSet<string> _flags = new(StringComparer.Ordinal);
@@ -339,6 +347,10 @@ public static class MarketDataCommand
           export   기록된 시세를 날짜 범위로 골라 묶음 파일 하나(.tar.gz)로 만듭니다. 파일만 읽습니다.
                      --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--out <파일>]
                      --out 이 없으면 지금 폴더에 stonk-bars-<from>_<to>.tar.gz 로 씁니다.
+          daily-history fetch|pack
+                   토스 일봉을 2000년부터 종목마다 받아 한 폴더에 쌓고, 묶음 하나로 만듭니다.
+                   사람이 한 번 돌리는 명령이고 장 밖 시간에만 묻습니다 (docs/long-history.md L3).
+                   자세한 것: Stonk.Worker market-data daily-history --help
           fetch    증권사에서 분봉을 받아 기록 폴더에 씁니다 (가격 조회만 합니다).
                      [--from <YYYY-MM-DD>] [--to <YYYY-MM-DD>] [--symbols <a,b,c>]
                      [--overwrite] [--allow-market-hours] [--allow-separate-token]
