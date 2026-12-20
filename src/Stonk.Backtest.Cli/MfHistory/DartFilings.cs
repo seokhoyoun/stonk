@@ -325,7 +325,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         }
 
         md.AppendLine();
-        var holdingKeys = table.Accounts.Where(a => a.Where is "IS:revenue" or "IS:cost").ToList();
+        var holdingKeys = table.Accounts.Where(a => a.Where is "IS:revenue" or "IS:cost" or "IS:operating").ToList();
         var holdingLines = all
             .SelectMany(c => c.Periods.Where(p => p.Status == Status.Ok)
                 .SelectMany(p => holdingKeys.SelectMany(a => (p.Lines?.GetValueOrDefault(a.Key) ?? []).Select(l => (Account: a.Label, Line: l))))

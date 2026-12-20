@@ -70,7 +70,12 @@ public sealed partial class AccountTable
     public const string ResourceName = "Stonk.Backtest.Cli.MfHistory.dart-accounts.json";
 
     /// <summary>Where an account's lines are looked for.</summary>
-    public static readonly string[] Places = ["IS", "IS:revenue", "IS:cost", "BS", "CA", "NCA", "CL", "NCL"];
+    public static readonly string[] Places = ["IS", "IS:revenue", "IS:cost", "IS:operating", "BS", "CA", "NCA", "CL", "NCL"];
+
+    /// <summary>The two kinds of equity-method account (<c>"equityMethod"</c> in the table).</summary>
+    public const string EquityIncome = "income";
+
+    public const string EquityLoss = "loss";
 
     private static readonly string[] HeadNames = ["CA", "NCA", "CL", "NCL", "BSEND", "revenue", "cost", "ISEND"];
 
@@ -82,7 +87,8 @@ public sealed partial class AccountTable
         bool Required,
         IReadOnlySet<string> Ids,
         IReadOnlySet<string> Names,
-        IReadOnlyList<string> Contains)
+        IReadOnlyList<string> Contains,
+        string? EquityMethod = null)
     {
         public bool IsIncome => Where.StartsWith("IS", StringComparison.Ordinal);
 
@@ -179,6 +185,12 @@ public sealed partial class AccountTable
                     throw new InvalidOperationException($"계정 '{key}'의 where '{where}'를 모릅니다. 쓸 수 있는 것: {string.Join(", ", Places)}");
                 }
 
+                var equity = a.TryGetProperty("equityMethod", out var em) ? em.GetString() : null;
+                if (equity is not (null or EquityIncome or EquityLoss))
+                {
+                    throw new InvalidOperationException($"계정 '{key}'의 equityMethod '{equity}'를 모릅니다. 쓸 수 있는 것: {EquityIncome}, {EquityLoss}");
+                }
+
                 var contains = a.TryGetProperty("contains", out var c) ? c.EnumerateArray().Select(e => Normalize(e.GetString() ?? string.Empty)).Where(s => s.Length > 0).ToList() : [];
                 accounts.Add(new Account(
                     key,
@@ -188,7 +200,8 @@ public sealed partial class AccountTable
                     a.TryGetProperty("required", out var r) && r.ValueKind == JsonValueKind.True,
                     Strings(a, "ids", s => s),
                     Strings(a, "names", Normalize),
-                    contains));
+                    contains,
+                    equity));
             }
 
             return new AccountTable(version, source, accounts, heads);
@@ -289,8 +302,73 @@ public sealed partial class AccountTable
         : _heads["ISEND"].Matches(line, name) ? "END"
         : null;
 
+    /// <summary>What an equity-method line's name says it holds.</summary>
+    private enum EquityKind
+    {
+        Income,
+        Loss,
+        Net,
+
+        /// <summary>The name says neither (지분법평가, 관계기업투자): taken as booked where it stands.</summary>
+        Other
+    }
+
+    /// <summary>
+    /// 지분법손실 is a loss, 지분법이익 an income, 지분법손익 or 지분법이익(손실) the net of the two (a subtotal when the
+    /// part also lists the two).
+    /// </summary>
+    private static EquityKind KindOf(string normalizedName)
+    {
+        var income = normalizedName.Contains("이익", StringComparison.Ordinal);
+        var loss = normalizedName.Contains("손실", StringComparison.Ordinal);
+        return normalizedName.Contains("손익", StringComparison.Ordinal) || (income && loss) ? EquityKind.Net
+            : loss ? EquityKind.Loss
+            : income ? EquityKind.Income
+            : EquityKind.Other;
+    }
+
+    /// <summary>
+    /// Whether an equity-method account takes the line. Under revenue every equity-method line is income as booked.
+    /// Under cost (영업비용 with the equity-method result inside it, as some holding companies book it) a line named
+    /// as an income or a net result is the income account's (it is in operating income all the same), and a loss or
+    /// a line that says neither is the loss account's, as before. A net
+    /// line is left when the same part lists the income or the loss on their own lines (it is their subtotal).
+    /// </summary>
+    private static bool TakesEquity(Account account, string? part, EquityKind kind, ISet<string> partsWithGross)
+    {
+        if (kind == EquityKind.Net && part is not null && partsWithGross.Contains(part))
+        {
+            return false;
+        }
+
+        return account.EquityMethod == EquityLoss
+            ? part == "cost" && kind is (EquityKind.Loss or EquityKind.Other)
+            : part == "revenue" || kind is (EquityKind.Income or EquityKind.Net);
+    }
+
     private void ReadPart(List<DartLine> lines, Reading reading, Func<DartLine, string, string?> headOf, bool isIncome)
     {
+        // First the parts that list an equity-method income or loss on its own line (their net line is a subtotal).
+        var partsWithGross = new HashSet<string>(StringComparer.Ordinal);
+        if (isIncome)
+        {
+            string? at = null;
+            foreach (var line in lines)
+            {
+                var name = Normalize(line.AccountName);
+                if (headOf(line, name) is { } h)
+                {
+                    at = h == "END" ? null : h;
+                    continue;
+                }
+
+                if (at is not null && KindOf(name) != EquityKind.Net && Accounts.Any(a => a.EquityMethod is not null && a.Matches(line, name)))
+                {
+                    partsWithGross.Add(at);
+                }
+            }
+        }
+
         string? part = null;
         var seen = new HashSet<(string?, string, string)>();
         foreach (var line in lines)
@@ -303,7 +381,8 @@ public sealed partial class AccountTable
             }
 
             var isHead = head is not null;
-            var account = Accounts.FirstOrDefault(a => a.IsIncome == isIncome && Fits(a.Where, part, isHead, isIncome) && a.Matches(line, name));
+            var account = Accounts.FirstOrDefault(a => a.IsIncome == isIncome && Fits(a.Where, part, isHead, isIncome) && a.Matches(line, name)
+                && (a.EquityMethod is null || TakesEquity(a, part, KindOf(name), partsWithGross)));
             if (account is null)
             {
                 if (!isIncome && !isHead && part is not null && line.Amount is not null)
@@ -320,12 +399,19 @@ public sealed partial class AccountTable
                 continue;
             }
 
+            // A loss is taken as a loss whatever sign it is shown with (under 영업비용's 지분법손익 it may be negative).
+            var asLoss = account.EquityMethod == EquityLoss;
+            if (asLoss)
+            {
+                amount = Math.Abs(amount);
+            }
+
             reading.Amounts[account.Key] = reading.Amounts.GetValueOrDefault(account.Key) + amount;
             if (isIncome)
             {
                 if (line.CumulativeAmount is { } cumulative)
                 {
-                    reading.Cumulative[account.Key] = reading.Cumulative.GetValueOrDefault(account.Key) + cumulative;
+                    reading.Cumulative[account.Key] = reading.Cumulative.GetValueOrDefault(account.Key) + (asLoss ? Math.Abs(cumulative) : cumulative);
                 }
             }
 
@@ -343,6 +429,7 @@ public sealed partial class AccountTable
         "BS" or "IS" => true,
         "IS:revenue" => part == "revenue" && !isHead,
         "IS:cost" => part == "cost" && !isHead,
+        "IS:operating" => part is "revenue" or "cost" && !isHead,
         _ => !isIncome && part == where && !isHead
     };
 }
