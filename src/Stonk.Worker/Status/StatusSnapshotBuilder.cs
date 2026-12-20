@@ -148,8 +148,9 @@ public sealed class StatusSnapshotBuilder
         switch (day.Status)
         {
             case TradingDayStatus.Open:
-                open = day.RegularOpen is { } o && o > market.MarketOpenTime ? o : market.MarketOpenTime;
-                close = day.RegularClose is { } c && c < market.MarketCloseTime ? c : market.MarketCloseTime;
+                var (dayOpen, dayClose) = market.HoursOn(date);
+                open = day.RegularOpen is { } o && o > dayOpen ? o : dayOpen;
+                close = day.RegularClose is { } c && c < dayClose ? c : dayClose;
                 phase = time < open ? "before-open" : time < close ? "open" : "after-close";
                 break;
             case TradingDayStatus.Closed:

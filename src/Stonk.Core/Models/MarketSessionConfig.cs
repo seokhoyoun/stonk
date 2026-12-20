@@ -1,3 +1,5 @@
+using Stonk.Core.MarketData;
+
 namespace Stonk.Core.Models;
 
 public sealed class MarketSessionConfig
@@ -26,6 +28,17 @@ public sealed class MarketSessionConfig
 
     /// <summary>The flatten time, or <c>null</c> when positions are carried overnight.</summary>
     public TimeOnly? EffectiveFlattenTime => FlattenBeforeClose ? FlattenTime : null;
+
+    /// <summary>
+    /// The regular session of <paramref name="date"/> (market date): with the ordinary 09:00~15:30 configured, the
+    /// day's own hours from <see cref="KrxSessionDays"/> (a CSAT day 10:00~16:30, the year's first trading day
+    /// 10:00~15:30); with other hours configured, those. Every other day it is <see cref="MarketOpenTime"/> to
+    /// <see cref="MarketCloseTime"/>, exactly as before. <see cref="NewEntryCutoffTime"/> and <see cref="FlattenTime"/>
+    /// do not move with it (the backtest keeps them too). RiskGuard takes the close from here; a late open is left to
+    /// the exchange calendar, as the backtest leaves it to the files.
+    /// </summary>
+    public (TimeOnly Open, TimeOnly Close) HoursOn(DateOnly date) =>
+        KrxSessionDays.ForConfigured(date, MarketOpenTime, MarketCloseTime);
 
     /// <summary>Whether trading is allowed on weekends (default false).</summary>
     public bool AllowWeekends { get; set; } = false;

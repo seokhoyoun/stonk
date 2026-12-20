@@ -13,7 +13,9 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// <remarks>
 /// Each trading day T of the fetched data.go.kr days gets the watchlist <c>--feed-history</c> would give it (the same
 /// <see cref="DatedFeedWatchlist"/>: the newest feed made before T's open, its first <c>--top-n</c>). A pair is left
-/// out when the price folder has <c>T/&lt;symbol&gt;.csv</c>, or when data.go.kr gave the symbol no trading volume
+/// out when the price folder has <c>T/&lt;symbol&gt;.csv</c> (on a day that closes after 15:30, a CSAT day of
+/// <see cref="KrxSessionDays"/>, only when that file reaches the day's closing bar: a file cut at 15:30 is listed again,
+/// and the server fetches it to 16:30), or when data.go.kr gave the symbol no trading volume
 /// that day (halted: no bars is right), and when the server's status file (<see cref="ExtraStatus"/>, step 12) says the
 /// broker has no bars for it (<c>no-bars</c>, <c>unknown-symbol</c>). The list holds share codes and dates only; it passes the same
 /// <see cref="BarRequestFile"/> check the server runs before anything is written.
@@ -31,7 +33,8 @@ public sealed class BarsRequest(MfHistoryStore store, MinuteBarStore bars, TextW
         Path.Combine(MfHistoryStore.State, "bar-requests", $"request-{requestId}.json");
 
     /// <summary>What one run found, for the summary and the tests.</summary>
-    public sealed record Counts(int Days, int Watched, int WithBars, int Halted, int MissingPairs, int MissingSymbols, int NotAtBroker = 0);
+    /// <param name="CutShort">Pairs listed although the price folder has a file: a CSAT day's file that stops at 15:30.</param>
+    public sealed record Counts(int Days, int Watched, int WithBars, int Halted, int MissingPairs, int MissingSymbols, int NotAtBroker = 0, int CutShort = 0);
 
     public async Task<int> RunAsync(int topN, DateOnly? from, DateOnly? to, TimeProvider time, CancellationToken cancellationToken)
     {
@@ -41,7 +44,7 @@ public sealed class BarsRequest(MfHistoryStore store, MinuteBarStore bars, TextW
         var days = pairs.Days;
 
         var missing = new SortedDictionary<string, List<DateOnly>>(StringComparer.Ordinal);
-        int watched = 0, withBars = 0, halted = 0, notAtBroker = 0;
+        int watched = 0, withBars = 0, halted = 0, notAtBroker = 0, cutShort = 0;
         foreach (var (day, symbols) in pairs.Watched)
         {
             foreach (var symbol in symbols)
@@ -49,7 +52,14 @@ public sealed class BarsRequest(MfHistoryStore store, MinuteBarStore bars, TextW
                 watched++;
                 if (bars.Exists(day, symbol))
                 {
-                    withBars++;
+                    if (!LacksLateClose(day, symbol))
+                    {
+                        withBars++;
+                        continue;
+                    }
+
+                    cutShort++; // asked for again: the server now fetches the day to its close
+                    AddMissing(missing, symbol, day);
                     continue;
                 }
 
@@ -65,12 +75,7 @@ public sealed class BarsRequest(MfHistoryStore store, MinuteBarStore bars, TextW
                     continue;
                 }
 
-                if (!missing.TryGetValue(symbol, out var list))
-                {
-                    missing[symbol] = list = [];
-                }
-
-                list.Add(day);
+                AddMissing(missing, symbol, day);
             }
         }
 
@@ -81,13 +86,19 @@ public sealed class BarsRequest(MfHistoryStore store, MinuteBarStore bars, TextW
             now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture),
             now.AddTicks(-(now.Ticks % TimeSpan.TicksPerSecond)),
             missing.Select(kv => new BarRequestItem(kv.Key, kv.Value.AsReadOnly())).ToList().AsReadOnly());
-        var counts = new Counts(feedDays, watched, withBars, halted, request.PairCount, request.Items.Count, notAtBroker);
+        var counts = new Counts(feedDays, watched, withBars, halted, request.PairCount, request.Items.Count, notAtBroker, cutShort);
 
         var inv = CultureInfo.InvariantCulture;
         output.WriteLine(string.Create(inv,
             $"피드가 감시 종목을 고른 거래일 {counts.Days:N0}일 ({days[0]:yyyy-MM-dd}~{days[^1]:yyyy-MM-dd}, 상위 {topN}): 종목·날 {counts.Watched:N0}개"));
         output.WriteLine(string.Create(inv,
             $"  시세 폴더에 분봉이 있음 {counts.WithBars:N0}, 그날 거래량 0(거래정지 등) {counts.Halted:N0}, 빠짐 {counts.MissingPairs:N0}"));
+        if (counts.CutShort > 0)
+        {
+            output.WriteLine(string.Create(inv,
+                $"  빠짐 가운데 {counts.CutShort:N0}개는 파일이 있지만 16:30 마감인 수능 날에 15:30에서 끊긴 것이라 다시 받도록 넣었습니다 (docs/market-data.md \"장 시간이 다른 날\")."));
+        }
+
         output.WriteLine(status is null
             ? "  서버의 상태 파일(stonk-extra-status.json)이 없어 토스에 없는 쌍을 빼지 않았습니다 (sync 가 받으면 뺍니다)."
             : string.Create(inv, $"  서버가 토스에 없다고 한 것(봉 없음, 없는 종목) {counts.NotAtBroker:N0}개는 뺐습니다 (상태 파일의 목록 {status.RequestId ?? "?"})."));
@@ -121,6 +132,35 @@ public sealed class BarsRequest(MfHistoryStore store, MinuteBarStore bars, TextW
 
         LastCounts = counts;
         return BacktestCommandLine.ExitOk;
+    }
+
+    private static void AddMissing(SortedDictionary<string, List<DateOnly>> missing, string symbol, DateOnly day)
+    {
+        if (!missing.TryGetValue(symbol, out var list))
+        {
+            missing[symbol] = list = [];
+        }
+
+        list.Add(day);
+    }
+
+    /// <summary>Whether the price folder's file of a day that closes after 15:30 stops before that close. Read only on such a day.</summary>
+    private bool LacksLateClose(DateOnly day, string symbol)
+    {
+        var hours = KrxSessionDays.For(day);
+        if (!hours.ClosesLate)
+        {
+            return false;
+        }
+
+        try
+        {
+            return bars.TryRead(day, symbol) is not { } content || hours.LacksLateClose(content.Bars);
+        }
+        catch (MinuteBarFormatException)
+        {
+            return false; // a damaged file is another matter; it is not asked for here
+        }
     }
 
     /// <summary>The counts of the last run (tests).</summary>

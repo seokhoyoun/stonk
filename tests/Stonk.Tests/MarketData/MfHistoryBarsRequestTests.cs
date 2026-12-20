@@ -88,9 +88,20 @@ public sealed class MfHistoryBarsRequestTests : IDisposable
     /// </summary>
     private void PlaceFolder()
     {
+        PlaceDays([Day(11, 17), Day(11, 18), Day(11, 19), Day(11, 20), Day(11, 21)]);
+        WriteFeed(Day(11, 17), A, B, C);
+        WriteFeed(Day(11, 20), B, C, D);
+
+        WriteBars(Day(11, 18), B);
+        WriteBars(Day(11, 21), C);
+    }
+
+    /// <summary>The data.go.kr days (11-19 closed, A without volume on 11-20) and the summary; no feed, no bars.</summary>
+    private void PlaceDays(DateOnly[] days)
+    {
         var store = Store();
         var summaries = new SortedDictionary<string, MarketDay>(StringComparer.Ordinal);
-        foreach (var day in new[] { Day(11, 17), Day(11, 18), Day(11, 19), Day(11, 20), Day(11, 21) })
+        foreach (var day in days)
         {
             var key = day.ToString("yyyy-MM-dd");
             if (day == Day(11, 19))
@@ -122,11 +133,6 @@ public sealed class MfHistoryBarsRequestTests : IDisposable
         }
 
         store.WriteAtomic(MarketFetch.SummaryPath, JsonSerializer.SerializeToUtf8Bytes(summaries, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
-        WriteFeed(Day(11, 17), A, B, C);
-        WriteFeed(Day(11, 20), B, C, D);
-
-        WriteBars(Day(11, 18), B);
-        WriteBars(Day(11, 21), C);
     }
 
     private void WriteFeed(DateOnly day, params string[] symbols)
@@ -202,6 +208,33 @@ public sealed class MfHistoryBarsRequestTests : IDisposable
         var verify = await Run("bar-request", "verify", RequestFile);
         Assert.Equal(0, verify.ExitCode);
         Assert.Equal("ok id=20251124-090000 symbols=4 pairs=6", verify.Output.Trim());
+    }
+
+    [Fact]
+    public async Task BarsRequest_OnACsatDay_ListsAFileCutAt1530_AndLeavesAWholeDayOut()
+    {
+        // 2025-11-13 is a CSAT day (KrxSessionDays: 10:00~16:30), 11-12 an ordinary one. The feed of 11-11 watches A, B, C.
+        PlaceDays([Day(11, 12), Day(11, 13)]);
+        WriteFeed(Day(11, 11), A, B, C);
+        var store = new MinuteBarStore(Data);
+        static Stonk.Core.Models.MinuteBar[] Until(string symbol, DateOnly day, int hour, int minute) =>
+        [
+            new(symbol, day, new TimeOnly(10, 0), 100m, 101m, 99m, 100m, 10),
+            new(symbol, day, new TimeOnly(hour, minute), 100m, 101m, 99m, 100m, 10)
+        ];
+        store.Write(Day(11, 13), A, "toss-candles", Until(A, Day(11, 13), 15, 30)); // the old server's cut
+        store.Write(Day(11, 13), B, "toss-candles", Until(B, Day(11, 13), 16, 30)); // the whole day
+        store.Write(Day(11, 12), A, "toss-candles", Until(A, Day(11, 12), 11, 0));  // an ordinary day: any file counts
+
+        var (code, output, error) = await Run("mf-history", "bars-request");
+
+        Assert.True(code == 0, output + error);
+        Assert.Contains("분봉이 있음 2, 그날 거래량 0(거래정지 등) 0, 빠짐 4", output, StringComparison.Ordinal);
+        Assert.Contains("빠짐 가운데 1개는 파일이 있지만 16:30 마감인 수능 날에 15:30에서 끊긴 것", output, StringComparison.Ordinal);
+        var items = BarRequestFile.Read(RequestFile, Day(11, 24)).Request!.Items.ToDictionary(i => i.Symbol, i => i.Dates.ToArray());
+        Assert.Equal([Day(11, 13)], items[A]);
+        Assert.Equal([Day(11, 12)], items[B]);
+        Assert.Equal([Day(11, 12), Day(11, 13)], items[C]);
     }
 
     [Fact]

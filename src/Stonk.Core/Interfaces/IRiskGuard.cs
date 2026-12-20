@@ -32,14 +32,17 @@ public interface IRiskGuard
     void RecordOrderSubmission(string symbol, OrderSide side, DateTimeOffset? submittedAt = null);
 
     /// <summary>
-    /// Whether orders may be placed now: inside the configured session hours on a
-    /// weekday and, when an exchange calendar is attached, on a date it confirms
-    /// as a trading day.
+    /// Whether orders may be placed now: inside the session hours (to the day's
+    /// close, <see cref="Models.MarketSessionConfig.HoursOn"/>) on a weekday and, when an
+    /// exchange calendar is attached, on a date it confirms as a trading day and
+    /// within the hours it gives (a late open).
     /// </summary>
     bool IsMarketOpen(DateTimeOffset? utcNow = null);
 
     /// <summary>
-    /// Whether the clock alone says "session hours" (configured hours, weekday),
+    /// Whether the clock alone says "session hours" (the configured open to the
+    /// day's close from <see cref="Models.MarketSessionConfig.HoursOn"/>: 16:30 on a
+    /// CSAT day of <see cref="MarketData.KrxSessionDays"/>; weekday),
     /// whatever the calendar knows. True on a holiday; use it where being wrong
     /// on the side of "maybe open" is the safe choice.
     /// </summary>

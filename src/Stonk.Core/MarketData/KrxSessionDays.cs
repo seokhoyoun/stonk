@@ -1,4 +1,6 @@
-namespace Stonk.Backtest.Data;
+using Stonk.Core.Models;
+
+namespace Stonk.Core.MarketData;
 
 /// <summary>The regular session of one KRX trading day: the first minute bar starts at <see cref="Open"/>, the closing
 /// auction's bar at <see cref="Close"/> (the bar stamped with the close time, as 15:30 on an ordinary day).</summary>
@@ -10,19 +12,47 @@ public sealed record KrxSessionHours(TimeOnly Open, TimeOnly Close, string? Reas
 
     /// <summary>Whether the day is in the table (its hours are not 09:00~15:30).</summary>
     public bool IsSpecial => Reason is not null;
+
+    /// <summary>
+    /// Whether <paramref name="bars"/> (one symbol's file of the day) stop before the day's closing bar although the
+    /// day closes late: a file of a CSAT day cut at 15:30 by the old fixed hours. The last bar at or before
+    /// <see cref="Close"/> must be one of its last two minutes (the closing auction of a symbol that does not trade on
+    /// NXT is in the bar before the close). Always false on a day that closes at 15:30.
+    /// </summary>
+    public bool LacksLateClose(IEnumerable<MinuteBar> bars)
+    {
+        ArgumentNullException.ThrowIfNull(bars);
+        if (!ClosesLate)
+        {
+            return false;
+        }
+
+        TimeOnly? last = null;
+        foreach (var bar in bars)
+        {
+            if (bar.Time <= Close && (last is null || bar.Time > last))
+            {
+                last = bar.Time;
+            }
+        }
+
+        return last is null || last < Close.AddMinutes(-1);
+    }
 }
 
 /// <summary>
-/// The KRX trading days whose regular session is not 09:00~15:30, for the research tools (docs/market-data.md, "장
-/// 시간이 다른 날"). Each row comes from a KRX notice:
+/// The KRX trading days whose regular session is not 09:00~15:30, for the server and the research tools alike
+/// (docs/market-data.md, "장 시간이 다른 날"). Each row comes from a KRX notice:
 /// <list type="bullet">
 /// <item>수능 날 (the national university entrance exam): the stock market opens an hour late at 10:00 and closes an
 /// hour late at 16:30.</item>
 /// <item>연초 첫 거래일 (the year's first trading day, the opening ceremony): opens at 10:00, closes at 15:30 as usual.</item>
 /// </list>
-/// A day not in the table is 09:00~15:30, as before. The server's own calendar (the broker's market calendar) is not
-/// read here: the research PC works from the archives, and days years back must be known too. A new row goes in when
-/// KRX announces the day (usually some weeks before).
+/// A day not in the table is 09:00~15:30, as before. The broker's market calendar is not read here: the research PC
+/// works from the archives, days years back must be known too, and on the server that calendar only narrows the
+/// configured hours (<see cref="Stonk.Core.Interfaces.IMarketCalendar"/>). The server reads the table through
+/// <see cref="Stonk.Core.Models.MarketSessionConfig.HoursOn"/>. A new row goes in when KRX announces the day (usually
+/// some weeks before), and reaches the server with the next release.
 /// </summary>
 public static class KrxSessionDays
 {
@@ -62,7 +92,7 @@ public static class KrxSessionDays
     public static KrxSessionHours For(DateOnly date) => Days.GetValueOrDefault(date, Standard);
 
     /// <summary>
-    /// The session hours a backtest uses on <paramref name="date"/>: the table's when the configured hours are the
+    /// The session hours the server and a backtest use on <paramref name="date"/>: the table's when the configured hours are the
     /// ordinary 09:00~15:30, the configured ones otherwise (someone who set other hours meant them).
     /// </summary>
     public static (TimeOnly Open, TimeOnly Close) ForConfigured(DateOnly date, TimeOnly configuredOpen, TimeOnly configuredClose)

@@ -93,7 +93,7 @@ public sealed class ExtraBarsState
     public bool HasBarsAnswer(string symbol) =>
         _document.Pairs!.TryGetValue(symbol, out var dates) && dates.Values.Any(e => e.Status is Fetched or NoBars);
 
-    public void Set(string symbol, DateOnly date, string status, int attempts = 0)
+    public void Set(string symbol, DateOnly date, string status, int attempts = 0, string? through = null)
     {
         if (!_document.Pairs!.TryGetValue(symbol, out var dates))
         {
@@ -101,7 +101,50 @@ public sealed class ExtraBarsState
             _document.Pairs[symbol] = dates;
         }
 
-        dates[Format(date)] = new PairEntry { Status = status, Attempts = attempts };
+        dates[Format(date)] = new PairEntry { Status = status, Attempts = attempts, Through = through };
+    }
+
+    /// <summary>
+    /// Notes that the pair is fetched again although an archive may already carry it (a day that closes late, fetched
+    /// before with the old 15:30 cut): its new file goes into the next archive of the day, and the receipt of an older
+    /// archive does not delete it.
+    /// </summary>
+    public void MarkRefetch(string symbol, DateOnly date)
+    {
+        _document.Refetch ??= new(StringComparer.Ordinal);
+        if (!_document.Refetch.TryGetValue(Format(date), out var symbols))
+        {
+            symbols = new SortedSet<string>(StringComparer.Ordinal);
+            _document.Refetch[Format(date)] = symbols;
+        }
+
+        symbols.Add(symbol);
+    }
+
+    /// <summary>The symbols of <paramref name="date"/> being fetched again (<see cref="MarkRefetch"/>) whose new file is not archived yet.</summary>
+    public IReadOnlySet<string> RefetchSymbols(DateOnly date) =>
+        _document.Refetch is { } refetch && refetch.TryGetValue(Format(date), out var symbols)
+            ? symbols
+            : new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>The new files of these symbols went into an archive: they are ordinary fetched pairs again.</summary>
+    public void ClearRefetch(DateOnly date, IEnumerable<string> symbols)
+    {
+        if (_document.Refetch is not { } refetch || !refetch.TryGetValue(Format(date), out var set))
+        {
+            return;
+        }
+
+        set.ExceptWith(symbols);
+        if (set.Count == 0)
+        {
+            refetch.Remove(Format(date));
+        }
+
+        if (refetch.Count == 0)
+        {
+            _document.Refetch = null;
+        }
     }
 
     /// <summary>Every pair with an entry, by symbol then day.</summary>
@@ -164,6 +207,13 @@ public sealed class ExtraBarsState
         public string Status { get; set; } = Pending;
 
         public int Attempts { get; set; }
+
+        /// <summary>
+        /// On a day that closes after 15:30 (<see cref="Stonk.Core.MarketData.KrxSessionDays"/>, a CSAT day): the
+        /// close the answer covered (<c>"16:30"</c>). Missing on such a day: answered with the old fixed 15:30 cut, so a
+        /// new list that names the pair has it fetched again. Not written on other days.
+        /// </summary>
+        public string? Through { get; set; }
     }
 
     public sealed class ArchiveEntry
@@ -194,5 +244,8 @@ public sealed class ExtraBarsState
         public Dictionary<string, SortedDictionary<string, PairEntry>>? Pairs { get; set; } = new(StringComparer.Ordinal);
 
         public Dictionary<string, ArchiveEntry>? Archives { get; set; } = new(StringComparer.Ordinal);
+
+        /// <summary>Day → symbols fetched again whose new file is not archived yet (<see cref="MarkRefetch"/>). Absent when none.</summary>
+        public Dictionary<string, SortedSet<string>>? Refetch { get; set; }
     }
 }

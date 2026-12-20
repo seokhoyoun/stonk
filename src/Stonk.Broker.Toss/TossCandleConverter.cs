@@ -20,16 +20,27 @@ namespace Stonk.Broker.Toss;
 /// </summary>
 internal static class TossCandleConverter
 {
-    /// <summary>First minute of the regular session (the candle stamped 09:01).</summary>
-    public static readonly TimeOnly SessionFirstBar = new(9, 0);
+    /// <summary>First minute of an ordinary day's regular session (the candle stamped 09:01).</summary>
+    public static readonly TimeOnly SessionFirstBar = KrxSessionDays.StandardOpen;
 
     /// <summary>
-    /// Last minute kept: the bar starting 15:30 (the candle stamped 15:31), which
+    /// Last minute kept on an ordinary day: the bar starting 15:30 (the candle stamped 15:31), which
     /// holds the closing auction of a symbol that also trades on NXT. For a symbol
     /// that does not, the closing auction is in the candle stamped 15:30 (the bar
     /// starting 15:29), and it can still change until 16:00 (API FAQ).
     /// </summary>
-    public static readonly TimeOnly SessionLastBar = new(15, 30);
+    public static readonly TimeOnly SessionLastBar = KrxSessionDays.StandardClose;
+
+    /// <summary>
+    /// The first and the last minute kept on <paramref name="date"/>: <see cref="SessionFirstBar"/> to
+    /// <see cref="SessionLastBar"/>, or the day's own hours from <see cref="KrxSessionDays"/> (a CSAT day 10:00 to
+    /// 16:30, its closing auction in the bar starting 16:30; the year's first trading day 10:00 to 15:30).
+    /// </summary>
+    public static (TimeOnly First, TimeOnly Last) SessionBars(DateOnly date)
+    {
+        var hours = KrxSessionDays.For(date);
+        return (hours.Open, hours.Close);
+    }
 
     /// <summary>The end of a candle as an instant, or <c>null</c> when the candle has no readable timestamp.</summary>
     public static DateTimeOffset? EndOf(JsonElement candle) => TossApiClient.GetDateTime(candle, "timestamp");
@@ -73,9 +84,13 @@ internal static class TossCandleConverter
     }
 
     /// <summary>
-    /// Whether a bar belongs to the regular session (09:00 to 15:30). Symbols that
-    /// trade on NXT also have bars from 08:00 and until 20:00; those are dropped:
+    /// Whether a bar belongs to its day's regular session (<see cref="SessionBars"/>: 09:00 to 15:30 on an
+    /// ordinary day). Symbols that trade on NXT also have bars from 08:00 and until 20:00; those are dropped:
     /// this program trades the regular session only, and a rule must not see them.
     /// </summary>
-    public static bool IsRegularSession(MinuteBar bar) => bar.Time >= SessionFirstBar && bar.Time <= SessionLastBar;
+    public static bool IsRegularSession(MinuteBar bar)
+    {
+        var (first, last) = SessionBars(bar.Date);
+        return bar.Time >= first && bar.Time <= last;
+    }
 }

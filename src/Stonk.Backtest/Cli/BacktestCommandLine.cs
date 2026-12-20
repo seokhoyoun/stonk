@@ -801,11 +801,17 @@ public static partial class BacktestCommandLine
             output.WriteLine(
                 $"더하는 묶음 {extras.Archives}개: 종목·날 {extras.Added}개 더함, 이미 있음 {extras.AlreadyThere}, 거절 {extras.Refused}, 종가 어긋남 {extras.Mismatched}." +
                 (extras.LeftAlone > 0 ? $" 묶음에서 오지 않은 날이라 둔 것 {extras.LeftAlone}." : string.Empty));
+            if (extras.Replaced > 0)
+            {
+                output.WriteLine(
+                    $"  더한 것 가운데 {extras.Replaced}개는 수능 날(16:30 마감)의 15:30에서 끊긴 파일을 그날 끝까지 담은 파일로 바꾼 것입니다 (docs/market-data.md).");
+            }
+
             if (extras.NoClosingBar > 0)
             {
                 output.WriteLine(
                     $"  마감 봉이 없어 더하지 않은 종목·날 {extras.NoClosingBar}개: 정규장이 15:30 뒤에 끝나는 날(수능 날 16:30, docs/market-data.md)인데 " +
-                    "파일이 그 전에 끝납니다 (서버가 15:30까지만 받음). 그날을 끝까지 담은 묶음이 오면 다음 가져오기에서 더합니다.");
+                    "파일이 그 전에 끝납니다 (예전 서버가 15:30까지만 받음). 그날을 끝까지 담은 묶음이 오면 다음 가져오기에서 더합니다 ('mf-history bars-request'가 그 쌍을 다시 넣음).");
             }
             if (extras.NoClose > 0)
             {

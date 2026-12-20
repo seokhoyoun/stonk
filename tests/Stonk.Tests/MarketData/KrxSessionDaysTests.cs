@@ -184,4 +184,53 @@ public sealed class KrxSessionDaysTests : IDisposable
         Assert.Contains("종목·날 1개 더함", second.Output, StringComparison.Ordinal);
         Assert.Equal([A], Symbols());
     }
+
+    /// <summary>A daily archive of the CSAT day as the old server wrote it: its own recording, cut at 15:30.</summary>
+    private void PlaceDaily(params string[] symbols)
+    {
+        var scratch = new MinuteBarStore(Path.Combine(_root, $"server-{Guid.NewGuid():N}"));
+        foreach (var symbol in symbols)
+        {
+            scratch.Write(Csat, symbol, MinuteBarFile.SourceTossCandles, CsatBars(symbol, 100m, null));
+        }
+
+        var record = TradingDayRecord.Create(Csat, TradingDaySession.Unknown("Asia/Seoul"), null);
+        MinuteBarBundle.Export(scratch, Csat, Csat, Path.Combine(Archives, DailyArchive.FileName(Csat)), new FakeTimeProvider(DateTimeOffset.UnixEpoch.AddYears(55)),
+            new Dictionary<DateOnly, TradingDayRecord> { [Csat] = record });
+    }
+
+    [Fact]
+    public void Sync_OnACsatDay_ReplacesAFileCutAt1530_WithAWholeDayThatPassesTheCloseCheck_AndOnlyThat()
+    {
+        _closes[A] = 103m;
+        _closes[B] = 110m; // B's whole day does not match the close: its cut file stays
+        PlaceDaily(A, B);
+        Assert.Equal(0, Import().ExitCode);
+        Assert.Equal(new TimeOnly(15, 30), new MinuteBarStore(Data).TryRead(Csat, A)!.Bars[^1].Time);
+
+        // The fixed server fetched the day again, to 16:30.
+        PlaceExtra(1, (A, 100m, 103m), (B, 100m, 103m));
+        var first = Import();
+        Assert.True(first.ExitCode == 0, first.Output);
+        Assert.Contains("종목·날 1개 더함", first.Output, StringComparison.Ordinal);
+        Assert.Contains("종가 어긋남 1.", first.Output, StringComparison.Ordinal);
+        Assert.Contains("1개는 수능 날(16:30 마감)의 15:30에서 끊긴 파일을", first.Output, StringComparison.Ordinal);
+        Assert.Equal(new TimeOnly(16, 30), new MinuteBarStore(Data).TryRead(Csat, A)!.Bars[^1].Time);
+        Assert.Equal(new TimeOnly(15, 30), new MinuteBarStore(Data).TryRead(Csat, B)!.Bars[^1].Time);
+
+        // Again: nothing changes; A's file is whole now and counts as already there.
+        var again = Import();
+        Assert.Contains("종목·날 0개 더함, 이미 있음 1,", again.Output, StringComparison.Ordinal);
+        Assert.Equal(new TimeOnly(16, 30), new MinuteBarStore(Data).TryRead(Csat, A)!.Bars[^1].Time);
+    }
+
+    [Fact]
+    public void Sync_OnAnOrdinaryDay_NeverReplacesAFileThatIsThere()
+    {
+        var ordinary = new DateOnly(2024, 11, 15);
+        Assert.False(KrxSessionDays.For(ordinary).LacksLateClose([new MinuteBar(A, ordinary, new TimeOnly(9, 0), 1m, 1m, 1m, 1m, 1)]));
+        Assert.True(KrxSessionDays.For(Csat).LacksLateClose(CsatBars(A, 100m, null)));
+        Assert.False(KrxSessionDays.For(Csat).LacksLateClose(CsatBars(A, 100m, 103m)));
+        Assert.True(KrxSessionDays.For(Csat).LacksLateClose([]));
+    }
 }

@@ -665,7 +665,7 @@ public sealed class TradingHostedService : BackgroundService
     {
         var now = _timeProvider.GetUtcNow();
         var today = MarketDate(now);
-        var afterClose = TimeOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, _marketTimeZone).DateTime) > _riskConfig.MarketSession.MarketCloseTime;
+        var afterClose = TimeOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, _marketTimeZone).DateTime) > _riskConfig.MarketSession.HoursOn(today).Close;
         if (!afterClose || _summarizedOn == today || _ledger.Day != today || _orderMonitor.HasWork)
         {
             return; // not over yet, already said, or some order has not ended
@@ -762,7 +762,7 @@ public sealed class TradingHostedService : BackgroundService
     {
         var today = MarketDate(_timeProvider.GetUtcNow());
         var marketIsOver = TimeOnly.FromDateTime(TimeZoneInfo.ConvertTime(_timeProvider.GetUtcNow(), _marketTimeZone).DateTime)
-                           > _riskConfig.MarketSession.MarketCloseTime;
+                           > _riskConfig.MarketSession.HoursOn(today).Close;
         foreach (var day in _barTiming.TakeFinished(today, includeToday || marketIsOver))
         {
             _logger.LogInformation(

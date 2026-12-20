@@ -14,6 +14,10 @@ public delegate decimal? ExtraCloseLookup(DateOnly date, string symbol);
 /// <param name="Refused">The archive is damaged or not an extra archive of the day its name says; nothing was changed.</param>
 /// <param name="Added">The symbols whose files were added to the day.</param>
 /// <param name="AlreadyThere">Symbols the day already had (from the daily archive, or added by this archive before).</param>
+/// <param name="Replaced">
+/// Of <paramref name="Added"/>, the symbols whose file in the day replaced one that stopped at 15:30 on a day that closes
+/// at 16:30 (a CSAT day, <see cref="KrxSessionDays"/>): the archive brings the whole day and passed the close check.
+/// </param>
 /// <param name="Mismatched">Symbols whose closing bar's close is more than 1% off the day's official close; not added.</param>
 /// <param name="NoClose">Symbols with no official close to check against; not added, tried again on the next import.</param>
 /// <param name="LeftAlone">Symbols of a day folder that did not come from an archive; nothing is added to such a folder.</param>
@@ -32,9 +36,12 @@ public sealed record ExtraArchiveResult(
     IReadOnlyList<string> Mismatched,
     IReadOnlyList<string> NoClose,
     int LeftAlone,
-    IReadOnlyList<string>? NoClosingBar = null)
+    IReadOnlyList<string>? NoClosingBar = null,
+    IReadOnlyList<string>? Replaced = null)
 {
     public IReadOnlyList<string> NoClosingBar { get; init; } = NoClosingBar ?? [];
+
+    public IReadOnlyList<string> Replaced { get; init; } = Replaced ?? [];
 
     public static ExtraArchiveResult Refuse(string fileName, DateOnly date, string detail) =>
         new(fileName, date, true, detail, [], 0, [], [], 0);
@@ -58,6 +65,8 @@ public sealed record ExtraArchiveImport(IReadOnlyList<ExtraArchiveResult> Result
     public int LeftAlone => Results.Sum(r => r.LeftAlone);
 
     public int NoClosingBar => Results.Sum(r => r.NoClosingBar.Count);
+
+    public int Replaced => Results.Sum(r => r.Replaced.Count);
 }
 
 /// <summary>
@@ -67,7 +76,9 @@ public sealed record ExtraArchiveImport(IReadOnlyList<ExtraArchiveResult> Result
 /// <item>An archive is checked like a daily archive (manifest, sizes, hashes) and must be marked <c>"kind": "extra"</c>,
 /// hold only the day its name says and no day record. One that fails changes nothing.</item>
 /// <item>A symbol file goes in only when the day has no file for that symbol; a file that is there (from the daily
-/// archive) is never touched.</item>
+/// archive) is not touched. The one exception: on a day that closes after 15:30 (a CSAT day), a file there that stops
+/// before the day's closing bar (the server kept 09:00~15:30 only) is replaced by an archive's file that has the closing
+/// bar and passes the close check below.</item>
 /// <item>The close of its closing bar (the last bar at or before the day's close, <see cref="KrxSessionDays"/>: 15:30,
 /// on a CSAT day 16:30) must be within 1% of the day's official close (<see cref="ExtraCloseLookup"/>): a code another
 /// company took over later could bring that company's bars. Without a close nothing is added yet. On a day that closes
@@ -145,23 +156,29 @@ public static class ExtraArchiveImporter
             var mismatched = new List<string>();
             var noClose = new List<string>();
             var noClosingBar = new List<string>();
+            var replace = new List<string>(); // CSAT-day files cut at 15:30 that this archive's whole day replaces
             var hours = KrxSessionDays.For(date);
             var already = 0;
             foreach (var file in manifest.Files.OrderBy(f => f.Symbol, StringComparer.Ordinal))
             {
                 var target = Path.Combine(dayDirectory, file.Symbol + MinuteBarFile.FileExtension);
+                var replacing = false;
                 if (File.Exists(target))
                 {
                     if (!recorded.Contains(file.Symbol) && DailyArchiveImporter.Sha256OfFile(target) == file.Sha256 && local is not null)
                     {
                         noted.Add(file.Symbol);
-                    }
-                    else
-                    {
-                        already++;
+                        continue;
                     }
 
-                    continue;
+                    if (!IsCutShort(target, hours)
+                        || hours.LacksLateClose(MinuteBarFile.Read(Path.Combine(unpackedDay, file.Symbol + MinuteBarFile.FileExtension)).Bars))
+                    {
+                        already++;
+                        continue;
+                    }
+
+                    replacing = true; // checked like a new file below; left as it is when that fails
                 }
 
                 var close = closes?.Invoke(date, file.Symbol);
@@ -188,6 +205,10 @@ public static class ExtraArchiveImporter
                 }
 
                 toAdd.Add(file.Symbol);
+                if (replacing)
+                {
+                    replace.Add(file.Symbol);
+                }
             }
 
             var added = toAdd.Concat(noted).Order(StringComparer.Ordinal).ToList();
@@ -220,7 +241,7 @@ public static class ExtraArchiveImporter
                         File.Move(
                             Path.Combine(unpackedDay, symbol + MinuteBarFile.FileExtension),
                             Path.Combine(dayDirectory, symbol + MinuteBarFile.FileExtension),
-                            overwrite: false);
+                            overwrite: replace.Contains(symbol, StringComparer.Ordinal));
                     }
 
                     DailyArchiveImporter.WriteImportInfo(dayDirectory, info);
@@ -235,6 +256,12 @@ public static class ExtraArchiveImporter
                     $", 마감 봉 없음 {noClosingBar.Count} ({hours.Close:HH\\:mm} 마감인 날인데 파일이 그 전에 끝남)");
             }
 
+            if (replace.Count > 0)
+            {
+                detail += string.Create(CultureInfo.InvariantCulture,
+                    $" (더함 가운데 {replace.Count}개는 15:30에서 끊긴 파일을 {hours.Close:HH\\:mm}까지 있는 것으로 바꿈: {string.Join(", ", replace)})");
+            }
+
             if (mismatched.Count > 0)
             {
                 detail += " (종가 어긋남: " + string.Join(", ", mismatched) + ")";
@@ -245,11 +272,29 @@ public static class ExtraArchiveImporter
                 detail += " (마감 봉 없음: " + string.Join(", ", noClosingBar) + ")";
             }
 
-            return new ExtraArchiveResult(name, date, false, detail, added, already, mismatched, noClose, 0, noClosingBar);
+            return new ExtraArchiveResult(name, date, false, detail, added, already, mismatched, noClose, 0, noClosingBar, replace);
         }
         finally
         {
             DailyArchiveImporter.DeleteQuietly(temporary);
+        }
+    }
+
+    /// <summary>Whether the day folder's file of a day that closes after 15:30 stops before that close (cut at 15:30). A file that cannot be read is left alone.</summary>
+    private static bool IsCutShort(string path, KrxSessionHours hours)
+    {
+        if (!hours.ClosesLate)
+        {
+            return false;
+        }
+
+        try
+        {
+            return hours.LacksLateClose(MinuteBarFile.Read(path).Bars);
+        }
+        catch (MinuteBarFormatException)
+        {
+            return false;
         }
     }
 

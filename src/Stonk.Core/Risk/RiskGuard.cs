@@ -84,9 +84,10 @@ public sealed class RiskGuard : IRiskGuard
         if (!IsMarketOpen(nowUtc))
         {
             var localNow = TimeZoneInfo.ConvertTime(nowUtc, _marketTimeZone);
+            var (open, close) = _config.MarketSession.HoursOn(DateOnly.FromDateTime(localNow.DateTime));
             return RiskCheckResult.Reject(
                 $"Market is closed ({localNow:yyyy-MM-dd HH:mm:ss} {_marketTimeZone.Id}). " +
-                $"Regular session is {_config.MarketSession.MarketOpenTime:HH:mm}-{_config.MarketSession.MarketCloseTime:HH:mm}" +
+                $"Regular session is {open:HH:mm}-{close:HH:mm}" +
                 (_calendar is null ? "." : " on trading days the exchange calendar confirms."));
         }
 
@@ -316,8 +317,12 @@ public sealed class RiskGuard : IRiskGuard
             return false;
         }
 
+        // The day's own close (KrxSessionDays: a CSAT day closes at 16:30); any other day the configured one. A late
+        // open (10:00 on a CSAT day and on the year's first trading day) does not narrow the clock: the exchange
+        // calendar narrows IsMarketOpen to it, and a backtest's files have no bar before it (as in BacktestEngine).
+        var close = session.HoursOn(DateOnly.FromDateTime(localNow.DateTime)).Close;
         var localTime = TimeOnly.FromDateTime(localNow.DateTime);
-        return localTime >= session.MarketOpenTime && localTime <= session.MarketCloseTime;
+        return localTime >= session.MarketOpenTime && localTime <= close;
     }
 
     public bool IsNewEntryAllowed(DateTimeOffset? utcNow = null)

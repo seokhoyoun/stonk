@@ -152,9 +152,9 @@ rclone copyto <mf-history>/request.json "<remote>:stonk-data/bar-requests/curren
 
 **언제.** 장이 열렸을 수 있는 동안에는 하지 않습니다. 장 밖에서도 기록 쪽의 다른 일(장 마감 뒤 다시 받기, 하루 묶음 쓰기, 과거 분봉 받기)이 모두 할 일이 없을 때(또는 과거 분봉 받기가 용량 한도로 기다릴 때)만 한 걸음씩 합니다. 디스크 여유가 `MarketData__LowDiskFreeMegabytes` 아래면 받지 않습니다. 하루 묶음(`DataOutbox__Enabled`)이 꺼져 있으면 내보낼 길이 없으므로 받지 않고, 그렇다고 한 줄 남깁니다.
 
-**토큰과 호출 한도.** 따로 프로세스를 띄우지 않고 매매 프로그램 안의 기록 쪽이 같은 캔들 조회(`TossMinuteBarClient.GetMinuteBarsAsync`, 15:31부터 `before`로 앞으로, `adjusted=false`)를 부릅니다. 그래서 토스 접근 토큰은 서버에 하나인 그대로이고([market-data.md의 "접근 토큰을 나눠 쓰는 것"](market-data.md#접근-토큰을-나눠-쓰는-것)), 호출은 모든 조회가 나눠 쓰는 초당 10회 간격 하나를 지나며, 종목·날 하나마다 `MarketData__FetchPauseMilliseconds`(0.3초)를 쉽니다. 한 번에 한 쌍씩만 묻습니다. 장중에는 묻지 않으므로 매매 루프의 조회와 겹치지 않습니다.
+**토큰과 호출 한도.** 따로 프로세스를 띄우지 않고 매매 프로그램 안의 기록 쪽이 같은 캔들 조회(`TossMinuteBarClient.GetMinuteBarsAsync`, 15:31부터(수능 날은 16:31부터, [market-data.md "장 시간이 다른 날"](market-data.md#장-시간이-다른-날)) `before`로 앞으로, `adjusted=false`)를 부릅니다. 그래서 토스 접근 토큰은 서버에 하나인 그대로이고([market-data.md의 "접근 토큰을 나눠 쓰는 것"](market-data.md#접근-토큰을-나눠-쓰는-것)), 호출은 모든 조회가 나눠 쓰는 초당 10회 간격 하나를 지나며, 종목·날 하나마다 `MarketData__FetchPauseMilliseconds`(0.3초)를 쉽니다. 한 번에 한 쌍씩만 묻습니다. 장중에는 묻지 않으므로 매매 루프의 조회와 겹치지 않습니다.
 
-**어디에.** 서버의 분봉 폴더(`minute/`)가 아니라 `market-data/extra/YYYY-MM-DD/<종목>.csv`에 [분봉 파일 형식](minute-bar-format.md) 그대로(출처 `toss-candles`) 씁니다. 서버의 창(`KeepDays`, `MaxTotalMegabytes`), 비운 날(`released.json`), 과거 분봉 받기(`backfill.json`), 하루 묶음은 바뀌지 않습니다. 서버의 `minute/D/<종목>.csv`가 있는 쌍은 묻지 않습니다 (`on-server`, 하루 묶음이 나릅니다).
+**어디에.** 서버의 분봉 폴더(`minute/`)가 아니라 `market-data/extra/YYYY-MM-DD/<종목>.csv`에 [분봉 파일 형식](minute-bar-format.md) 그대로(출처 `toss-candles`) 씁니다. 서버의 창(`KeepDays`, `MaxTotalMegabytes`), 비운 날(`released.json`), 과거 분봉 받기(`backfill.json`), 하루 묶음은 바뀌지 않습니다. 서버의 `minute/D/<종목>.csv`가 있는 쌍은 묻지 않습니다 (`on-server`, 하루 묶음이 나릅니다). 다만 수능 날에 그 파일이 15:30에서 끊겼으면 있는 것으로 보지 않고 물어 `extra/`에 씁니다.
 
 **결과 (`market-data/state/extra.json`, 쌍마다).**
 
@@ -166,7 +166,9 @@ rclone copyto <mf-history>/request.json "<remote>:stonk-data/bar-requests/curren
 | `failed` | 다른 오류로 다섯 번 실패. 실패할 때마다 기록 쪽 전체가 1, 2, 4, …분(최대 60분) 물러나고, 그 쌍은 줄의 뒤로 감. 429는 토스 클라이언트가 `Retry-After`만큼 기다림. 새 목록(다른 `requestId`)이 그 쌍을 다시 넣으면 다시 시도 |
 | `on-server` | 서버의 `minute/`에 있어 묻지 않음 |
 
-한 번 답을 얻은 쌍(`failed` 말고)은 새 목록에 다시 나와도 묻지 않습니다. 다시 시작해도 남은 것부터 이어 가고, `extra/`에 파일이 있는 쌍은 상태 파일을 잃었어도 받은 것으로 봅니다. 줄은 최근 날부터, 날마다 종목끼리 모아 돌므로 날이 하나씩 끝납니다.
+수능 날(16:30 마감)의 `fetched`·`on-server`에는 `"through": "16:30"`(그 마감까지 받았음)을 붙입니다. 이것이 없는 수능 날의 `fetched`·`on-server`는 v0.31.0까지의 서버가 15:30까지만 받은 것이라, 새 목록이 그 쌍을 다시 넣으면 다시 묻고(로그 `N of them are fetched again`), 그 파일은 이미 묶음에 나갔어도 다음 번호의 묶음에 다시 담습니다 (`refetch`에 적어 두었다가 묶으면 지움). 보통 날에는 `through`를 적지 않습니다.
+
+한 번 답을 얻은 쌍(`failed`와 위의 수능 날 말고)은 새 목록에 다시 나와도 묻지 않습니다. 다시 시작해도 남은 것부터 이어 가고, `extra/`에 파일이 있는 쌍은 상태 파일을 잃었어도 받은 것으로 봅니다. 줄은 최근 날부터, 날마다 종목끼리 모아 돌므로 날이 하나씩 끝납니다.
 
 **묶음.** 한 날의 쌍이 모두 답을 얻으면 그날 `extra/`에 새로 생긴 파일을 `stonk-extra-YYYY-MM-DD-NN.tar.gz`(하루 묶음과 같은 버전 2, `day.json` 없음, 목록에 `"kind": "extra"`)로 묶음 폴더(`DataOutbox__Directory`)에 씁니다. `NN`은 01부터이고 한 번 쓴 이름은 다시 쓰지 않습니다 (뒤에 같은 날에 종목이 더 오면 다음 번호). 같은 폴더에 `stonk-extra-status.json`(목록 아이디, 쌍마다의 상태, 상태별 합계, 받는 중에는 30분마다, 묶음을 쓰거나 목록을 끝내면 곧)을 씁니다. 둘 다 0640이고 [`stonk-data-sync`](data-sync.md#서버-올리는-쪽-stonk-data-sync)가 `<폴더>/extra/`로 올립니다.
 
