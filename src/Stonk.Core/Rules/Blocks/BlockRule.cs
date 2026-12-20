@@ -359,7 +359,11 @@ public sealed class BlockRule : ITradingStrategy
 
         return quantity <= 0
             ? null
-            : new TradeSignal(context.Symbol, OrderSide.Buy, OrderType.Market, quantity, null, Reason(why), context.AsOf) { Holding = Style };
+            : new TradeSignal(context.Symbol, OrderSide.Buy, OrderType.Market, quantity, null, Reason(why), context.AsOf)
+            {
+                Holding = Style,
+                PositionWeightPercent = Holding?.PositionWeightPercent
+            };
     }
 
     private TradeSignal Sell(StrategyContext context, Position held, string why) =>

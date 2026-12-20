@@ -34,6 +34,14 @@ public sealed record HoldingSetting(
     /// <summary><c>targetPositions</c>, or <c>null</c>.</summary>
     public int? TargetPositions => Number(HoldingCatalog.TargetPositions.Name);
 
+    /// <summary>
+    /// <c>positionWeightPercent</c>, or <c>null</c>: the recipe's own limit of one symbol's weight after a multi-day buy, in
+    /// percent of the evaluation amount. When given it takes the place of <c>Risk:MaxPositionWeightPercent</c> for this
+    /// rule's buys (docs/holding-period.md 4.5, 6.3, decision 18).
+    /// </summary>
+    public decimal? PositionWeightPercent =>
+        Numbers.TryGetValue(HoldingCatalog.PositionWeightPercent.Name, out var value) ? value : null;
+
     /// <summary>True for every style but same-day: the holding is carried over night.</summary>
     public bool IsMultiDay => Kind != HoldingStyle.SameDay;
 
@@ -64,6 +72,15 @@ public static class HoldingCatalog
     public static readonly RuleNumber TargetPositions = new(
         "targetPositions", 1m, 30m, true,
         "how many holdings the rule aims for: one buy spends at most the equity divided by this, and nothing is bought while this many are held");
+
+    /// <summary>
+    /// The recipe's limit of one symbol's weight (4.5, decision 18): a multi-day buy is refused when the symbol would be more
+    /// than this percent of the evaluation amount after it. Instead of <c>Risk:MaxPositionWeightPercent</c> (10) for the
+    /// rule's buys. Optional, multi-day styles only. Up to 100: a cash account, no debt.
+    /// </summary>
+    public static readonly RuleNumber PositionWeightPercent = new(
+        "positionWeightPercent", 1m, 100m, false,
+        "most percent of the evaluation amount one symbol may be after a multi-day buy; instead of the server's Risk:MaxPositionWeightPercent for this rule");
 
     /// <summary>Multi-day stop loss: measured on yesterday's daily close (4.3).</summary>
     public static readonly RuleNumber MultiDayStopLoss = new(
@@ -181,6 +198,7 @@ public static class HoldingCatalog
         if (multiDay)
         {
             required.Add(TargetPositions);
+            allowed.Add(PositionWeightPercent); // optional; a same-day buy meets no weight limit
         }
 
         var unknown = holding.Numbers.Keys.Where(k => allowed.All(n => n.Name != k)).Order(StringComparer.Ordinal).ToList();

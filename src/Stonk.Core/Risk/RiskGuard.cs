@@ -186,7 +186,9 @@ public sealed class RiskGuard : IRiskGuard
             }
         }
 
-        var weightLimit = _config.MaxPositionWeightPercent;
+        // A format 3 recipe may set its own weight limit (positionWeightPercent, decision 18); otherwise the server's.
+        var weightLimit = request.PositionWeightPercent is { } recipeWeight ? Math.Clamp(recipeWeight, 0m, 100m) : _config.MaxPositionWeightPercent;
+        var weightSource = request.PositionWeightPercent is null ? "Risk:MaxPositionWeightPercent" : "the recipe's positionWeightPercent";
         var exposureLimit = _config.MaxOvernightExposurePercent;
         if (weightLimit <= 0m && exposureLimit <= 0m)
         {
@@ -207,7 +209,7 @@ public sealed class RiskGuard : IRiskGuard
             if (value > equity * weightLimit / 100m)
             {
                 return $"Position weight limit: {symbol} would be {value:N0} KRW, {value / equity * 100m:0.##}% of the evaluation amount {equity:N0} KRW " +
-                       $"(limit {weightLimit:0.##}%). This multi-day buy is blocked; sells are not.";
+                       $"(limit {weightLimit:0.##}%, {weightSource}). This multi-day buy is blocked; sells are not.";
             }
         }
 

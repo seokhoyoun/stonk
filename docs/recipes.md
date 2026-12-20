@@ -160,11 +160,11 @@ UTF-8 JSON 파일 하나. 64KB를 넘으면 받지 않는다. 형식은 두 가�
 
 ### 형식 3: 보유 방식
 
-형식 3은 형식 2의 `rule`에 `holding` 한 칸을 더한 것이다. 칸, 보유 방식 넷(`same-day`, `days`, `rebalance`, `open`), 일봉 진입 블록, 날을 넘기는 청산, 하루 한 번 판단(`decisionMinute`), 크기(`targetPositions`)의 뜻과 받는 범위는 [holding-period.md](holding-period.md) 4절에 있다. 예: [holding/mf-monthly.json](recipe-examples/holding/mf-monthly.json)(마법공식을 사서 들고 달마다 리밸런싱, 9절), [holding/daily-breakout-swing.json](recipe-examples/holding/daily-breakout-swing.json)(20일 종가 돌파를 사서 많아야 5거래일 들고 감). 숫자는 모두 지어낸 것이다.
+형식 3은 형식 2의 `rule`에 `holding` 한 칸을 더한 것이다. 칸, 보유 방식 넷(`same-day`, `days`, `rebalance`, `open`), 일봉 진입 블록, 날을 넘기는 청산, 하루 한 번 판단(`decisionMinute`), 크기(`targetPositions`), 종목 비중 한도(`positionWeightPercent`, 선택, 여러 날만, 1~100: 있으면 서버의 `Risk:MaxPositionWeightPercent` 대신 씀)의 뜻과 받는 범위는 [holding-period.md](holding-period.md) 4절에 있다. 예: [holding/mf-monthly.json](recipe-examples/holding/mf-monthly.json)(마법공식을 사서 들고 달마다 리밸런싱, 9절), [holding/daily-breakout-swing.json](recipe-examples/holding/daily-breakout-swing.json)(20일 종가 돌파를 사서 많아야 5거래일 들고 감). 숫자는 모두 지어낸 것이다.
 
 - **읽는 서버**: H8을 담은 판부터. 옛 판은 "모르는 `formatVersion`"으로 받지 않고 매매하지 않는다 (받는 유닛의 `recipe verify`도 받지 않으므로 지금 놓인 레시피가 남는다). 그래서 **서버의 워커를 먼저 올리고**, 그 뒤에 형식 3 레시피를 올린다.
 - **`recipe verify`의 줄**: 끝에 ` format=3`이 붙는다 (`ok id=… sha256=… rule=blocks valid=… format=3`). 형식 1·2의 줄은 그대로다. 연구용 도구의 `stonk-research recipe verify`도 같은 줄이고, 예전의 `--research`는 같은 검사로 남겨 두었다.
-- **`recipe check`**: 형식 3이면 크기 줄(`targetPositions`)과 여러 날 보유라는 줄을 더 찍고, 일봉 블록이나 날을 넘기는 청산이 쓰는 서버 설정이 꺼져 있으면 경고한다: `MarketData:DailyBarsEnabled`가 `false`(일봉이 없어 일봉 판단을 하지 않음), `MarketData:PreviousCloseBasePriceEnabled`가 `true`인데 `MarketData:BasePriceEstimateEnabled`가 `false`(계수 표에 없는 날의 기준가를 모름).
+- **`recipe check`**: 형식 3이면 크기 줄(`targetPositions`)과 여러 날 보유라는 줄, 여러 날이면 쓰는 종목 비중 한도와 그 출처(레시피의 `positionWeightPercent` 또는 서버의 `Risk:MaxPositionWeightPercent`)를 더 찍고, 일봉 블록이나 날을 넘기는 청산이 쓰는 서버 설정이 꺼져 있으면 경고한다: `MarketData:DailyBarsEnabled`가 `false`(일봉이 없어 일봉 판단을 하지 않음), `MarketData:PreviousCloseBasePriceEnabled`가 `true`인데 `MarketData:BasePriceEstimateEnabled`가 `false`(계수 표에 없는 날의 기준가를 모름).
 - **DryRun이 꺼져 있으면** 형식 3도 읽지 않는다 (형식 1·2와 같은 문). 실제 주문의 승인은 따로이고, 여러 날 보유는 가상 체결로만 검증한다.
 
 서버에서 형식 3이 하는 일 (holding-period.md 6절):
