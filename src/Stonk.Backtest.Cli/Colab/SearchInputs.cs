@@ -31,7 +31,7 @@ public sealed record PackResult(string Path, long Bytes, int Files, int Days, Da
 
 /// <summary>
 /// The <c>search</c> options the driver passes through, with the local paths it must carry to the runtime:
-/// <c>--data</c> (only the days the search reads), <c>--risk-settings</c>, <c>--feed-history</c>, <c>--adjustments</c>,
+/// <c>--data</c> (only the days the search reads), <c>--risk-settings</c>, <c>--feed-history</c>, <c>--adjustments</c>, <c>--daily</c>,
 /// and <c>--out</c> (stays on the research PC: the checkpoint and the results are copied back into it).
 /// </summary>
 public sealed class SearchInputs
@@ -123,6 +123,11 @@ public sealed class SearchInputs
         {
             throw new ResearchUsageException($"--feed-history 폴더 '{feeds}'가 없습니다.");
         }
+
+        if (Value("daily") is { } daily && !Directory.Exists(daily))
+        {
+            throw new ResearchUsageException($"--daily 폴더 '{daily}'가 없습니다.");
+        }
     }
 
     /// <summary>The search options for the runtime: the same, with the local paths replaced by the runtime's.</summary>
@@ -139,6 +144,7 @@ public sealed class SearchInputs
                 "risk-settings" => layout.InputDir + "/risk/" + Path.GetFileName(value),
                 "adjustments" => layout.InputDir + "/adjustments/" + Path.GetFileName(value),
                 "feed-history" => layout.InputDir + "/feeds",
+                "daily" => layout.InputDir + "/daily",
                 _ => value
             });
         }
@@ -172,7 +178,7 @@ public sealed class SearchInputs
     /// <summary>
     /// The files the runtime needs, each with its path in the runtime's input folder: <c>data/</c> (the selected day
     /// folders and the files at the top of the price folder, or the bundle file), <c>risk/</c>, <c>adjustments/</c>,
-    /// <c>feeds/</c>. Both ways of sending (one pack, or Drive) send exactly these.
+    /// <c>feeds/</c>, <c>daily/</c>. Both ways of sending (one pack, or Drive) send exactly these.
     /// </summary>
     public InputSelection Select()
     {
@@ -222,6 +228,11 @@ public sealed class SearchInputs
         if (Value("feed-history") is { } feeds)
         {
             AddTree(entries, feeds, "feeds");
+        }
+
+        if (Value("daily") is { } daily)
+        {
+            AddTree(entries, daily, "daily");
         }
 
         return new InputSelection(entries, days, firstDay, lastDay);
