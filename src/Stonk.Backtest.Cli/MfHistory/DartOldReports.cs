@@ -38,9 +38,19 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
 
     /// <summary>Why no common shares when there is no document to read them from.</summary>
     public const string SharesNoDocument = "원문 파일 없음";
-    public const int FirstYear = 2010;
+
+    /// <summary>
+    /// The first fiscal year read: 2009, whose annual reports (filed in early 2010) are already in the report list and
+    /// stand in the feeds from about 2010-04 until fiscal 2010's reports come (stonk#123). The few earlier ones in the
+    /// list (fiscal 2007–2008) are not fetched: they are counted in the report only.
+    /// </summary>
+    public const int FirstYear = 2009;
+
     public const int LastYear = 2014;
-    public static readonly DateOnly ListFrom = new(FirstYear, 1, 1);
+
+    /// <summary>The report list's window: from 2010-01-01 (not moved with <see cref="FirstYear"/>, so the kept lists stay whole) to 2015-12-31.</summary>
+    public static readonly DateOnly ListFrom = new(2010, 1, 1);
+
     public static readonly DateOnly ListTo = new(LastYear + 1, 12, 31);
     public const int ListPageSize = 100;
 
@@ -114,6 +124,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
 
         var results = new List<VersionResult>();
         var noList = 0;
+        var before = new SortedDictionary<int, int>();
         foreach (var company in companies)
         {
             var filings = await ListAsync(company.CorpCode, ct).ConfigureAwait(false);
@@ -121,6 +132,11 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
             {
                 noList++;
                 continue;
+            }
+
+            foreach (var f in filings.Where(f => f.Kind == "사업보고서" && f.Period is { Year: < FirstYear }))
+            {
+                before[f.Period!.Value.Year] = before.GetValueOrDefault(f.Period!.Value.Year) + 1;
             }
 
             foreach (var period in PeriodsOf(company.CorpCode, filings))
@@ -145,7 +161,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         }
 
         SaveMissing();
-        var report = Report(companies.Count, noList, results);
+        var report = Report(companies.Count, noList, results, before);
         store.WriteAtomic(ReportPath, Encoding.UTF8.GetBytes(report.Markdown));
         store.WriteAtomic(UnreadablePath, Encoding.UTF8.GetBytes(UnreadableList(results)));
         store.WriteAtomic(NoSharesPath, Encoding.UTF8.GetBytes(NoSharesList(results)));
@@ -454,7 +470,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
 
     private sealed record ReportText(string Markdown, IReadOnlyList<string> Console);
 
-    private ReportText Report(int companies, int noList, List<VersionResult> results)
+    private ReportText Report(int companies, int noList, List<VersionResult> results, SortedDictionary<int, int> before)
     {
         var inv = CultureInfo.InvariantCulture;
         var periods = results.GroupBy(r => (r.Period.CorpCode, r.Period.End)).ToList();
@@ -472,6 +488,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
             string.Create(inv, $"  이번 실행에서 부른 수: {client.Calls:N0}건. 오늘({budget.Day:yyyy-MM-dd}) {budget.Used(MfApi.Dart):N0} / {budget.Limit(MfApi.Dart):N0}건 씀."),
             string.Create(inv, $"  (회사, 사업연도) {periods.Count:N0}개 가운데 재무를 읽음 {withValues:N0}, 판(원래·정정) {results.Count:N0}개: XBRL {results.Count(r => r.Outcome == Outcome.Xbrl):N0}, 원문 표 {results.Count(r => r.Outcome == Outcome.Document):N0}, 못 읽음 {results.Count(r => r.Outcome == Outcome.Unreadable):N0}, 파일 없음 {results.Count(r => r.Outcome == Outcome.NoFile):N0}, 아직 {pending:N0}"),
             string.Create(inv, $"  공시검색이 없는 회사 {noList:N0}개, 주식 수를 못 찾은 판 {noShares:N0}개 (같은 사업연도의 앞 판에서 가져온 판 {borrowed:N0}개 뺌)"),
+            string.Create(inv, $"  목록에 있지만 받지 않는 {FirstYear} 앞 사업연도 사업보고서 {before.Values.Sum():N0}건"),
             pending == 0 && noList == 0 ? "  남은 것: 없음" : string.Create(inv, $"  남은 판 {pending:N0}개 (판마다 2건까지), 공시검색이 남은 회사 {noList:N0}개")
         };
 
@@ -483,6 +500,7 @@ public sealed class DartOldReports(MfHistoryStore store, DartClient client, Dail
         md.AppendLine(inv, $"- 회사: {companies:N0}개 (`state/symbol-map.json`에서 이은 회사), 회계연도 {FirstYear}~{LastYear}의 사업보고서");
         md.AppendLine(inv, $"- 이번 실행에서 부른 수: {client.Calls:N0}건; 오늘({budget.Day:yyyy-MM-dd}, 한국 날짜) {budget.Used(MfApi.Dart):N0} / {budget.Limit(MfApi.Dart):N0}건 씀");
         md.AppendLine(inv, $"- 원본 `raw/dart/old/`: 파일 {files:N0}개, {bytes / 1024.0 / 1024.0:N1}MB");
+        md.AppendLine(inv, $"- 목록({ListFrom:yyyy-MM-dd}~{ListTo:yyyy-MM-dd})에 있지만 받지 않는 {FirstYear} 앞 사업연도 사업보고서(원래·정정): {before.Values.Sum():N0}건{(before.Count == 0 ? string.Empty : " (" + string.Join(", ", before.Reverse().Select(kv => string.Create(inv, $"{kv.Key}: {kv.Value:N0}"))) + ")")}. 그 사업연도가 필요한 날(2010년 초)의 피드는 재무 없음입니다 (`reports/filings.md`에 날 수)");
         if (_stop is not null)
         {
             md.AppendLine(inv, $"- 멈춘 까닭: {_stop.Outcome} {_stop.Message}. 아래 수는 받은 데까지만 센 것입니다.");

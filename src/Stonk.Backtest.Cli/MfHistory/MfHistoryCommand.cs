@@ -166,7 +166,7 @@ public static class MfHistoryCommand
         {
             if (options.Date("from") is not null || options.Date("to") is not null)
             {
-                throw new ResearchUsageException("--dart-old 는 --from/--to 를 받지 않습니다 (이은 회사의 2010~2014 사업연도 전부).");
+                throw new ResearchUsageException("--dart-old 는 --from/--to 를 받지 않습니다 (이은 회사의 2009~2014 사업연도 전부).");
             }
 
             return await FetchDartOldAsync(options, output, environment, keyDirectory, dart, redactor, cancellationToken)
