@@ -113,13 +113,23 @@ public sealed partial class AccountTable
 
     private readonly Dictionary<string, Head> _heads;
 
-    private AccountTable(string version, string source, IReadOnlyList<Account> accounts, Dictionary<string, Head> heads)
+    /// <summary>The lines operating income is worked out from when a pre-2012 annual report has none (null: never).</summary>
+    private readonly Dictionary<string, Head>? _byDefinition;
+
+    /// <summary>The lines of <c>operatingIncomeByDefinition</c>.</summary>
+    private static readonly string[] DefinitionNames = ["revenue", "costOfSales", "grossProfit", "sellingAndAdministrative", "operatingExpenses"];
+
+    private AccountTable(string version, string source, IReadOnlyList<Account> accounts, Dictionary<string, Head> heads, Dictionary<string, Head>? byDefinition)
     {
         Version = version;
         Source = source;
         Accounts = accounts;
         _heads = heads;
+        _byDefinition = byDefinition;
     }
+
+    /// <summary>Whether the table can work operating income out by the amended K-IFRS definition (<c>operatingIncomeByDefinition</c>).</summary>
+    public bool CanDeriveOperatingIncome => _byDefinition is not null;
 
     public string Version { get; }
 
@@ -204,7 +214,18 @@ public sealed partial class AccountTable
                     equity));
             }
 
-            return new AccountTable(version, source, accounts, heads);
+            Dictionary<string, Head>? byDefinition = null;
+            if (root.TryGetProperty("operatingIncomeByDefinition", out var definition))
+            {
+                byDefinition = new Dictionary<string, Head>(StringComparer.Ordinal);
+                foreach (var name in DefinitionNames)
+                {
+                    var h = definition.GetProperty(name);
+                    byDefinition[name] = new Head(Strings(h, "ids", s => s), Strings(h, "names", Normalize));
+                }
+            }
+
+            return new AccountTable(version, source, accounts, heads, byDefinition);
         }
         catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException)
         {
@@ -257,6 +278,15 @@ public sealed partial class AccountTable
         /// <summary>The statement the income lines came from: IS, or CIS when there is no IS.</summary>
         public string? IncomeStatement { get; set; }
 
+        /// <summary>
+        /// How operating income was worked out when the statement has no operating-income line (<see cref="OperatingIncomeByDefinition"/>):
+        /// <see cref="FromRevenue"/> or <see cref="FromGrossProfit"/>; null when it was read from its own line or not at all.
+        /// </summary>
+        public string? OperatingIncomeBy { get; set; }
+
+        /// <summary>Why operating income could not be worked out (asked for, no operating-income line); null otherwise.</summary>
+        public string? OperatingIncomeNotDerived { get; set; }
+
         public bool BalanceSheetSplit { get; set; }
 
         /// <summary>
@@ -266,17 +296,39 @@ public sealed partial class AccountTable
         public bool IncomeOutOfOrder { get; set; }
     }
 
-    /// <summary>Reads one period's lines with the table.</summary>
-    public Reading Read(IReadOnlyList<DartLine> lines)
+    public const string FromRevenue = "매출액 − 매출원가 − 판매비와관리비";
+    public const string FromGrossProfit = "매출총이익 − 판매비와관리비";
+    public const string NoSellingAndAdministrative = "판매비와관리비 줄이 없음";
+    public const string NoRevenueOrGrossProfit = "매출액·매출원가도 매출총이익도 없음";
+    public const string OperatingExpensesForm = "영업수익 − 영업비용 꼴 (금융업·지주사 꼴이라 계산하지 않음)";
+    public const string NoIncomeStatement = "손익계산서가 없음";
+
+    /// <summary>
+    /// Reads one period's lines with the table. With <paramref name="deriveOperatingIncome"/> (the annual reports of
+    /// fiscal 2009–2014 only) a statement with no operating-income line has it worked out by the amended K-IFRS
+    /// definition (<see cref="OperatingIncomeByDefinition"/>): before the 2012 amendment K-IFRS did not ask for the
+    /// line, and most fiscal 2011 XBRL filings have none (stonk#120).
+    /// </summary>
+    public Reading Read(IReadOnlyList<DartLine> lines, bool deriveOperatingIncome = false)
     {
         var reading = new Reading();
         var bs = lines.Where(l => l.Statement == "BS").ToList();
         var income = lines.Where(l => l.Statement == "IS").ToList();
+        var cis = lines.Where(l => l.Statement == "CIS").ToList();
+        bool HasOperating(List<DartLine> statement) => statement.Any(l => Accounts.Any(a => a.Where == "IS" && a.Matches(l, Normalize(l.AccountName))));
+
+        Derived? derived = null, fromIs = null;
         reading.IncomeStatement = "IS";
-        if (!income.Any(l => Accounts.Any(a => a.Where == "IS" && a.Matches(l, Normalize(l.AccountName)))))
+        if (!HasOperating(income) && cis.Count > 0)
         {
-            var cis = lines.Where(l => l.Statement == "CIS").ToList();
-            if (cis.Count > 0)
+            // No operating-income line in IS: CIS as before, unless neither has one and only IS's lines give it by
+            // the definition (a two-statement filing whose CIS starts from the profit for the year).
+            fromIs = deriveOperatingIncome && _byDefinition is not null && !HasOperating(cis) ? OperatingIncomeByDefinition(income) : null;
+            if (fromIs is { Amount: not null })
+            {
+                derived = fromIs;
+            }
+            else
             {
                 income = cis;
                 reading.IncomeStatement = "CIS";
@@ -287,7 +339,75 @@ public sealed partial class AccountTable
         reading.IncomeOutOfOrder = !IncomeInStatementOrder(income);
         ReadPart(income, reading, reading.IncomeOutOfOrder ? NoHead : IncomeHead, isIncome: true);
         reading.BalanceSheetSplit = reading.Amounts.ContainsKey("CurrentAssets") && reading.Amounts.ContainsKey("CurrentLiabilities");
+
+        if (deriveOperatingIncome && _byDefinition is not null && !reading.Amounts.ContainsKey("OperatingIncome"))
+        {
+            derived ??= OperatingIncomeByDefinition(income);
+            if (derived.Amount is { } amount)
+            {
+                reading.Amounts["OperatingIncome"] = amount;
+                reading.Lines["OperatingIncome"] = derived.Lines.Select(l => $"(계산: {derived.How}) {l}").ToList();
+                reading.OperatingIncomeBy = derived.How;
+            }
+            else
+            {
+                // Why not, from IS when it has lines (a CIS that starts from the profit for the year says less).
+                reading.OperatingIncomeNotDerived = fromIs is { Problem: { } p } && p != NoIncomeStatement ? p : derived.Problem;
+            }
+        }
+
         return reading;
+    }
+
+    /// <summary>Operating income worked out from a statement's lines: the amount and how, or why not.</summary>
+    public sealed record Derived(decimal? Amount, string? How, string? Problem, IReadOnlyList<string> Lines);
+
+    /// <summary>
+    /// Operating income by the amended K-IFRS definition (K-IFRS 1001, 2012): revenue less cost of sales less selling
+    /// and administrative expenses, or gross profit less selling and administrative expenses when revenue or cost of
+    /// sales is not there. The pre-amendment 기타영업수익·기타영업비용 lines stay out, as in the statements from fiscal
+    /// 2012 on. Each line is the first of its kind with an amount (XBRL repeats a fact where the presentation repeats
+    /// it); costs are taken by their size (a document may show them in parentheses). Not worked out: no selling and
+    /// administrative line, neither revenue with cost of sales nor gross profit, or a statement in the 영업수익 −
+    /// 영업비용 form (financial companies, holding companies), whose operating expenses are not these.
+    /// </summary>
+    public Derived OperatingIncomeByDefinition(IReadOnlyList<DartLine> income)
+    {
+        if (_byDefinition is null)
+        {
+            throw new InvalidOperationException("계정 표에 operatingIncomeByDefinition이 없습니다.");
+        }
+
+        if (income.Count == 0)
+        {
+            return new Derived(null, null, NoIncomeStatement, []);
+        }
+
+        DartLine? First(string kind) => income.FirstOrDefault(l => l.Amount is not null && _byDefinition[kind].Matches(l, Normalize(l.AccountName)));
+        static string Text(DartLine l) => $"{(l.Custom ? "(표준계정 없음)" : l.AccountId)} {l.AccountName}";
+
+        if (income.Any(l => _byDefinition["operatingExpenses"].Matches(l, Normalize(l.AccountName))))
+        {
+            return new Derived(null, null, OperatingExpensesForm, []);
+        }
+
+        if (First("sellingAndAdministrative") is not { } sga)
+        {
+            return new Derived(null, null, NoSellingAndAdministrative, []);
+        }
+
+        var selling = Math.Abs(sga.Amount!.Value);
+        if (First("revenue") is { } revenue && First("costOfSales") is { } cost)
+        {
+            return new Derived(revenue.Amount!.Value - Math.Abs(cost.Amount!.Value) - selling, FromRevenue, null, [Text(revenue), Text(cost), Text(sga)]);
+        }
+
+        if (First("grossProfit") is { } gross)
+        {
+            return new Derived(gross.Amount!.Value - selling, FromGrossProfit, null, [Text(gross), Text(sga)]);
+        }
+
+        return new Derived(null, null, NoRevenueOrGrossProfit, []);
     }
 
     /// <summary>
