@@ -188,8 +188,15 @@ public static class ResearchCommandLine
                               raw/datago/ 로 받습니다. 기본 2022-11-23부터 받을 수 있는 마지막 날까지. 오늘 몫을
                               다 쓰면 멈추고, 다음 실행이 남은 날부터 이어 받습니다. 끝에 U(기간 안 5,000억 원 이상
                               회사 수)와 원본 크기를 reports/datago-fetch.md 에 씁니다.
+          mf-history fetch --krx [--krx-dir <폴더>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
+                              연구용 PC에 받아 둔 KRX Open API 일별매매정보(<폴더>/stk_bydd_trd, ksq_bydd_trd 의
+                              YYYYMMDD.json)를 읽어 날마다 전 종목(상장폐지 회사 포함)의 종가·시가총액·상장주식수를
+                              --datago 와 같은 꼴로 derived/krx/ 에 넣습니다. 부르는 것은 없습니다. 폴더는 --krx-dir 나
+                              설정 파일의 "mfHistoryKrxDaily". 기본 2010-01-01 ~ 2019-12-31. 2020-01-02부터와 data.go.kr에
+                              행이 있는 날은 data.go.kr를 쓰고, 겹친 날의 차이와 날짜·종목·빈칸 수, 상장폐지 회사 수,
+                              DART에 잇지 못한 수는 reports/krx-import.md 에. 다음은 fetch --dart-companies.
           mf-history fetch --dart-companies [--no-naver] [--dir <폴더>] [--config <설정 파일>]
-                              --datago 로 받은 U의 회사마다 OpenDART의 고유번호, 기업개황, 정기보고서 목록(2015년부터,
+                              --datago (와 --krx) 로 받은 U의 회사마다 OpenDART의 고유번호, 기업개황, 정기보고서 목록(2015년부터,
                               정정 포함)을 raw/dart/ 로 받고, 종목코드와 고유번호를 잇습니다(상장폐지된 회사는 상장종목
                               정보의 법인등록번호로). 잇기는 state/symbol-map.json, 정정 수, 결산월이 12월이 아닌 회사,
                               잇지 못한 회사, 업종코드와 네이버 업종이 어긋나는 회사는 reports/dart-companies.md 에

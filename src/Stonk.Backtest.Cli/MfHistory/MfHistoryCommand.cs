@@ -48,7 +48,7 @@ public static class MfHistoryCommand
         {
             if (args.Length == 0)
             {
-                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-old, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart");
+                throw new ResearchUsageException("mf-history 다음에 명령이 필요합니다: status, fetch --datago, fetch --krx, fetch --dart-companies, fetch --dart-fs, fetch --dart-old, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart");
             }
 
             return args[0] switch
@@ -72,7 +72,7 @@ public static class MfHistoryCommand
                 "daily-compare" => DailyCompare(Options.Parse(args[1..], DailyCompareOptions), safeOutput, environment, redactor),
                 "bars-coverage" => await BarsCoverageAsync(Options.Parse(args[1..], BarsCoverageOptions), safeOutput, environment, redactor, cancellationToken)
                     .ConfigureAwait(false),
-                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --dart-companies, fetch --dart-fs, fetch --dart-old, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart")
+                _ => throw new ResearchUsageException("모르는 mf-history 명령입니다. 쓸 수 있는 것: status, fetch --datago, fetch --krx, fetch --dart-companies, fetch --dart-fs, fetch --dart-old, fetch --dart-dividends, filings, build, compare, bars-request, bars-coverage, dividends, adjustments, adjustments-compare, daily-bars, daily-compare, diag dart")
             };
         }
         catch (ResearchUsageException ex)
@@ -133,16 +133,27 @@ public static class MfHistoryCommand
         var dartFs = options.Flags.Contains("dart-fs");
         var dartDividends = options.Flags.Contains("dart-dividends");
         var dartOld = options.Flags.Contains("dart-old");
-        if ((datago ? 1 : 0) + (dartCompanies ? 1 : 0) + (dartFs ? 1 : 0) + (dartDividends ? 1 : 0) + (dartOld ? 1 : 0) != 1)
+        var krx = options.Flags.Contains("krx");
+        if ((datago ? 1 : 0) + (dartCompanies ? 1 : 0) + (dartFs ? 1 : 0) + (dartDividends ? 1 : 0) + (dartOld ? 1 : 0) + (krx ? 1 : 0) != 1)
         {
             throw new ResearchUsageException(
-                "mf-history fetch 에는 받을 것 하나가 필요합니다: --datago (시세), --dart-companies (DART 회사 쪽, 시세를 받은 뒤), " +
+                "mf-history fetch 에는 받을 것 하나가 필요합니다: --datago (시세), --krx (받아 둔 KRX 일별매매정보 2010~2019 넣기), --dart-companies (DART 회사 쪽, 시세를 받은 뒤), " +
                 "--dart-fs (DART 재무제표, 회사 쪽을 받은 뒤), --dart-old (2010~2014 사업보고서의 XBRL과 원문, 회사 쪽을 받은 뒤) 또는 --dart-dividends (DART 현금배당 결정 공시).");
         }
 
         if (options.Flags.Contains("no-naver") && !dartCompanies)
         {
             throw new ResearchUsageException("--no-naver 는 --dart-companies 와 함께만 씁니다.");
+        }
+
+        if (options.Value("krx-dir") is not null && !krx)
+        {
+            throw new ResearchUsageException("--krx-dir 는 --krx 와 함께만 씁니다.");
+        }
+
+        if (krx)
+        {
+            return FetchKrx(options, output, environment, redactor);
         }
 
         if (dartDividends)
@@ -477,11 +488,11 @@ public static class MfHistoryCommand
             return Probe(store, day, lag, redactor, output);
         }
 
-        var summaries = MarketFetch.ReadSummaries(store) ?? [];
+        var summaries = PriceDays.ReadSummaries(store) ?? [];
         var lastDay = summaries.Where(kv => !kv.Value.Closed).Select(kv => kv.Key).Order(StringComparer.Ordinal).LastOrDefault();
         if (lastDay is null)
         {
-            throw new ResearchUsageException("받아 둔 시세가 없습니다. 먼저 'stonk-research mf-history fetch --datago'를 돌리십시오.");
+            throw new ResearchUsageException("받아 둔 시세가 없습니다. 먼저 'stonk-research mf-history fetch --datago'(또는 2020년 앞은 'fetch --krx')를 돌리십시오.");
         }
 
         var from = options.Date("from") ?? MarketFetch.DefaultFrom;
@@ -799,6 +810,28 @@ public static class MfHistoryCommand
         }
     }
 
+    /// <summary><c>fetch --krx</c>: the KRX daily trading files of the configured folder into <c>derived/krx/</c>. Nothing is called.</summary>
+    private static int FetchKrx(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
+    {
+        var from = options.Date("from") ?? KrxImport.DefaultFrom;
+        var to = options.Date("to") ?? KrxImport.DefaultTo;
+        if (from > to)
+        {
+            throw new ResearchUsageException("--from 이 --to 보다 늦습니다.");
+        }
+
+        var (config, store) = Open(options, environment, redactor);
+        var folder = !string.IsNullOrWhiteSpace(options.Value("krx-dir")) ? options.Value("krx-dir") : config.MfHistoryKrxDaily;
+        if (string.IsNullOrWhiteSpace(folder))
+        {
+            throw new ResearchUsageException(
+                "KRX 일별매매정보 폴더가 필요합니다. --krx-dir <폴더>로 주거나 설정 파일에 적으십시오. " +
+                "설정 파일 예: {\"mfHistoryKrxDaily\": \"<stk_bydd_trd, ksq_bydd_trd 가 든 폴더>\"}");
+        }
+
+        return new KrxImport(store, ResearchConfig.ExpandHome(folder), output).Run(from, to);
+    }
+
     private static int Filings(Options options, TextWriter output, ResearchEnvironment environment, SecretRedactor redactor)
     {
         var lag = FilingLag(options);
@@ -870,7 +903,7 @@ public static class MfHistoryCommand
     private static readonly string[] DiagOptions = ["dir", "config"];
     private static readonly string[] FilingsOptions = ["dir", "config", "accounts", "filing-lag-days"];
     private static readonly string[] BuildOptions = ["dir", "config", "from", "to", "filing-lag-days", "probe"];
-    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "dart-old", "dart-dividends", "no-naver"];
+    private static readonly string[] FetchOptions = ["dir", "config", "from", "to", "datago", "dart-companies", "dart-fs", "dart-old", "dart-dividends", "no-naver", "krx", "krx-dir"];
     private static readonly string[] CompareOptions = ["dir", "config", "from", "to", "filing-lag-days", "no-download", "remote", "folder", "rclone"];
     private static readonly string[] BarsRequestOptions = ["dir", "config", "data", "archives", "top-n", "from", "to"];
     private static readonly string[] BarsCoverageOptions = BarsRequestOptions;
@@ -879,7 +912,7 @@ public static class MfHistoryCommand
     private static readonly string[] AdjustmentsCompareOptions = ["dir", "config", "data", "from", "to"];
     private static readonly string[] DailyBarsOptions = ["dir", "config", "from", "to", "force"];
     private static readonly string[] DailyCompareOptions = ["dir", "config", "data", "from", "to"];
-    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "dart-companies", "dart-fs", "dart-old", "dart-dividends", "no-naver", "no-download", "force" };
+    private static readonly HashSet<string> FlagNames = new(StringComparer.Ordinal) { "datago", "krx", "dart-companies", "dart-fs", "dart-old", "dart-dividends", "no-naver", "no-download", "force" };
 
     private sealed class Options
     {

@@ -120,7 +120,8 @@ public static class FeedLookAheadProbe
         }
 
         // Day summaries: the days after D turned upside down.
-        var summaries = MarketFetch.ReadSummaries(store) ?? [];
+        // data.go.kr's and KRX's merged (the build reads them so); written back as data.go.kr's file, each day keeping its source.
+        var summaries = PriceDays.ReadSummaries(store) ?? [];
         var cutSummaries = new SortedDictionary<string, MarketDay>(StringComparer.Ordinal);
         foreach (var (key, summary) in summaries)
         {
@@ -133,29 +134,33 @@ public static class FeedLookAheadProbe
                     KospiRows = summary.KospiRows * 3 + 7,
                     KosdaqRows = 1,
                     BigCommons = ["999990"],
-                    RawBytes = 1
+                    RawBytes = 1,
+                    Source = summary.Source
                 };
         }
 
         scratch.WriteAtomic(MarketFetch.SummaryPath, JsonSerializer.SerializeToUtf8Bytes(cutSummaries, JsonOptions));
 
-        // Prices: the days before D as they are, D itself, nonsense for the days after.
+        // Prices: the days before D as they are, D itself, nonsense for the days after (data.go.kr's and KRX's files).
         foreach (var api in DataGoApi.All)
         {
-            for (var d = day.AddDays(-CopiedDaysBefore); d <= day; d = d.AddDays(1))
+            foreach (var pathOf in new Func<DateOnly, string>[] { api.RawPath, d => PriceDays.KrxPath(api, d) })
             {
-                if (store.Exists(api.RawPath(d)))
+                for (var d = day.AddDays(-CopiedDaysBefore); d <= day; d = d.AddDays(1))
                 {
-                    Copy(store, scratch, api.RawPath(d));
+                    if (store.Exists(pathOf(d)))
+                    {
+                        Copy(store, scratch, pathOf(d));
+                    }
                 }
-            }
 
-            if (store.Exists(api.RawPath(day)))
-            {
-                var scrambled = Scramble(store.ReadGzip(api.RawPath(day)));
-                for (var d = day.AddDays(1); d <= day.AddDays(ScrambledDaysAfter); d = d.AddDays(1))
+                if (store.Exists(pathOf(day)))
                 {
-                    scratch.WriteGzipAtomic(api.RawPath(d), scrambled);
+                    var scrambled = Scramble(store.ReadGzip(pathOf(day)));
+                    for (var d = day.AddDays(1); d <= day.AddDays(ScrambledDaysAfter); d = d.AddDays(1))
+                    {
+                        scratch.WriteGzipAtomic(pathOf(d), scrambled);
+                    }
                 }
             }
         }
