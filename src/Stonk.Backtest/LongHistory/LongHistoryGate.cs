@@ -50,7 +50,17 @@ public sealed record GateSurvivorEstimate(
     int MissingSymbolDays,
     long SymbolDays);
 
+/// <summary>How the gate treated delisted symbols (docs/long-history.md 2.5).</summary>
+/// <param name="List">Where "delisted" came from: KIND's list in the folder, or today's listed list (Toss) without one.</param>
+/// <param name="Events">The rows of KIND's list, or <c>null</c> without one.</param>
+/// <param name="Rule">The valuation rule (<see cref="DelistedHoldings"/>).</param>
+/// <param name="Holdings">The pick's holdings still held at the end without a bar on the last day.</param>
+public sealed record GateDelisting(string List, int? Events, string Rule, IReadOnlyList<StuckHolding> Holdings);
+
 /// <summary>What the gate wrote into <c>gate.json</c>.</summary>
+/// <param name="Coverage">The folder's stretches by source: dates, days, and whether delisted symbols are in them.</param>
+/// <param name="Whole">The whole gate with delisted holdings at 0 (<see cref="DelistedHoldings"/>): what the criteria judge.</param>
+/// <param name="WholeAtLastClose">The same run with delisted holdings kept at their last close (shown only).</param>
 public sealed record GateReport(
     string Format,
     int Version,
@@ -76,7 +86,10 @@ public sealed record GateReport(
     IReadOnlyList<GateBaselineResult> Baselines,
     GateSurvivorEstimate? SurvivorEstimate,
     string Watchlist,
-    IReadOnlyList<string> Notes);
+    IReadOnlyList<string> Notes,
+    IReadOnlyList<LongDailySegment> Coverage,
+    GateDelisting? Delisting,
+    GateNumbers? WholeAtLastClose);
 
 /// <summary>
 /// The long-history gate (docs/long-history.md 4, L6): the pick of one search (or one hand-written recipe) is measured
@@ -88,7 +101,8 @@ public sealed record GateReport(
 public static class LongHistoryGate
 {
     public const string FormatName = "stonk-long-history-gate";
-    public const int FormatVersion = 1;
+    /// <summary>Version 2 adds the coverage, the delisting rule and the whole gate at the last close.</summary>
+    public const int FormatVersion = 2;
     public const string ReportFile = "gate-report.md";
     public const string JsonFile = "gate.json";
 
@@ -180,6 +194,8 @@ public static class LongHistoryGate
         var factorsPath = Path.Combine(folder, LongDailyBuild.FactorsFile);
         var adjustments = File.Exists(factorsPath) ? PriceAdjustments.Load(factorsPath) : PriceAdjustments.Empty;
         var survivors = meta.Survivors.ToHashSet(StringComparer.Ordinal);
+        var segments = meta.SegmentsOrDerived();
+        var delistingList = DelistingList.Load(folder);
         long bSymbolDays = 0;
         var bMissing = 0;
 
@@ -208,7 +224,22 @@ public static class LongHistoryGate
             throw new InvalidOperationException("The gate run went past its last day.");
         }
 
-        var whole = Numbers(result, first, last, meta.Boundary, settings.InitialCash, wholeSource: true);
+        // Every run ends on the same last day, so a symbol's last bar is found once and kept.
+        var lastBars = new Dictionary<string, DateOnly>(StringComparer.Ordinal);
+        IReadOnlyList<StuckHolding> Stuck(BacktestResult run, IReadOnlyList<DateOnly> runDates) =>
+            DelistedHoldings.Find(run, symbols =>
+            {
+                foreach (var (symbol, date) in DelistedHoldings.LastBarsBackward(store, runDates, symbols.Where(x => !lastBars.ContainsKey(x)).ToList()))
+                {
+                    lastBars[symbol] = date;
+                }
+
+                return lastBars;
+            }, delistingList, survivors);
+
+        var stuck = Stuck(result, dates);
+        var whole = Numbers(result, first, last, segments, settings.InitialCash, stuck);
+        var wholeAtLastClose = Numbers(result, first, last, segments, settings.InitialCash, []);
         var partAIncluded = meta.Boundary is null || first < meta.Boundary.Value;
         var (criteria, passed, verdict) = Judge(whole, partAIncluded);
 
@@ -223,10 +254,11 @@ public static class LongHistoryGate
             }
 
             var baseResult = await DailyBacktest.RunAsync(history, watchlist, run, rule, adjustments, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var baseStuck = Stuck(baseResult, dates);
             baselineResults.Add(new GateBaselineResult(
                 baseline.Label,
-                Numbers(baseResult, first, last, meta.Boundary, settings.InitialCash, wholeSource: true),
-                Regimes(baseResult, meta.Boundary, settings.InitialCash),
+                Numbers(baseResult, first, last, segments, settings.InitialCash, baseStuck),
+                Regimes(baseResult, segments, settings.InitialCash, baseStuck),
                 null));
         }
 
@@ -253,8 +285,8 @@ public static class LongHistoryGate
                     new DailyBarHistory(bDates, d => Read(d, survivorsOnly: true), adjustments), new SurvivorsOnlyWatchlist(watchlist, survivors), bRun,
                     pick.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk)), adjustments, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            var allNumbers = Numbers(all, boundary, last, null, settings.InitialCash, wholeSource: false) with { Source = LongHistoryRules.AllSymbolsLabel };
-            var onlyNumbers = Numbers(only, boundary, last, null, settings.InitialCash, wholeSource: false) with { Source = "지금 상장 종목만 (같은 공공데이터포털 일봉)" };
+            var allNumbers = Numbers(all, boundary, last, segments, settings.InitialCash, Stuck(all, bDates)) with { Source = "전 종목 (상장폐지 포함, 못 판 폐지 보유는 0원)" };
+            var onlyNumbers = Numbers(only, boundary, last, segments, settings.InitialCash, []) with { Source = "지금 상장 종목만 (같은 구간 B 일봉)" };
             estimate = new GateSurvivorEstimate(
                 boundary, last, allNumbers, onlyNumbers,
                 onlyNumbers.AnnualizedReturn - allNumbers.AnnualizedReturn,
@@ -269,15 +301,19 @@ public static class LongHistoryGate
             $"기준 숫자는 코드의 상수다 (판 {LongHistoryRules.CriteriaVersion}). 국면 구간의 날짜는 초안이다 (8절의 결정 5).",
             "과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다."
         };
+        notes.Add(delistingList is null
+            ? $"상장폐지: {DelistedHoldings.RuleWithoutList}. 판정은 이 셈으로 하고, 마지막 종가로 둔 셈은 보이기만 한다 (2.5)."
+            : $"상장폐지: {DelistedHoldings.RuleWithList}. 판정은 이 셈으로 하고, 마지막 종가로 둔 셈은 보이기만 한다 (2.5).");
         if (partAIncluded)
         {
             notes.Add($"구간 A({(meta.Boundary is null ? "관문 전체" : $"~ {meta.Boundary.Value.AddDays(-1):yyyy-MM-dd}")})는 지금 상장 종목만 있다: 수익은 높게, 낙폭은 얕게 나온다. 합격은 필요조건일 뿐이고 불합격은 믿을 만하다 (2.3).");
             notes.Add("구간 A의 감시 종목은 지금 상장 종목 가운데서만 골랐다 (2.3의 5). 구간 A의 분할·병합 계수는 토스 비로 추정했다 (estimated, 5.1).");
         }
 
-        if (meta.Boundary is null || meta.Boundary.Value > new DateOnly(2015, 1, 1))
+        var dataGoFrom = segments.FirstOrDefault(x => x.Source == DailyBarFile.SourceDataGoKr)?.From;
+        if (dataGoFrom is null || first < dataGoFrom.Value)
         {
-            notes.Add("2015년 앞의 현금 배당은 빠졌다 (배당 빠짐, 5.2): 그 구간의 수익은 낮게 나온다.");
+            notes.Add($"공공데이터포털 날({(dataGoFrom is null ? "없음" : $"{dataGoFrom.Value:yyyy-MM-dd}부터")}) 앞의 현금 배당은 빠졌다 (토스·KRX 날, 배당 빠짐, 5.2): 그 구간의 수익은 낮게 나온다.");
         }
 
         return new GateReport(
@@ -285,7 +321,8 @@ public static class LongHistoryGate
             pick.Label, pick.Sha256, key, reads, LongHistoryRules.GateFrom, LongHistoryRules.GateTo,
             result.Days.Count == 0 ? null : result.Days[0].Date, result.Days.Count == 0 ? null : result.Days[^1].Date,
             meta.Boundary, meta.DataVersion, LongHistoryRules.CriteriaVersion, whole, criteria,
-            Regimes(result, meta.Boundary, settings.InitialCash), baselineResults, estimate, watchlist.Describe(), notes);
+            Regimes(result, segments, settings.InitialCash, stuck), baselineResults, estimate, watchlist.Describe(), notes,
+            segments, Delisting(meta, delistingList, stuck), wholeAtLastClose);
     }
 
     /// <summary>
@@ -309,27 +346,33 @@ public static class LongHistoryGate
     private static GateReport Empty(GateCandidate pick, string key, LongDailyMeta meta, string verdict, bool applicable, string? reason, TrialLedger ledger, IWatchlistSource watchlist) =>
         new(FormatName, FormatVersion, verdict, Passed: false, applicable, reason, AlreadyRead: false, pick.Label, pick.Sha256, key,
             ledger.GateReadCount(LongHistoryRules.GateFrom, LongHistoryRules.GateTo), LongHistoryRules.GateFrom, LongHistoryRules.GateTo,
-            null, null, meta.Boundary, meta.DataVersion, LongHistoryRules.CriteriaVersion, null, [], [], [], null, watchlist.Describe(), []);
+            null, null, meta.Boundary, meta.DataVersion, LongHistoryRules.CriteriaVersion, null, [], [], [], null, watchlist.Describe(), [],
+            meta.SegmentsOrDerived(), null, null);
 
-    private static IReadOnlyList<GateRegimeResult> Regimes(BacktestResult result, DateOnly? boundary, decimal cash)
+    private static GateDelisting Delisting(LongDailyMeta meta, DelistingList? list, IReadOnlyList<StuckHolding> stuck) =>
+        list is null
+            ? new GateDelisting("없음 (지금 상장 목록으로 가름)", null, DelistedHoldings.RuleWithoutList, stuck)
+            : new GateDelisting($"KIND 상장폐지 목록 ({DelistingList.FileName})", meta.DelistingEvents ?? list.Events.Count, DelistedHoldings.RuleWithList, stuck);
+
+    private static IReadOnlyList<GateRegimeResult> Regimes(BacktestResult result, IReadOnlyList<LongDailySegment> segments, decimal cash, IReadOnlyList<StuckHolding> stuck)
     {
         var list = new List<GateRegimeResult>();
         foreach (var regime in LongHistoryRules.Regimes)
         {
+            // A regime crossing a change of source is cut there: one row per source (2.3 point 1).
+            var cuts = segments.Skip(1).Select(x => x.From).Where(d => d > regime.From && d <= regime.To).Order().ToList();
             var parts = new List<(DateOnly From, DateOnly To)>();
-            if (boundary is { } b && regime.From < b && regime.To >= b)
+            var start = regime.From;
+            foreach (var cut in cuts)
             {
-                parts.Add((regime.From, b.AddDays(-1)));
-                parts.Add((b, regime.To));
-            }
-            else
-            {
-                parts.Add((regime.From, regime.To));
+                parts.Add((start, cut.AddDays(-1)));
+                start = cut;
             }
 
+            parts.Add((start, regime.To));
             var rows = parts
                 .Where(p => result.Days.Any(d => d.Date >= p.From && d.Date <= p.To))
-                .Select(p => Numbers(result, p.From, p.To, boundary, cash, wholeSource: false))
+                .Select(p => Numbers(result, p.From, p.To, segments, cash, stuck))
                 .ToList();
             list.Add(new GateRegimeResult(regime.Key, regime.Name, regime.From, regime.To, rows, rows.Count == 0 ? "자료 없음 (관문 폴더에 그 날들이 없음)" : null));
         }
@@ -341,8 +384,9 @@ public static class LongHistoryGate
     /// The numbers of [<paramref name="from"/>, <paramref name="to"/>] cut from one run's liquidation values (4.4: no new
     /// start, the stretch's first value is the value of the day before it, or the cash when the run starts in it).
     /// </summary>
-    private static GateNumbers Numbers(BacktestResult result, DateOnly from, DateOnly to, DateOnly? boundary, decimal cash, bool wholeSource)
+    private static GateNumbers Numbers(BacktestResult result, DateOnly from, DateOnly to, IReadOnlyList<LongDailySegment> segments, decimal cash, IReadOnlyList<StuckHolding> stuck)
     {
+        decimal Value(DayResult day) => (day.LiquidationValue ?? day.EndEquity) - DelistedHoldings.Deduction(stuck, day.Date);
         var days = result.Days.Where(d => d.Date >= from && d.Date <= to).ToList();
         var before = result.Days.LastOrDefault(d => d.Date < from);
         var start = before is null ? cash : Value(before);
@@ -377,11 +421,7 @@ public static class LongHistoryGate
             : (decimal)(Math.Pow((double)(1m + total), (double)HoldingPeriodSummary.TradingDaysPerYear / days.Count) - 1.0);
         var lastDay = result.Days.Count == 0 ? to : result.Days[^1].Date;
         var intervals = result.HoldingIntervals.Count(i => i.BoughtOn <= to && (i.SoldOn ?? lastDay) >= from);
-        var source = boundary is null ? LongHistoryRules.SurvivorLabel
-            : to < boundary.Value ? LongHistoryRules.SurvivorLabel
-            : from >= boundary.Value ? LongHistoryRules.AllSymbolsLabel
-            : wholeSource ? $"{LongHistoryRules.SurvivorLabel} ~ {boundary.Value.AddDays(-1):yyyy-MM-dd}, 그 뒤 {LongHistoryRules.AllSymbolsLabel}"
-            : LongHistoryRules.SurvivorLabel;
+        var source = SourceOf(segments, from, to);
         return new GateNumbers(
             days.Count == 0 ? from : days[0].Date,
             days.Count == 0 ? to : days[^1].Date,
@@ -396,7 +436,27 @@ public static class LongHistoryGate
             source);
     }
 
-    private static decimal Value(DayResult day) => day.LiquidationValue ?? day.EndEquity;
+    /// <summary>
+    /// The source mark of [<paramref name="from"/>, <paramref name="to"/>] (2.3 point 1): the one segment's label, or the
+    /// segments it crosses in order (<c>A ~ end, 그 뒤 B ~ end, 그 뒤 C</c>).
+    /// </summary>
+    public static string SourceOf(IReadOnlyList<LongDailySegment> segments, DateOnly from, DateOnly to)
+    {
+        ArgumentNullException.ThrowIfNull(segments);
+        var crossed = segments.Where(x => x.From <= to && x.To >= from).ToList();
+        if (crossed.Count == 0)
+        {
+            return segments.Count == 0 ? LongHistoryRules.SurvivorLabel : segments[0].Label;
+        }
+
+        var b = new StringBuilder(crossed[0].Label);
+        for (var i = 1; i < crossed.Count; i++)
+        {
+            b.Append(CultureInfo.InvariantCulture, $" ~ {crossed[i - 1].To:yyyy-MM-dd}, 그 뒤 {crossed[i].Label}");
+        }
+
+        return b.ToString();
+    }
 
     private static string Percent(decimal rate) => rate.ToString("0.00%", CultureInfo.InvariantCulture);
 
@@ -422,7 +482,15 @@ public static class LongHistoryGate
         b.Append($"| 구간 B 첫날 | {Date(r.Boundary)} (그 앞은 구간 A: {LongHistoryRules.SurvivorLabel}) |\n");
         b.Append($"| 관문을 읽은 횟수 K | {r.GateReads} (이 관문 기간, 모든 탐색) |\n");
         b.Append($"| 자료의 판 / 기준의 판 | `{r.DataVersion[..Math.Min(12, r.DataVersion.Length)]}` / {r.CriteriaVersion} |\n");
-        b.Append($"| 감시 종목 | {r.Watchlist} |\n\n");
+        b.Append($"| 감시 종목 | {r.Watchlist} |\n");
+        b.Append($"| 상장폐지 목록 | {(r.Delisting is { } list ? $"{list.List}{(list.Events is { } eventCount ? $", {eventCount}건" : string.Empty)}" : "-")} |\n\n");
+        b.Append("## 자료의 구간과 상장폐지 포함 여부 (2.4)\n\n| 구간 | 출처 | 기간 | 날 | 상장폐지 종목 |\n| --- | --- | --- | --- | --- |\n");
+        foreach (var segment in r.Coverage)
+        {
+            b.Append($"| {segment.Part} | {segment.Label} (`{segment.Source}`) | {Date(segment.From)} ~ {Date(segment.To)} | {segment.Days} | {(segment.IncludesDelisted ? "포함 (폐지일까지)" : "없음 (지금 상장 종목만)")} |\n");
+        }
+
+        b.Append('\n');
         if (!r.Applicable)
         {
             b.Append($"관문에 걸 수 없는 후보다: {r.NotApplicableReason}. 장부에 적지 않았고 아무 날도 읽지 않았다.\n");
@@ -443,6 +511,11 @@ public static class LongHistoryGate
 
         var w = r.Whole!;
         b.Append($"\n관문 전체: {w.TradingDays}거래일, 총수익 {Percent(w.TotalReturn)}, 연 환산 {Percent(w.AnnualizedReturn)}, 최대 낙폭 {Percent(w.MaxDrawdown)} ({Date(w.DrawdownPeak)} → {Date(w.DrawdownTrough)}), 보유 구간 {w.HoldingIntervals}, 거래가 있던 날 {w.DaysWithFills}. 출처: {w.Source}.\n\n");
+        if (r.WholeAtLastClose is { } close)
+        {
+            b.Append($"위 숫자와 기준은 못 판 상장폐지 보유를 0원으로 본 셈이다. 마지막 종가로 둔 셈(보이기만 함): 총수익 {Percent(close.TotalReturn)}, 연 환산 {Percent(close.AnnualizedReturn)}, 최대 낙폭 {Percent(close.MaxDrawdown)}.\n\n");
+        }
+
         var annualOk = r.Criteria.First(c => c.Key == "G4").Passed;
         var ddOk = r.Criteria.First(c => c.Key == "G2").Passed;
         b.Append($"목표(연 20% · 낙폭 30%): 공통 기간 <탐색 보고서를 보라>, 관문 기간 수익 {(annualOk ? "충족" : "미달")} · 기준, 낙폭 {(ddOk ? "충족" : "미달")} · 기준\n\n");
@@ -490,6 +563,26 @@ public static class LongHistoryGate
             }
 
             b.Append('\n');
+        }
+
+        if (r.Delisting is { } delisting)
+        {
+            b.Append("## 상장폐지 보유 (2.5)\n\n");
+            b.Append($"규칙: {delisting.Rule}.\n\n");
+            if (delisting.Holdings.Count == 0)
+            {
+                b.Append("끝까지 못 판 보유 없음. 기간 끝에 들고 있던 종목은 모두 마지막 날 일봉이 있었다.\n\n");
+            }
+            else
+            {
+                b.Append("| 종목 | 구분 | 산 날 | 마지막 일봉 | 폐지일 (목록) |\n| --- | --- | --- | --- | --- |\n");
+                foreach (var h in delisting.Holdings)
+                {
+                    b.Append($"| {h.Symbol} | {(h.Delisted ? "상장폐지 (0원)" : "거래 정지 (마지막 종가)")} | {Date(h.BoughtOn)} | {Date(h.LastBar)} | {Date(h.DelistedOn)} |\n");
+                }
+
+                b.Append('\n');
+            }
         }
 
         b.Append("## 생존 편향 (2.3)\n\n");

@@ -10,7 +10,7 @@ using Stonk.Core.Strategies;
 namespace Stonk.Backtest.LongHistory;
 
 /// <summary>A holding still held at the end of a part B run whose symbol has no daily bar on the last day.</summary>
-/// <param name="Delisted"><c>true</c> when the symbol is not in today's listed list (Toss): delisted, or its code gone by a merger; <c>false</c> when it is listed today (a halt over the period's end).</param>
+/// <param name="Delisted"><c>true</c> when it counts as delisted (<see cref="DelistedHoldings.IsDelisted"/>: KIND's list has a delisting of it on or after its last bar, or without the list it is not in today's listed list); <c>false</c> for a halt over the period's end.</param>
 /// <param name="LastBar">The last day the symbol had a daily bar in part B.</param>
 /// <param name="ValueShare">Its liquidation value at the last close, as a share of the run's last liquidation value.</param>
 public sealed record SurvivorshipStuckHolding(string Symbol, bool Delisted, DateOnly? BoughtOn, DateOnly LastBar, decimal ValueShare);
@@ -91,8 +91,8 @@ public static class LongDailySurvivorship
     public const int FormatVersion = 1;
     public const string ReportFile = "survivorship.md";
     public const string JsonFile = "survivorship.json";
-    public const string AllSymbolsUniverse = "전 종목 (상장폐지 포함, 공공데이터포털)";
-    public const string SurvivorsUniverse = "지금 상장 종목만 (토스 목록, 같은 공공데이터포털 일봉)";
+    public const string AllSymbolsUniverse = "전 종목 (상장폐지 포함, 구간 B)";
+    public const string SurvivorsUniverse = "지금 상장 종목만 (토스 목록, 같은 구간 B 일봉)";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -133,6 +133,7 @@ public static class LongDailySurvivorship
         var factorsPath = Path.Combine(longDailyFolder, LongDailyBuild.FactorsFile);
         var adjustments = File.Exists(factorsPath) ? PriceAdjustments.Load(factorsPath) : PriceAdjustments.Empty;
         var survivors = meta.Survivors.ToHashSet(StringComparer.Ordinal);
+        var delistingList = DelistingList.Load(longDailyFolder);
         var first = dates[0];
         var last = dates[^1];
 
@@ -189,14 +190,15 @@ public static class LongDailySurvivorship
                 recipe.Label,
                 recipe.Sha256,
                 null,
-                Measure(all, AllSymbolsUniverse, settings.InitialCash, survivors, lastBar, last, watchlist, allHistory),
-                Measure(only, SurvivorsUniverse, settings.InitialCash, survivors, lastBar, last, onlyWatchlist, onlyHistory)));
+                Measure(all, AllSymbolsUniverse, settings.InitialCash, survivors, delistingList, lastBar, last, watchlist, allHistory),
+                Measure(only, SurvivorsUniverse, settings.InitialCash, survivors, delistingList, lastBar, last, onlyWatchlist, onlyHistory)));
         }
 
         var notes = new List<string>
         {
             "두 쪽 모두 구간 B 첫날에 현금으로 시작한다 (구간 A의 날을 앞 기록으로 쓰지 않음: 상장폐지 종목에는 구간 A 일봉이 없어 두 쪽이 달라지지 않게).",
-            "상장폐지 종목의 보유: 그 종목의 마지막 일봉(공공데이터포털에 정리매매 날이 있으면 정리매매 마지막 날) 뒤로는 팔 수 없고, 엔진은 그 마지막 종가로 기간 끝까지 평가한다(그 돈은 묶이고 그 자리는 차 있다). 0원으로 한 셈을 함께 적는다 (holding-period.md 결정 14). 마지막 일봉 전, 정리매매 날에도 일봉이 있으면 규칙대로 팔 수 있다.",
+            delistingList is null ? $"상장폐지 가름: {DelistedHoldings.RuleWithoutList}." : $"상장폐지 가름: {DelistedHoldings.RuleWithList}.",
+            "상장폐지 종목의 보유: 그 종목의 마지막 일봉(KRX·공공데이터포털에 정리매매 날이 있으면 정리매매 마지막 날) 뒤로는 팔 수 없고, 엔진은 그 마지막 종가로 기간 끝까지 평가한다(그 돈은 묶이고 그 자리는 차 있다). 0원으로 한 셈을 함께 적는다 (holding-period.md 결정 14). 마지막 일봉 전, 정리매매 날에도 일봉이 있으면 규칙대로 팔 수 있다.",
             "(나)는 그날 목록(피드)에서 지금 상장돼 있지 않은 종목을 빼고 순서를 당긴다. 마법공식 순위를 남은 회사로 다시 계산하지는 않는다 (가까운 두 회사의 순서가 바뀔 수 있는 정도의 차이).",
             "이 측정은 순위를 매기거나 후보를 고르지 않고, 탐색 장부(search-ledger.json)에 적지 않는다. 결과를 보고 레시피를 고치거나 고르는 데 쓰지 않는다 (long-history.md 7.2).",
             "구간 A(2000 ~ 구간 B 앞날)에 같은 크기가 맞는다는 보장은 없다 (2000년 무렵은 퇴출이 더 많았을 수 있다).",
@@ -216,6 +218,7 @@ public static class LongDailySurvivorship
         string universe,
         decimal cash,
         IReadOnlySet<string> survivors,
+        DelistingList? delistingList,
         IReadOnlyDictionary<string, DateOnly> lastBar,
         DateOnly last,
         IWatchlistSource watchlist,
@@ -226,7 +229,7 @@ public static class LongDailySurvivorship
             .Where(h => lastBar.TryGetValue(h.Symbol, out var seen) && seen < last)
             .Select(h => (Holding: h, Row: new SurvivorshipStuckHolding(
                 h.Symbol,
-                !survivors.Contains(h.Symbol),
+                DelistedHoldings.IsDelisted(h.Symbol, lastBar[h.Symbol], delistingList, survivors),
                 h.BoughtOn,
                 lastBar[h.Symbol],
                 endValue == 0m ? 0m : Math.Round(h.LiquidationValue / endValue, 10))))
@@ -320,7 +323,7 @@ public static class LongDailySurvivorship
         ArgumentNullException.ThrowIfNull(r);
         var b = new StringBuilder();
         b.Append("# 생존 편향 재기 (구간 B, 상장폐지 포함 / 제외)\n\n");
-        b.Append("docs/long-history.md 2.3의 3, 7.2. 같은 레시피를 구간 B에서 두 번 잰다: (가) 그날 공공데이터포털에 있던 전 종목(상장폐지 포함), (나) 지금 상장 종목만(토스 목록, 구간 A를 만드는 조건). **(나) − (가)가 구간 A의 생존 편향을 가늠하는 기준점이다.** 과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.\n\n");
+        b.Append("docs/long-history.md 2.3의 3, 7.2. 같은 레시피를 구간 B에서 두 번 잰다: (가) 그날 구간 B 일봉(KRX·공공데이터포털)에 있던 전 종목(상장폐지 포함), (나) 지금 상장 종목만(토스 목록, 구간 A를 만드는 조건). **(나) − (가)가 구간 A의 생존 편향을 가늠하는 기준점이다.** 과거의 좋은 성적은 앞으로의 성적을 약속하지 않는다.\n\n");
         b.Append("| 항목 | 값 |\n| --- | --- |\n");
         b.Append($"| 기간 | {Date(r.From)} ~ {Date(r.To)} ({r.TradingDays}거래일) |\n");
         b.Append($"| 자료의 판 | `{r.DataVersion[..Math.Min(12, r.DataVersion.Length)]}` |\n");
@@ -368,7 +371,7 @@ public static class LongDailySurvivorship
         }
         else
         {
-            b.Append("기간 끝에 들고 있었는데 마지막 날 일봉이 없는 종목. 상장폐지(지금 상장 목록에 없음)는 마지막 일봉 뒤로 팔 수 없어 마지막 종가로 평가했고, 0원 셈에서는 마지막 일봉 다음 날부터 0원이다. 거래 정지(지금 상장돼 있음)는 마지막 종가로만 평가한다.\n\n");
+            b.Append("기간 끝에 들고 있었는데 마지막 날 일봉이 없는 종목. 상장폐지(KIND 목록에 폐지가 있음, 목록이 없으면 지금 상장 목록에 없음)는 마지막 일봉 뒤로 팔 수 없어 마지막 종가로 평가했고, 0원 셈에서는 마지막 일봉 다음 날부터 0원이다. 거래 정지(그 밖)는 마지막 종가로만 평가한다.\n\n");
             b.Append("| 레시피 | 유니버스 | 종목 | 구분 | 산 날 | 마지막 일봉 | 끝 청산 가치에서의 몫 |\n| --- | --- | --- | --- | --- | --- | --- |\n");
             foreach (var (label, universe, s) in stuck)
             {

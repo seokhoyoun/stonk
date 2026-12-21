@@ -21,6 +21,10 @@ public static partial class BacktestCommandLine
         var bundle = options.Required("toss-bundle");
         var dataGoDaily = options.Value("datago-daily");
         var dataGoFactors = options.Value("datago-factors");
+        var krxDaily = options.Value("krx-daily");
+        var kindDelisted = (options.Value("kind-delisted") ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToList();
         var outFolder = options.Required("out");
         options.RejectUnknown();
         if (!File.Exists(bundle))
@@ -33,8 +37,23 @@ public static partial class BacktestCommandLine
             throw new UsageException($"--datago-factors 파일 '{dataGoFactors}'가 없습니다.");
         }
 
-        var result = LongDailyBuild.Build(bundle, dataGoDaily, dataGoFactors, outFolder, line => output.WriteLine("  " + line));
+        if (krxDaily is not null && !Directory.Exists(krxDaily))
+        {
+            throw new UsageException($"--krx-daily 폴더 '{krxDaily}'가 없습니다 (그 아래 stk_bydd_trd/, ksq_bydd_trd/ 가 있어야 합니다).");
+        }
+
+        foreach (var file in kindDelisted.Where(f => !File.Exists(f)))
+        {
+            throw new UsageException($"--kind-delisted 파일 '{file}'가 없습니다.");
+        }
+
+        var result = LongDailyBuild.Build(bundle, dataGoDaily, dataGoFactors, outFolder, line => output.WriteLine("  " + line), krxDaily, kindDelisted);
         output.WriteLine($"긴 일봉 폴더: {Path.GetFullPath(outFolder)} ({result.Meta.From:yyyy-MM-dd} ~ {result.Meta.To:yyyy-MM-dd})");
+        foreach (var segment in result.Meta.SegmentsOrDerived())
+        {
+            output.WriteLine($"  구간 {segment.Part} {segment.Source}: {segment.From:yyyy-MM-dd} ~ {segment.To:yyyy-MM-dd} ({segment.Days}일, {(segment.IncludesDelisted ? "상장폐지 포함" : "지금 상장 종목만")})");
+        }
+
         output.WriteLine($"  보고서: {Path.Combine(outFolder, LongDailyBuild.ReportFile)}. 구간 B 대조: 맞음 {result.Overlap.Matched}, 공공데이터포털에만 {result.Overlap.OnlyDataGo}, 토스 비에만 {result.Overlap.OnlyEstimated}; 가격제한폭 밖 갭 {result.GapsOverLimitCount}.");
         return ExitOk;
     }
@@ -79,6 +98,15 @@ public static partial class BacktestCommandLine
         var report = await LongHistoryGate.RunAsync(pick, baselines, longDaily, ledger, searchKey, settings, watchlist, outFolder, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         output.WriteLine($"판정: {report.Verdict}{(report.AlreadyRead ? " (이미 읽은 관문: 장부의 판정)" : string.Empty)}. 관문을 읽은 횟수 K = {report.GateReads}.");
+        foreach (var segment in report.Coverage)
+        {
+            output.WriteLine($"  구간 {segment.Part} {segment.From:yyyy-MM-dd} ~ {segment.To:yyyy-MM-dd}: {segment.Label}, {(segment.IncludesDelisted ? "상장폐지 포함" : "상장폐지 없음")}");
+        }
+
+        if (report.Delisting is { } delisting)
+        {
+            output.WriteLine($"  상장폐지 목록: {delisting.List}; 못 판 보유 {delisting.Holdings.Count} (0원으로 본 것 {delisting.Holdings.Count(h => h.Delisted)}).");
+        }
         output.WriteLine($"  보고서: {Path.Combine(outFolder, LongHistoryGate.ReportFile)}, {Path.Combine(outFolder, LongHistoryGate.JsonFile)}");
         if (report.Applicable && !report.Passed)
         {
@@ -157,14 +185,20 @@ public static partial class BacktestCommandLine
                               일봉으로 관문이 읽을 폴더를 만듭니다. 2022-11-22 뒤의 날은 넣지 않습니다.
                               --toss-bundle <묶음> --out <새 폴더>
                               [--datago-daily <mf-history 의 derived/daily>] [--datago-factors <factors.csv>]
-                              구간 A(공공데이터포털 첫날 앞)는 토스 일봉(지금 상장 종목만: 생존 편향)이고 계수는
-                              토스 수정/원래 가격의 비로 추정합니다(estimated). 보고서에 구간 B 대조와 그날 가격제한폭
-                              (2015-06-15 전 ±15%) 밖의 갭 수가 나옵니다.
+                              [--krx-daily <KRX 일별매매 폴더: stk_bydd_trd/, ksq_bydd_trd/>]
+                              [--kind-delisted <KIND 상장폐지현황 .xls[,.xls]>]
+                              구간 B(상장폐지 포함)는 KRX 일별매매(공공데이터포털 첫날 앞, 2010~2019)와 공공데이터포털.
+                              같은 날은 공공데이터포털 > KRX > 토스. 구간 A(구간 B 첫날 앞)는 토스 일봉(지금 상장
+                              종목만: 생존 편향)이고 계수는 토스 수정/원래 가격의 비로 추정합니다(estimated). KRX 날의
+                              계수는 KRX 대비로 구합니다(krx). 보고서에 겹친 날 대조, 상장폐지 목록 대조와 그날
+                              가격제한폭(2015-06-15 전 ±15%) 밖의 갭 수가 나옵니다.
           gate                탐색의 1등(또는 손으로 쓴 레시피)을 관문 기간에서 빠른 판으로 한 번 잽니다.
                               --recipe <형식 3 레시피> --long-daily <폴더> --ledger <search-ledger.json>
                               --cash <원> --out <폴더> [--search-key <탐색 확인값>] [--baselines <레시피,레시피>]
                               [run 의 --symbols --feed-history --top-n --risk-settings 와 비용·체결 옵션]
                               기준(상수, 넷 다): 세후 수익 > 0, 최대 낙폭 ≤ 30%, 보유 구간 ≥ 30, 연 환산 ≥ 20%.
+                              끝까지 못 판 상장폐지 보유는 마지막 일봉 다음 거래일부터 0원으로 보고 판정합니다
+                              (폴더에 KIND 목록이 있으면 그 목록, 없으면 지금 상장 목록으로 가름).
                               장부에 먼저 적고 읽습니다. 같은 탐색(같은 --search-key, 같은 자료)은 다시 읽지 않습니다.
                               불합격이면 no-trade. gate-report.md 와 gate.json 을 씁니다.
           long-daily survivorship

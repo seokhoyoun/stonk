@@ -46,8 +46,11 @@ public static class LongHistoryRules
     /// <summary>The source mark of a part A number (docs/long-history.md 2.3 point 1).</summary>
     public const string SurvivorLabel = "생존 편향: 지금 상장 종목만 (토스 일봉)";
 
-    /// <summary>The source mark of a part B number.</summary>
+    /// <summary>The source mark of a part B number from data.go.kr (2020 on).</summary>
     public const string AllSymbolsLabel = "전 종목 (공공데이터포털)";
+
+    /// <summary>The source mark of a part B number from KRX's daily trading files (2010–2019, docs/long-history.md 2.4).</summary>
+    public const string KrxLabel = "전 종목 (KRX 일별매매)";
 
     /// <summary>The first day the daily price limit was ±30% (before it, ±15%; docs/long-history.md 5.1, L5).</summary>
     public static readonly DateOnly ThirtyPercentLimitFrom = new(2015, 6, 15);
