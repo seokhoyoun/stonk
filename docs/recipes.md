@@ -287,9 +287,72 @@ rclone copyto ~/stonk-research/search/recipe.json "<remote>:stonk-data/recipes/c
 ```
 
 - `copyto`는 파일 하나를 그 이름으로 올린다. 폴더가 없으면 만든다. 원격의 다른 파일은 지우지 않는다.
-- 올리기 전에 `search-report.txt`의 **남겨 둔 기간의 결과**를 본다. `no-trade` 레시피도 그대로 올릴 수 있다: 서버는 그 레시피로 아무것도 사지 않는다.
+- 올리기 전에 `search-report.txt`의 **남겨 둔 기간의 결과**를 본다. `no-trade` 레시피도 그대로 올릴 수 있다: 서버는 그 레시피로 아무것도 사지 않는다. 기준을 넘지 못한 1등을 그래도 가상 체결로 시험하려면 [아래](#기준을-넘지-못한-후보를-가상-체결로-시험하기)의 `recipe from-ranking`을 쓴다.
 - 지난 레시피로 돌아가려면 `history/`의 파일을 `current.json`으로 복사한다 (`rclone copyto "<remote>:stonk-data/recipes/history/recipe-….json" "<remote>:stonk-data/recipes/current.json"`). 쓸 수 있는 날이 이미 지난 레시피는 서버가 받지 않는다.
 - **원격의 `current.json`을 지워도 서버의 레시피는 지워지지 않는다** (없는 것은 "바꿀 것 없음"으로 본다). 서버에서 레시피 매매를 멈추려면 `no-trade` 레시피를 올리거나, 서버의 `Recipes__FilePath`를 비운다.
+
+### 기준을 넘지 못한 후보를 가상 체결로 시험하기
+
+`search`는 내보내는 기준을 모두 만족한 1등만 `recipe.json`으로 쓴다. 하나라도 못 미치면 `no-trade`를 쓰고, 1등은 그 `evidence` 안(`picked` 또는 `bestRanked`)과 `search-ranking.json`의 순위에만 남는다 ([rule-search.md](rule-search.md)). 그래도 그 후보를 서버의 **가상 체결(DryRun)** 로 돌려 보기로 정했으면 (이슈 #111), 손으로 JSON을 고치지 말고 `stonk-research recipe from-ranking`으로 꺼낸다.
+
+```bash
+# 순위 파일에서 1등(또는 --rank N)을, 또는 no-trade recipe.json의 evidence에서 1등을 꺼낸다.
+stonk-research recipe from-ranking --ranking <결과 폴더>/search-ranking.json --rank 1 --out <폴더>/trial.json
+stonk-research recipe from-ranking --ranking <결과 폴더>/recipe.json --out <폴더>/trial.json
+```
+
+| 무엇 | 어떻게 |
+| --- | --- |
+| 쓰는 규칙 | `search`가 그 후보를 통과시켰다면 썼을 바로 그 `rule`이다. 같은 코드(`SearchReportWriter.RuleToWrite`, 같은 JSON 쓰기)로 쓴다. 형식은 `search`의 것과 같다: 보유 방식 탐색(`--holding on`)의 후보는 당일 분봉 조합이면 형식 2, 아니면 형식 3. 블록 탐색은 형식 2, 옛 두 종류는 형식 1. `--recipe-format 1\|2\|3`으로 바꿀 수 있고, 그 형식이 그 후보를 실을 수 없으면 쓰지 않는다 (끝 코드 1) |
+| 시험이라는 표시 | `id`가 언제나 `trial-notpassed-`로 시작한다 (기본 `trial-notpassed-r<순위>-<YYYYMMDD-HHMMSS>`, `--id`로 뒷부분만 바꿈). 이 id가 서버 로그(`Recipe in use: id=…`), 주문 사유, 그날의 가상 결과에 그대로 남는다. `evidence`에는 `trial`(통과하지 못한 후보의 가상 체결 시험이라는 말), `passedExportCriteria: false`, `criteriaNotMet`(못 미친 기준과 그 값. 2등 이하면 `rank` 하나이고, 1등의 것은 `topRankedCriteriaNotMet`), `searchNoTradeReason`, `deflatedSharpe`, 기간, 그 후보가 남겨 둔 기간을 돈 1등이면 `holdout`, 후보 그대로(`candidate`), 읽은 파일의 이름과 SHA-256(`source`)이 들어간다. 화면에는 "통과한 레시피가 아닙니다"와 못 미친 기준이 찍힌다 |
+| 검사 | 쓰기 전에 워커와 같은 검사(`RecipeFile`)를 통과하고 그 후보로 다시 읽혀야 한다. 쓴 뒤에는 `recipe verify`와 같은 검사를 하고 그 한 줄(`ok id=trial-notpassed-… sha256=… … format=3`)을 찍는다 |
+| 쓸 수 있는 날 | 기본은 오늘(한국 날짜)부터 14일. `--valid-from`, `--valid-to`로 바꾼다. 끝나면 서버는 그 레시피로 매매하지 않는다 ("none in use"). 이어 하려면 새로 꺼내 다시 올린다 |
+| 받지 않는 것 | 탐색이 통과시킨 후보(순위 파일의 `chosen`)와 이미 매매하는 `recipe.json`(그 파일을 그대로 올린다), 순위가 빈 파일, `no-trade` `recipe.json`의 2등 이하(1등만 들어 있다. 순위 파일을 준다) |
+| 바꿀 수 없는 것 | 다른 레시피와 같다. 레시피에는 실제 주문을 켜는 칸이 없고, 이 명령도 그런 칸을 더하지 않는다. 서버는 **DryRun이 켜져 있을 때만** 레시피를 쓴다 |
+
+올리는 길은 [위](#연구용-pc-레시피-올리기)와 같다: 먼저 `history/`에 남기고 `current.json`을 바꾼다. 서버의 받는 유닛이 워커의 `recipe verify`로 다시 검사한다.
+
+```powershell
+$stamp = Get-Date -Format yyyyMMdd-HHmmss
+rclone copyto C:\stonk-research\trial.json "<remote>:stonk-data/recipes/history/trial-$stamp.json"
+rclone copyto C:\stonk-research\trial.json "<remote>:stonk-data/recipes/current.json"
+```
+
+서버에서 확인한다 (받는 유닛은 매시 50분쯤 돈다. 기다리지 않으려면 `sudo systemctl start stonk-recipe-fetch.service`):
+
+```bash
+journalctl -u stonk-recipe-fetch -n 5 --no-pager          # "installed … only while DryRun is on" 이 보여야 한다
+/opt/stonk/current/Stonk.Worker recipe verify /var/lib/stonk/recipes/current.json   # ok id=trial-notpassed-… format=3
+
+# 오늘 이 레시피로 가상 매매하는지 (DryRun, 쓸 수 있는 날, 형식 3의 크기·비중 한도, 일봉·기준가 설정 경고)
+sudo systemd-run --pty --wait --collect --uid=stonk --gid=stonk \
+  -p EnvironmentFile=/etc/stonk/stonk.env \
+  --working-directory=/opt/stonk/current \
+  /opt/stonk/current/Stonk.Worker recipe check
+```
+
+**형식 3 시험에서 서버가 아직 갖추지 않은 것** (서버 코드를 읽어 확인한 것. 서버 코드는 바꾸지 않는다):
+
+- 형식 3 레시피는 지금 설치된 것만으로 DryRun에서 돈다. 계수 표가 없다고 레시피를 거부하거나 매매를 멈추는 곳은 없다.
+- **일봉 받기(`MarketData__DailyBarsEnabled=true`)는 꼭 있어야 한다.** 여러 날 보유의 청산(손절, 목표 수익, 추적 손절, 보유 일수)은 어제의 서버 일봉 종가로 판단한다. 일봉이 없으면 이 청산들은 판단되지 않고 보유가 팔리지 않는다. 일봉 블록도 거짓이다 (`recipe check`가 경고한다).
+- **가격 조정 계수 표**(`stonk-adjustments-fetch` 유닛과 `MarketData__BasePriceEstimateEnabled=true`, [price-adjustment-format.md](price-adjustment-format.md#서버가-받아-놓기-stonk-adjustments-fetch))가 없으면 서버는 빈 표를 쓴다. 파일이 있어도 그 스위치가 꺼져 있으면 빈 표다. 달라지는 것은 **들고 있는 종목의 계수 날**뿐이다.
+  - 분할·병합·무상증자 권리락 날: 일봉도 가상 계좌의 수량·평균가도 조정되지 않는다. 그래서 값이 크게 떨어진 것처럼 보이고, 손절이나 추적 손절이 가상으로 팔아 실제로는 없는 손실을 남긴다.
+  - 현금 배당락 날: 평균가의 배당 보정이 없다 (탐색은 배당 보정 평균가로 판단한다). 배당락만큼의 하락이 손절에 닿을 수 있고, 배당금이 가상 결과에 들어가지 않는다. 연말처럼 배당락일이 많은 때에는 가상 결과가 탐색과 달라질 수 있다.
+  - `recipe check`는 계수 표가 없다는 것을 경고하지 않는다. 계수 표 받기를 켜는 것은 서버에서 할 일이다 (이슈 #117의 "가격 조정 계수 표 받기와 아침 기준가 추정 켜기").
+- `MarketData__PreviousCloseBasePriceEnabled`가 꺼져 있으면 기준가를 모르는 날의 하루 대기(위 [형식 3](#형식-3-보유-방식)의 "기준가를 모르는 날")는 일어나지 않는다. 켜고 아침 추정을 끄면 계수 표가 덮지 않는 날마다 일봉 판단을 건너뛴다.
+
+**`no-trade`로 돌아가기**: 시험을 끝내려면 `no-trade` 레시피를 같은 길로 올린다. 원격의 `current.json`을 지우는 것으로는 서버의 레시피가 바뀌지 않는다 (위).
+
+```powershell
+stonk-research recipe no-trade --out C:\stonk-research\no-trade.json     # 오늘부터 14일, --valid-to 로 늘림. 끝에 "ok id=no-trade-… rule=no-trade"
+$stamp = Get-Date -Format yyyyMMdd-HHmmss
+rclone copyto C:\stonk-research\no-trade.json "<remote>:stonk-data/recipes/history/no-trade-$stamp.json"
+rclone copyto C:\stonk-research\no-trade.json "<remote>:stonk-data/recipes/current.json"
+```
+
+- 탐색이 쓴 `no-trade` `recipe.json`을 다시 올려도 된다. 다만 쓸 수 있는 날이 이미 지났으면 받는 유닛이 받지 않고, 시험 레시피가 그대로 남는다. 그래서 `recipe no-trade`로 새로 쓴다.
+- 시험 레시피가 형식 3이고 아직 들고 있으면, `no-trade`가 **바로** 새 규칙이 된다. 시험 규칙은 물러나는 규칙이 되어 자기 보유를 **자기 청산으로만** 판다 ([형식 3](#형식-3-보유-방식)의 "레시피가 바뀌면"). 여러 날 보유라 며칠이 걸릴 수 있다. 바로 다 팔려면 서버에서 [`positions close-all`](#positions-close-all-바로-모두-팔기)을 함께 쓴다.
+- 형식 1·2 시험이면 지금처럼 보유가 없어질 때(장 마감 전 정리 뒤) `no-trade`로 바뀐다.
 
 ### 서버: 받아서 놓기 (stonk-recipe-fetch)
 

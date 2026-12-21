@@ -48,7 +48,7 @@ stonk-worker-v1.2.3-linux-x64/
 
 ## 연구용 PC 도구
 
-`stonk-research`는 연구용 PC에서 쓰는 도구다: 시세 받기(`sync`), 규칙 찾기(`search`), 돌려 보기(`run`), 레시피 검사(`recipe verify`)와 지금까지의 백테스트 명령 전부(`import-days`, `verify-bundle`, `generate-synthetic`, `strategies`). 소스의 `src/Stonk.Backtest.Cli`를 그대로 묶은 것이라 `dotnet run --project src/Stonk.Backtest.Cli --`로 돌리는 것과 명령과 옵션이 같다.
+`stonk-research`는 연구용 PC에서 쓰는 도구다: 시세 받기(`sync`), 규칙 찾기(`search`), 돌려 보기(`run`), 레시피 검사(`recipe verify`), 기준을 넘지 못한 후보의 가상 체결 시험 레시피와 `no-trade` 레시피 쓰기(`recipe from-ranking`, `recipe no-trade`)와 지금까지의 백테스트 명령 전부(`import-days`, `verify-bundle`, `generate-synthetic`, `strategies`). 소스의 `src/Stonk.Backtest.Cli`를 그대로 묶은 것이라 `dotnet run --project src/Stonk.Backtest.Cli --`로 돌리는 것과 명령과 옵션이 같다.
 
 - **.NET 설치가 필요 없다** (자체 포함 단일 실행 파일). 증권사 코드가 들어 있지 않고, 증권사 키를 쓰지도 않는다. 네트워크는 `sync`가 부르는 rclone과 아래의 새 릴리스 확인뿐이다.
 - 묶음 안: 최상위 폴더 하나에 `stonk-research`(윈도우는 `stonk-research.exe`)와 `BUILD_INFO`만 있다 (`scripts/package-research.sh`가 허용 목록으로 검사한다).
