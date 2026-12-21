@@ -487,6 +487,7 @@ public sealed class MfHistoryFilingsTests : IDisposable
             }
         }));
         WriteGzip(Path.Combine(Folder, "raw", "dart", "company", Corp + ".json.gz"), """{"status":"000","acc_mt":"12"}""");
+        WriteGzip(Path.Combine(Folder, "raw", "dart", "list-2015", Corp + ".json.gz"), """{"status":"013","message":"조회된 데이타가 없습니다."}""");
         WriteGzip(Path.Combine(Folder, "raw", "dart", "list", Corp + ".json.gz"), JsonSerializer.Serialize(new
         {
             status = "000",

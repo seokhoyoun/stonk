@@ -102,7 +102,7 @@ public sealed class MfHistoryDartFsTests : IDisposable
     [
         ("00000010", "000010", "가상전자", "12",
         [
-            ("사업보고서 (2020.12)", "20210315"), // fiscal year 2020: not fetched
+            ("사업보고서 (2014.12)", "20150331"), // fiscal year 2014: not fetched (fetch --dart-old's)
             ("사업보고서 (2021.12)", "20220315"),
             ("분기보고서 (2022.03)", "20220516"),
             ("반기보고서 (2022.06)", "20220816"),
@@ -141,13 +141,20 @@ public sealed class MfHistoryDartFsTests : IDisposable
         {
             WriteGzip(Path.Combine(Folder, "raw", "dart", "company", c.Corp + ".json.gz"),
                 JsonSerializer.Serialize(new { status = "000", corp_code = c.Corp, acc_mt = c.AccMt }));
-            var reports = c.Reports.Select((r, i) => (r.Name, Filed: c.Corp == "00000040" && filedOverride40 is not null ? filedOverride40 : r.Filed, i));
-            WriteGzip(Path.Combine(Folder, "raw", "dart", "list", c.Corp + ".json.gz"), JsonSerializer.Serialize(new
+            var reports = c.Reports.Select((r, i) => (r.Name, Filed: c.Corp == "00000040" && filedOverride40 is not null ? filedOverride40 : r.Filed, i)).ToList();
+            // The two windows of step 3's list: filed 2015–2020, and from 2021 (013 when a window has none).
+            foreach (var (folder, early) in new[] { ("list-2015", true), ("list", false) })
             {
-                status = "000",
-                total_page = 1,
-                list = reports.Select(r => new { corp_code = c.Corp, report_nm = r.Name, rcept_no = RceptNo(c.Corp, r.Filed, r.i), rcept_dt = r.Filed })
-            }));
+                var rows = reports.Where(r => string.CompareOrdinal(r.Filed, "20210101") < 0 == early).ToList();
+                WriteGzip(Path.Combine(Folder, "raw", "dart", folder, c.Corp + ".json.gz"), rows.Count == 0
+                    ? """{"status":"013","message":"조회된 데이타가 없습니다."}"""
+                    : JsonSerializer.Serialize(new
+                    {
+                        status = "000",
+                        total_page = 1,
+                        list = rows.Select(r => new { corp_code = c.Corp, report_nm = r.Name, rcept_no = RceptNo(c.Corp, r.Filed, r.i), rcept_dt = r.Filed })
+                    }));
+            }
         }
 
         // 00000050 is tied, but its report list is not there (step 3 stopped before it).
@@ -164,7 +171,7 @@ public sealed class MfHistoryDartFsTests : IDisposable
         Assert.True(code == 0, output + error);
         Assert.Equal(
             [
-                // 가상전자: consolidated, one call a period; fiscal year 2020 not asked
+                // 가상전자: consolidated, one call a period; fiscal year 2014 not asked (fetch --dart-old's)
                 "00000010 2021 11011 CFS", "00000010 2022 11013 CFS", "00000010 2022 11012 CFS", "00000010 2022 11014 CFS",
                 // 나상산업: no consolidated statements (013), so separate
                 "00000020 2021 11011 CFS", "00000020 2021 11011 OFS", "00000020 2022 11013 CFS", "00000020 2022 11013 OFS",
@@ -384,6 +391,21 @@ public sealed class MfHistoryDartFsTests : IDisposable
     }
 
     [Fact]
+    public async Task AListKeptFrom2021Only_IsNotAllThere_AndTheCompanyWaitsForStep3()
+    {
+        // A folder from before the 2015–2020 window: step 3's lists from 2021 are there, the earlier window is not.
+        PlaceCompanySide();
+        File.Delete(Path.Combine(Folder, "raw", "dart", "list-2015", "00000020.json.gz"));
+
+        var (code, output, error) = await Run("fetch", "--dart-fs");
+
+        Assert.True(code == 0, output + error);
+        Assert.DoesNotContain(Asked(), a => a.StartsWith("00000020 ", StringComparison.Ordinal));
+        Assert.Contains("공시검색이 없는 회사 2개", output, StringComparison.Ordinal);
+        Assert.Contains("| 공시검색이 다 없는 회사 (`fetch --dart-companies`를 다시) | 2 |", Report(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Periods_TheirReportCodes_AndFiscalYears()
     {
         var march = DartFinancialStatements.PeriodsOf("1", 3,
@@ -393,7 +415,7 @@ public sealed class MfHistoryDartFsTests : IDisposable
             new DartCompanies.Filing("c", "반기보고서 (2021.09)", new DateOnly(2021, 11, 14)),
             new DartCompanies.Filing("d", "분기보고서 (2021.12)", new DateOnly(2022, 2, 14)),
             new DartCompanies.Filing("e", "[기재정정]분기보고서 (2021.12)", new DateOnly(2022, 3, 2)),
-            new DartCompanies.Filing("f", "사업보고서 (2020.03)", new DateOnly(2020, 6, 20)),
+            new DartCompanies.Filing("f", "사업보고서 (2014.03)", new DateOnly(2014, 6, 20)), // fiscal 2014: fetch --dart-old's
             new DartCompanies.Filing("g", "주요사항보고서", new DateOnly(2021, 5, 1))
         ], new DateOnly(2025, 1, 20));
 
@@ -411,6 +433,17 @@ public sealed class MfHistoryDartFsTests : IDisposable
             new DateOnly(2025, 1, 20));
         Assert.Equal(["11013", "11014"], december.Select(p => p.ReprtCode));
         Assert.All(december, p => Assert.Equal([2022], p.Years));
+
+        // The first fiscal year is 2015 (the first the API has): 2014's annual report is fetch --dart-old's.
+        var first = DartFinancialStatements.PeriodsOf("3", 12,
+        [
+            new DartCompanies.Filing("j", "사업보고서 (2014.12)", new DateOnly(2015, 3, 31)),
+            new DartCompanies.Filing("k", "분기보고서 (2015.03)", new DateOnly(2015, 5, 15)),
+            new DartCompanies.Filing("l", "사업보고서 (2018.12)", new DateOnly(2019, 4, 1))
+        ], new DateOnly(2025, 1, 20));
+        Assert.Equal(2015, DartFinancialStatements.FirstFiscalYear);
+        Assert.Equal(["2015.03 11013 FY2015", "2018.12 11011 FY2018"],
+            first.Select(p => string.Create(CultureInfo.InvariantCulture, $"{p.EndYear}.{p.EndMonth:00} {p.ReprtCode} FY{p.FiscalYearEnd}")));
     }
 
     [Fact]

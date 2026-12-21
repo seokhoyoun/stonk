@@ -113,7 +113,8 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
 
     private List<string> DartAsked() =>
         _handler.Requests.Where(r => r.RequestUri.Host == "opendart.fss.or.kr")
-            .Select(r => r.RequestUri.AbsolutePath.Split('/')[^1] + (Query(r.RequestUri, "corp_code") is { } c ? " " + c : string.Empty))
+            .Select(r => r.RequestUri.AbsolutePath.Split('/')[^1] + (Query(r.RequestUri, "corp_code") is { } c ? " " + c : string.Empty)
+                + (Query(r.RequestUri, "bgn_de") is { } from ? " " + from : string.Empty))
             .ToList();
 
     private static string? Query(Uri uri, string name) =>
@@ -130,8 +131,9 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
         var (code, output, error) = await Run("fetch", "--dart-companies");
 
         Assert.True(code == 0, output + error);
-        // corpCode once; overviews: 7 to tie (with the same-name decoy) + the stock-code mismatch; lists: 6 tied companies.
-        Assert.True(DartAsked().Count == 15, string.Join(",", DartAsked()) + "\n" + output + Report());
+        // corpCode once; overviews: 7 to tie (with the same-name decoy) + the stock-code mismatch; lists: 6 tied companies,
+        // each in two windows (2015–2020, 2021 on).
+        Assert.True(DartAsked().Count == 21, string.Join(",", DartAsked()) + "\n" + output + Report());
         Assert.Equal("corpCode.xml", DartAsked()[0]);
         Assert.Contains("company.json 00000029", DartAsked()); // the decoy of the same name is looked at, not tied
         foreach (var request in _handler.Requests.Where(r => r.RequestUri.Host == "opendart.fss.or.kr"))
@@ -141,16 +143,17 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
             Assert.Equal(FakeDartKey, Query(request.RequestUri, "crtfc_key"));
         }
 
-        var list = _handler.Requests.First(r => r.RequestUri.AbsolutePath.EndsWith("list.json", StringComparison.Ordinal)).RequestUri;
-        Assert.Equal("20210101", Query(list, "bgn_de"));
-        Assert.Equal("20250120", Query(list, "end_de"));
+        var lists = _handler.Requests.Where(r => r.RequestUri.AbsolutePath.EndsWith("list.json", StringComparison.Ordinal)).Select(r => r.RequestUri).ToList();
+        Assert.Equal(12, lists.Count);
+        Assert.Equal(["20150101-20201231", "20210101-20250120"], lists.Take(2).Select(u => Query(u, "bgn_de") + "-" + Query(u, "end_de")));
+        var list = lists[1];
         Assert.Equal("N", Query(list, "last_reprt_at"));
         Assert.Equal("A", Query(list, "pblntf_ty"));
         Assert.Equal("100", Query(list, "page_count"));
 
         Assert.Contains("잇기: 상장 8건 가운데 이음 6 (종목코드 5, 법인등록번호 1, 이름 0), 잇지 못함 2, 아직 0", output, StringComparison.Ordinal);
         Assert.Contains("그사이 시세가 없어진 상장(상장폐지 등) 2건 가운데 이음 1, 잇지 못함 1", output, StringComparison.Ordinal);
-        Assert.Contains("정기보고서 9건 가운데 정정 2건 (정정이 있는 회사 2개), 이름에 (YYYY.MM)이 없는 것 1건", output, StringComparison.Ordinal);
+        Assert.Contains("정기보고서 10건 가운데 정정 2건 (정정이 있는 회사 2개), 이름에 (YYYY.MM)이 없는 것 1건", output, StringComparison.Ordinal);
         Assert.Contains("결산월이 12월이 아닌 회사 1개 (기업개황을 받은 6개 가운데), 사업보고서의 달이 결산월과 다른 회사 1개", output, StringComparison.Ordinal);
         Assert.Contains("업종코드와 네이버 업종: 견준 회사 5개 가운데 금융 여부가 어긋나는 회사 2개, 업종코드가 짧아 모호한 회사 1개", output, StringComparison.Ordinal);
         Assert.Contains("DART: U의 회사 쪽을 다 받았습니다.", output, StringComparison.Ordinal);
@@ -167,7 +170,7 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
         Assert.Contains("| **결산월이 12월이 아닌 회사** | **1** |", report, StringComparison.Ordinal);
         Assert.Contains("| 000030 | 다상바이오 | 00000030 | 03 |", report, StringComparison.Ordinal);
         Assert.Contains("| 000040 | 라상지주 | 12 | 6 |", report, StringComparison.Ordinal); // business report (2023.06): changed year-end
-        Assert.Contains("| 2021-01-01부터 정기보고서가 하나도 없는 회사 | 1 |", report, StringComparison.Ordinal); // 00000050 answered 013
+        Assert.Contains("| 2015-01-01부터 정기보고서가 하나도 없는 회사 | 1 |", report, StringComparison.Ordinal); // 00000050 answered 013
         Assert.Contains("| 64121 | 금융 | 1 | 은행 (1) |", report, StringComparison.Ordinal);
         Assert.Contains("| 64992 | 지주회사 | 1 | 기타금융 (1) |", report, StringComparison.Ordinal);
         Assert.Contains("| 649 | 모호 | 1 | 기타금융 (1) |", report, StringComparison.Ordinal);
@@ -189,6 +192,8 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
 
         Assert.True(File.Exists(Path.Combine(Folder, "raw", "dart", "company", "00000010.json.gz")));
         Assert.True(File.Exists(Path.Combine(Folder, "raw", "dart", "list", "00000050.json.gz"))); // 013 is kept too
+        Assert.True(File.Exists(Path.Combine(Folder, "raw", "dart", "list-2015", "00000050.json.gz")));
+        Assert.True(File.Exists(Path.Combine(Folder, "raw", "dart", "list-2015", "00000010.json.gz")));
         Assert.True(File.Exists(Path.Combine(Folder, "raw", "naver", "industries-20250120.json")));
 
         // Again: everything is there; nothing is asked of DART or Naver, and the counts are the same.
@@ -208,7 +213,7 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
 
         Assert.Equal(0, code);
         Assert.DoesNotContain(_handler.Requests, r => r.RequestUri.Host == "m.stock.naver.com");
-        Assert.Equal(14, _delays.Count); // before every call but the first
+        Assert.Equal(20, _delays.Count); // before every call but the first
         Assert.All(_delays, d => Assert.Equal(DartClient.Spacing, d));
         Assert.Contains("견주지 않았습니다", Report(), StringComparison.Ordinal);
     }
@@ -217,19 +222,19 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
     public async Task TodaysShare_StopsTheRun_AndTheNextDayResumes_AskingNothingTwice()
     {
         await PlaceMarketDays();
-        WriteConfig(""", "mfHistoryDartDailyCalls": 10""");
+        WriteConfig(""", "mfHistoryDartDailyCalls": 12""");
 
         var (code, output, _) = await Run("fetch", "--dart-companies");
         Assert.Equal(0, code);
-        Assert.Equal(10, DartAsked().Count);
-        Assert.Contains("DART: 오늘 몫 10건을 다 썼습니다", output, StringComparison.Ordinal);
+        Assert.Equal(12, DartAsked().Count);
+        Assert.Contains("DART: 오늘 몫 12건을 다 썼습니다", output, StringComparison.Ordinal);
         Assert.Contains("아래 수는 받은 데까지만 센 것입니다", Report(), StringComparison.Ordinal);
         Assert.DoesNotContain(_handler.Requests, r => r.RequestUri.Host == "m.stock.naver.com"); // not until DART is done
 
         _time.Advance(TimeSpan.FromDays(1));
         (code, output, _) = await Run("fetch", "--dart-companies");
         Assert.Equal(0, code);
-        Assert.Equal(15, DartAsked().Count); // the company list is a day old: not fetched again
+        Assert.Equal(21, DartAsked().Count); // the company list is a day old: not fetched again
         Assert.Equal(DartAsked().Count, DartAsked().Distinct().Count());
         Assert.Contains("DART: U의 회사 쪽을 다 받았습니다.", output, StringComparison.Ordinal);
         Assert.Contains("잇지 못함 2, 아직 0", output, StringComparison.Ordinal);
@@ -290,7 +295,7 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
         var (code, output, error) = await Run("fetch", "--dart-companies", "--no-naver");
 
         Assert.True(code == 0, output + error);
-        Assert.Equal(17, DartAsked().Count);
+        Assert.Equal(23, DartAsked().Count);
         Assert.Equal([TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4)], _delays.Where(d => d > DartClient.Spacing));
     }
 
@@ -477,7 +482,7 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
 
         private static readonly Dictionary<string, (string Name, string Filed)[]> Reports = new()
         {
-            ["00000010"] = [("사업보고서 (2023.12)", "20240315"), ("분기보고서 (2024.09)", "20241114"), ("[기재정정]분기보고서 (2024.09)", "20241202")],
+            ["00000010"] = [("사업보고서 (2018.12)", "20190401"), ("사업보고서 (2023.12)", "20240315"), ("분기보고서 (2024.09)", "20241114"), ("[기재정정]분기보고서 (2024.09)", "20241202")],
             ["00000020"] = [("사업보고서 (2023.12)", "20240318")],
             ["00000030"] = [("사업보고서 (2024.03)", "20240620"), ("[첨부정정]사업보고서 (2024.03)", "20240701")],
             ["00000040"] = [("사업보고서 (2023.06)", "20230928")],
@@ -530,7 +535,12 @@ public sealed class MfHistoryDartCompaniesTests : IDisposable
                         acc_mt = c.AccMt
                     }));
                 case "/api/list.json":
-                    if (!Reports.TryGetValue(corp!, out var reports))
+                    var from = Query(uri, "bgn_de")!;
+                    var to = Query(uri, "end_de")!;
+                    var reports = Reports.GetValueOrDefault(corp!, [])
+                        .Where(r => string.CompareOrdinal(r.Filed, from) >= 0 && string.CompareOrdinal(r.Filed, to) <= 0)
+                        .ToArray();
+                    if (reports.Length == 0)
                     {
                         return Json("""{"status":"013","message":"조회된 데이타가 없습니다."}""");
                     }
