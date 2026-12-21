@@ -750,7 +750,8 @@ public sealed class MfHistoryDartOldTests : IDisposable
         Assert.Equal(["20130520000002"], periods[2].GetProperty("reports").EnumerateArray().Select(r => r.GetProperty("rceptNo").GetString()).ToList());
         Assert.True(periods[2].GetProperty("valuesFromCorrection").GetBoolean());
         Assert.All(periods, p => Assert.Equal("ok", p.GetProperty("status").GetString()));
-        Assert.All(periods, p => Assert.Equal("같은 회계연도의 3분기보고서가 없음", p.GetProperty("quarterProblem").GetString()));
+        Assert.All(periods, p => Assert.Equal(DartFilings.AnnualOnlyYear, p.GetProperty("quarterProblem").GetString()));
+        Assert.All(periods, p => Assert.False(p.TryGetProperty("operatingIncomeBy", out _))); // every one has its own line
     }
 
     [Fact]
@@ -954,6 +955,95 @@ public sealed class MfHistoryDartOldTests : IDisposable
         Assert.Contains("| — 그 가운데 읽은 판이 없음 (그 회사는 2010 사업연도까지 재무 없음) | 0 |", filings, StringComparison.Ordinal);
         Assert.Contains("| 2008 사업연도가 필요한 평일 (회사 × 날) | 63 |", filings, StringComparison.Ordinal);
         Assert.Contains("| 그런 날의 마지막 날 (회사 가운데 가장 늦은) | 2010-03-31 |", filings, StringComparison.Ordinal);
+    }
+
+    /// <summary>A kept answer as fetch --dart-old writes it, from made-up statement lines (no XBRL to read).</summary>
+    private void WriteAnswer(string rceptNo, int year, string source, params DartOldParser.Line[] lines)
+    {
+        var body = DartOldParser.ToAnswer(Corp, rceptNo, year, source, new DartOldParser.Statements("CFS", lines), 1_000_000);
+        using var gz = new MemoryStream();
+        using (var z = new GZipStream(gz, CompressionLevel.Fastest, leaveOpen: true))
+        {
+            z.Write(body);
+        }
+
+        Write(Path.Combine(Folder, "derived", "dart-old", Corp, rceptNo + ".json.gz"), gz.ToArray());
+    }
+
+    private static DartOldParser.Line[] Fiscal2011Xbrl(bool withSellingAndAdministrative = true) =>
+    [
+        new("BS", "ifrs-full_CurrentAssets", "유동자산", 1_000_000_000m),
+        new("BS", "ifrs-full_CurrentLiabilities", "유동부채", 700_000_000m),
+        new("IS", "ifrs-full_Revenue", "매출액", 5_000_000_000m),
+        new("IS", "ifrs-full_CostOfSales", "CostOfSales", 4_000_000_000m),
+        .. withSellingAndAdministrative
+            ? new DartOldParser.Line[]
+            {
+                new("IS", "dart_TotalSellingGeneralAdministrativeExpenses", "TotalSellingGeneralAdministrativeExpenses", 750_000_000m),
+                new("IS", "dart_TotalSellingGeneralAdministrativeExpenses", "TotalSellingGeneralAdministrativeExpenses", 750_000_000m)
+            }
+            : [],
+        new("IS", "ifrs-full_OtherIncome", "기타영업수익", 30_000_000m),
+        new("IS", "ifrs-full_OtherExpenseByFunction", "기타영업비용", 10_000_000m),
+        new("IS", "ifrs-full_FinanceIncome", "FinanceIncome", 5_000_000m),
+        new("IS", "ifrs-full_ProfitLossBeforeTax", "법인세비용차감전순이익", 275_000_000m),
+        new("CIS", "ifrs-full_ProfitLoss", "ProfitLoss", 200_000_000m)
+    ];
+
+    [Fact]
+    public async Task Fiscal2011WithoutAnOperatingIncomeLine_IsWorkedOutByTheDefinition_CountedAndComparedWithTheDocument()
+    {
+        // stonk#120: before the 2012 amendment K-IFRS asked for no operating-income line; the fiscal 2011 XBRL has
+        // revenue, cost of sales, SG&A (twice in the presentation), 기타영업수익·비용 and finance lines, no 영업이익.
+        PlaceCompanies();
+        WriteList(
+            ("20120330000031", "사업보고서 (2011.12)", "20120330"),
+            ("20120601000032", "[기재정정]사업보고서 (2011.12)", "20120601"),
+            ("20130329000033", "사업보고서 (2012.12)", "20130329"));
+        WriteAnswer("20120330000031", 2011, DartOldParser.SourceXbrl, Fiscal2011Xbrl());
+        WriteAnswer("20120601000032", 2011, DartOldParser.SourceXbrl, Fiscal2011Xbrl());
+        WriteAnswer("20130329000033", 2012, DartOldParser.SourceXbrl, Fiscal2011Xbrl(withSellingAndAdministrative: false));
+
+        // The documents' own 영업이익 lines (백만원): the original's is the definition's, the correction's has
+        // 기타영업수익·비용 inside (the company's pre-amendment line).
+        var old = Path.Combine(Folder, "raw", "dart", "old", Corp);
+        Write(Path.Combine(old, "20120330000031-document.zip"), DocumentZip(consolidated: true, operatingIncome: "250", rceptNo: "20120330000031"));
+        Write(Path.Combine(old, "20120601000032-document.zip"), DocumentZip(consolidated: true, operatingIncome: "270", rceptNo: "20120601000032"));
+
+        var (code, output) = await Run("filings");
+
+        Assert.True(code == 0, output);
+        Assert.Contains("정의(매출액 − 매출원가 − 판매비와관리비)로 계산한 2009~2014 사업보고서 2, 계산도 못 한 것 1", output, StringComparison.Ordinal);
+        using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Folder, "derived", "filings", Corp + ".json")));
+        var periods = json.RootElement.GetProperty("periods").EnumerateArray().ToList();
+        Assert.Equal(3, periods.Count);
+
+        // 5,000 − 4,000 − 750 (counted once), not 270 with 기타영업수익·비용, whatever the document says.
+        foreach (var p in periods.Take(2))
+        {
+            Assert.Equal(250_000_000m, p.GetProperty("income").GetProperty("OperatingIncome").GetDecimal());
+            Assert.Equal(AccountTable.FromRevenue, p.GetProperty("operatingIncomeBy").GetString());
+            Assert.Equal("IS", p.GetProperty("incomeStatement").GetString()); // the CIS starts from the profit for the year
+            Assert.Equal(DartFilings.AnnualOnlyYear, p.GetProperty("quarterProblem").GetString());
+            Assert.DoesNotContain("OperatingIncome", p.GetProperty("blank").EnumerateArray().Select(b => b.GetString()));
+        }
+
+        // No SG&A line: left blank as before, and the reason says why instead of "no third quarter".
+        Assert.False(periods[2].GetProperty("income").TryGetProperty("OperatingIncome", out _));
+        Assert.False(periods[2].TryGetProperty("operatingIncomeBy", out _));
+        Assert.Equal($"{DartFilings.AnnualWithoutOperatingIncome}, 정의로도 계산 못 함: {AccountTable.NoSellingAndAdministrative}", periods[2].GetProperty("quarterProblem").GetString());
+
+        var filings = File.ReadAllText(Path.Combine(Folder, "reports", "filings.md"));
+        Assert.Contains("| 2011 | XBRL | 2 | 0 | 0 | 0 | 0 | 0 | 0 |", filings, StringComparison.Ordinal);
+        Assert.Contains("| 2012 | XBRL | 1 | 1 | 1 | 0 | 0 | 0 | 0 |", filings, StringComparison.Ordinal);
+        Assert.Contains("## 영업이익을 정의로 계산한 기간 (2009~2014 사업보고서)", filings, StringComparison.Ordinal);
+        Assert.Contains("| 2011 | XBRL | 2 | 0 | 2 | 0 | 0 |", filings, StringComparison.Ordinal);
+        Assert.Contains("| 2012 | XBRL | 1 | 0 | 0 | 0 | 1 |", filings, StringComparison.Ordinal);
+        Assert.Contains($"- {AccountTable.NoSellingAndAdministrative}: 1 (2012 1)", filings, StringComparison.Ordinal);
+        Assert.Contains($"| {DartFilings.DocumentCheck.Same} | 1 |", filings, StringComparison.Ordinal);
+        Assert.Contains($"| {DartFilings.DocumentCheck.Different} | 1 |", filings, StringComparison.Ordinal);
+        Assert.Contains("| 합계 (XBRL에서 계산한 기간) | 2 |", filings, StringComparison.Ordinal);
+        Assert.Contains($"  - {DartFilings.AnnualOnlyYear}: 2", filings, StringComparison.Ordinal);
     }
 
     [Fact]

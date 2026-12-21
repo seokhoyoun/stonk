@@ -1,6 +1,6 @@
 {
-  "version": "dart-accounts-4",
-  "note": "판 4 (stonk#56 케이씨): 표는 그대로이고 읽는 법이 바뀜. OpenDART 응답의 ord가 본문 순서가 아닌 손익계산서(영업이익 줄 뒤에 매출액·매출원가 머리 줄이 나옴)에서는 줄의 자리로 매출액·매출원가 안을 알 수 없으니 지주사 조정 줄을 읽지 않는다. 판 3 (stonk#56의 남은 차이 뒤): DART 표준 이름(사용권자산을 포함하는 유형자산, 유동성 금융기관 차입금(사채 제외), 장기차입금(사채 포함) 등)과 금융기관예치금을 넣고, 영업비용 아래의 지분법이익·지분법손익은 매출액 안의 지분법이익처럼 빼며 지분법손실만 되더한다 (equityMethod: income은 IS:operating에서 이익·손익 줄, loss는 IS:cost에서 손실 줄을 크기로; 이익·손실 줄이 따로 있으면 손익 줄은 그 합이라 뺀다). 판 2 (stonk#56의 첫 실제 실행 뒤): 이자 붙는 부채·현금성 자산·기타비유동자산·지주사 조정의 줄을 WiseReport의 계정 나무(cF3002의 P_ACCODE: 유동금융부채 아래 파생상품부채·리스부채·기타유동금융부채, 단기금융자산 아래 단기대여금·기타단기금융자산, 기타비유동자산 아래 사용권자산·퇴직연금 등)에 맞춰 넓혔다. contains 계정은 ids의 표준계정도 받는다. DART 전체 재무제표(fnlttSinglAcntAll)의 줄을 지금 스크리너의 WiseReport 계정(src/Stonk.Screener/Formula/WiseReportAccounts.cs)에 맞추는 표 (docs/magic-formula-history.md, 3). 첫 판: 진짜 응답을 보기 전에 DART·IFRS 표준계정(account_id)을 먼저 적었고, 이름은 넓게 적었다. 'mf-history filings'의 reports/filings.md (계정마다 빈칸 비율, 맞추지 못한 줄)를 보고 고친다. 고치면 version을 올린다 (피드의 sourceDocId에 들어감). 이름은 빈칸, '-', '·', 앞의 번호(1., Ⅱ., 가.), 끝의 주석 표시((주5))를 뺀 뒤 견준다. 줄의 account_id가 ids에 있으면 그 계정, 없으면 이름으로 본다. where: CA 유동자산 아래, NCA 비유동자산 아래, CL 유동부채 아래, NCL 비유동부채 아래 (heads의 줄부터 다음 머리 줄 전까지), BS 재무상태표 어디서나, IS 손익계산서(없으면 포괄손익계산서) 어디서나, IS:revenue 매출액 아래, IS:cost 매출원가 아래. contains는 이름에 그 글자가 들어 있으면 맞음 (지주사 조정 줄).",
+  "version": "dart-accounts-5",
+  "note": "판 5 (stonk#120): 표의 계정은 그대로이고 operatingIncomeByDefinition을 더함. 2012년 개정 전 K-IFRS의 사업보고서(fetch --dart-old, 2009~2014 사업연도)에 영업이익 줄이 없으면 개정 K-IFRS의 정의로 계산해 채운다: 매출액 − 매출원가 − 판매비와관리비, 매출액이나 매출원가가 없으면 매출총이익 − 판매비와관리비. 판매비와관리비가 없거나 영업비용 꼴(영업수익 − 영업비용: 금융업·지주사)이면 비워 둔다. 2015년부터의 API 기간에는 쓰지 않는다. 판 4 (stonk#56 케이씨): 표는 그대로이고 읽는 법이 바뀜. OpenDART 응답의 ord가 본문 순서가 아닌 손익계산서(영업이익 줄 뒤에 매출액·매출원가 머리 줄이 나옴)에서는 줄의 자리로 매출액·매출원가 안을 알 수 없으니 지주사 조정 줄을 읽지 않는다. 판 3 (stonk#56의 남은 차이 뒤): DART 표준 이름(사용권자산을 포함하는 유형자산, 유동성 금융기관 차입금(사채 제외), 장기차입금(사채 포함) 등)과 금융기관예치금을 넣고, 영업비용 아래의 지분법이익·지분법손익은 매출액 안의 지분법이익처럼 빼며 지분법손실만 되더한다 (equityMethod: income은 IS:operating에서 이익·손익 줄, loss는 IS:cost에서 손실 줄을 크기로; 이익·손실 줄이 따로 있으면 손익 줄은 그 합이라 뺀다). 판 2 (stonk#56의 첫 실제 실행 뒤): 이자 붙는 부채·현금성 자산·기타비유동자산·지주사 조정의 줄을 WiseReport의 계정 나무(cF3002의 P_ACCODE: 유동금융부채 아래 파생상품부채·리스부채·기타유동금융부채, 단기금융자산 아래 단기대여금·기타단기금융자산, 기타비유동자산 아래 사용권자산·퇴직연금 등)에 맞춰 넓혔다. contains 계정은 ids의 표준계정도 받는다. DART 전체 재무제표(fnlttSinglAcntAll)의 줄을 지금 스크리너의 WiseReport 계정(src/Stonk.Screener/Formula/WiseReportAccounts.cs)에 맞추는 표 (docs/magic-formula-history.md, 3). 첫 판: 진짜 응답을 보기 전에 DART·IFRS 표준계정(account_id)을 먼저 적었고, 이름은 넓게 적었다. 'mf-history filings'의 reports/filings.md (계정마다 빈칸 비율, 맞추지 못한 줄)를 보고 고친다. 고치면 version을 올린다 (피드의 sourceDocId에 들어감). 이름은 빈칸, '-', '·', 앞의 번호(1., Ⅱ., 가.), 끝의 주석 표시((주5))를 뺀 뒤 견준다. 줄의 account_id가 ids에 있으면 그 계정, 없으면 이름으로 본다. where: CA 유동자산 아래, NCA 비유동자산 아래, CL 유동부채 아래, NCL 비유동부채 아래 (heads의 줄부터 다음 머리 줄 전까지), BS 재무상태표 어디서나, IS 손익계산서(없으면 포괄손익계산서) 어디서나, IS:revenue 매출액 아래, IS:cost 매출원가 아래. contains는 이름에 그 글자가 들어 있으면 맞음 (지주사 조정 줄).",
   "heads": {
     "CA": { "ids": ["ifrs-full_CurrentAssets"], "names": ["유동자산"] },
     "NCA": { "ids": ["ifrs-full_NoncurrentAssets"], "names": ["비유동자산"] },
@@ -16,6 +16,16 @@
       "ids": ["ifrs-full_GrossProfit", "dart_OperatingIncomeLoss", "dart_TotalSellingGeneralAdministrativeExpenses", "ifrs-full_SellingGeneralAndAdministrativeExpense"],
       "names": ["매출총이익", "매출총이익(손실)", "매출총손실", "영업이익", "영업이익(손실)", "영업손실", "판매비와관리비"]
     }
+  },
+  "operatingIncomeByDefinition": {
+    "revenue": { "ids": ["ifrs-full_Revenue"], "names": ["매출액", "매출", "수익(매출액)", "매출액(수익)", "수익", "영업수익", "영업수익(매출액)", "매출액(영업수익)"] },
+    "costOfSales": { "ids": ["ifrs-full_CostOfSales"], "names": ["매출원가"] },
+    "grossProfit": { "ids": ["ifrs-full_GrossProfit"], "names": ["매출총이익", "매출총이익(손실)"] },
+    "sellingAndAdministrative": {
+      "ids": ["dart_TotalSellingGeneralAdministrativeExpenses", "ifrs-full_SellingGeneralAndAdministrativeExpense"],
+      "names": ["판매비와관리비", "판매비와일반관리비", "판매비및관리비", "판매비및일반관리비", "판매관리비"]
+    },
+    "operatingExpenses": { "ids": ["dart_OperatingExpenses"], "names": ["영업비용"] }
   },
   "accounts": [
     {

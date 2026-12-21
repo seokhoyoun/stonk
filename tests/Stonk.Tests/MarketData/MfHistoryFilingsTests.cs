@@ -433,6 +433,138 @@ public sealed class MfHistoryFilingsTests : IDisposable
         Assert.Equal(21m, byName.Amounts["PropertyPlantAndEquipment"]);
     }
 
+    // ---- operating income by the definition (stonk#120) ----
+
+    private static readonly DartLine[] Fiscal2011 =
+    [
+        L("IS", "ifrs-full_Revenue", "매출액", 5_000),
+        L("IS", "ifrs-full_CostOfSales", "CostOfSales", 4_000),
+        L("IS", "dart_TotalSellingGeneralAdministrativeExpenses", "TotalSellingGeneralAdministrativeExpenses", 750),
+        L("IS", "dart_TotalSellingGeneralAdministrativeExpenses", "TotalSellingGeneralAdministrativeExpenses", 750),
+        L("IS", "ifrs-full_OtherIncome", "기타영업수익", 30),
+        L("IS", "ifrs-full_OtherExpenseByFunction", "기타영업비용", 10),
+        L("IS", "ifrs-full_FinanceIncome", "FinanceIncome", 5),
+        L("IS", "ifrs-full_ProfitLossBeforeTax", "법인세비용차감전순이익", 275)
+    ];
+
+    [Fact]
+    public void NoOperatingIncomeLine_IsWorkedOutOnlyWhenAsked_RevenueLessCostLessSga_OtherOperatingLinesLeftOut()
+    {
+        var table = AccountTable.BuiltIn();
+        Assert.True(table.CanDeriveOperatingIncome);
+
+        var plain = table.Read(Fiscal2011);
+        Assert.False(plain.Amounts.ContainsKey("OperatingIncome")); // the 2015-on API periods: as before
+        Assert.Null(plain.OperatingIncomeBy);
+        Assert.Null(plain.OperatingIncomeNotDerived);
+
+        var derived = table.Read(Fiscal2011, deriveOperatingIncome: true);
+        Assert.Equal(250m, derived.Amounts["OperatingIncome"]);
+        Assert.Equal(AccountTable.FromRevenue, derived.OperatingIncomeBy);
+        Assert.False(derived.Cumulative.ContainsKey("OperatingIncome"));
+        Assert.Equal(3, derived.Lines["OperatingIncome"].Count);
+        Assert.All(derived.Lines["OperatingIncome"], l => Assert.StartsWith("(계산: ", l, StringComparison.Ordinal));
+
+        // A line of its own is read as before, never worked out over it.
+        var withLine = table.Read([.. Fiscal2011, L("IS", "dart_OperatingIncomeLoss", "영업이익", 270)], deriveOperatingIncome: true);
+        Assert.Equal(270m, withLine.Amounts["OperatingIncome"]);
+        Assert.Null(withLine.OperatingIncomeBy);
+    }
+
+    [Fact]
+    public void ByTheDefinition_GrossProfitWithoutRevenue_CostsBySize_NamesWithoutStandardIds()
+    {
+        var table = AccountTable.BuiltIn();
+        var gross = table.Read(
+        [
+            L("IS", "ifrs-full_GrossProfit", "매출총이익", 1_000),
+            L("IS", Custom, "판매비와관리비", -750) // a document showing the cost in parentheses
+        ], deriveOperatingIncome: true);
+        Assert.Equal(250m, gross.Amounts["OperatingIncome"]);
+        Assert.Equal(AccountTable.FromGrossProfit, gross.OperatingIncomeBy);
+
+        var byName = table.Read(
+        [
+            L("CIS", Custom, "Ⅰ. 매출액", 5_000),
+            L("CIS", Custom, "Ⅱ. 매출원가", 4_100),
+            L("CIS", Custom, "Ⅲ. 매출총이익", 900),
+            L("CIS", Custom, "Ⅳ. 판매비와관리비", 700),
+            L("CIS", Custom, "Ⅴ. 기타영업수익", 99)
+        ], deriveOperatingIncome: true);
+        Assert.Equal(200m, byName.Amounts["OperatingIncome"]);
+        Assert.Equal("CIS", byName.IncomeStatement);
+    }
+
+    [Fact]
+    public void ByTheDefinition_NotWithoutSga_NotWithoutRevenueAndGrossProfit_NotForTheOperatingExpensesForm()
+    {
+        var table = AccountTable.BuiltIn();
+        var noSga = table.Read(Fiscal2011.Where(l => !l.AccountId.Contains("SellingGeneral", StringComparison.Ordinal)).ToList(), deriveOperatingIncome: true);
+        Assert.False(noSga.Amounts.ContainsKey("OperatingIncome"));
+        Assert.Equal(AccountTable.NoSellingAndAdministrative, noSga.OperatingIncomeNotDerived);
+
+        var noRevenue = table.Read(
+        [
+            L("IS", "ifrs-full_Revenue", "매출액", 5_000),
+            L("IS", "dart_TotalSellingGeneralAdministrativeExpenses", "판매비와관리비", 750)
+        ], deriveOperatingIncome: true);
+        Assert.False(noRevenue.Amounts.ContainsKey("OperatingIncome"));
+        Assert.Equal(AccountTable.NoRevenueOrGrossProfit, noRevenue.OperatingIncomeNotDerived);
+
+        // A securities company or holding company: 영업수익 − 영업비용, its 판매비와관리비 inside 영업비용.
+        var financial = table.Read(
+        [
+            L("IS", Custom, "영업수익", 900),
+            L("IS", Custom, "수수료수익", 600),
+            L("IS", "dart_OperatingExpenses", "영업비용", 700),
+            L("IS", Custom, "매출원가", 1),
+            L("IS", Custom, "판매비와관리비", 300)
+        ], deriveOperatingIncome: true);
+        Assert.False(financial.Amounts.ContainsKey("OperatingIncome"));
+        Assert.Equal(AccountTable.OperatingExpensesForm, financial.OperatingIncomeNotDerived);
+    }
+
+    [Fact]
+    public void ByTheDefinition_TwoStatements_TheIncomeStatementIsRead_NotTheCisThatStartsFromTheProfit()
+    {
+        var table = AccountTable.BuiltIn();
+        List<DartLine> lines =
+        [
+            L("IS", "ifrs-full_Revenue", "영업수익", 900),
+            L("IS", Custom, "지분법이익", 100),
+            L("IS", "ifrs-full_CostOfSales", "매출원가", 500),
+            L("IS", "dart_TotalSellingGeneralAdministrativeExpenses", "판매비와관리비", 150),
+            L("CIS", "ifrs-full_ProfitLoss", "당기순이익", 180),
+            L("CIS", Custom, "해외사업환산손익", 3)
+        ];
+
+        Assert.Equal("CIS", table.Read(lines).IncomeStatement); // as before when not asked
+        var derived = table.Read(lines, deriveOperatingIncome: true);
+        Assert.Equal("IS", derived.IncomeStatement);
+        Assert.Equal(250m, derived.Amounts["OperatingIncome"]);
+        Assert.Equal(100m, derived.Amounts["EquityMethodIncomeInRevenue"]); // the holding lines from the same statement
+
+        // Neither statement gives it: the reason is IS's, not that of the CIS's few lines.
+        var neither = table.Read(lines.Where(l => l.AccountId != "ifrs-full_CostOfSales").ToList(), deriveOperatingIncome: true);
+        Assert.Equal("CIS", neither.IncomeStatement);
+        Assert.Equal(AccountTable.NoRevenueOrGrossProfit, neither.OperatingIncomeNotDerived);
+    }
+
+    [Fact]
+    public void ATableWithoutTheDefinitionSection_NeverWorksItOut()
+    {
+        // An edited copy from before 판 5 (mf-history filings --accounts): read as it was.
+        using var stream = typeof(AccountTable).Assembly.GetManifestResourceStream(AccountTable.ResourceName)!;
+        var node = System.Text.Json.Nodes.JsonNode.Parse(stream, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip })!.AsObject();
+        Assert.True(node.Remove("operatingIncomeByDefinition"));
+        var table = AccountTable.Parse(Encoding.UTF8.GetBytes(node.ToJsonString()), "test");
+
+        Assert.False(table.CanDeriveOperatingIncome);
+        var reading = table.Read(Fiscal2011, deriveOperatingIncome: true);
+        Assert.False(reading.Amounts.ContainsKey("OperatingIncome"));
+        Assert.Null(reading.OperatingIncomeNotDerived);
+    }
+
     [Fact]
     public void AnEditedTableFile_IsCheckedWhenRead()
     {
@@ -572,14 +704,14 @@ public sealed class MfHistoryFilingsTests : IDisposable
         var tablePath = Path.Combine(_root, "my-accounts.json");
         var builtIn = ReadBuiltIn();
         var edited = builtIn
-            .Replace("\"version\": \"dart-accounts-4\"", "\"version\": \"dart-accounts-4-test\"", StringComparison.Ordinal)
+            .Replace("\"version\": \"dart-accounts-5\"", "\"version\": \"dart-accounts-5-test\"", StringComparison.Ordinal)
             .Replace("\"단기투자증권\"", "\"단기투자증권\", \"특정금전신탁\"", StringComparison.Ordinal);
         File.WriteAllText(tablePath, edited);
 
         var (code, output, error) = await Run("filings", "--accounts", tablePath);
         Assert.True(code == 0, output + error);
         var derived = File.ReadAllText(Path.Combine(Folder, "derived", "filings", Corp + ".json"));
-        Assert.Contains("dart-accounts-4-test", derived);
+        Assert.Contains("dart-accounts-5-test", derived);
         Assert.Contains("\"ShortTermFinancialAssets\": 5000", derived);
         Assert.Contains("| 000010 | 가상전자 | 2 | 2 | 1 | 0 |", File.ReadAllText(Path.Combine(Folder, "reports", "filings.md")));
     }

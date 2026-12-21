@@ -67,8 +67,17 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         bool? IncomeOutOfOrder = null,
         string? Source = null,
         long? CommonShares = null,
-        string? CommonSharesFrom = null)
+        string? CommonSharesFrom = null,
+        string? OperatingIncomeBy = null)
     {
+        /// <summary>Why a 2009–2014 annual report with no operating-income line did not have it worked out (<see cref="AccountTable.Reading.OperatingIncomeNotDerived"/>).</summary>
+        [JsonIgnore]
+        public string? OperatingIncomeNotDerived { get; init; }
+
+        /// <summary>For operating income worked out from XBRL: what the same version's document table says (<see cref="DocumentCheck"/>).</summary>
+        [JsonIgnore]
+        public string? DocumentCheck { get; init; }
+
         [JsonIgnore]
         public IReadOnlyList<(string Part, string AccountId, string Name)> Unmatched { get; init; } = [];
 
@@ -162,7 +171,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                 ValuesFiled = filed?.Filed,
                 ValuesFromCorrection = filed?.FromCorrection
             };
-            result.Add(WithValues(basic, answer.Body));
+            result.Add(WithValues(basic, answer.Body, deriveOperatingIncome: false));
         }
 
         // The quarter's three months: the report's own amount for 1분기, 반기, 3분기 (DART gives three months);
@@ -189,8 +198,12 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         return result;
     }
 
-    /// <summary>A period with its statements read by the account table (or marked not in won).</summary>
-    private FilingPeriod WithValues(FilingPeriod basic, byte[] body)
+    /// <summary>
+    /// A period with its statements read by the account table (or marked not in won). Operating income is worked out
+    /// by the definition only for the 2009–2014 annual reports (<paramref name="deriveOperatingIncome"/>): from 2015 on
+    /// a missing line is a name the table does not know, to be fixed in the table.
+    /// </summary>
+    private FilingPeriod WithValues(FilingPeriod basic, byte[] body, bool deriveOperatingIncome)
     {
         var lines = DartLine.Parse(body);
         if (lines.Any(l => l.Currency.Length > 0 && l.Currency != "KRW"))
@@ -198,7 +211,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             return basic with { Status = Status.NotKrw };
         }
 
-        var reading = table.Read(lines);
+        var reading = table.Read(lines, deriveOperatingIncome);
         var income = table.Accounts.Where(a => a.IsIncome).Select(a => a.Key).ToHashSet(StringComparer.Ordinal);
         return basic with
         {
@@ -212,6 +225,8 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             Blank = table.Accounts.Where(a => !reading.Amounts.ContainsKey(a.Key)).Select(a => a.Key).ToList(),
             Lines = new SortedDictionary<string, List<string>>(reading.Lines, StringComparer.Ordinal),
             Unmatched = reading.Unmatched,
+            OperatingIncomeBy = reading.OperatingIncomeBy,
+            OperatingIncomeNotDerived = reading.OperatingIncomeNotDerived,
             HasCurrentLines = lines.Any(l => l.Statement == "BS" && AccountTable.Normalize(l.AccountName) is var n
                 && (n.StartsWith("유동자산", StringComparison.Ordinal) || n.StartsWith("유동부채", StringComparison.Ordinal) || n.StartsWith("비유동", StringComparison.Ordinal)))
         };
@@ -280,12 +295,82 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                     CommonShares = shares,
                     CommonSharesFrom = sharesFrom
                 };
-                var derived = WithValues(basic, body);
-                result.Add(derived.Status == Status.Ok ? FourthQuarter(derived, null) : derived);
+                var derived = WithValues(basic, body, deriveOperatingIncome: true);
+                if (derived.Status == Status.Ok)
+                {
+                    derived = AnnualOnly(derived);
+                    if (derived.OperatingIncomeBy is not null && derived.Source == DartOldParser.SourceXbrl)
+                    {
+                        derived = derived with { DocumentCheck = CheckAgainstDocument(company.CorpCode, version.RceptNo, derived) };
+                    }
+                }
+
+                result.Add(derived);
             }
         }
 
         return result;
+    }
+
+    public const string AnnualOnlyYear = "분기보고서를 받지 않는 사업연도 (build는 1년 영업이익을 TTM으로 씀)";
+    public const string AnnualWithoutOperatingIncome = "사업보고서에 영업이익이 없음";
+
+    /// <summary>
+    /// A 2009–2014 annual report (no quarterly reports are fetched for those years): no fourth quarter, and why. With
+    /// operating income the year stands as the TTM in build; without it the reason says why it was not worked out
+    /// (stonk#120: it used to say "no third quarter" for every one of them, hiding the real cause).
+    /// </summary>
+    public static FilingPeriod AnnualOnly(FilingPeriod annual) => annual with
+    {
+        QuarterProblem = annual.Income is not null && annual.Income.ContainsKey("OperatingIncome")
+            ? AnnualOnlyYear
+            : AnnualWithoutOperatingIncome + (annual.OperatingIncomeNotDerived is { } why ? $", 정의로도 계산 못 함: {why}" : string.Empty)
+    };
+
+    /// <summary>What the document table says about operating income worked out from XBRL (stonk#120, the report's count).</summary>
+    public static class DocumentCheck
+    {
+        public const string NoFile = "원문 파일 없음";
+        public const string Unreadable = "원문 표를 읽지 못함";
+        public const string OtherFsDiv = "원문 표는 연결·별도가 다름";
+        public const string NoLine = "원문 표에도 영업이익 줄 없음";
+        public const string Same = "원문 표의 영업이익 줄과 같음";
+        public const string Different = "원문 표의 영업이익 줄과 다름";
+    }
+
+    /// <summary>
+    /// The same version's document table read for its own operating-income line, to count how often it agrees with
+    /// the worked-out amount. The worked-out amount is used either way: the pre-2012 line was the company's own
+    /// (often with 기타영업수익·기타영업비용 inside), not the definition the statements from fiscal 2012 on (and the
+    /// server's WiseReport) use, and the period's other values are XBRL's. Same: within 0.5 % or 2 million won (the
+    /// document's units).
+    /// </summary>
+    private string CheckAgainstDocument(string corpCode, string rceptNo, FilingPeriod derived)
+    {
+        var file = DartOldReports.DocumentFile(corpCode, rceptNo);
+        if (!store.Exists(file))
+        {
+            return DocumentCheck.NoFile;
+        }
+
+        if (DartOldParser.ReadDocument(File.ReadAllBytes(store.PathOf(file))).Chosen is not { } statements)
+        {
+            return DocumentCheck.Unreadable;
+        }
+
+        if (statements.FsDiv != derived.FsDiv)
+        {
+            return DocumentCheck.OtherFsDiv;
+        }
+
+        var lines = statements.Lines.Select(l => new DartLine(l.Statement, l.AccountId, l.Name, l.Amount, null, rceptNo, "KRW")).ToList();
+        if (!table.Read(lines).Amounts.TryGetValue("OperatingIncome", out var line))
+        {
+            return DocumentCheck.NoLine;
+        }
+
+        var worked = derived.Income!["OperatingIncome"];
+        return Math.Abs(line - worked) <= Math.Max(2_000_000m, Math.Abs(worked) * 0.005m) ? DocumentCheck.Same : DocumentCheck.Different;
     }
 
     /// <summary>
@@ -346,7 +431,8 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             string.Create(inv, $"계정 맞추기: 회사 {all.Count:N0}개, (회사, 기간) {periods.Count:N0}개 가운데 재무제표를 읽은 것 {ok.Count:N0}개 (계정 표 {table.Version}, {table.Source})"),
             string.Create(inv, $"  계정 표 빈칸 비율 {Pct(blankCells, cells)} ({blankCells:N0} / {cells:N0}칸), 필수 줄(영업이익·유동자산·유동부채)을 못 찾은 칸 {blankRequired:N0}"),
             string.Create(inv, $"  값이 정정본의 것인 기간 {fromCorrection:N0}개 (P3: 정정 접수일부터 씀), 4분기 3개월 영업이익을 못 만든 사업보고서 {noQuarter.Count:N0} / {annual.Count:N0} (그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 {annualOnly:N0}: 분기보고서를 받지 않는 해라 예상된 것, build는 연간 영업이익을 TTM으로 씀)"),
-            string.Create(inv, $"  필수 줄을 못 찾은 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.Blank!.Any(required.Contains))):N0}개 (회사마다의 수는 보고서에)")
+            string.Create(inv, $"  필수 줄을 못 찾은 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.Blank!.Any(required.Contains))):N0}개 (회사마다의 수는 보고서에)"),
+            string.Create(inv, $"  영업이익 줄이 없어 정의(매출액 − 매출원가 − 판매비와관리비)로 계산한 2009~2014 사업보고서 {ok.Count(p => p.OperatingIncomeBy is not null):N0}, 계산도 못 한 것 {ok.Count(p => p.Source is not null && p.Blank!.Contains("OperatingIncome")):N0} (보고서의 \"영업이익을 정의로 계산한 기간\")")
         };
 
         var md = new StringBuilder();
@@ -390,6 +476,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             $"| 합계 | | {ok.Count:N0} | {blankRequired:N0} | {ok.Count(p => p.Blank!.Contains("OperatingIncome")):N0} | {ok.Count(p => p.Blank!.Contains("CurrentAssets")):N0} | {ok.Count(p => p.Blank!.Contains("CurrentLiabilities")):N0} | {notSplit:N0} | {ok.Count(p => p.BalanceSheetSplit == false && !p.HasCurrentLines):N0} |");
         md.AppendLine();
 
+        DerivedOperatingIncome(md, ok);
         EarlyDays(md, all);
 
         md.AppendLine("## 계정마다");
@@ -468,6 +555,54 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
 
         md.AppendLine();
         return new ReportText(md.ToString(), console);
+    }
+
+    /// <summary>The 2009–2014 annual reports whose operating income was worked out by the definition, why not, and how they compare with the document table (stonk#120).</summary>
+    private static void DerivedOperatingIncome(StringBuilder md, List<FilingPeriod> ok)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var old = ok.Where(p => p.Source is not null).ToList();
+        md.AppendLine("## 영업이익을 정의로 계산한 기간 (2009~2014 사업보고서)");
+        md.AppendLine();
+        md.AppendLine("2012년 개정 전 K-IFRS는 영업이익 줄을 요구하지 않아, 2011 사업연도 XBRL 대부분에 그 줄이 없습니다 (stonk#120). 영업이익 줄이 없는 2009~2014 사업보고서는 개정 K-IFRS의 정의로 계산해 채웁니다: **매출액 − 매출원가 − 판매비와관리비**, 매출액이나 매출원가가 없으면 **매출총이익 − 판매비와관리비** (기타영업수익·비용은 넣지 않음: 2012 사업연도부터의 영업이익과 같은 정의). 판매비와관리비가 없거나, 영업수익 − 영업비용 꼴(금융업·지주사)이면 비워 둡니다. 2015년부터의 API 기간은 계산하지 않습니다 (줄이 없으면 계정 표가 못 맞춘 이름). 위 표의 \"영업이익 없음\"은 계산하고도 남은 수입니다.");
+        md.AppendLine();
+        md.AppendLine("| 사업연도 | 읽은 방식 | 읽은 기간 | 영업이익 줄에서 읽음 | 계산: 매출액 − 매출원가 − 판관비 | 계산: 매출총이익 − 판관비 | 계산 못 함 |");
+        md.AppendLine("| --- | --- | --- | --- | --- | --- | --- |");
+        foreach (var g in old.GroupBy(p => (Year: p.BsnsYear ?? p.End.Year, Source: SourceOf(p))).OrderBy(g => g.Key.Year).ThenBy(g => g.Key.Source, StringComparer.Ordinal))
+        {
+            md.AppendLine(inv,
+                $"| {g.Key.Year} | {g.Key.Source} | {g.Count():N0} | {g.Count(p => p.OperatingIncomeBy is null && !p.Blank!.Contains("OperatingIncome")):N0} | {g.Count(p => p.OperatingIncomeBy == AccountTable.FromRevenue):N0} | {g.Count(p => p.OperatingIncomeBy == AccountTable.FromGrossProfit):N0} | {g.Count(p => p.Blank!.Contains("OperatingIncome")):N0} |");
+        }
+
+        md.AppendLine(inv,
+            $"| 합계 | | {old.Count:N0} | {old.Count(p => p.OperatingIncomeBy is null && !p.Blank!.Contains("OperatingIncome")):N0} | {old.Count(p => p.OperatingIncomeBy == AccountTable.FromRevenue):N0} | {old.Count(p => p.OperatingIncomeBy == AccountTable.FromGrossProfit):N0} | {old.Count(p => p.Blank!.Contains("OperatingIncome")):N0} |");
+        md.AppendLine();
+
+        var notDerived = old.Where(p => p.Blank!.Contains("OperatingIncome")).GroupBy(p => p.OperatingIncomeNotDerived ?? "(까닭 없음)").OrderByDescending(g => g.Count()).ToList();
+        if (notDerived.Count > 0)
+        {
+            md.AppendLine("계산 못 한 까닭 (사업연도별):");
+            md.AppendLine();
+            foreach (var g in notDerived)
+            {
+                md.AppendLine(inv, $"- {g.Key}: {g.Count():N0} ({string.Join(", ", g.GroupBy(p => p.BsnsYear ?? p.End.Year).OrderBy(y => y.Key).Select(y => string.Create(inv, $"{y.Key} {y.Count():N0}")))})");
+            }
+
+            md.AppendLine();
+        }
+
+        var checkedXbrl = old.Where(p => p.DocumentCheck is not null).ToList();
+        md.AppendLine("XBRL에서 계산한 기간을 같은 판의 원문 표와 견줌: 원문 표에 회사가 적은 영업이익 줄이 있어도 **계산값을 씁니다**. 개정 전 영업이익 줄은 회사마다 정한 것이라 기타영업수익·비용이 든 것이 많고, 2012 사업연도부터의 영업이익(과 서버의 WiseReport)은 개정 정의이며, 그 기간의 다른 값은 모두 XBRL의 것이기 때문입니다. \"같음\"은 0.5 % 또는 200만 원 안.");
+        md.AppendLine();
+        md.AppendLine("| 원문 표 | 기간 |");
+        md.AppendLine("| --- | --- |");
+        foreach (var kind in new[] { DocumentCheck.Same, DocumentCheck.Different, DocumentCheck.NoLine, DocumentCheck.OtherFsDiv, DocumentCheck.Unreadable, DocumentCheck.NoFile })
+        {
+            md.AppendLine(inv, $"| {kind} | {checkedXbrl.Count(p => p.DocumentCheck == kind):N0} |");
+        }
+
+        md.AppendLine(inv, $"| 합계 (XBRL에서 계산한 기간) | {checkedXbrl.Count:N0} |");
+        md.AppendLine();
     }
 
     /// <summary>The first day of the feeds before 2020: KRX's daily trading files start on 2010-01-04 (<c>fetch --krx</c>).</summary>
