@@ -19,7 +19,9 @@ namespace Stonk.Backtest.Cli.MfHistory;
 /// 법인등록번호 is the listing's; else by name alone, if only one company has it and it filed periodic reports while
 /// listed;</item>
 /// <item>the company overview (<c>company.json</c>: industry code, fiscal year-end month, 법인등록번호) and the periodic
-/// reports from 2021 (<c>list.json</c>, <c>pblntf_ty=A</c>, corrections included) of each company tied.</item>
+/// reports from 2015 (<c>list.json</c>, <c>pblntf_ty=A</c>, corrections included) of each company tied, asked in two
+/// windows kept apart (<see cref="ListWindows"/>): 2015–2020 in <c>raw/dart/list-2015/</c>, 2021 on in
+/// <c>raw/dart/list/</c>.</item>
 /// </list>
 /// Every answer is kept as received under <c>raw/dart/</c>, so what is there is never asked again and a run stopped
 /// anywhere is picked up by the next one. The links go to <c>state/symbol-map.json</c>, and the counts the design
@@ -36,8 +38,28 @@ public sealed partial class DartCompanies(
     public const string ReportPath = "reports/dart-companies.md";
     public const string SymbolMapPath = "state/symbol-map.json";
 
-    /// <summary>Reports filed from this day: the 2021 business year onward (the TTM of 2022-11-23 needs 2021's fourth quarter).</summary>
-    public static readonly DateOnly ListFrom = new(2021, 1, 1);
+    /// <summary>
+    /// One span of the report list, kept in its own folder under <c>raw/dart/</c>. The list began at 2021-01-01 (the TTM
+    /// of 2022-11-23 needs 2021's fourth quarter); the 2015–2020 window came later (stonk#109 L8: the feeds from
+    /// 2020-01-02 need fiscal 2018 on, and 2015 is the first year of the statements API, fiscal 2010–2014 being
+    /// <c>fetch --dart-old</c>'s), in a folder of its own so the lists kept from 2021 stay valid and are not asked
+    /// again. <see cref="To"/> null is "to today".
+    /// </summary>
+    public sealed record ListWindow(string Folder, DateOnly From, DateOnly? To)
+    {
+        public string File(string corpCode, int page) =>
+            Path.Combine(MfHistoryStore.Raw, "dart", Folder, (page == 1 ? corpCode : $"{corpCode}-p{page}") + ".json.gz");
+    }
+
+    /// <summary>The report list's windows, oldest first: together, every report filed from <see cref="ListFrom"/>.</summary>
+    public static readonly IReadOnlyList<ListWindow> ListWindows =
+    [
+        new("list-2015", new DateOnly(2015, 1, 1), new DateOnly(2020, 12, 31)),
+        new("list", new DateOnly(2021, 1, 1), null)
+    ];
+
+    /// <summary>Reports filed from this day: the 2015 fiscal year onward, the first the statements API has.</summary>
+    public static readonly DateOnly ListFrom = ListWindows[0].From;
 
     /// <summary>The company list is fetched again when the newest copy is this many days old (the design: once a week).</summary>
     public const int CorpCodeMaxAgeDays = 7;
@@ -531,52 +553,91 @@ public sealed partial class DartCompanies(
             : null;
     }
 
-    /// <summary>The company's periodic reports from <see cref="ListFrom"/>, every page, from <c>raw/dart/list/</c> or fetched.</summary>
+    /// <summary>The company's periodic reports from <see cref="ListFrom"/>, every window and page, from <c>raw/dart/</c> or fetched.</summary>
     private async Task<List<Filing>?> FilingsAsync(string corpCode, DateOnly today, CancellationToken ct)
     {
         var filings = new List<Filing>();
-        for (var page = 1; ; page++)
+        foreach (var window in ListWindows)
         {
-            var name = page == 1 ? corpCode : $"{corpCode}-p{page}";
-            var body = await RawAsync(
-                Path.Combine(MfHistoryStore.Raw, "dart", "list", name + ".json.gz"),
-                "list.json",
-                [
-                    new("corp_code", corpCode),
-                    new("bgn_de", DartClient.Day(ListFrom)),
-                    new("end_de", DartClient.Day(today)),
-                    new("last_reprt_at", "N"),
-                    new("pblntf_ty", "A"),
-                    new("page_no", page.ToString(CultureInfo.InvariantCulture)),
-                    new("page_count", ListPageSize.ToString(CultureInfo.InvariantCulture))
-                ],
-                $"공시검색 {corpCode} {page}쪽",
-                ct).ConfigureAwait(false);
-            if (body is null)
+            for (var page = 1; ; page++)
             {
-                return null;
-            }
-
-            using var json = JsonDocument.Parse(body);
-            var root = json.RootElement;
-            if (root.TryGetProperty("list", out var list) && list.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var row in list.EnumerateArray())
+                var body = await RawAsync(
+                    window.File(corpCode, page),
+                    "list.json",
+                    [
+                        new("corp_code", corpCode),
+                        new("bgn_de", DartClient.Day(window.From)),
+                        new("end_de", DartClient.Day(window.To is { } to && to < today ? to : today)),
+                        new("last_reprt_at", "N"),
+                        new("pblntf_ty", "A"),
+                        new("page_no", page.ToString(CultureInfo.InvariantCulture)),
+                        new("page_count", ListPageSize.ToString(CultureInfo.InvariantCulture))
+                    ],
+                    $"공시검색 {corpCode} {window.From.Year}~ {page}쪽",
+                    ct).ConfigureAwait(false);
+                if (body is null)
                 {
-                    string Field(string n) => row.TryGetProperty(n, out var v) ? v.ToString().Trim() : string.Empty;
-                    if (ParseDay(Field("rcept_dt")) is { } filed)
-                    {
-                        filings.Add(new Filing(Field("rcept_no"), Field("report_nm"), filed));
-                    }
+                    return null;
+                }
+
+                var (rows, pages) = ParseList(body);
+                filings.AddRange(rows);
+                if (page >= pages)
+                {
+                    break;
                 }
             }
+        }
 
-            var totalPages = root.TryGetProperty("total_page", out var t) && int.TryParse(t.ToString(), out var n) ? n : 1;
-            if (page >= totalPages)
+        return filings;
+    }
+
+    /// <summary>The company's report list as kept on disk, every window and page; null when not all of it is there.</summary>
+    public static List<Filing>? KeptFilings(MfHistoryStore store, string corpCode)
+    {
+        var filings = new List<Filing>();
+        foreach (var window in ListWindows)
+        {
+            for (var page = 1; ; page++)
             {
-                return filings;
+                var relative = window.File(corpCode, page);
+                if (!store.Exists(relative))
+                {
+                    return null;
+                }
+
+                var (rows, pages) = ParseList(store.ReadGzip(relative));
+                filings.AddRange(rows);
+                if (page >= pages)
+                {
+                    break;
+                }
             }
         }
+
+        return filings;
+    }
+
+    /// <summary>The filings of one page of a <c>list.json</c> answer (none for 013), and its page count.</summary>
+    private static (List<Filing> Rows, int Pages) ParseList(byte[] body)
+    {
+        var rows = new List<Filing>();
+        using var json = JsonDocument.Parse(body);
+        var root = json.RootElement;
+        if (root.TryGetProperty("list", out var list) && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var row in list.EnumerateArray())
+            {
+                string Field(string n) => row.TryGetProperty(n, out var v) ? v.ToString().Trim() : string.Empty;
+                if (ParseDay(Field("rcept_dt")) is { } filed)
+                {
+                    rows.Add(new Filing(Field("rcept_no"), Field("report_nm"), filed));
+                }
+            }
+        }
+
+        var pages = root.TryGetProperty("total_page", out var t) && int.TryParse(t.ToString(), out var n) ? n : 1;
+        return (rows, pages);
     }
 
     /// <summary>

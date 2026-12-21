@@ -6,8 +6,8 @@ namespace Stonk.Backtest.Cli.MfHistory;
 
 /// <summary>
 /// <c>mf-history fetch --dart-fs</c> (docs/magic-formula-history.md, 4 and 9 step 4): the full financial statements
-/// (<c>fnlttSinglAcntAll.json</c>) of every period a company of U filed a periodic report for, from the 2021 fiscal
-/// year on. What to ask comes from step 3: the companies tied in <c>state/symbol-map.json</c>, their fiscal year-end
+/// (<c>fnlttSinglAcntAll.json</c>) of every period a company of U filed a periodic report for, from the 2015 fiscal
+/// year on (the first the API has; 2010–2014 are <c>fetch --dart-old</c>'s). What to ask comes from step 3: the companies tied in <c>state/symbol-map.json</c>, their fiscal year-end
 /// month (<c>raw/dart/company/</c>) and their periodic reports (<c>raw/dart/list/</c>).
 /// <list type="bullet">
 /// <item>A period is the report's kind and the period end in its name, <c>분기보고서 (2025.09)</c>. The report code
@@ -35,8 +35,12 @@ public sealed class DartFinancialStatements(
     public const string NonePath = "state/none.json";
     public const string Operation = "fnlttSinglAcntAll.json";
 
-    /// <summary>The first fiscal year fetched: the TTM of 2022-11-23 needs 2021's fourth quarter.</summary>
-    public const int FirstFiscalYear = 2021;
+    /// <summary>
+    /// The first fiscal year fetched: 2015, the first the API has (fiscal 2010–2014 are <c>fetch --dart-old</c>'s), so
+    /// the feeds can be built from 2016 on; those from 2020-01-02 (stonk#109 L8) need fiscal 2018 on. It was 2021 (the
+    /// TTM of 2022-11-23 needs 2021's fourth quarter); the periods of 2021 on are the same as before.
+    /// </summary>
+    public const int FirstFiscalYear = 2015;
 
     /// <summary>A "no data" answer given within this many days of the period's newest report may be DART not having caught up.</summary>
     public const int NoDataRetryDays = 7;
@@ -201,39 +205,9 @@ public sealed class DartFinancialStatements(
                 : 12;
     }
 
-    /// <summary>The company's report list kept by step 3, every page; null when it is not all there.</summary>
-    private static List<DartCompanies.Filing>? FilingsOf(MfHistoryStore store, string corpCode)
-    {
-        var filings = new List<DartCompanies.Filing>();
-        for (var page = 1; ; page++)
-        {
-            var relative = Path.Combine(MfHistoryStore.Raw, "dart", "list", (page == 1 ? corpCode : $"{corpCode}-p{page}") + ".json.gz");
-            if (!store.Exists(relative))
-            {
-                return null;
-            }
-
-            using var json = JsonDocument.Parse(store.ReadGzip(relative));
-            var root = json.RootElement;
-            if (root.TryGetProperty("list", out var list) && list.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var row in list.EnumerateArray())
-                {
-                    string Field(string n) => row.TryGetProperty(n, out var v) ? v.ToString().Trim() : string.Empty;
-                    if (DateOnly.TryParseExact(Field("rcept_dt"), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var filed))
-                    {
-                        filings.Add(new DartCompanies.Filing(Field("rcept_no"), Field("report_nm"), filed));
-                    }
-                }
-            }
-
-            var totalPages = root.TryGetProperty("total_page", out var t) && int.TryParse(t.ToString(), out var n) ? n : 1;
-            if (page >= totalPages)
-            {
-                return filings;
-            }
-        }
-    }
+    /// <summary>The company's report list kept by step 3, every window and page; null when it is not all there.</summary>
+    private static List<DartCompanies.Filing>? FilingsOf(MfHistoryStore store, string corpCode) =>
+        DartCompanies.KeptFilings(store, corpCode);
 
     /// <summary>
     /// The periods of one company's periodic reports from fiscal year <see cref="FirstFiscalYear"/> on: one per report
