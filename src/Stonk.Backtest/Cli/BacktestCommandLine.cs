@@ -61,6 +61,8 @@ public static partial class BacktestCommandLine
                     return ImportDays(options, output);
                 case "generate-synthetic":
                     return GenerateSynthetic(options, output);
+                case "long-daily" when args.Skip(1).FirstOrDefault() == "survivorship":
+                    return await LongDailySurvivorshipAsync(options, output, cancellationToken).ConfigureAwait(false);
                 case "long-daily":
                     return LongDaily(args.Skip(1).FirstOrDefault(), options, output);
                 case "gate":

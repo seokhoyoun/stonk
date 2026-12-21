@@ -15,7 +15,7 @@ public static partial class BacktestCommandLine
     {
         if (command != "build")
         {
-            throw new UsageException($"long-daily 다음에는 build 가 옵니다 (받은 값 '{command}').");
+            throw new UsageException($"long-daily 다음에는 build 또는 survivorship 이 옵니다 (받은 값 '{command}').");
         }
 
         var bundle = options.Required("toss-bundle");
@@ -88,6 +88,55 @@ public static partial class BacktestCommandLine
         return ExitOk;
     }
 
+    private static async Task<int> LongDailySurvivorshipAsync(Options options, TextWriter output, CancellationToken cancellationToken)
+    {
+        var recipesText = options.Required("recipe");
+        var longDaily = options.Required("long-daily");
+        var outFolder = options.Required("out");
+        var cash = options.RequiredDecimal("cash");
+        var common = CommonOptions.Read(options);
+        options.RejectUnknown();
+        common.Validate();
+        if (!Directory.Exists(longDaily))
+        {
+            throw new UsageException($"--long-daily 폴더 '{longDaily}'가 없습니다 (long-daily build 로 만듭니다).");
+        }
+
+        var risk = common.LoadRisk();
+        BacktestSettings settings;
+        try
+        {
+            settings = common.Settings(cash, risk, null, null);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new UsageException(ex.Message);
+        }
+
+        var recipes = recipesText
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(path => ReadCandidate(path, Path.GetFileNameWithoutExtension(path)))
+            .ToList();
+        if (recipes.Count == 0)
+        {
+            throw new UsageException("--recipe 에 레시피 파일이 하나 이상 있어야 합니다 (쉼표로 여럿).");
+        }
+
+        var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
+        output.WriteLine($"생존 편향 재기: 레시피 {recipes.Count}개, 구간 B에서 (가) 전 종목 (나) 지금 상장 종목만. 장부에 적지 않습니다.");
+        var report = await LongDailySurvivorship.RunAsync(recipes, longDaily, settings, watchlist, outFolder, cancellationToken).ConfigureAwait(false);
+        output.WriteLine($"  기간 {report.From:yyyy-MM-dd} ~ {report.To:yyyy-MM-dd} ({report.TradingDays}거래일), 지금 상장 목록에 없는 종목·날 {report.MissingSymbolDays:N0} / {report.SymbolDays:N0}.");
+        foreach (var recipe in report.Recipes)
+        {
+            output.WriteLine(recipe.NotApplicable is not null
+                ? $"  {recipe.Label}: {recipe.NotApplicable}"
+                : string.Create(Invariant, $"  {recipe.Label}: 연 환산 (가) {recipe.AllSymbols!.AnnualizedReturn:0.00%} (나) {recipe.SurvivorsOnly!.AnnualizedReturn:0.00%}, 낙폭 (가) {recipe.AllSymbols.MaxDrawdown:0.00%} (나) {recipe.SurvivorsOnly.MaxDrawdown:0.00%}, (가)의 상장폐지로 못 판 보유 {recipe.AllSymbols.Stuck.Count(s => s.Delisted)}"));
+        }
+
+        output.WriteLine($"  보고서: {Path.Combine(outFolder, LongDailySurvivorship.ReportFile)}, {Path.Combine(outFolder, LongDailySurvivorship.JsonFile)}");
+        return ExitOk;
+    }
+
     private static GateCandidate ReadCandidate(string path, string label)
     {
         if (!File.Exists(path))
@@ -118,5 +167,11 @@ public static partial class BacktestCommandLine
                               기준(상수, 넷 다): 세후 수익 > 0, 최대 낙폭 ≤ 30%, 보유 구간 ≥ 30, 연 환산 ≥ 20%.
                               장부에 먼저 적고 읽습니다. 같은 탐색(같은 --search-key, 같은 자료)은 다시 읽지 않습니다.
                               불합격이면 no-trade. gate-report.md 와 gate.json 을 씁니다.
+          long-daily survivorship
+                              생존 편향 재기 (long-history.md 7.2): 레시피마다 구간 B(공공데이터포털 첫날 ~ 2022-11-22)를
+                              (가) 전 종목(상장폐지 포함) (나) 지금 상장 종목만(토스 목록)으로 두 번 잽니다.
+                              --long-daily <폴더> --recipe <레시피[,레시피...]> --cash <원> --out <폴더>
+                              [run 의 --feed-history --top-n --symbols --risk-settings 와 비용·체결 옵션]
+                              장부에 적지 않고 순위를 매기지 않습니다. survivorship.md 와 survivorship.json 을 씁니다.
         """;
 }

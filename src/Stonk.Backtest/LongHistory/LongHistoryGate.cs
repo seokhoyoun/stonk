@@ -250,7 +250,7 @@ public static class LongHistoryGate
                     pick.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk)), adjustments, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
             var only = await DailyBacktest.RunAsync(
-                    new DailyBarHistory(bDates, d => Read(d, survivorsOnly: true), adjustments), watchlist, bRun,
+                    new DailyBarHistory(bDates, d => Read(d, survivorsOnly: true), adjustments), new SurvivorsOnlyWatchlist(watchlist, survivors), bRun,
                     pick.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk)), adjustments, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
             var allNumbers = Numbers(all, boundary, last, null, settings.InitialCash, wholeSource: false) with { Source = LongHistoryRules.AllSymbolsLabel };
