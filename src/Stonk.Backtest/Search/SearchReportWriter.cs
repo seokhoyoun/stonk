@@ -142,17 +142,24 @@ public static class SearchReportWriter
     public static RecipeRule? RuleToWrite(SearchOutcome outcome)
     {
         ArgumentNullException.ThrowIfNull(outcome);
-        if (outcome.Chosen is not { } chosen)
-        {
-            return null;
-        }
+        return outcome.Chosen is { } chosen ? RuleToWrite(chosen, outcome.Settings) : null;
+    }
 
-        if (outcome.Settings.Holding && chosen.Blocks is { } chosenBlocks && outcome.Settings.WrittenRecipeFormat != RecipeFile.FormatVersion)
+    /// <summary>
+    /// What a recipe of <paramref name="chosen"/> carries when a search with <paramref name="settings"/> writes it;
+    /// <c>null</c> when that format cannot carry it. <see cref="RuleToWrite(SearchOutcome)"/> for the search's own
+    /// choice, and <c>stonk-research recipe from-ranking</c> for a candidate that did not pass (docs/recipes.md).
+    /// </summary>
+    public static RecipeRule? RuleToWrite(SearchCandidate chosen, SearchSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(chosen);
+        ArgumentNullException.ThrowIfNull(settings);
+        if (settings.Holding && chosen.Blocks is { } chosenBlocks && settings.WrittenRecipeFormat != RecipeFile.FormatVersion)
         {
             // docs/holding-period.md 10, step 9: a same-day combination of minute blocks is format 2 (unless format 3
             // was asked for), any other format 3; told to write format 2, a combination with a holding is no-trade.
             // Format 3 is the default with the holding dimension; only --recipe-format 3 asks for it.
-            var asked = outcome.Settings.RecipeFormat;
+            var asked = settings.RecipeFormat;
             if (chosenBlocks.Holding is null && asked != RecipeFile.HoldingFormatVersion)
             {
                 return BlockCatalog.Check(chosenBlocks) is null
@@ -160,7 +167,7 @@ public static class SearchReportWriter
                     : null;
             }
 
-            if (outcome.Settings.WrittenRecipeFormat != RecipeFile.HoldingFormatVersion)
+            if (settings.WrittenRecipeFormat != RecipeFile.HoldingFormatVersion)
             {
                 return null;
             }
@@ -173,7 +180,7 @@ public static class SearchReportWriter
                 : null;
         }
 
-        if (outcome.Settings.WrittenRecipeFormat == RecipeFile.BlocksFormatVersion)
+        if (settings.WrittenRecipeFormat == RecipeFile.BlocksFormatVersion)
         {
             return FormatTwoRule(chosen) is { } blocks
                 ? new RecipeRule(RecipeFile.BlocksFormatVersion, BlockCatalog.RuleType, RuleSearch.FlatNumbers(blocks), blocks)
@@ -187,33 +194,11 @@ public static class SearchReportWriter
     {
         var rule = RuleToWrite(outcome);
         using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+        using (var json = NewRecipeWriter(stream))
         {
             json.WriteStartObject();
-            json.WriteString("kind", RecipeFile.Kind);
-            json.WriteNumber("formatVersion", rule?.FormatVersion ?? RecipeFile.FormatVersion);
-            json.WriteString("id", stamp.Id);
-            json.WriteString("createdAt", stamp.CreatedAt.ToString("yyyy-MM-dd'T'HH:mm:sszzz", Invariant));
-            json.WriteString("validFrom", Day(stamp.ValidFrom));
-            json.WriteString("validTo", Day(stamp.ValidTo));
-            if (rule?.Blocks is { } blocks)
-            {
-                WriteBlocksRule(json, blocks);
-            }
-            else
-            {
-                json.WriteStartObject("rule");
-                json.WriteString("type", rule?.RuleType ?? RuleCatalog.NoTrade);
-                json.WriteStartObject("numbers");
-                foreach (var (name, value) in rule?.Numbers ?? new Dictionary<string, decimal>())
-                {
-                    json.WriteNumber(name, value);
-                }
-
-                json.WriteEndObject();
-                json.WriteEndObject();
-            }
-
+            WriteHead(json, rule, stamp);
+            WriteRule(json, rule);
             json.WriteStartObject("evidence");
             json.WriteString("note", NoPromise);
             json.WriteString(
@@ -266,6 +251,45 @@ public static class SearchReportWriter
 
         stream.WriteByte((byte)'\n');
         return stream.ToArray();
+    }
+
+    /// <summary>The JSON writer every recipe is written with: indented, non-ASCII text as it is.</summary>
+    public static Utf8JsonWriter NewRecipeWriter(Stream stream) =>
+        new(stream, new JsonWriterOptions { Indented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
+    /// <summary>A recipe's first fields: kind, the format of <paramref name="rule"/> (1 for no-trade), id, created and valid dates.</summary>
+    public static void WriteHead(Utf8JsonWriter json, RecipeRule? rule, RecipeStamp stamp)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        ArgumentNullException.ThrowIfNull(stamp);
+        json.WriteString("kind", RecipeFile.Kind);
+        json.WriteNumber("formatVersion", rule?.FormatVersion ?? RecipeFile.FormatVersion);
+        json.WriteString("id", stamp.Id);
+        json.WriteString("createdAt", stamp.CreatedAt.ToString("yyyy-MM-dd'T'HH:mm:sszzz", Invariant));
+        json.WriteString("validFrom", Day(stamp.ValidFrom));
+        json.WriteString("validTo", Day(stamp.ValidTo));
+    }
+
+    /// <summary>A recipe's <c>rule</c>: a block combination (formats 2 and 3), a rule type and its numbers (format 1), or <c>no-trade</c> for <c>null</c>.</summary>
+    public static void WriteRule(Utf8JsonWriter json, RecipeRule? rule)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        if (rule?.Blocks is { } blocks)
+        {
+            WriteBlocksRule(json, blocks);
+            return;
+        }
+
+        json.WriteStartObject("rule");
+        json.WriteString("type", rule?.RuleType ?? RuleCatalog.NoTrade);
+        json.WriteStartObject("numbers");
+        foreach (var (name, value) in rule?.Numbers ?? new Dictionary<string, decimal>())
+        {
+            json.WriteNumber(name, value);
+        }
+
+        json.WriteEndObject();
+        json.WriteEndObject();
     }
 
     /// <summary>

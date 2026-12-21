@@ -16,7 +16,7 @@ namespace Stonk.Tests.Backtest;
 /// holding style that earns on it: a same-day pattern by same-day, an N-day pattern by days, a "hold only" pattern by a
 /// holding that keeps what it bought, and a market that only rises by a planted baseline.
 /// </summary>
-public sealed class RuleSearchHoldingTests : IDisposable
+public sealed partial class RuleSearchHoldingTests : IDisposable
 {
     private const int SymbolCount = 10;
     private const int PreDays = 260;

@@ -8,7 +8,7 @@ public sealed class ResearchUsageException(string message) : Exception(message);
 /// <summary>
 /// The research tool's command line: every backtest command exactly as <see cref="BacktestCommandLine"/>
 /// has it (run, search, import-days, verify-bundle, generate-synthetic, strategies), plus
-/// <c>sync</c>, <c>recipe verify</c>, <c>bar-request verify</c>, <c>mf-history</c>, <c>colab</c> and <c>--version</c>, and the optional newer-release notice.
+/// <c>sync</c>, <c>recipe verify</c>, <c>recipe from-ranking</c>, <c>recipe no-trade</c>, <c>bar-request verify</c>, <c>mf-history</c>, <c>colab</c> and <c>--version</c>, and the optional newer-release notice.
 /// </summary>
 public static class ResearchCommandLine
 {
@@ -110,6 +110,8 @@ public static class ResearchCommandLine
         return command switch
         {
             "sync" => await SyncCommand.RunAsync(args[1..], output, error, environment, cancellationToken).ConfigureAwait(false),
+            "recipe" when args.Length > 1 && args[1] is RecipeTrialCommand.FromRanking or RecipeTrialCommand.NoTrade
+                => RecipeTrialCommand.Run(args[1..], output, error, environment.Time),
             "recipe" => RecipeVerifyCommand.Run(args[1..], output, error, environment.Time),
             "bar-request" => BarRequestVerifyCommand.Run(args[1..], output, error, environment.Time),
             "adjustments" => AdjustmentsVerifyCommand.Run(args[1..], output, error),
@@ -161,6 +163,14 @@ public static class ResearchCommandLine
                               서버가 레시피를 받을 때 하는 검사를 먼저 해 봅니다 (워커의 recipe verify 와 같음).
                               "ok id=... sha256=..." 한 줄이면 서버가 받습니다. 형식 3(보유 방식, docs/holding-period.md)은
                               줄 끝에 " format=3"이 붙습니다 (H8을 담은 서버만 받음). --research 는 예전 이름으로 남겨 둔 같은 검사입니다.
+          recipe from-ranking --ranking <search-ranking.json 또는 no-trade recipe.json> [--rank N] --out <파일>
+                              [--recipe-format 1|2|3] [--id <뒷부분>] [--valid-from YYYY-MM-DD] [--valid-to YYYY-MM-DD]
+                              기준을 넘지 못한 후보(no-trade 로 끝난 탐색의 1등, 또는 순위 N)를 가상 체결(DryRun) 시험용
+                              레시피로 씁니다. search 와 같은 쓰기(형식 1·2·3)이고, id 는 trial-notpassed- 로 시작하며
+                              evidence 에 통과하지 못했다는 것과 못 미친 기준을 적습니다. 쓴 뒤 recipe verify 와 같은
+                              검사를 하고 그 한 줄을 찍습니다. 기본 쓸 수 있는 날: 오늘부터 14일 (docs/recipes.md).
+          recipe no-trade --out <파일> [--id <id>] [--valid-from YYYY-MM-DD] [--valid-to YYYY-MM-DD]
+                              시험을 끝내고 매매하지 않음으로 돌아갈 no-trade 레시피를 씁니다 (같은 검사).
           bar-request verify <파일>
                               서버가 빠진 분봉 목록을 받을 때 하는 검사를 먼저 해 봅니다 (docs/bar-request-format.md).
                               "ok id=... symbols=... pairs=..." 한 줄이면 서버가 받습니다.

@@ -218,6 +218,7 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 - Sharpe는 하루 단위다 (연율로 바꾸지 않는다). 수익률이 전혀 변하지 않으면(거래가 없으면) 0으로 센다.
 - **기준선의 퍼짐은 1/(T−1)이다**: 아무 힘이 없는 후보의 하루 Sharpe를 T일에서 재면 그만큼 흔들린다. 탐색이 실제로 돌린 후보들의 Sharpe가 퍼진 정도(`triedSharpeVariance`)는 보고서에 적기만 하고 기준선에 쓰지 않는다. 유전 탐색은 잘 되는 쪽으로 몰려 가므로 그 퍼짐은 운이 아니라 찾은 힘의 크기를 재고, 그것으로 기준선을 잡으면 찾은 무늬가 클수록 기준선도 그만큼 올라가 어떤 무늬도 통과하지 못한다 (심은 무늬의 시험에서 1등의 하루 Sharpe 약 40에 기준선이 약 92였다). rule-blocks.md 3.1의 "단계 7에서 정한 것"에 같은 말이 있다.
 - 확인 기간과 남겨 둔 기간은 몇 주뿐이고 실제 탐색의 N은 수천이다. 그래서 **대부분의 실행은 `no-trade`로 끝날 것이다.** 고장이 아니라 이 장치가 하려는 일이다 (rule-blocks.md 3.3 "솔직한 전망").
+- `no-trade`로 끝난 탐색의 1등(또는 순위 N)을 그래도 서버의 가상 체결로 시험하기로 정했으면 `stonk-research recipe from-ranking`으로 꺼낸다. `search`와 같은 코드로 쓰고, id(`trial-notpassed-…`)와 `evidence`에 통과하지 못했다는 것과 못 미친 기준을 적는다 ([recipes.md](recipes.md#기준을-넘지-못한-후보를-가상-체결로-시험하기)).
 
 ### 시도 장부
 
