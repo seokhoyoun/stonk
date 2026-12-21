@@ -10,7 +10,7 @@ using System.Xml.Linq;
 namespace Stonk.Backtest.Cli.MfHistory;
 
 /// <summary>
-/// Reads the statements of an annual report from before the full-statement API (fiscal years 2010–2014,
+/// Reads the statements of an annual report from before the full-statement API (fiscal years 2009–2014,
 /// docs/magic-formula-history.md "2015년 앞의 사업보고서"): the filing's XBRL (<c>fnlttXbrl.xml</c>) when DART has it,
 /// the original document's tables (<c>document.xml</c>) otherwise, into the lines the 2015-on answers have, so the
 /// account table reads both alike. Also the common shares issued, from the document's "주식의 총수" table.

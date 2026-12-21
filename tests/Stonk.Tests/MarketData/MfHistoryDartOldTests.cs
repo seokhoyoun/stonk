@@ -11,7 +11,7 @@ using Stonk.Tests.TestDoubles;
 namespace Stonk.Tests.MarketData;
 
 /// <summary>
-/// The annual reports of fiscal years 2010–2014 (docs/magic-formula-history.md "2015년 앞의 사업보고서"): the
+/// The annual reports of fiscal years 2009–2014 (docs/magic-formula-history.md "2015년 앞의 사업보고서"): the
 /// readers over hand-made XBRL and document fragments (cp949 bytes under a utf-8 declaration, the statements told
 /// consolidated or separate by their section, letter-spaced titles, 대차대조표, a period split over two columns, the
 /// summary section left alone, the shares table), <c>fetch --dart-old</c> against a made-up OpenDART (versions,
@@ -799,10 +799,10 @@ public sealed class MfHistoryDartOldTests : IDisposable
         Assert.Contains("판(원래·정정) 4개: XBRL 0, 원문 표 1, 못 읽음 3", output, StringComparison.Ordinal);
         var report = File.ReadAllText(Path.Combine(Folder, "reports", "dart-old.md"));
         Assert.Contains("## 못 읽은 판의 까닭별 수 (전체)", report, StringComparison.Ordinal);
-        Assert.Contains("| 까닭 | 전체 | 2010 | 2011 | 2012 | 2013 | 2014 |", report, StringComparison.Ordinal);
-        Assert.Contains("| 원문: 재무상태표·손익계산서를 찾지 못함 | 2 | 1 | 1 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
-        Assert.Contains("| 원문: ZIP을 풀 수 없음 | 1 | 0 | 0 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
-        Assert.Contains("| 원래 보고서: 원문에 \"주식의 총수\" 글이 없음 | 1 | 1 | 0 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 까닭 | 전체 | 2009 | 2010 | 2011 | 2012 | 2013 | 2014 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원문: 재무상태표·손익계산서를 찾지 못함 | 2 | 0 | 1 | 1 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원문: ZIP을 풀 수 없음 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원래 보고서: 원문에 \"주식의 총수\" 글이 없음 | 1 | 0 | 1 | 0 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
         Assert.Contains("| 2010 | 1 | 1 | 0 | 1 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
 
         var tsv = File.ReadAllLines(Path.Combine(Folder, "reports", "dart-old-unreadable.tsv"));
@@ -872,8 +872,8 @@ public sealed class MfHistoryDartOldTests : IDisposable
         var report = File.ReadAllText(Path.Combine(Folder, "reports", "dart-old.md"));
         Assert.Contains("| 재무를 읽었지만 보통주 발행주식 수가 없음 (제 원문에도, 같은 사업연도의 앞 판에도 없음) | 1 |", report, StringComparison.Ordinal);
         Assert.Contains("| 제 원문에 보통주 수가 없어 같은 사업연도의 앞 판에서 가져옴 (값은 그 판의 것, 주식 수만) | 1 |", report, StringComparison.Ordinal);
-        Assert.Contains("| 원래 보고서: 원문에 \"주식의 총수\" 글이 없음 | 1 | 0 | 1 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
-        Assert.Contains("| 정정·첨부추가본: 원문에 \"주식의 총수\" 글이 없음 | 1 | 0 | 0 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 원래 보고서: 원문에 \"주식의 총수\" 글이 없음 | 1 | 0 | 0 | 1 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 정정·첨부추가본: 원문에 \"주식의 총수\" 글이 없음 | 1 | 0 | 0 | 0 | 1 | 0 | 0 |", report, StringComparison.Ordinal);
         Assert.DoesNotContain(Corp, report, StringComparison.Ordinal);
 
         var tsv = File.ReadAllLines(Path.Combine(Folder, "reports", "dart-old-no-shares.tsv"));
@@ -902,6 +902,66 @@ public sealed class MfHistoryDartOldTests : IDisposable
         using var output = new MemoryStream();
         input.CopyTo(output);
         return output.ToArray();
+    }
+
+    [Fact]
+    public async Task Fiscal2009_IsFetchedAndRead_OnlyWhatIsNew_Fiscal2008IsCountedNotFetched_AndTheDaysThatNeedItAreCounted()
+    {
+        PlaceCompanies();
+
+        // The kept list (2010-01-01 ~ 2015-12-31) has 2009's original and correction, a late 2008 correction and
+        // 2010's original; 2010 was fetched before (its document kept, its XBRL known missing).
+        WriteList(
+            ("20100331000022", "사업보고서 (2009.12)", "20100331"),
+            ("20100420000021", "[기재정정]사업보고서 (2008.12)", "20100420"),
+            ("20100510000023", "[기재정정]사업보고서 (2009.12)", "20100510"),
+            ("20110331000024", "사업보고서 (2010.12)", "20110331"));
+        Write(Path.Combine(Folder, "raw", "dart", "old", Corp, "20110331000024-document.zip"), DocumentZip(consolidated: false, rceptNo: "20110331000024"));
+        Write(Path.Combine(Folder, "state", "old-missing.json"), Encoding.UTF8.GetBytes("""{"version": 1, "entries": {"xbrl/20110331000024": "014"}}"""));
+
+        var (code, output) = await Run("fetch", "--dart-old");
+
+        Assert.True(code == 0, output);
+        Assert.Equal(
+            [
+                "fnlttXbrl.xml 20100331000022", "document.xml 20100331000022",
+                "fnlttXbrl.xml 20100510000023", "document.xml 20100510000023",
+                "list.json 00000020"
+            ],
+            Asked());
+        Assert.Contains("회계연도 2009~2014", output, StringComparison.Ordinal);
+        Assert.Contains("목록에 있지만 받지 않는 2009 앞 사업연도 사업보고서 1건", output, StringComparison.Ordinal);
+        var report = File.ReadAllText(Path.Combine(Folder, "reports", "dart-old.md"));
+        Assert.Contains("| 2009 | 1 | 1 | 0 | 2 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("| 2010 | 1 | 1 | 0 | 1 | 0 | 0 | 0 |", report, StringComparison.Ordinal);
+        Assert.Contains("받지 않는 2009 앞 사업연도 사업보고서(원래·정정): 1건 (2008: 1)", report, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(Folder, "derived", "dart-old", Corp, "20100331000022.json.gz")));
+        Assert.False(File.Exists(Path.Combine(Folder, "derived", "dart-old", Corp, "20100420000021.json.gz")));
+
+        (code, output) = await Run("filings");
+        Assert.True(code == 0, output);
+        using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Folder, "derived", "filings", Corp + ".json")));
+        var periods = json.RootElement.GetProperty("periods").EnumerateArray().ToList();
+        Assert.Equal(["2009-12-31", "2009-12-31", "2010-12-31"], periods.Select(p => p.GetProperty("end").GetString()).ToList());
+        Assert.Equal(["2010-03-31", "2010-05-10", "2011-03-31"], periods.Select(p => p.GetProperty("valuesFiled").GetString()).ToList());
+        Assert.Equal(2009, periods[0].GetProperty("bsnsYear").GetInt32());
+
+        // 2010-01-04 ~ 2010-03-31: 20 + 20 + 23 weekdays before the 2009 report is in the feed of 2010-04-01.
+        var filings = File.ReadAllText(Path.Combine(Folder, "reports", "filings.md"));
+        Assert.Contains("| 2009 | 원문 표 | 2 |", filings, StringComparison.Ordinal);
+        Assert.Contains("## 2010년 초: 앞 사업연도(2008)가 없어 재무 없음인 날", filings, StringComparison.Ordinal);
+        Assert.Contains("| 2009 사업연도 사업보고서가 있는 회사 | 1 |", filings, StringComparison.Ordinal);
+        Assert.Contains("| — 그 가운데 읽은 판이 없음 (그 회사는 2010 사업연도까지 재무 없음) | 0 |", filings, StringComparison.Ordinal);
+        Assert.Contains("| 2008 사업연도가 필요한 평일 (회사 × 날) | 63 |", filings, StringComparison.Ordinal);
+        Assert.Contains("| 그런 날의 마지막 날 (회사 가운데 가장 늦은) | 2010-03-31 |", filings, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Weekdays_CountFromTheFirstDayUpToNotIncludingTheLast()
+    {
+        Assert.Equal(0, DartFilings.Weekdays(new DateOnly(2010, 1, 4), new DateOnly(2010, 1, 4)));
+        Assert.Equal(5, DartFilings.Weekdays(new DateOnly(2010, 1, 4), new DateOnly(2010, 1, 11)));
+        Assert.Equal(0, DartFilings.Weekdays(new DateOnly(2010, 1, 9), new DateOnly(2010, 1, 11)));
     }
 
     [Fact]
@@ -976,6 +1036,7 @@ public sealed class MfHistoryDartOldTests : IDisposable
                         "20110415000003" => ZipAnswer(DocumentZip(consolidated: false, rceptNo: "20110415000003")),
                         "20130329000001" => ZipAnswer(DocumentZip(consolidated: true)),
                         "20130520000002" => ZipAnswer(DocumentZip(consolidated: true, operatingIncome: "260", rceptNo: "20130520000002")),
+                        "20100331000022" or "20100510000023" => ZipAnswer(DocumentZip(consolidated: false, rceptNo: Query(uri, "rcept_no")!)),
                         _ => Json(noFile)
                     };
                 default:

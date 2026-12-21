@@ -240,7 +240,7 @@ public static class ResearchCommandLine
                               없는 종목), 남음(받았지만 아직 더하지 않음, 서버의 하루 묶음에 있음, 받지 못함, 아직)으로 나눠
                               수와 비율을 reports/bars-coverage.md 에 씁니다. 서버의 상태 파일은 sync 가 받아 둔 것을 읽습니다.
           mf-history fetch --dart-old [--dir <폴더>] [--config <설정 파일>]
-                              이은 회사마다 회계연도 2010~2014 사업보고서(정정·첨부추가 포함, list.json A001)를 찾아 판마다
+                              이은 회사마다 회계연도 2009~2014 사업보고서(정정·첨부추가 포함, list.json A001)를 찾아 판마다
                               XBRL(fnlttXbrl.xml)과 원문 ZIP(document.xml)을 raw/dart/old/ 로 받고, XBRL(없으면 원문 표)로 읽은
                               재무와 보통주 발행주식 수를 2015년 뒤 API 답과 같은 꼴로 derived/dart-old/ 에 씁니다.
                               파일 없음(013/014)은 state/old-missing.json 에. 하루 몫을 다 쓰면 멈추고 다음 날 이어 받습니다.

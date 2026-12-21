@@ -77,7 +77,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         public bool HasCurrentLines { get; init; }
     }
 
-    /// <summary>How a period's statements were read, for the report: the 2015-on API, or fiscal 2010–2014's XBRL or document tables.</summary>
+    /// <summary>How a period's statements were read, for the report: the 2015-on API, or fiscal 2009–2014's XBRL or document tables.</summary>
     public static string SourceOf(FilingPeriod p) => p.Source switch
     {
         DartOldParser.SourceXbrl => "XBRL",
@@ -218,7 +218,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
     }
 
     /// <summary>
-    /// The annual periods of fiscal years 2010–2014 (<c>fetch --dart-old</c>), oldest first. Each version read
+    /// The annual periods of fiscal years 2009–2014 (<c>fetch --dart-old</c>), oldest first. Each version read
     /// (original, correction, attachments added) is a period entry of its own, its values counting from its own filing
     /// date; a later entry of the same period end stands for it from its date on (build takes the last known entry of
     /// a period end). An entry's reports are the versions since the entry before, so a period is public from its first
@@ -375,7 +375,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
 
         md.AppendLine("## 필수 줄을 못 찾은 칸과 유동자산·유동부채가 없는 기간 (사업연도·읽은 방식마다)");
         md.AppendLine();
-        md.AppendLine("사업연도는 `bsns_year`(없으면 기간 끝의 해). 읽은 방식: API는 2015년부터의 전체 재무제표, XBRL과 원문 표는 2010~2014 사업보고서(`fetch --dart-old`). \"유동·비유동 줄 없음\"은 재무상태표에 유동자산·유동부채·비유동… 줄이 하나도 없는 기간(유동성 순서로 적는 금융업 꼴이거나 표를 잘못 읽음)이고, 나머지는 줄은 있으나 계정 표가 맞추지 못한 것입니다.");
+        md.AppendLine("사업연도는 `bsns_year`(없으면 기간 끝의 해). 읽은 방식: API는 2015년부터의 전체 재무제표, XBRL과 원문 표는 2009~2014 사업보고서(`fetch --dart-old`). \"유동·비유동 줄 없음\"은 재무상태표에 유동자산·유동부채·비유동… 줄이 하나도 없는 기간(유동성 순서로 적는 금융업 꼴이거나 표를 잘못 읽음)이고, 나머지는 줄은 있으나 계정 표가 맞추지 못한 것입니다.");
         md.AppendLine();
         md.AppendLine("| 사업연도 | 읽은 방식 | 읽은 기간 | 필수 줄 못 찾은 칸 | 영업이익 없음 | 유동자산 없음 | 유동부채 없음 | 유동자산·유동부채가 없는 기간 | 그 가운데 유동·비유동 줄 없음 |");
         md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
@@ -389,6 +389,8 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         md.AppendLine(inv,
             $"| 합계 | | {ok.Count:N0} | {blankRequired:N0} | {ok.Count(p => p.Blank!.Contains("OperatingIncome")):N0} | {ok.Count(p => p.Blank!.Contains("CurrentAssets")):N0} | {ok.Count(p => p.Blank!.Contains("CurrentLiabilities")):N0} | {notSplit:N0} | {ok.Count(p => p.BalanceSheetSplit == false && !p.HasCurrentLines):N0} |");
         md.AppendLine();
+
+        EarlyDays(md, all);
 
         md.AppendLine("## 계정마다");
         md.AppendLine();
@@ -466,6 +468,72 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
 
         md.AppendLine();
         return new ReportText(md.ToString(), console);
+    }
+
+    /// <summary>The first day of the feeds before 2020: KRX's daily trading files start on 2010-01-04 (<c>fetch --krx</c>).</summary>
+    public static readonly DateOnly OldFeedFrom = new(2010, 1, 4);
+
+    /// <summary>
+    /// The days at the start of the feeds that would need fiscal 2008 (not fetched): for every company with a fiscal
+    /// 2009 annual period, the weekdays from <see cref="OldFeedFrom"/> before its first fiscal 2009 report may be in a
+    /// feed. They stay without statements. Companies whose fiscal 2009 was not read are counted apart (they wait for
+    /// fiscal 2010).
+    /// </summary>
+    private void EarlyDays(StringBuilder md, List<CompanyFilings> all)
+    {
+        var inv = CultureInfo.InvariantCulture;
+        var waits = new List<(int Days, DateOnly Last)>();
+        var notRead = 0;
+        foreach (var c in all)
+        {
+            var fy2009 = c.Periods.Where(p => p.Source is not null && p.End.Year == DartOldReports.FirstYear).ToList();
+            if (fy2009.Count == 0)
+            {
+                continue;
+            }
+
+            if (!fy2009.Any(p => p.Status == Status.Ok))
+            {
+                notRead++;
+            }
+
+            var publicFrom = PointInTime.FirstFeedDay(fy2009.SelectMany(p => p.Reports).Min(r => r.Filed), filingLagDays);
+            var days = Weekdays(OldFeedFrom, publicFrom);
+            waits.Add((days, days == 0 ? OldFeedFrom : publicFrom.AddDays(-1)));
+        }
+
+        md.AppendLine("## 2010년 초: 앞 사업연도(2008)가 없어 재무 없음인 날");
+        md.AppendLine();
+        md.AppendLine(inv, $"{DartOldReports.FirstYear} 사업연도 사업보고서가 있는 회사마다, 피드 첫날 {OldFeedFrom:yyyy-MM-dd}(KRX 일봉)부터 그 사업보고서의 첫 판이 피드에 들기 전(접수일 + `--filing-lag-days {filingLagDays}`)까지의 평일입니다. 그날의 피드에는 2008 사업연도가 있어야 하지만 받지 않으므로 (`fetch --dart-old`는 {DartOldReports.FirstYear}부터) 재무 없음으로 남습니다. 평일로 세므로 휴장일도 들어 있습니다.");
+        md.AppendLine();
+        md.AppendLine("| | 수 |");
+        md.AppendLine("| --- | --- |");
+        md.AppendLine(inv, $"| {DartOldReports.FirstYear} 사업연도 사업보고서가 있는 회사 | {waits.Count:N0} |");
+        md.AppendLine(inv, $"| — 그 가운데 읽은 판이 없음 (그 회사는 {DartOldReports.FirstYear + 1} 사업연도까지 재무 없음) | {notRead:N0} |");
+        md.AppendLine(inv, $"| 2008 사업연도가 필요한 평일 (회사 × 날) | {waits.Sum(w => w.Days):N0} |");
+        if (waits.Count > 0)
+        {
+            var sorted = waits.Select(w => w.Days).Order().ToList();
+            md.AppendLine(inv, $"| 회사마다 평일: 가장 적음 / 가운데 / 가장 많음 | {sorted[0]:N0} / {sorted[sorted.Count / 2]:N0} / {sorted[^1]:N0} |");
+            md.AppendLine(inv, $"| 그런 날의 마지막 날 (회사 가운데 가장 늦은) | {(sorted[^1] == 0 ? "-" : waits.Max(w => w.Last).ToString("yyyy-MM-dd", inv))} |");
+        }
+
+        md.AppendLine();
+    }
+
+    /// <summary>The weekdays from <paramref name="from"/> up to, not including, <paramref name="to"/>.</summary>
+    public static int Weekdays(DateOnly from, DateOnly to)
+    {
+        var count = 0;
+        for (var d = from; d < to; d = d.AddDays(1))
+        {
+            if (d.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday))
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     private static string Cell(string text) => text.Replace("|", "/", StringComparison.Ordinal).ReplaceLineEndings(" ");
