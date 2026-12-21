@@ -86,9 +86,10 @@ public sealed partial class DartCompanies(
     public async Task<int> RunAsync(DateOnly today, CancellationToken ct)
     {
         var inv = CultureInfo.InvariantCulture;
-        var summaries = MarketFetch.ReadSummaries(store)
+        // data.go.kr's days and, before them, the KRX daily trading files (fetch --krx): delisted companies included.
+        var summaries = PriceDays.ReadSummaries(store)
             ?? throw new InvalidOperationException(
-                $"'{store.PathOf(MarketFetch.SummaryPath)}'를 읽을 수 없습니다. 'mf-history fetch --datago'를 다시 돌리면 받아 둔 원본에서 다시 만듭니다.");
+                $"'{store.PathOf(MarketFetch.SummaryPath)}' 나 '{store.PathOf(PriceDays.KrxSummaryPath)}'를 읽을 수 없습니다. 'mf-history fetch --datago'(KRX 쪽은 'fetch --krx')를 다시 돌리면 다시 만듭니다.");
         var trading = summaries
             .Where(kv => !kv.Value.Closed)
             .Select(kv => (Day: DateOnly.ParseExact(kv.Key, "yyyy-MM-dd", inv), Summary: kv.Value))
@@ -101,9 +102,9 @@ public sealed partial class DartCompanies(
         }
 
         var u = trading.SelectMany(x => x.Summary.BigCommons).ToHashSet(StringComparer.Ordinal);
-        var listings = ReadListings(trading.Select(x => x.Day), u);
+        var listings = ReadListings(trading, u);
         var lastDay = trading[^1].Day;
-        var lastPriced = MarketDay.PricedCodes(store.ReadGzip(DataGoApi.StockPrice.RawPath(lastDay)));
+        var lastPriced = MarketDay.PricedCodes(store.ReadGzip(PriceDays.PathOf(DataGoApi.StockPrice, lastDay, trading[^1].Summary)));
 
         output.WriteLine(string.Create(inv,
             $"DART 회사 쪽 받기: U {u.Count:N0}개 (상장 {listings.Count:N0}건, 받아 둔 시세 {trading[0].Day:yyyy-MM-dd} ~ {lastDay:yyyy-MM-dd}). 오늘 몫 {budget.Remaining(MfApi.Dart):N0}건 남음."));
@@ -221,14 +222,28 @@ public sealed partial class DartCompanies(
 
         /// <summary>The newest name (the share's name on the last day seen).</summary>
         public string Name { get; set; } = string.Empty;
+
+        /// <summary>Seen on KRX days only (<c>fetch --krx</c>): no 법인등록번호, one listing per unbroken run of days.</summary>
+        public bool FromKrx { get; init; }
+
+        /// <summary>A KRX listing still there on the last KRX day: it goes on into data.go.kr's days, so its code was not reused.</summary>
+        public bool ReachesEnd { get; set; }
     }
 
-    private List<Listing> ReadListings(IEnumerable<DateOnly> days, HashSet<string> u)
+    private List<Listing> ReadListings(IEnumerable<(DateOnly Day, MarketDay Summary)> days, HashSet<string> u)
     {
         var listings = new Dictionary<(string, string), Listing>();
-        foreach (var day in days)
+        // KRX days: a code gone for a day and back later may be another company's (codes are reused), so each unbroken
+        // run of KRX days is its own listing.
+        var lastSeenKrx = new Dictionary<string, DateOnly>(StringComparer.Ordinal);
+        var runOf = new Dictionary<string, int>(StringComparer.Ordinal);
+        DateOnly? previousKrx = null;
+        DateOnly? lastKrx = null;
+        foreach (var (day, summary) in days)
         {
-            var path = DataGoApi.ListedInfo.RawPath(day);
+            var krx = summary.Source == MarketDay.SourceKrx;
+            // A KRX day's listed items have no 법인등록번호: the listing is then tied by share code and name.
+            var path = PriceDays.PathOf(DataGoApi.ListedInfo, day, summary);
             if (!store.Exists(path))
             {
                 continue;
@@ -243,9 +258,21 @@ public sealed partial class DartCompanies(
                 }
 
                 var crno = Digits(row.GetValueOrDefault("crno"));
-                if (!listings.TryGetValue((code, crno), out var listing))
+                var key = (code, crno);
+                if (krx && crno.Length == 0)
                 {
-                    listings[(code, crno)] = listing = new Listing(code, crno);
+                    if (!lastSeenKrx.TryGetValue(code, out var seen) || seen != previousKrx)
+                    {
+                        runOf[code] = runOf.GetValueOrDefault(code) + 1;
+                    }
+
+                    lastSeenKrx[code] = day;
+                    key = (code, string.Create(CultureInfo.InvariantCulture, $"krx#{runOf[code]}"));
+                }
+
+                if (!listings.TryGetValue(key, out var listing))
+                {
+                    listings[key] = listing = new Listing(code, crno) { FromKrx = krx && crno.Length == 0 };
                 }
 
                 listing.First = day < listing.First ? day : listing.First;
@@ -263,6 +290,17 @@ public sealed partial class DartCompanies(
                     }
                 }
             }
+
+            if (krx)
+            {
+                previousKrx = day;
+                lastKrx = day;
+            }
+        }
+
+        foreach (var listing in listings.Values.Where(l => l.FromKrx))
+        {
+            listing.ReachesEnd = listing.Last == lastKrx;
         }
 
         // A share of U always came with the day's listed items; kept anyway if one did not (it is then not tied).
@@ -429,10 +467,18 @@ public sealed partial class DartCompanies(
         foreach (var candidate in stockCandidates)
         {
             looked.Add(candidate.CorpCode);
-            if (crno.Length == 0 && stockCandidates.Count == 1)
+            // A KRX listing that ended before the last KRX day had its code taken back; DART's list gives a code only
+            // to a company listed now, so it is the same company only when the name says so.
+            if (crno.Length == 0 && stockCandidates.Count == 1
+                && (!listing.FromKrx || listing.ReachesEnd || listing.Names.Any(n => NormalizeName(n) == NormalizeName(candidate.Name))))
             {
                 link.Link(candidate.CorpCode, LinkKind.StockCode);
                 return;
+            }
+
+            if (crno.Length == 0 && listing.FromKrx)
+            {
+                continue; // tried by name below
             }
 
             if (await CompanyAsync(candidate.CorpCode, ct).ConfigureAwait(false) is not { } company)

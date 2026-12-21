@@ -84,6 +84,9 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         public IReadOnlyList<RankedCompany> Ranking { get; init; } = [];
 
         public IReadOnlyList<CompanyView> Companies { get; init; } = [];
+
+        /// <summary>Where the day's prices came from: null for data.go.kr, <see cref="MarketDay.SourceKrx"/> for KRX.</summary>
+        public string? Source { get; init; }
     }
 
     /// <summary>One company at or above the line on one day: left out and why, its latest period and industry code.</summary>
@@ -164,8 +167,9 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             ? null
             : JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllBytes(store.PathOf(_naverFile)));
 
-        _days = MarketFetch.ReadSummaries(store)
-            ?? throw new InvalidOperationException($"'{store.PathOf(MarketFetch.SummaryPath)}'를 읽을 수 없습니다. 'mf-history fetch --datago'를 다시 돌리면 원본에서 다시 만듭니다.");
+        _days = PriceDays.ReadSummaries(store)
+            ?? throw new InvalidOperationException(
+                $"'{store.PathOf(MarketFetch.SummaryPath)}' 나 '{store.PathOf(PriceDays.KrxSummaryPath)}'를 읽을 수 없습니다. 'mf-history fetch --datago'(KRX 쪽은 'fetch --krx')를 다시 돌리면 다시 만듭니다.");
         if (!Directory.Exists(store.PathOf(Path.Combine(MfHistoryStore.Derived, "filings"))))
         {
             throw new ResearchUsageException("derived/filings 가 아직 없습니다. 먼저 'stonk-research mf-history filings'를 돌리십시오.");
@@ -230,6 +234,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             $"만들기: {from:yyyy-MM-dd} ~ {to:yyyy-MM-dd}, 평일 {weekdays.Count:N0}일, --filing-lag-days {filingLagDays}"));
 
         var results = new List<DayResult>();
+        var replacedSurvivors = 0;
         var previous = PreviousFeedCount(from);
         foreach (var day in weekdays)
         {
@@ -239,12 +244,22 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             switch (result.Status)
             {
                 case DayStatus.Written:
+                    if (HasSurvivorsMark(FeedPath(day)))
+                    {
+                        replacedSurvivors++;
+                    }
+
                     await store.WriteFeedAsync(FeedPath(day), result.Feed!, ct).ConfigureAwait(false);
                     store.WriteAtomic(DayReportPath(day), Encoding.UTF8.GetBytes(result.Report!));
                     previous = result.Ranked;
                     break;
                 case DayStatus.BadDay:
                     // A feed left from an earlier run must not stand for a day that is now bad.
+                    if (HasSurvivorsMark(FeedPath(day)))
+                    {
+                        replacedSurvivors++;
+                    }
+
                     var stale = store.PathOf(FeedPath(day));
                     if (File.Exists(stale))
                     {
@@ -276,7 +291,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
             GC.KeepAlive(watchlist);
         }
 
-        var summary = Summary(from, to, results, loaded, bytesUsed);
+        var summary = Summary(from, to, results, loaded, bytesUsed, replacedSurvivors, SurvivorsFeedsLeft(from, to));
         store.WriteAtomic(ReportPath, Encoding.UTF8.GetBytes(summary.Markdown));
         foreach (var line in summary.Console)
         {
@@ -292,6 +307,38 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         }
 
         return BacktestCommandLine.ExitOk;
+    }
+
+    private bool HasSurvivorsMark(string relative)
+    {
+        var path = store.PathOf(relative);
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var json = JsonDocument.Parse(File.ReadAllBytes(path));
+            return json.RootElement.TryGetProperty("sourceDocId", out var id) && id.ValueKind == JsonValueKind.String
+                && id.GetString()!.Contains(SurvivorsMark, StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Feeds in the range still carrying the survivorship mark after the run (days KRX did not fill).</summary>
+    private int SurvivorsFeedsLeft(DateOnly from, DateOnly to)
+    {
+        var folder = store.PathOf(MfHistoryStore.Feeds);
+        return !Directory.Exists(folder)
+            ? 0
+            : Directory.EnumerateFiles(folder, "*.json")
+                .Where(f => DateOnly.TryParseExact(Path.GetFileNameWithoutExtension(f), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d)
+                            && d >= from && d <= to)
+                .Count(f => HasSurvivorsMark(Path.Combine(MfHistoryStore.Feeds, Path.GetFileName(f))));
     }
 
     /// <summary>The ranked count of the newest feed in <c>feeds/</c> before <paramref name="day"/>, for the 70% check.</summary>
@@ -358,27 +405,35 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
     {
         Load();
         var key = Key(day);
+        // data.go.kr answers every day before its first empty: that is no price, not a closed market.
+        var emptyBeforeDataGo = day < PriceDays.DataGoFrom;
         if (_days!.TryGetValue(key, out var summary) && summary.Closed)
         {
-            return new DayResult(day, DayStatus.Closed, null, null, 0, null);
+            return summary.Source != MarketDay.SourceKrx && emptyBeforeDataGo
+                ? new DayResult(day, DayStatus.NoPrices, null, null, 0, NoKrxReason)
+                : new DayResult(day, DayStatus.Closed, null, null, 0, null) { Source = summary.Source };
         }
 
-        var pricePath = DataGoApi.StockPrice.RawPath(day);
-        var listedPath = DataGoApi.ListedInfo.RawPath(day);
+        var source = summary?.Source;
+        var pricePath = PriceDays.PathOf(DataGoApi.StockPrice, day, summary);
+        var listedPath = PriceDays.PathOf(DataGoApi.ListedInfo, day, summary);
         if (!store.Exists(pricePath))
         {
-            return new DayResult(day, DayStatus.NoPrices, null, null, 0, "시세 원본 없음");
+            return new DayResult(day, DayStatus.NoPrices, null, null, 0,
+                day < PriceDays.DataGoFrom ? NoKrxReason : "시세 원본 없음");
         }
 
         var prices = store.ReadGzip(pricePath);
         if (DataGoRows.Count(prices) == 0)
         {
-            return new DayResult(day, DayStatus.Closed, null, null, 0, null);
+            return source != MarketDay.SourceKrx && emptyBeforeDataGo
+                ? new DayResult(day, DayStatus.NoPrices, null, null, 0, NoKrxReason)
+                : new DayResult(day, DayStatus.Closed, null, null, 0, null) { Source = source };
         }
 
         if (!store.Exists(listedPath))
         {
-            return new DayResult(day, DayStatus.NoPrices, null, null, 0, "상장종목정보 원본 없음");
+            return new DayResult(day, DayStatus.NoPrices, null, null, 0, "상장종목정보 원본 없음") { Source = source };
         }
 
         var market = MarketDay.Read(prices, store.ReadGzip(listedPath));
@@ -460,34 +515,46 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
         var version = AccountTableVersion(outcomes);
         var reason = problems.Count == 0 ? null : string.Join("; ", problems);
-        var report = DayReport(day, market, candidates, outcomes, ranked, previousRanked, reason, version);
+        var report = DayReport(day, market, candidates, outcomes, ranked, previousRanked, reason, version, source);
         var companies = outcomes
             .Select(o => new CompanyView(o.Company.Stock.Code, o.Company.Stock.Name, o.Company.Excluded, o.Company.Detail, o.Latest?.End, o.Latest?.FsDiv, o.Industry))
             .ToList();
         if (reason is not null)
         {
-            return new DayResult(day, DayStatus.BadDay, null, report, ranked.Count, reason) { Ranking = ranked, Companies = companies };
+            return new DayResult(day, DayStatus.BadDay, null, report, ranked.Count, reason) { Ranking = ranked, Companies = companies, Source = source };
         }
 
-        var feed = MakeFeed(ranked, day, version);
+        var feed = MakeFeed(ranked, day, version, source);
         return new DayResult(day, DayStatus.Written, JsonSerializer.SerializeToUtf8Bytes(feed, FeedPublisher.JsonOptions), report, ranked.Count, null)
         {
             Ranking = ranked,
-            Companies = companies
+            Companies = companies,
+            Source = source
         };
     }
 
-    /// <summary>The screener's feed, marked as rebuilt: producer, sourceDocId with the tool's and the account table's versions.</summary>
-    public static MagicFormulaFeed MakeFeed(IReadOnlyList<RankedCompany> ranked, DateOnly day, string accountTableVersion)
+    /// <summary>
+    /// The screener's feed, marked as rebuilt: producer, sourceDocId with the tool's and the account table's versions,
+    /// and <c>-krx</c> when the day's prices came from the KRX daily trading files (every share of the day, delisted
+    /// ones included: no survivorship mark). A data.go.kr day's sourceDocId is as before.
+    /// </summary>
+    public static MagicFormulaFeed MakeFeed(IReadOnlyList<RankedCompany> ranked, DateOnly day, string accountTableVersion, string? priceSource = null)
     {
         var generatedAt = new DateTimeOffset(day.ToDateTime(GeneratedAtTime), TimeSpan.FromHours(9));
         var feed = FeedBuilder.Build(ranked, day, generatedAt, MarketDay.MinMarketCapKrw);
+        var suffix = priceSource == MarketDay.SourceKrx ? "-krx" : string.Empty;
         return feed with
         {
             Producer = Producer,
-            SourceDocId = string.Create(CultureInfo.InvariantCulture, $"stonk-mf-history-{day:yyyyMMdd}-build{ToolVersion}-{accountTableVersion}")
+            SourceDocId = string.Create(CultureInfo.InvariantCulture, $"stonk-mf-history-{day:yyyyMMdd}-build{ToolVersion}-{accountTableVersion}{suffix}")
         };
     }
+
+    /// <summary>The survivorship mark of a feed made from today's listed shares only (docs, "생존 편향 표시").</summary>
+    public const string SurvivorsMark = "-survivors";
+
+    /// <summary>Why a day before data.go.kr's first has no feed: no KRX file either, so only the survivors' path is left.</summary>
+    public const string NoKrxReason = "시세 없음: KRX 일별매매정보도 data.go.kr도 없는 날 (생존 편향 있음: 지금 상장 종목만으로 만드는 길만 남음)";
 
     private string AccountTableVersion(List<Outcome> outcomes)
     {
@@ -895,14 +962,20 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         IReadOnlyList<RankedCompany> ranked,
         int? previousRanked,
         string? badDay,
-        string accountTableVersion)
+        string accountTableVersion,
+        string? source)
     {
         var inv = CultureInfo.InvariantCulture;
         var md = new StringBuilder();
         md.AppendLine(inv, $"# 다시 만든 마법공식 순위 {day:yyyy-MM-dd}");
         md.AppendLine();
-        md.AppendLine("> 출처: 금융위원회 주식시세정보·KRX상장종목정보(공공데이터포털), 금융감독원 OpenDART. 연구용 PC에만 둡니다 (docs/magic-formula-history.md).");
+        md.AppendLine(source == MarketDay.SourceKrx
+            ? "> 출처: 한국거래소 KRX Open API 유가증권·코스닥 일별매매정보(받아 둔 원본), 금융감독원 OpenDART. 연구용 PC에만 둡니다 (docs/magic-formula-history.md)."
+            : "> 출처: 금융위원회 주식시세정보·KRX상장종목정보(공공데이터포털), 금융감독원 OpenDART. 연구용 PC에만 둡니다 (docs/magic-formula-history.md).");
         md.AppendLine();
+        md.AppendLine(source == MarketDay.SourceKrx
+            ? "- 시세: KRX 일별매매정보 (그날의 전 종목, 상장폐지 회사 포함: 생존 편향 표시 없음). 보통주는 코드가 0으로 끝나는 것, 법인등록번호 없음"
+            : "- 시세: data.go.kr (그날의 전 종목)");
         string head = badDay is null
             ? $"- 피드: `feeds/{day:yyyy-MM-dd}.json` (generatedAt {day:yyyy-MM-dd}T23:59:00+09:00, 다음 거래일 장 시작 때 쓰임)"
             : $"- **나쁜 날: 피드를 쓰지 않음.** {badDay}";
@@ -1061,7 +1134,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
     private sealed record SummaryText(string Markdown, IReadOnlyList<string> Console);
 
-    private SummaryText Summary(DateOnly from, DateOnly to, List<DayResult> results, int loaded, long bytesUsed)
+    private SummaryText Summary(DateOnly from, DateOnly to, List<DayResult> results, int loaded, long bytesUsed, int replacedSurvivors, int survivorsLeft)
     {
         var inv = CultureInfo.InvariantCulture;
         var written = results.Where(r => r.Status == DayStatus.Written).ToList();
@@ -1076,7 +1149,9 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         var md = new StringBuilder();
         md.AppendLine("# 지난날 마법공식 피드 만들기 (`mf-history build`)");
         md.AppendLine();
-        md.AppendLine("> 출처: 금융위원회 주식시세정보·KRX상장종목정보(공공데이터포털, 공공누리 제1유형), 금융감독원 OpenDART. 연구용 PC에만 둡니다.");
+        md.AppendLine(results.Any(r => r.Source == MarketDay.SourceKrx)
+            ? "> 출처: 금융위원회 주식시세정보·KRX상장종목정보(공공데이터포털, 공공누리 제1유형), 한국거래소 KRX Open API 일별매매정보(받아 둔 원본), 금융감독원 OpenDART. 연구용 PC에만 둡니다."
+            : "> 출처: 금융위원회 주식시세정보·KRX상장종목정보(공공데이터포털, 공공누리 제1유형), 금융감독원 OpenDART. 연구용 PC에만 둡니다.");
         md.AppendLine();
         md.AppendLine(inv, $"- 범위: {from:yyyy-MM-dd} ~ {to:yyyy-MM-dd}, `--filing-lag-days {filingLagDays}`, 만들기 {ToolVersion}");
         md.AppendLine(inv, $"- 쓴 피드: {written.Count:N0}. 순위에 든 회사 수: 가장 적은 날 {(written.Count == 0 ? 0 : written.Min(r => r.Ranked)):N0}, 가장 많은 날 {(written.Count == 0 ? 0 : written.Max(r => r.Ranked)):N0}");
@@ -1084,6 +1159,15 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         var closedLine = string.Create(inv, $"- 휴장일: {results.Count(r => r.Status == DayStatus.Closed):N0}. 시세 원본이 없는 날: {noPrices.Count:N0}") +
             (noPrices.Count > 0 ? " (" + string.Join(", ", noPrices.Take(20).Select(r => r.Day.ToString("yyyy-MM-dd", inv))) + (noPrices.Count > 20 ? " …" : string.Empty) + ")" : string.Empty);
         md.AppendLine(closedLine);
+        var krxWritten = written.Count(r => r.Source == MarketDay.SourceKrx);
+        var noKrx = noPrices.Count(r => r.Day < PriceDays.DataGoFrom);
+        md.AppendLine(inv, $"- 시세 출처: 쓴 피드 가운데 data.go.kr {written.Count - krxWritten:N0}, KRX 일별매매정보 {krxWritten:N0} (그날의 전 종목, 상장폐지 회사 포함: `sourceDocId` 끝 `-krx`, 생존 편향 표시 없음)");
+        if (from < PriceDays.DataGoFrom)
+        {
+            md.AppendLine(inv, $"- **생존 편향 있음**: {PriceDays.DataGoFrom:yyyy-MM-dd} 앞의 날 가운데 KRX로 채우지 못한 날 {noKrx:N0}일 (시세 없음, 피드 없음), 남은 `{SurvivorsMark}` 피드 {survivorsLeft:N0}개. 이번에 KRX로 다시 만들어 `{SurvivorsMark}` 표시가 떨어진 날 {replacedSurvivors:N0}일");
+            console.Add(string.Create(inv, $"  KRX로 만든 피드 {krxWritten:N0}개; {PriceDays.DataGoFrom:yyyy-MM-dd} 앞에서 KRX로 채우지 못한 날 {noKrx:N0}일 (생존 편향 있음)"));
+        }
+
         md.AppendLine();
         md.AppendLine("## 나쁜 날 (피드를 쓰지 않음)");
         md.AppendLine();

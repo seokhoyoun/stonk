@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 
 namespace Stonk.Backtest.Cli.MfHistory;
 
@@ -21,7 +22,20 @@ public sealed class MarketDay
     /// <summary>The screener's line: common shares of 500 billion won or more (ScreenerSettings.MinMarketCapKrw).</summary>
     public const long MinMarketCapKrw = 500_000_000_000;
 
+    /// <summary><see cref="Source"/> of a day read from the KRX daily trading files (<c>fetch --krx</c>).</summary>
+    public const string SourceKrx = "krx";
+
+    /// <summary>
+    /// A converted KRX price row's mark of a Korean company (<c>Y</c>/<c>N</c>) where KRX gave no ISIN to tell it by
+    /// (<see cref="KrxDailyFile.ToDataGo"/>). data.go.kr's rows never have it.
+    /// </summary>
+    public const string KrxKoreanField = "krxKorean";
+
     public int Version { get; init; } = CurrentVersion;
+
+    /// <summary>Where the day's answers are: null for data.go.kr (<c>raw/datago/</c>), <see cref="SourceKrx"/> for <c>derived/krx/</c>.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Source { get; init; }
 
     /// <summary>The price answer had no rows on a day old enough: the market was closed.</summary>
     public bool Closed { get; init; }
@@ -111,7 +125,7 @@ public sealed class MarketDay
                     unknown.Add(code);
                 }
             }
-            else if (isin.StartsWith("KR", StringComparison.Ordinal))
+            else if (isin.StartsWith("KR", StringComparison.Ordinal) || (isin.Length == 0 && row.GetValueOrDefault(KrxKoreanField) == "Y"))
             {
                 commons.Add(code);
             }

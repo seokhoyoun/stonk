@@ -46,6 +46,12 @@ public sealed class ResearchConfig
     public string? MfHistoryDataGoUrl { get; init; }
 
     /// <summary>
+    /// The folder of the KRX Open API daily trading files <c>mf-history fetch --krx</c> reads (stonk#120):
+    /// <c>&lt;folder&gt;/stk_bydd_trd/YYYYMMDD.json</c> and <c>&lt;folder&gt;/ksq_bydd_trd/YYYYMMDD.json</c>. Only read.
+    /// </summary>
+    public string? MfHistoryKrxDaily { get; init; }
+
+    /// <summary>
     /// The OpenDART address the API operations hang under (default
     /// <see cref="Stonk.Backtest.Cli.MfHistory.DartClient.DefaultBaseUrl"/>). Only for when it moves; https only.
     /// </summary>
