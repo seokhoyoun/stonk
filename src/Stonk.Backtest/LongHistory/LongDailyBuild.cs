@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 
@@ -24,6 +25,7 @@ public sealed record LongDailySegment(string Part, string Source, string Label, 
 /// <param name="Segments">The stretches by source, oldest first (version 2; <c>null</c> in a version 1 folder, see <see cref="SegmentsOrDerived"/>).</param>
 /// <param name="DelistingEvents">The rows of <c>delisted.csv</c> (KIND's list), or <c>null</c> when the folder has none.</param>
 /// <param name="KrxFactorRows">Base-price factor rows computed from KRX's 대비 (part B before data.go.kr).</param>
+/// <param name="ManualFactorRows">Rows from the manual factor file (flag <c>manual</c>), or <c>null</c> (not written) when none was given.</param>
 public sealed record LongDailyMeta(
     string Format,
     int Version,
@@ -40,7 +42,8 @@ public sealed record LongDailyMeta(
     string DataVersion,
     IReadOnlyList<LongDailySegment>? Segments = null,
     int? DelistingEvents = null,
-    int KrxFactorRows = 0)
+    int KrxFactorRows = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? ManualFactorRows = null)
 {
     /// <summary>The segments; a version 1 folder's are derived from <see cref="Boundary"/> (part B was data.go.kr only).</summary>
     public IReadOnlyList<LongDailySegment> SegmentsOrDerived()
@@ -110,7 +113,8 @@ public sealed record LongDailyBuildResult(
     IReadOnlyList<(string Symbol, DateOnly Date)> GapsOverLimit,
     int GapsOverLimitCount,
     LongDailyKrx? Krx = null,
-    LongDailyDelisting? Delisting = null);
+    LongDailyDelisting? Delisting = null,
+    FactorReview? Review = null);
 
 /// <summary>Part A factors from the Toss ratio against part B's on the part B days both have (docs/long-history.md 5.1).</summary>
 /// <param name="DataGoRows">Base-price rows of part B (KRX's 대비 and data.go.kr's table) for the Toss symbols (cash dividends not counted).</param>
@@ -200,6 +204,7 @@ public static class LongDailyBuild
     /// <param name="dataGoFactors">data.go.kr's factor table (<c>mf-history adjustments</c>), or <c>null</c> for none.</param>
     /// <param name="krxDaily">KRX's daily trading files (<c>stk_bydd_trd/</c>, <c>ksq_bydd_trd/</c>), or <c>null</c> for none.</param>
     /// <param name="kindDelisted">KIND's 상장폐지현황 downloads (one per market), or <c>null</c> for none.</param>
+    /// <param name="manualFactors">A manual factor file (<see cref="ManualFactorFile"/>), or <c>null</c> for none: then the folder is byte for byte what it was before.</param>
     public static LongDailyBuildResult Build(
         string tossBundle,
         string? dataGoDaily,
@@ -207,7 +212,8 @@ public static class LongDailyBuild
         string outFolder,
         Action<string>? log = null,
         string? krxDaily = null,
-        IReadOnlyList<string>? kindDelisted = null)
+        IReadOnlyList<string>? kindDelisted = null,
+        string? manualFactors = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tossBundle);
         ArgumentException.ThrowIfNullOrWhiteSpace(outFolder);
@@ -227,7 +233,14 @@ public static class LongDailyBuild
             throw new InvalidOperationException($"KRX daily trading folder '{krxDaily}' does not exist.");
         }
 
-        // Read the delisting list first: a bad file stops the build before anything is unpacked.
+        // Read the manual factors and the delisting list first: a bad file stops the build before anything is unpacked.
+        var manual = manualFactors is null ? null : ManualFactorFile.Read(manualFactors).ToDictionary(m => (m.Symbol, m.Date));
+        var manualRows = new Dictionary<(string, DateOnly), PriceAdjustment>();
+        void Resolve(ManualFactor m, DateOnly previousDate, decimal previousClose) =>
+            manualRows[(m.Symbol, m.Date)] = new PriceAdjustment(
+                m.Symbol, m.Date, previousDate, previousClose, Math.Round(previousClose * m.Factor, 2, MidpointRounding.ToEven),
+                m.Factor, null, null, m.Kind, m.Kind == PriceAdjustmentKind.Other ? [ManualFactorFile.Flag, "review"] : [ManualFactorFile.Flag]);
+
         DelistingList? delisting = null;
         int kindRows = 0, kindUnreadable = 0;
         if (kindDelisted is { Count: > 0 })
@@ -274,6 +287,44 @@ public static class LongDailyBuild
             {
                 bMissing += survivorSet.Contains(bar.Symbol) ? 0 : 1;
                 lastBar[bar.Symbol] = date;
+            }
+        }
+
+        // The part B gap check (docs/long-history.md 5.3): the open against the symbol's last part B close times the day's factor.
+        var dataGoPriceFactors = (dataGoFactors is null || dataGoFirst is null
+                ? []
+                : PriceAdjustmentFile.Read(dataGoFactors).Where(r => r.Date >= dataGoFirst.Value && r.Date <= LongHistoryRules.GateTo && r.HasPriceFactor))
+            .ToDictionary(r => (r.Symbol, r.Date), r => r.Factor);
+        var bLast = new Dictionary<string, (DateOnly Date, decimal Close)>(StringComparer.Ordinal);
+        var bGaps = new List<(string Symbol, DateOnly Date, decimal Ratio)>();
+        void CheckPartB(DateOnly date, IReadOnlyList<DailyBar> bars, Func<string, decimal?> automatic)
+        {
+            foreach (var bar in bars)
+            {
+                if (bLast.TryGetValue(bar.Symbol, out var previous))
+                {
+                    decimal factor;
+                    if (manual is not null && manual.TryGetValue((bar.Symbol, date), out var m))
+                    {
+                        Resolve(m, previous.Date, previous.Close);
+                        factor = m.Factor;
+                    }
+                    else
+                    {
+                        factor = automatic(bar.Symbol) ?? 1m;
+                    }
+
+                    if (bar.Open > 0m && previous.Close > 0m)
+                    {
+                        var ratio = bar.Open / (previous.Close * factor);
+                        if (Math.Abs(ratio - 1m) > LongHistoryRules.PriceLimitOn(date) + 0.001m)
+                        {
+                            bGaps.Add((bar.Symbol, date, ratio));
+                        }
+                    }
+                }
+
+                bLast[bar.Symbol] = (date, bar.Close);
             }
         }
 
@@ -335,11 +386,13 @@ public static class LongDailyBuild
                 unreadable += bad;
                 duplicates += dup;
                 halted += rows.Count - bars.Count;
+                var dayFactors = new Dictionary<string, decimal>(StringComparer.Ordinal);
                 foreach (var row in rows)
                 {
                     if (KrxFactor(row, date, previous) is { } factor)
                     {
                         krxFactors.Add(factor);
+                        dayFactors[factor.Symbol] = factor.Factor;
                     }
                 }
 
@@ -353,6 +406,7 @@ public static class LongDailyBuild
                 krxDays.Add(date);
                 symbolDays += bars.Count;
                 CountPartB(date, bars);
+                CheckPartB(date, bars, s => dayFactors.TryGetValue(s, out var f) ? f : null);
             }
 
             krx = new LongDailyKrx(
@@ -375,6 +429,7 @@ public static class LongDailyBuild
             File.WriteAllBytes(Path.Combine(dailyFolder, Path.GetFileName(source)), bytes);
             bHash.AppendData(bytes);
             CountPartB(date, content.Bars);
+            CheckPartB(date, content.Bars, s => dataGoPriceFactors.TryGetValue((s, date), out var f) ? f : null);
         }
 
         DateOnly? boundary = krxDays.Count > 0 ? krxDays[0] : dataGoFirst;
@@ -388,6 +443,7 @@ public static class LongDailyBuild
         var estimated = new List<PriceAdjustment>();
         var overlapCandidates = new List<PriceAdjustment>();
         var gaps = new List<(string Symbol, DateOnly Date)>();
+        var aGaps = new List<(string Symbol, DateOnly Date, decimal Ratio)>();
         var gapCount = 0;
         try
         {
@@ -409,10 +465,18 @@ public static class LongDailyBuild
 
                     if (i > 0)
                     {
-                        var basePrice = raw[i - 1].Close * byDate.GetValueOrDefault(bar.Date, 1m);
+                        var factor = byDate.GetValueOrDefault(bar.Date, 1m);
+                        if (manual is not null && manual.TryGetValue((symbol, bar.Date), out var m))
+                        {
+                            Resolve(m, raw[i - 1].Date, raw[i - 1].Close);
+                            factor = m.Factor;
+                        }
+
+                        var basePrice = raw[i - 1].Close * factor;
                         if (Math.Abs(bar.Open / basePrice - 1m) > LongHistoryRules.PriceLimitOn(bar.Date) + 0.001m)
                         {
                             gapCount++;
+                            aGaps.Add((symbol, bar.Date, bar.Open / basePrice));
                             if (gaps.Count < 20)
                             {
                                 gaps.Add((symbol, bar.Date));
@@ -470,13 +534,44 @@ public static class LongDailyBuild
             DateOnly? dataGoCut = dataGoFirst ?? (krxDays.Count > 0 ? krxDays[^1].AddDays(1) : boundary);
             var dataGoKept = dataGoRows.Where(r => dataGoCut is null || r.Date >= dataGoCut.Value).ToList();
             var table = estimated.Concat(krxFactors).Concat(dataGoKept).ToList();
+            var replaced = 0;
+            if (manual is not null)
+            {
+                var unresolved = manual.Values.Where(m => !manualRows.ContainsKey((m.Symbol, m.Date))).OrderBy(m => m.Line).ToList();
+                if (unresolved.Count > 0)
+                {
+                    throw new InvalidDataException(
+                        $"{manualFactors}: {unresolved.Count} line(s) have no bar of that symbol on that day, or no bar before it in the same part: "
+                        + string.Join(", ", unresolved.Take(20).Select(m => $"line {m.Line}")));
+                }
+
+                var dividend = table.FirstOrDefault(r => manualRows.ContainsKey((r.Symbol, r.Date)) && r.HasCashDividend);
+                if (dividend is not null)
+                {
+                    throw new InvalidDataException($"{manualFactors}: line {manual[(dividend.Symbol, dividend.Date)].Line}: the automatic row of that day has a cash dividend; a manual row does not replace it.");
+                }
+
+                replaced = table.Count(r => manualRows.ContainsKey((r.Symbol, r.Date)));
+                table = table.Where(r => !manualRows.ContainsKey((r.Symbol, r.Date))).Concat(manualRows.Values).ToList();
+            }
+
             var factorsPath = Path.Combine(outFolder, FactorsFile);
             var factorBytes = PriceAdjustmentFile.ToBytes(table);
             File.WriteAllBytes(factorsPath, factorBytes);
 
-            var overlap = CompareOverlap(
-                overlapCandidates,
-                krxFactors.Concat(dataGoKept).Where(r => survivorSet.Contains(r.Symbol) && boundary is { } b && r.Date >= b).ToList());
+            // Part B's rows are the table's from the boundary on (part A's estimated rows end the day before it).
+            var partBRows = table.Where(r => survivorSet.Contains(r.Symbol) && boundary is { } b && r.Date >= b).ToList();
+            var overlap = CompareOverlap(overlapCandidates, partBRows);
+            var lastDay = lastBar.Count == 0 ? (DateOnly?)null : lastBar.Values.Max();
+            var review = new FactorReview(
+                ReviewTossOnly(overlapCandidates, partBRows),
+                aGaps.Select(g => FactorReview.Row(FactorReview.GapTable, "A", g.Symbol, g.Date, g.Ratio)).ToList(),
+                bGaps.Select(g => FactorReview.Row(FactorReview.GapTable, "B", g.Symbol, g.Date, g.Ratio,
+                    !survivorSet.Contains(g.Symbol) && lastBar[g.Symbol] < lastDay && lastBar[g.Symbol].DayNumber - g.Date.DayNumber <= FactorReview.LastDays
+                        ? FactorReview.LastDaysOfDelisted
+                        : null)).ToList(),
+                manualRows.Count,
+                replaced);
 
             byte[]? delistingBytes = null;
             LongDailyDelisting? delistingResult = null;
@@ -484,7 +579,6 @@ public static class LongDailyBuild
             {
                 delistingBytes = delisting.ToBytes();
                 File.WriteAllBytes(Path.Combine(outFolder, DelistingList.FileName), delistingBytes);
-                var lastDay = lastBar.Count == 0 ? (DateOnly?)null : lastBar.Values.Max();
                 var ended = lastBar.Where(p => !survivorSet.Contains(p.Key) && p.Value < lastDay).ToList();
                 delistingResult = new LongDailyDelisting(
                     kindDelisted!.Count, kindRows, kindUnreadable, delisting.Events.Count,
@@ -536,12 +630,14 @@ public static class LongDailyBuild
                 Convert.ToHexString(version.GetHashAndReset()).ToLowerInvariant(),
                 segments,
                 delisting?.Events.Count,
-                krxFactors.Count);
+                krxFactors.Count,
+                manual is null ? null : manualRows.Count);
             File.WriteAllBytes(Path.Combine(outFolder, MetaFile), Utf8NoBom.GetBytes(JsonSerializer.Serialize(meta, JsonOptions) + "\n"));
 
-            var result = new LongDailyBuildResult(meta, bMissing, bSymbolDays, overlap, gaps, gapCount, krx, delistingResult);
+            var result = new LongDailyBuildResult(meta, bMissing, bSymbolDays, overlap, gaps, gapCount, krx, delistingResult, review);
             var report = Path.Combine(outFolder, ReportFile);
             Directory.CreateDirectory(Path.GetDirectoryName(report)!);
+            File.WriteAllBytes(Path.Combine(outFolder, FactorReview.File), review.ToCsv());
             File.WriteAllBytes(report, Utf8NoBom.GetBytes(Report(result, manifest, dataGoFactors is not null)));
             log($"구간 A {aDays}일 (토스, 생존 편향), 구간 B {meta.PartBDays}일 (KRX {krxDays.Count} + 공공데이터포털 {dataGoDates.Count}, 상장폐지 포함), 경계 {(boundary is null ? "없음" : boundary.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))}, 추정 계수 {estimated.Count}행{(delisting is null ? string.Empty : $", 상장폐지 목록 {delisting.Events.Count}건")}");
             return result;
@@ -638,6 +734,46 @@ public static class LongDailyBuild
         return rows;
     }
 
+    /// <summary>The common split or merge ratio nearest to <paramref name="ratio"/> and <c>|ratio ÷ it − 1|</c>.</summary>
+    public static (decimal Common, decimal Distance) NearestCommon(decimal ratio)
+    {
+        var best = CommonRatios[0];
+        var distance = decimal.MaxValue;
+        foreach (var c in CommonRatios)
+        {
+            var d = Math.Abs(ratio / c - 1m);
+            if (d < distance)
+            {
+                (best, distance) = (c, d);
+            }
+        }
+
+        return (best, distance);
+    }
+
+    /// <summary>The Toss-ratio factors of part B days that part B's table does not match (the "Toss only" of <see cref="CompareOverlap"/>), classed.</summary>
+    private static List<FactorReviewRow> ReviewTossOnly(IReadOnlyList<PriceAdjustment> estimated, IReadOnlyList<PriceAdjustment> partB)
+    {
+        var bySymbol = partB.Where(r => r.HasPriceFactor).GroupBy(r => r.Symbol, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var rows = new List<FactorReviewRow>();
+        foreach (var e in estimated)
+        {
+            var mine = bySymbol.GetValueOrDefault(e.Symbol) ?? [];
+            var sameDay = mine.FirstOrDefault(r => r.Date == e.Date);
+            if (sameDay is not null && Math.Abs(e.Factor / sameDay.Factor - 1m) <= SnapTolerance)
+            {
+                continue; // matched
+            }
+
+            var cls = sameDay is not null ? FactorReview.SameDayOtherRatio
+                : mine.Any(r => Math.Abs(r.Date.DayNumber - e.Date.DayNumber) <= FactorReview.NearDays && Math.Abs(e.Factor / r.Factor - 1m) <= SnapTolerance) ? FactorReview.NearDay
+                : null;
+            rows.Add(FactorReview.Row(FactorReview.TossOnlyTable, "B", e.Symbol, e.Date, e.Factor, cls));
+        }
+
+        return rows;
+    }
+
     private static LongDailyOverlap CompareOverlap(IReadOnlyList<PriceAdjustment> estimated, IReadOnlyList<PriceAdjustment> dataGo)
     {
         var baseRows = dataGo.Where(r => r.Kind != PriceAdjustmentKind.CashDividend).ToList();
@@ -693,15 +829,19 @@ public static class LongDailyBuild
         b.Append("구간 A 계수의 정확도는 이 대조로만 미루어 본다. 구간 B가 없으면 대조도 없다.\n\n");
         b.Append("## 그날 가격제한폭 밖의 갭 (구간 A, L5)\n\n");
         b.Append($"가격제한폭: {D(LongHistoryRules.ThirtyPercentLimitFrom)}부터 ±30%, 그 앞 ±15% (2000년 무렵 코스닥의 더 좁은 폭은 확인하지 못해 쓰지 않음). ");
-        b.Append($"시가가 (앞 종가 × 추정 계수)에서 그 폭 밖인 종목·날: **{result.GapsOverLimitCount}**. 계수가 빠졌을 수 있다.\n\n");
-        foreach (var (symbol, date) in result.GapsOverLimit)
+        b.Append($"시가가 (앞 종가 × 추정 계수)에서 그 폭 밖인 종목·날: **{result.GapsOverLimitCount}**. 계수가 빠졌을 수 있다. 종목과 날은 아래 검토 표에만 있다.\n\n");
+        if (result.Review is { } r)
         {
-            b.Append($"- {symbol} {D(date)}\n");
-        }
-
-        if (result.GapsOverLimitCount > result.GapsOverLimit.Count)
-        {
-            b.Append($"- … 외 {result.GapsOverLimitCount - result.GapsOverLimit.Count}건\n");
+            b.Append("## 계수 검토 (5.3, daily-base-search D1)\n\n");
+            b.Append($"종목코드·날·비·흔한 분할·병합 비율과의 거리·분류 추정은 `{FactorReview.File}`에만 있다. **그 파일은 연구용 PC에만 두고 이슈에 붙이지 않는다.** 여기와 이슈에는 수만 적는다.\n\n");
+            b.Append("| 표 | 수 | 분류별 |\n| --- | --- | --- |\n");
+            b.Append($"| 토스 비에만 있는 계수 (구간 B) | {r.TossOnly.Count} | {FactorReview.CountsByClass(r.TossOnly)} |\n");
+            b.Append($"| 가격제한폭 밖 갭, 구간 A | {r.GapsA.Count} | {FactorReview.CountsByClass(r.GapsA)} |\n");
+            b.Append($"| 가격제한폭 밖 갭, 구간 B (구간 B의 앞 종가 × 계수 표의 계수) | {r.GapsB.Count} | {FactorReview.CountsByClass(r.GapsB)} |\n");
+            b.Append($"| 보정 파일 (`{ManualFactorFile.Flag}`) | {(m.ManualFactorRows is null ? "주지 않음" : $"{r.ManualRows}행 (자동 계수를 바꾼 것 {r.ManualReplaced})")} | |\n\n");
+            b.Append("분류: ");
+            b.Append(string.Join("; ", FactorReview.Classes.Select(c => $"`{c}` {FactorReview.ClassName(c)}")));
+            b.Append(". 비는 토스 비 추정 계수, 갭은 시가 ÷ (앞 종가 × 그날 계수)이다.\n");
         }
 
         return b.ToString();

@@ -25,6 +25,7 @@ public static partial class BacktestCommandLine
         var kindDelisted = (options.Value("kind-delisted") ?? string.Empty)
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .ToList();
+        var manualFactors = options.Value("manual-factors");
         var outFolder = options.Required("out");
         options.RejectUnknown();
         if (!File.Exists(bundle))
@@ -47,7 +48,12 @@ public static partial class BacktestCommandLine
             throw new UsageException($"--kind-delisted 파일 '{file}'가 없습니다.");
         }
 
-        var result = LongDailyBuild.Build(bundle, dataGoDaily, dataGoFactors, outFolder, line => output.WriteLine("  " + line), krxDaily, kindDelisted);
+        if (manualFactors is not null && !File.Exists(manualFactors))
+        {
+            throw new UsageException($"--manual-factors 파일 '{manualFactors}'가 없습니다.");
+        }
+
+        var result = LongDailyBuild.Build(bundle, dataGoDaily, dataGoFactors, outFolder, line => output.WriteLine("  " + line), krxDaily, kindDelisted, manualFactors);
         output.WriteLine($"긴 일봉 폴더: {Path.GetFullPath(outFolder)} ({result.Meta.From:yyyy-MM-dd} ~ {result.Meta.To:yyyy-MM-dd})");
         foreach (var segment in result.Meta.SegmentsOrDerived())
         {
@@ -55,6 +61,18 @@ public static partial class BacktestCommandLine
         }
 
         output.WriteLine($"  보고서: {Path.Combine(outFolder, LongDailyBuild.ReportFile)}. 구간 B 대조: 맞음 {result.Overlap.Matched}, 공공데이터포털에만 {result.Overlap.OnlyDataGo}, 토스 비에만 {result.Overlap.OnlyEstimated}; 가격제한폭 밖 갭 {result.GapsOverLimitCount}.");
+        if (result.Review is { } review)
+        {
+            output.WriteLine($"  계수 검토 (수만, 종목·날은 {Path.Combine(outFolder, FactorReview.File)}: 연구용 PC에만, 이슈에 붙이지 않음):");
+            output.WriteLine($"    토스 비에만 {review.TossOnly.Count}: {FactorReview.CountsByClass(review.TossOnly)}");
+            output.WriteLine($"    갭 구간 A {review.GapsA.Count}: {FactorReview.CountsByClass(review.GapsA)}");
+            output.WriteLine($"    갭 구간 B {review.GapsB.Count}: {FactorReview.CountsByClass(review.GapsB)}");
+            if (manualFactors is not null)
+            {
+                output.WriteLine($"    보정 파일: {review.ManualRows}행 (자동 계수를 바꾼 것 {review.ManualReplaced})");
+            }
+        }
+
         return ExitOk;
     }
 
@@ -187,11 +205,14 @@ public static partial class BacktestCommandLine
                               [--datago-daily <mf-history 의 derived/daily>] [--datago-factors <factors.csv>]
                               [--krx-daily <KRX 일별매매 폴더: stk_bydd_trd/, ksq_bydd_trd/>]
                               [--kind-delisted <KIND 상장폐지현황 .xls[,.xls]>]
+                              [--manual-factors <보정 파일: symbol,date,factor,kind,note>]
                               구간 B(상장폐지 포함)는 KRX 일별매매(공공데이터포털 첫날 앞, 2010~2019)와 공공데이터포털.
                               같은 날은 공공데이터포털 > KRX > 토스. 구간 A(구간 B 첫날 앞)는 토스 일봉(지금 상장
                               종목만: 생존 편향)이고 계수는 토스 수정/원래 가격의 비로 추정합니다(estimated). KRX 날의
                               계수는 KRX 대비로 구합니다(krx). 보고서에 겹친 날 대조, 상장폐지 목록 대조와 그날
-                              가격제한폭(2015-06-15 전 ±15%) 밖의 갭 수가 나옵니다.
+                              가격제한폭(2015-06-15 전 ±15%) 밖의 갭 수가 나옵니다. 토스 비에만 있는 계수와 갭의
+                              종목·날·비·분류는 reports/factor-review.csv 에만 씁니다(연구용 PC에만). 보정 파일의
+                              계수는 계수 표에 manual 표시로 들어갑니다(long-history.md 5.3).
           gate                탐색의 1등(또는 손으로 쓴 레시피)을 관문 기간에서 빠른 판으로 한 번 잽니다.
                               --recipe <형식 3 레시피> --long-daily <폴더> --ledger <search-ledger.json>
                               --cash <원> --out <폴더> [--search-key <탐색 확인값>] [--baselines <레시피,레시피>]
