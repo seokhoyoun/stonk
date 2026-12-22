@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Stonk.Backtest.Data;
+using Stonk.Backtest.LongHistory;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
@@ -335,6 +336,13 @@ public sealed record PartResult(
     public bool MeetsGoal =>
         Days > 0 && AnnualizedReturnRate >= HoldingPeriodSummary.GoalAnnualReturn && MaxDrawdownRate <= HoldingPeriodSummary.GoalMaxDrawdown;
 
+    /// <summary>
+    /// With the delisting rule (<see cref="SearchDelistings"/>): the holdings that could not be sold to the end of the
+    /// stretch, delisted (worth 0) or halted (<see cref="BacktestResult.StuckHoldings"/>). <c>null</c> without it.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<StuckHolding>? StuckHoldings { get; init; }
+
     /// <summary>Which engine measured it: <c>minute</c>, or <c>daily</c> for the fast daily-only engine (8.3).</summary>
     public string Engine { get; init; } = "minute";
 
@@ -408,6 +416,7 @@ public sealed record PartResult(
             GapPnL = parts.GapPnL,
             IntradayPnL = parts.IntradayPnL,
             DividendNet = parts.DividendNet,
+            StuckHoldings = result.StuckHoldings,
             Engine = result.Engine
         };
     }
@@ -654,6 +663,7 @@ public sealed class RuleSearch
     private readonly PriceAdjustments? _adjustments;
     private readonly DailyBarHistory? _dailyBars;
     private readonly IChosenCandidateGate? _gate;
+    private readonly SearchDelistings? _delistings;
 
     // The planted baselines' keys and names (docs/holding-period.md 8.1); empty without the holding dimension.
     private readonly Dictionary<string, string> _baselines = new(StringComparer.Ordinal);
@@ -693,6 +703,10 @@ public sealed class RuleSearch
     /// on (docs/holding-period.md 7.3, 8.3). <c>null</c>: no daily bars, every candidate on the minute engine.
     /// </param>
     /// <param name="gate">The long-history gate (docs/long-history.md), or <c>null</c> for none yet.</param>
+    /// <param name="delistings">
+    /// With the holding dimension: the delisting rule of the liquidation value (docs/daily-base-search.md D4), made from
+    /// the whole daily folder. <c>null</c>, or no delisted symbol in it: every result, file and the resume check are as without it.
+    /// </param>
     public RuleSearch(
         IMinuteBarSource source,
         IWatchlistSource watchlist,
@@ -703,7 +717,8 @@ public sealed class RuleSearch
         TimeProvider? clock = null,
         PriceAdjustments? adjustments = null,
         DailyBarHistory? dailyBars = null,
-        IChosenCandidateGate? gate = null)
+        IChosenCandidateGate? gate = null,
+        SearchDelistings? delistings = null)
     {
         _adjustments = adjustments;
         _dailyBars = dailyBars;
@@ -717,6 +732,9 @@ public sealed class RuleSearch
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _backtest.Validate();
         _settings.Validate();
+
+        // A same-day search holds nothing over night, so only the holding dimension values a delisted holding.
+        _delistings = _settings.Holding && delistings is { Delisted.Count: > 0 } ? delistings : null;
 
         // The size of a buy comes from the risk settings, as for the worker; the search does not tune it.
         _ruleSettings = RuleSettings.FromRisk(backtest.Risk);
@@ -782,6 +800,11 @@ public sealed class RuleSearch
             Text(BlockDefinitions.DescribeHolding());
             Text(SearchBaselines.Describe(_settings.BaselineTopN));
             Text(_dailyBars is null ? "daily none" : DailyDigest(_dailyBars));
+            if (_delistings is not null)
+            {
+                // Only when some symbol is delisted, so a search without the rule keeps its state.
+                Text(_delistings.Digest());
+            }
         }
 
         Text(JsonSerializer.Serialize(_backtest));
@@ -949,6 +972,8 @@ public sealed class RuleSearch
         var dates = _source.ListDates()
             .Where(d => (_backtest.From is null || d >= _backtest.From) && (_backtest.To is null || d <= _backtest.To))
             .ToList();
+        CheckDelistings(dates);
+
         // With the holding dimension the period is cut by month, the last months held back (docs/holding-period.md 8.2, 7).
         var plan = _settings.Holding
             ? FoldPlan.PlanByMonths(dates, _settings.Folds, _settings.CheckShare, _settings.HoldoutMonths)
@@ -1214,6 +1239,31 @@ public sealed class RuleSearch
         }
 
         return outcome;
+    }
+
+    /// <summary>
+    /// The delisting rule must come from the daily bars of this search's days: it must reach the last of them (a later
+    /// delisting would be missed), and no symbol it calls delisted may have a bar after its last one.
+    /// </summary>
+    private void CheckDelistings(IReadOnlyList<DateOnly> dates)
+    {
+        if (_delistings is null || dates.Count == 0)
+        {
+            return;
+        }
+
+        if (_delistings.DataTo < dates[^1])
+        {
+            throw new InvalidOperationException(
+                $"상장폐지를 가른 일봉이 {Day(_delistings.DataTo)}에 끝나 탐색의 끝({Day(dates[^1])})보다 이릅니다. 그 뒤의 상장폐지를 놓치므로 멈춥니다. 일봉 폴더를 새로 만들거나 탐색의 끝을 앞당기십시오.");
+        }
+
+        var traded = dates.SelectMany(d => _source.ListSymbols(d).Where(s => _delistings.WorthlessOn(s, d) is not null)).Distinct(StringComparer.Ordinal).Count();
+        if (traded > 0)
+        {
+            throw new InvalidOperationException(
+                $"상장폐지로 본 종목 {traded}개가 마지막 일봉 뒤에도 시세가 있습니다. 상장폐지를 가른 일봉과 탐색의 시세가 서로 다른 자료이므로 멈춥니다.");
+        }
     }
 
     /// <summary>The samples the conditions count: holding intervals with the holding dimension (8.2, 6), closed trades without.</summary>
@@ -1607,13 +1657,13 @@ public sealed class RuleSearch
         if (_settings.Holding && _dailyBars is not null && DailyBacktest.WhyNot(rule) is null)
         {
             // Daily blocks only and a multi-day holding: the fast daily engine, on the same days (docs/holding-period.md 8.3).
-            result = await DailyBacktest.RunOnAsync(Skeleton((BlockRule)rule, source), _dailyBars, _watchlist, settings, rule, _adjustments, DailyBacktest.DefaultExtraTicks, cancellationToken)
+            result = await DailyBacktest.RunOnAsync(Skeleton((BlockRule)rule, source), _dailyBars, _watchlist, settings, rule, _adjustments, DailyBacktest.DefaultExtraTicks, _delistings, cancellationToken)
                 .ConfigureAwait(false);
             Interlocked.Increment(ref _backtestsRun);
             return (PartResult.OfLiquidation(result, from, to), false);
         }
 
-        var engine = new BacktestEngine(source, _watchlist, settings, _settings.Holding ? _dailyBars : null, _adjustments);
+        var engine = new BacktestEngine(source, _watchlist, settings, _settings.Holding ? _dailyBars : null, _adjustments, _delistings);
         var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
         if (strategy is IFlatScreen screen && !MaySignal(genome, screen, source, settings))
         {

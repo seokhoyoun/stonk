@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Stonk.Backtest.Data;
+using Stonk.Backtest.LongHistory;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
@@ -44,6 +45,7 @@ public static class DailyBacktest
         ITradingStrategy strategy,
         PriceAdjustments? adjustments = null,
         int extraTicks = DefaultExtraTicks,
+        SearchDelistings? delistings = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(daily);
@@ -56,7 +58,7 @@ public static class DailyBacktest
 
         var rule = (BlockRule)strategy;
         var source = SkeletonSource(daily, settings.Risk.MarketSession, rule.DecisionBar!.Value);
-        return await RunOnAsync(source, daily, watchlist, settings, strategy, adjustments, extraTicks, cancellationToken).ConfigureAwait(false);
+        return await RunOnAsync(source, daily, watchlist, settings, strategy, adjustments, extraTicks, delistings, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The skeleton bars of <paramref name="daily"/> for a rule deciding on the bar starting at <paramref name="decision"/>.</summary>
@@ -79,6 +81,7 @@ public static class DailyBacktest
         ITradingStrategy strategy,
         PriceAdjustments? adjustments = null,
         int extraTicks = DefaultExtraTicks,
+        SearchDelistings? delistings = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -93,7 +96,7 @@ public static class DailyBacktest
             Fills = settings.Fills with { SlippageTicks = settings.Fills.SlippageTicks + extraTicks },
             ValuationTicks = settings.EffectiveValuationTicks
         };
-        var result = await new BacktestEngine(source, watchlist, fastSettings, daily, adjustments)
+        var result = await new BacktestEngine(source, watchlist, fastSettings, daily, adjustments, delistings)
             .RunAsync(strategy, cancellationToken)
             .ConfigureAwait(false);
         return result with

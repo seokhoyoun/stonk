@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Stonk.Backtest.Data;
+using Stonk.Backtest.LongHistory;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Risk;
 using Stonk.Core.Strategies;
+using Stonk.Core.Trading;
 
 namespace Stonk.Backtest;
 
@@ -28,6 +30,7 @@ public sealed class BacktestEngine
     private readonly BacktestSettings _settings;
     private readonly DailyBarHistory? _dailyBars;
     private readonly PriceAdjustments? _adjustments;
+    private readonly SearchDelistings? _delistings;
 
     /// <param name="dailyBars">Daily bars a rule sees in its context (docs/holding-period.md H5), or <c>null</c> for none.</param>
     /// <param name="adjustments">
@@ -35,12 +38,18 @@ public sealed class BacktestEngine
     /// average price × r, fractions of a share paid out in cash), and daily bars are adjusted to each morning.
     /// <c>null</c> for none: nothing is adjusted, as before.
     /// </param>
+    /// <param name="delistings">
+    /// The search's delisting rule (docs/daily-base-search.md D4): a delisted holding's liquidation value is 0 from the
+    /// trading day after its last bar. Only the valuation reads it: the orders, cash and slots are the same without it.
+    /// <c>null</c>, or no delisted symbol in it: every value is as before.
+    /// </param>
     public BacktestEngine(
         IMinuteBarSource source,
         IWatchlistSource watchlist,
         BacktestSettings settings,
         DailyBarHistory? dailyBars = null,
-        PriceAdjustments? adjustments = null)
+        PriceAdjustments? adjustments = null,
+        SearchDelistings? delistings = null)
     {
         _source = source ?? throw new ArgumentNullException(nameof(source));
         _watchlist = watchlist ?? throw new ArgumentNullException(nameof(watchlist));
@@ -48,12 +57,13 @@ public sealed class BacktestEngine
         _settings.Validate();
         _dailyBars = dailyBars;
         _adjustments = adjustments;
+        _delistings = delistings is { Delisted.Count: > 0 } ? delistings : null;
     }
 
     public Task<BacktestResult> RunAsync(ITradingStrategy strategy, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(strategy);
-        return new Run(_source, _watchlist, _settings, strategy, _dailyBars, _adjustments).ExecuteAsync(cancellationToken);
+        return new Run(_source, _watchlist, _settings, strategy, _dailyBars, _adjustments, _delistings).ExecuteAsync(cancellationToken);
     }
 
     // Bars and timelines that only depend on the data, made once and shared by every run
@@ -191,6 +201,7 @@ public sealed class BacktestEngine
         private readonly MarketSessionConfig _session;
         private readonly DailyBarHistory? _dailyBars;
         private readonly PriceAdjustments? _adjustments;
+        private readonly SearchDelistings? _delistings;
         private readonly BasePriceBook _basePrices;
         private readonly PreviousCloseTally _previousCloses = new();
         private DateOnly? _lastRunDate;
@@ -232,8 +243,10 @@ public sealed class BacktestEngine
             BacktestSettings settings,
             ITradingStrategy strategy,
             DailyBarHistory? dailyBars,
-            PriceAdjustments? adjustments)
+            PriceAdjustments? adjustments,
+            SearchDelistings? delistings)
         {
+            _delistings = delistings;
             _dailyBars = dailyBars;
             _adjustments = adjustments;
             _basePrices = BasePriceBook.FromTable(adjustments);
@@ -289,7 +302,8 @@ public sealed class BacktestEngine
                 Dividends = _dividends.AsReadOnly(),
                 EndingReceivableDividends = _account.ReceivableDividends,
                 HoldingIntervals = _intervals.AsReadOnly(),
-                EndingHoldings = EndingHoldings()
+                EndingHoldings = EndingHoldings(),
+                StuckHoldings = StuckHoldings()
             };
         }
 
@@ -511,22 +525,61 @@ public sealed class BacktestEngine
                 WatchedSymbolsWithData: watchedWithData,
                 WatchlistOrigin: selection.Origin)
             {
-                LiquidationValue = _account.LiquidationValue(_settings.EffectiveValuationTicks),
+                LiquidationValue = _account.LiquidationValue(_settings.EffectiveValuationTicks) - DelistedValue(date),
                 GapPnL = _gapToday,
                 DividendNet = _dividendsToday
             });
         }
 
+        /// <summary>What <paramref name="position"/> adds to <see cref="SimulatedAccount.LiquidationValue"/>.</summary>
+        private decimal ValueAtLastClose(BookPosition position)
+        {
+            var last = _account.LastPriceOf(position.Symbol) ?? position.AveragePrice;
+            var amount = KrxTickSize.StepDown(last, _settings.EffectiveValuationTicks) * position.Quantity;
+            return amount - _account.Costs.Commission(amount) - _account.Costs.SellTax(amount);
+        }
+
+        /// <summary>What the holdings delisted by <paramref name="date"/> still add to the account's liquidation value (docs/daily-base-search.md D4: they are worth 0).</summary>
+        private decimal DelistedValue(DateOnly date) =>
+            _delistings is null ? 0m : _account.Positions.Where(p => _delistings.WorthlessOn(p.Symbol, date) is not null).Sum(ValueAtLastClose);
+
+        /// <summary>The holdings that could not be sold to the end: no bar on the run's last day (docs/daily-base-search.md D4).</summary>
+        private IReadOnlyList<StuckHolding>? StuckHoldings()
+        {
+            if (_delistings is null)
+            {
+                return null;
+            }
+
+            var stuck = new List<StuckHolding>();
+            foreach (var position in _account.Positions)
+            {
+                // A held symbol is read every day, so the last read is its last bar in this run.
+                var lastDay = _runDates[^1];
+                if (_lastCloseRead.TryGetValue(position.Symbol, out var read) && read.Date < lastDay)
+                {
+                    var delisting = _delistings.WorthlessOn(position.Symbol, lastDay);
+                    stuck.Add(new StuckHolding(
+                        position.Symbol,
+                        _account.Holdings.FirstOrDefault(h => h.Symbol == position.Symbol)?.BoughtOn,
+                        delisting?.LastBar ?? read.Date,
+                        delisting?.DelistedOn,
+                        delisting is not null,
+                        ValueAtLastClose(position)));
+                }
+            }
+
+            return stuck.OrderBy(s => s.LastBar).ThenBy(s => s.Symbol, StringComparer.Ordinal).ToList().AsReadOnly();
+        }
+
         /// <summary>The holdings left at the end of the run, at their liquidation value (docs/holding-period.md 8.2, 4).</summary>
         private IReadOnlyList<EndingHolding> EndingHoldings()
         {
-            var ticks = _settings.EffectiveValuationTicks;
             var ending = new List<EndingHolding>();
             foreach (var position in _account.Positions)
             {
                 var last = _account.LastPriceOf(position.Symbol) ?? position.AveragePrice;
-                var amount = KrxTickSize.StepDown(last, ticks) * position.Quantity;
-                var value = amount - _account.Costs.Commission(amount) - _account.Costs.SellTax(amount);
+                var value = _delistings?.WorthlessOn(position.Symbol, _runDates[^1]) is null ? ValueAtLastClose(position) : 0m;
                 var info = _account.Holdings.FirstOrDefault(h => h.Symbol == position.Symbol);
                 ending.Add(new EndingHolding(
                     position.Symbol,

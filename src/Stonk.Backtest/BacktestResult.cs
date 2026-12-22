@@ -207,6 +207,12 @@ public sealed record BacktestResult(
     /// <summary>The holdings left at the end, valued at their liquidation value (8.2, 4).</summary>
     public IReadOnlyList<EndingHolding> EndingHoldings { get; init; } = [];
 
+    /// <summary>
+    /// With the search's delisting rule (<see cref="LongHistory.SearchDelistings"/>): the holdings left at the end whose
+    /// symbol had no bar on the last day, the delisted ones valued at 0. <c>null</c> without the rule.
+    /// </summary>
+    public IReadOnlyList<LongHistory.StuckHolding>? StuckHoldings { get; init; }
+
     /// <summary>Which engine made the result: <c>minute</c> or <c>daily</c> (the daily-only fast engine, 7.3).</summary>
     public string Engine { get; init; } = "minute";
 }

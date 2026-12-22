@@ -242,7 +242,7 @@ public static partial class BacktestCommandLine
         if (engineChoice == "daily")
         {
             // The fast engine runs on every daily-bar day of the range (docs/holding-period.md 7.3).
-            result = await DailyBacktest.RunAsync(dailyBars!, watchlist, settings, strategy, adjustments, extraTicks, cancellationToken)
+            result = await DailyBacktest.RunAsync(dailyBars!, watchlist, settings, strategy, adjustments, extraTicks, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
         else
@@ -257,7 +257,7 @@ public static partial class BacktestCommandLine
             // The same days as the minute run, the same rule (a fresh one), the fast engine's fills.
             var fastSettings = result.Days.Count == 0 ? settings : settings with { From = result.Days[0].Date, To = result.Days[^1].Date };
             var fast = await DailyBacktest.RunAsync(
-                    dailyBars!, watchlist, fastSettings, recipe!.CreateRule(RuleSettings.FromRisk(risk)), adjustments, extraTicks, cancellationToken)
+                    dailyBars!, watchlist, fastSettings, recipe!.CreateRule(RuleSettings.FromRisk(risk)), adjustments, extraTicks, cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
             ReportWriter.WriteAll(Path.Combine(outDirectory, "fast"), fast, isFrameworkCheck: false);
             var comparison = DailyBacktest.Compare(result, fast).Describe();

@@ -30,6 +30,18 @@ public static class DelistedHoldings
     public static bool IsDelisted(string symbol, DateOnly lastBar, DelistingList? list, IReadOnlySet<string> survivors) =>
         list is null ? !survivors.Contains(symbol) : list.DelistedOnOrAfter(symbol, lastBar) is not null;
 
+    public const string RuleForSearch =
+        "일봉이 일봉 폴더의 끝 전에 끝난 종목 가운데 KIND 상장폐지 목록에 있거나, 목록에 없어도 지금 상장 목록에 없는 종목의 못 판 보유는 마지막 일봉 다음 거래일부터 0원. " +
+        "그 밖(지금 상장 중)은 거래 정지로 보고 마지막 종가";
+
+    /// <summary>
+    /// The search's rule (docs/daily-base-search.md 5절, D4) for a symbol whose bars end at <paramref name="lastBar"/>:
+    /// the gate's with KIND's list, and without a KIND record the gate's rule without a list. It can only call more
+    /// symbols delisted than the gate does.
+    /// </summary>
+    public static bool IsDelistedForSearch(string symbol, DateOnly lastBar, DelistingList? list, IReadOnlySet<string> listed) =>
+        (list is not null && IsDelisted(symbol, lastBar, list, listed)) || IsDelisted(symbol, lastBar, null, listed);
+
     /// <summary>The run's ending holdings without a bar on its last day, by <paramref name="lastBars"/> (symbols → last bar).</summary>
     public static IReadOnlyList<StuckHolding> Find(
         BacktestResult result,
