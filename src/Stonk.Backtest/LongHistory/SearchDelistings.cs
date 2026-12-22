@@ -97,7 +97,12 @@ public sealed class SearchDelistings
         // The files' own source is kept (KRX and data.go.kr days), as the gate reads them.
         return Of(
             dates,
-            date => (DailyBarFile.TryRead(store.GetPath(date)) ?? throw new InvalidDataException($"{date:yyyy-MM-dd} 일봉 파일을 읽을 수 없습니다.")).Bars.Select(b => b.Symbol),
+            date =>
+            {
+                var content = DailyBarFile.TryRead(store.GetPath(date)) ?? throw new InvalidDataException($"{date:yyyy-MM-dd} 일봉 파일을 읽을 수 없습니다.");
+                SyntheticDelisted.Refuse(content.Source, store.GetPath(date));
+                return content.Bars.Select(b => b.Symbol);
+            },
             list,
             meta.Listed.ToHashSet(StringComparer.Ordinal));
     }

@@ -193,6 +193,11 @@ public static class LongDailyBuild
                 $"'{folder}'는 탐색용 일봉 폴더입니다 ({SearchDailyJoin.MetaFile}). 관문은 탐색이 읽는 날을 읽지 않습니다. long-daily build로 만든 긴 일봉 폴더를 주십시오.");
         }
 
+        if (File.Exists(Path.Combine(folder, SyntheticDelisted.MetaFile)) || Directory.Exists(Path.Combine(folder, SyntheticDelisted.DailyFolder)))
+        {
+            throw new InvalidOperationException($"'{folder}'에 가상 일봉이 있습니다. 가상 일봉은 긴 일봉 폴더와 다른 폴더에 두고 gate --synthetic 으로 주십시오.");
+        }
+
         var path = Path.Combine(folder, MetaFile);
         if (!File.Exists(path))
         {
@@ -265,6 +270,7 @@ public static class LongDailyBuild
 
         var tossFolder = Path.Combine(outFolder, TossFolder);
         var manifest = DailyHistoryBundle.Extract(tossBundle, tossFolder);
+        SyntheticDelisted.Refuse(manifest.Source, tossBundle);
         string tossSha;
         using (var stream = File.OpenRead(tossBundle))
         {

@@ -40,6 +40,11 @@ public sealed class DailyBarSources
             throw new FormatException($"{path}: the file says date={content.Date:yyyy-MM-dd}, but its folder is {date:yyyy-MM-dd}.");
         }
 
+        if (content is not null)
+        {
+            LongHistory.SyntheticDelisted.Refuse(content.Source, path);
+        }
+
         return content;
     }
 
