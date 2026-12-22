@@ -13,9 +13,14 @@ public static partial class BacktestCommandLine
 {
     private static int LongDaily(string? command, Options options, TextWriter output)
     {
+        if (command == "join")
+        {
+            return LongDailyJoin(options, output);
+        }
+
         if (command != "build")
         {
-            throw new UsageException($"long-daily 다음에는 build 또는 survivorship 이 옵니다 (받은 값 '{command}').");
+            throw new UsageException($"long-daily 다음에는 build, join, survivorship 가운데 하나가 옵니다 (받은 값 '{command}').");
         }
 
         var bundle = options.Required("toss-bundle");
@@ -73,6 +78,44 @@ public static partial class BacktestCommandLine
             }
         }
 
+        return ExitOk;
+    }
+
+    /// <summary><c>long-daily join</c>: the search's daily folder (docs/daily-base-search.md D2). Counts only on the console.</summary>
+    private static int LongDailyJoin(Options options, TextWriter output)
+    {
+        var longDaily = options.Required("long-daily");
+        var daily = options.Required("datago-daily");
+        var factors = options.Required("datago-factors");
+        var outFolder = options.Required("out");
+        options.RejectUnknown();
+        if (!Directory.Exists(longDaily))
+        {
+            throw new UsageException($"--long-daily 폴더 '{longDaily}'가 없습니다 (long-daily build 로 만듭니다).");
+        }
+
+        if (!Directory.Exists(daily))
+        {
+            throw new UsageException($"--datago-daily 폴더 '{daily}'가 없습니다.");
+        }
+
+        if (!File.Exists(factors))
+        {
+            throw new UsageException($"--datago-factors 파일 '{factors}'가 없습니다.");
+        }
+
+        var result = SearchDailyJoin.Join(longDaily, daily, factors, outFolder, line => output.WriteLine("  " + line));
+        output.WriteLine($"탐색용 일봉 폴더: {Path.GetFullPath(outFolder)}");
+        foreach (var segment in result.Meta.Segments)
+        {
+            output.WriteLine($"  {segment.Input} {segment.Source}: {segment.From:yyyy-MM-dd} ~ {segment.To:yyyy-MM-dd} ({segment.Days}일)");
+        }
+
+        var (bars, rows, seam) = (result.Bars, result.Factors, result.Seam);
+        output.WriteLine($"  겹친 날 {bars.Days}일: 같음 {bars.Same}, 종가 다름 {bars.OtherClose}, 다른 값 다름 {bars.OtherFields}, 긴 일봉 폴더에만 {bars.OnlyLong}, 지금의 일봉에만 {bars.OnlyNow}.");
+        output.WriteLine($"  겹친 계수: 같음(한 번만 씀) {rows.Same}, 보정 행 {rows.ManualKept}, 긴 일봉 폴더에만 {rows.OnlyLongBeforeNow}, 쓰지 않은 지금 표의 행 {rows.NowOnKrxDays}.");
+        output.WriteLine($"  경계 {SearchDailyJoin.SeamLast:yyyy-MM-dd}/{SearchDailyJoin.SeamNext:yyyy-MM-dd}: 이어진 종목 {seam.BothDays} (쉬었다 이어진 {seam.AfterPause}), 경계를 넘는 계수 {seam.FactorRows} (앞 종가 같음 {seam.FactorCloseSame}, 확인 못 함 {seam.FactorCloseUnknown}), 가격제한폭 밖 {seam.Gaps.Count}.");
+        output.WriteLine($"  보고서: {Path.Combine(outFolder, SearchDailyJoin.ReportFile)} (수만). 종목·날은 {Path.Combine(outFolder, SearchDailyJoin.SeamReviewFile)}: 연구용 PC에만, 이슈에 붙이지 않음.");
         return ExitOk;
     }
 
@@ -213,6 +256,13 @@ public static partial class BacktestCommandLine
                               가격제한폭(2015-06-15 전 ±15%) 밖의 갭 수가 나옵니다. 토스 비에만 있는 계수와 갭의
                               종목·날·비·분류는 reports/factor-review.csv 에만 씁니다(연구용 PC에만). 보정 파일의
                               계수는 계수 표에 manual 표시로 들어갑니다(long-history.md 5.3).
+          long-daily join     탐색용 일봉 폴더 (daily-base-search.md D2): 긴 일봉 폴더의 구간 B(2010-01-04 ~ 2022-11-22)와
+                              지금의 공공데이터포털 일봉(2022-11-23부터)을 한 폴더와 계수 표 하나로 잇습니다.
+                              --long-daily <긴 일봉 폴더> --datago-daily <mf-history 의 derived/daily>
+                              --datago-factors <배당이 든 factors.csv (v2)> --out <새 폴더>
+                              구간 A(2000~2009)는 넣지 않고, 관문은 이 폴더를 거절합니다. 겹친 날의 대조와 경계 검사가
+                              보고서에 나옵니다. 입력이 모자라거나 서로 다르면 까닭을 적고 폴더를 만들지 않으며,
+                              종목과 날은 <out>.problems.csv 에 씁니다(연구용 PC에만).
           gate                탐색의 1등(또는 손으로 쓴 레시피)을 관문 기간에서 빠른 판으로 한 번 잽니다.
                               --recipe <형식 3 레시피> --long-daily <폴더> --ledger <search-ledger.json>
                               --cash <원> --out <폴더> [--search-key <탐색 확인값>] [--baselines <레시피,레시피>]
