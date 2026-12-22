@@ -187,6 +187,12 @@ public static class LongDailyBuild
 
     public static LongDailyMeta ReadMeta(string folder)
     {
+        if (SearchDailyJoin.IsSearchFolder(folder))
+        {
+            throw new InvalidOperationException(
+                $"'{folder}'는 탐색용 일봉 폴더입니다 ({SearchDailyJoin.MetaFile}). 관문은 탐색이 읽는 날을 읽지 않습니다. long-daily build로 만든 긴 일봉 폴더를 주십시오.");
+        }
+
         var path = Path.Combine(folder, MetaFile);
         if (!File.Exists(path))
         {
@@ -587,14 +593,7 @@ public static class LongDailyBuild
                     ended.Count(p => delisting.DelistedOnOrAfter(p.Key, p.Value) is not null));
             }
 
-            using var version = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            version.AppendData(Encoding.ASCII.GetBytes(tossSha));
-            version.AppendData(bHash.GetHashAndReset());
-            version.AppendData(SHA256.HashData(factorBytes));
-            if (delistingBytes is not null)
-            {
-                version.AppendData(SHA256.HashData(delistingBytes));
-            }
+            var dataVersion = ComputeDataVersion(tossSha, bHash.GetHashAndReset(), factorBytes, delistingBytes);
 
             var allDays = aStore.ListDates();
             var segments = new List<LongDailySegment>();
@@ -627,7 +626,7 @@ public static class LongDailyBuild
                 survivors,
                 estimated.Count,
                 dataGoKept.Count,
-                Convert.ToHexString(version.GetHashAndReset()).ToLowerInvariant(),
+                dataVersion,
                 segments,
                 delisting?.Events.Count,
                 krxFactors.Count,
@@ -651,6 +650,21 @@ public static class LongDailyBuild
 
             Directory.Delete(temporary, recursive: true);
         }
+    }
+
+    /// <summary>The folder's <see cref="LongDailyMeta.DataVersion"/>: <paramref name="partB"/> is the SHA-256 over the part B day files, oldest first.</summary>
+    internal static string ComputeDataVersion(string tossSha, byte[] partB, byte[] factors, byte[]? delisting)
+    {
+        using var version = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        version.AppendData(Encoding.ASCII.GetBytes(tossSha));
+        version.AppendData(partB);
+        version.AppendData(SHA256.HashData(factors));
+        if (delisting is not null)
+        {
+            version.AppendData(SHA256.HashData(delisting));
+        }
+
+        return Convert.ToHexString(version.GetHashAndReset()).ToLowerInvariant();
     }
 
     /// <summary>
