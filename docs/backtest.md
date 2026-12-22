@@ -171,7 +171,7 @@ Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken ct);
 - 프로그램이 장중에 다시 시작하면 그날 장 시작부터의 봉을 다시 받아 채웁니다. 규칙은 다시 시작하기 전과 같은 `Bars`를 받습니다.
 - 워커에 연결된 전략은 레시피를 읽는 `RecipeStrategy`입니다 ([docs/recipes.md](recipes.md)). 자리 표시 전략 `NoOpIntradayStrategy`는 항상 `null`을 돌려줍니다. 시험 `ThePlaceholderStrategy_StillNeverSignals_SoNoOrderIsPlaced`가 한 시간치 주기를 돌려 주문도 신호 기록도 없음을 확인합니다.
 - 같은 봉을 넣으면 실전과 검증이 규칙에 같은 입력을 줍니다 (시험 `TheLiveLoopAndTheBacktest_GiveARuleTheSameInput_ForTheSameBars`: 종목, 시각, 봉들, 당일 요약, 지어낸 분할 날의 전일 종가 = 기준가).
-- 검증 보고서(`summary.txt`의 "가정", `summary.json`)에 전일 종가가 기준가였던 종목·일, **기준가를 모른 종목·일**, 그중 ±30% 밖이라 전일 종가를 주지 않은 종목·일의 수가 나옵니다.
+- 검증 보고서(`summary.txt`의 "가정", `summary.json`)에 전일 종가가 기준가였던 종목·일, **기준가를 모른 종목·일**, 그중 그날 가격제한폭(±30%, 2015-06-15 전 ±15%) 밖이라 전일 종가를 주지 않은 종목·일의 수가 나옵니다.
 
 ### 실전과 검증이 그래도 다른 곳
 
