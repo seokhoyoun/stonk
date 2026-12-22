@@ -216,7 +216,7 @@ public sealed class PreviousCloseBasePriceTests : IDisposable
         Assert.Equal((0, 1, 1), (summary.PreviousCloseBasePriceDays, summary.PreviousCloseUnknownBaseDays, summary.PreviousCloseWithheldDays));
 
         var text = ReportWriter.FormatSummary(result, summary, isFrameworkCheck: false);
-        Assert.Contains("전일 종가: 기준가 0종목·일, 기준가를 모른 날 1종목·일 (그중 시가가 앞 종가에서 ±30% 밖이라 전일 종가를 주지 않은 날 1)", text, StringComparison.Ordinal);
+        Assert.Contains("전일 종가: 기준가 0종목·일, 기준가를 모른 날 1종목·일 (그중 시가가 앞 종가에서 그날 가격제한폭(±30%, 2015-06-15 전 ±15%) 밖이라 전일 종가를 주지 않은 날 1)", text, StringComparison.Ordinal);
         Assert.Contains("\"previousCloseUnknownBaseDays\": 1", ReportWriter.FormatJson(result, summary, isFrameworkCheck: false), StringComparison.Ordinal);
     }
 

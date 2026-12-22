@@ -789,6 +789,12 @@ public sealed class RuleSearch
 
         // How the previous close is worked out (H4), and the factor table it reads, if any.
         Text(BasePriceBook.Revision);
+        if (_source.ListDates().Any(d => d < LongHistory.LongHistoryRules.ThirtyPercentLimitFrom))
+        {
+            // The ±15% band before 2015-06-15 (D3): only a search reaching those days depends on it.
+            Text(DatedGuardBand.Revision);
+        }
+
         Text(_adjustments is null ? "adjustments none" : PriceAdjustmentDigest(_adjustments));
 
         Span<byte> buffer = stackalloc byte[8 + 5 * 16 + 8];

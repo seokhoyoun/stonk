@@ -331,11 +331,12 @@ public sealed class BacktestEngine
                     continue;
                 }
 
-                // The base price when the table knows the day, else the last close; withheld when the day opened more
-                // than 30% away from an unchecked last close (docs/holding-period.md 5.4, 5.5). The live worker works
-                // it out the same way (RecordedPreviousCloseProvider, StrategyContextFactory.SummarizeBars). No rule is
-                // asked before the first bar closes, so knowing its open here sees nothing early.
-                var (value, basis) = _basePrices.Answer(symbol, date, previousDate, previousClose).ForOpen(bars[0].Open);
+                // The base price when the table knows the day, else the last close; withheld when the day opened beyond
+                // the day's price limit from an unchecked last close (±30%, ±15% before 2015-06-15; docs/holding-period.md
+                // 5.4, 5.5, docs/daily-base-search.md D3). From 2015-06-15 on the live worker works it out the same way
+                // (RecordedPreviousCloseProvider, StrategyContextFactory.SummarizeBars). No rule is asked before the
+                // first bar closes, so knowing its open here sees nothing early.
+                var (value, basis) = DatedGuardBand.ForOpen(_basePrices.Answer(symbol, date, previousDate, previousClose), date, bars[0].Open);
                 _previousCloses.Add(basis);
                 dayBars[symbol] = bars;
                 sessions[symbol] = new SessionAccumulator(bars.Count) { PreviousClose = value, PreviousCloseBasis = basis };

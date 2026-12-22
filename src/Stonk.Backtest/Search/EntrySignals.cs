@@ -88,7 +88,7 @@ public static class EntrySignals
                 }
 
                 var lastClose = previousDate is null ? null : LastClose(source, previousDate.Value, symbol);
-                var previousClose = basePrices.Answer(symbol, date, previousDate, lastClose).ForOpen(bars[0].Open).Value;
+                var previousClose = DatedGuardBand.ForOpen(basePrices.Answer(symbol, date, previousDate, lastClose), date, bars[0].Open).Value;
                 prefix.Reset(bars);
                 for (var i = 0; i < bars.Count; i++)
                 {
