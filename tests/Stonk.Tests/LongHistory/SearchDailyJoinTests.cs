@@ -486,4 +486,29 @@ public sealed class SearchDailyJoinTests(SearchDailyJoinTests.Market market) : I
         Assert.Throws<InvalidDataException>(() => SearchDailyJoin.Join(market.Long, market.Daily, market.Factors, Out));
         Assert.True(File.Exists(Path.Combine(Out, "mine.txt")));
     }
+
+    // ---- the search's delisting rule from the folder (D4) ----
+
+    [Fact]
+    public void TheDelistingRule_TakesTheLastBarsOfTheWholeFolder_AndTheListedSymbolsOfItsMeta()
+    {
+        var rule = SearchDelistings.FromSearchFolder(market.Joined.Folder);
+
+        // No KIND list: the only symbol not listed today is delisted without a record. The one halted for two weeks trades again.
+        Assert.Equal(End, rule.DataTo);
+        Assert.Equal(new SearchDelisting(Delisted, new DateOnly(2015, 6, 29), null), Assert.Single(rule.Delisted));
+
+        // With a list the record's date is there too.
+        var folder = Copy(market.Joined.Folder, Out);
+        File.WriteAllBytes(Path.Combine(folder, DelistingList.FileName), new DelistingList([new DelistingEvent(Delisted, new DateOnly(2015, 7, 1))]).ToBytes());
+        Assert.Equal(new DateOnly(2015, 7, 1), Assert.Single(SearchDelistings.FromSearchFolder(folder).Delisted).DelistedOn);
+    }
+
+    [Fact]
+    public void AFolderMissingItsLastDay_IsRefused_NotReadAsAnEarlierEnd()
+    {
+        var folder = Copy(market.Joined.Folder, Out);
+        File.Delete(new DailyBarStore(Path.Combine(folder, "daily"), DailyBarFile.SourceDataGoKr).GetPath(End));
+        Assert.Throws<InvalidDataException>(() => SearchDelistings.FromSearchFolder(folder));
+    }
 }

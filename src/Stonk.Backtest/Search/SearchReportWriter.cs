@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Stonk.Backtest.LongHistory;
 using Stonk.Core.Rules;
 using Stonk.Core.Rules.Blocks;
 
@@ -62,7 +63,10 @@ public static class SearchReportWriter
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
 
-    /// <summary>Writes the three files and returns the report text.</summary>
+    /// <summary>
+    /// Writes the files and returns the report text for the console: the report file's, but of the holdings that could
+    /// not be sold only the counts (their codes and dates stay in the file, docs/daily-base-search.md D4).
+    /// </summary>
     public static string WriteAll(string directory, SearchOutcome outcome, RecipeStamp stamp)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
@@ -78,12 +82,11 @@ public static class SearchReportWriter
             throw new InvalidOperationException($"The search made a recipe RecipeFile refuses: {check.Problem}");
         }
 
-        var report = FormatReport(outcome, stamp);
-        File.WriteAllText(Path.Combine(directory, ReportFile), report, Utf8NoBom);
+        File.WriteAllText(Path.Combine(directory, ReportFile), FormatReport(outcome, stamp, listStuckHoldings: true), Utf8NoBom);
         File.WriteAllText(Path.Combine(directory, RankingFile), FormatRanking(outcome), Utf8NoBom);
         File.WriteAllBytes(Path.Combine(directory, RecipeFileName), recipe);
         File.WriteAllText(Path.Combine(directory, DailyFile), FormatDaily(outcome), Utf8NoBom);
-        return report;
+        return FormatReport(outcome, stamp);
     }
 
     /// <summary>Why a chosen block combination is not written when the search was told to write format 1 only.</summary>
@@ -641,7 +644,11 @@ public static class SearchReportWriter
         return csv.ToString();
     }
 
-    public static string FormatReport(SearchOutcome outcome, RecipeStamp stamp)
+    /// <param name="listStuckHoldings">
+    /// Whether to list the top candidate's holdings that could not be sold, with codes and dates: only for the report
+    /// file on the research PC. Otherwise only their counts are written.
+    /// </param>
+    public static string FormatReport(SearchOutcome outcome, RecipeStamp stamp, bool listStuckHoldings = false)
     {
         var b = new StringBuilder();
         b.AppendLine("규칙 탐색 결과");
@@ -747,6 +754,7 @@ public static class SearchReportWriter
             b.AppendLine();
         }
 
+        AppendStuckHoldings(b, outcome, listStuckHoldings);
         AppendCriteria(b, outcome);
         if (outcome.Settings.Holding)
         {
@@ -973,6 +981,50 @@ public static class SearchReportWriter
             ? Inv($", 보유 구간 {part.HoldingIntervals}개(끝난 {part.HoldingIntervals - part.OpenIntervals}개·보유 중 {part.OpenIntervals}개; 최소 수는 보유 구간으로 셈)·종목 {part.HeldSymbols}개·보유한 날 {part.HeldDays}일, {(part.Engine == "daily" ? "빠른 판" : "분봉 엔진")}")
             : "";
 
+    /// <summary>
+    /// The top candidate's holdings that could not be sold to the end of the check part and of the held-back stretch
+    /// (docs/daily-base-search.md D4). Nothing without the delisting rule.
+    /// </summary>
+    private static void AppendStuckHoldings(StringBuilder b, SearchOutcome outcome, bool list)
+    {
+        if (outcome.Ranked.FirstOrDefault()?.Check is not { StuckHoldings: not null } check)
+        {
+            return;
+        }
+
+        b.AppendLine("1등의 끝까지 못 판 보유 (기간 마지막 날에 일봉이 없는 보유. docs/daily-base-search.md 5절):");
+        b.AppendLine($"  규칙: {DelistedHoldings.RuleForSearch}. 매매 판단은 이것을 모르고, 묶인 돈과 보유 자리는 그대로 찹니다.");
+        foreach (var (name, part) in new[] { ("확인 기간", check), ("남겨 둔 기간", outcome.Holdout) })
+        {
+            if (part?.StuckHoldings is not { } stuck)
+            {
+                continue;
+            }
+
+            var (kind, noKind, halted) = CountStuck(stuck);
+            b.AppendLine(Inv($"  {name}: {stuck.Count}개 = 상장폐지 0원 {kind + noKind}개 (KIND 기록 있음 {kind}개, KIND 기록 없음 {noKind}개) + 거래 정지 {halted}개"));
+            if (!list || stuck.Count == 0)
+            {
+                continue;
+            }
+
+            b.AppendLine("    종목코드 | 구분 | 산 날 | 마지막 일봉 | KIND 폐지일 | 마지막 종가로 본 값");
+            foreach (var s in stuck)
+            {
+                var what = !s.Delisted ? "거래 정지 (마지막 종가)" : s.DelistedOn is null ? "상장폐지 0원 (KIND 기록 없음)" : "상장폐지 0원";
+                b.AppendLine(Inv(
+                    $"    {s.Symbol} | {what} | {(s.BoughtOn is { } bought ? Day(bought) : "-")} | {Day(s.LastBar)} | {(s.DelistedOn is { } on ? Day(on) : "-")} | {s.LiquidationValue:#,0}원"));
+            }
+
+            b.AppendLine("    이 표는 연구용 PC에만 둡니다.");
+        }
+
+        b.AppendLine();
+    }
+
+    private static (int Kind, int NoKind, int Halted) CountStuck(IReadOnlyList<StuckHolding> stuck) =>
+        (stuck.Count(s => s.Delisted && s.DelistedOn is not null), stuck.Count(s => s.Delisted && s.DelistedOn is null), stuck.Count(s => !s.Delisted));
+
     /// <summary>The planted baselines next to the ranking (docs/holding-period.md 8.1, decision 15).</summary>
     private static void AppendBaselines(StringBuilder b, SearchOutcome outcome)
     {
@@ -1073,6 +1125,16 @@ public static class SearchReportWriter
             json.WriteNumber("dividendNet", Math.Round(part.DividendNet, 0));
             json.WriteNumber("annualizedReturnRate", Math.Round(part.AnnualizedReturnRate, 6));
             json.WriteBoolean("meetsGoal", part.MeetsGoal);
+            if (part.StuckHoldings is { } stuck)
+            {
+                // Counts only: the ranking and the recipe leave the research PC, the codes do not.
+                var (kind, noKind, halted) = CountStuck(stuck);
+                json.WriteStartObject("stuckHoldings");
+                json.WriteNumber("delistedWithKindRecord", kind);
+                json.WriteNumber("delistedWithoutKindRecord", noKind);
+                json.WriteNumber("halted", halted);
+                json.WriteEndObject();
+            }
         }
 
         json.WriteEndObject();
