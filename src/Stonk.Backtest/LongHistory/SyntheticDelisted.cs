@@ -217,6 +217,11 @@ public static class SyntheticDelisted
         ArgumentException.ThrowIfNullOrWhiteSpace(dataGoDaily);
         ArgumentException.ThrowIfNullOrWhiteSpace(dataGoFactors);
         ArgumentException.ThrowIfNullOrWhiteSpace(outFolder);
+        if (kindDelisted.Count == 0)
+        {
+            throw Stop("KIND 상장폐지현황 파일이 하나 이상 필요합니다.");
+        }
+
         log ??= _ => { };
         foreach (var input in new[] { longDailyFolder, dataGoDaily })
         {

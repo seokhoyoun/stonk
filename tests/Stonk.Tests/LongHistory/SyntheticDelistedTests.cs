@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Stonk.Backtest;
 using Stonk.Backtest.Cli;
+using Stonk.Backtest.Data;
 using Stonk.Backtest.LongHistory;
 using Stonk.Backtest.Search;
 using Stonk.Core.MarketData;
@@ -503,6 +504,45 @@ public sealed class SyntheticDelistedTests(SyntheticDelistedTests.Market market)
         }
 
         Assert.DoesNotContain("가상", await File.ReadAllTextAsync(Path.Combine(_root, "plain", LongHistoryGate.ReportFile), Ct), StringComparison.Ordinal);
+        Assert.DoesNotContain("+synthetic.", await File.ReadAllTextAsync(Ledger, Ct), StringComparison.Ordinal);
+
+        // Repeat without --synthetic (AlreadyRead) and a fresh run on a second ledger write identical bytes.
+        await Gate("plain-repeat", null);
+        var ledger2 = Path.Combine(_root, "ledger-2.json");
+        await LongHistoryGate.RunAsync(
+            Candidate(), [], market.Long, TrialLedger.Open(ledger2), "search-1", Settings(), new AllDataSymbolsWatchlist(),
+            Path.Combine(_root, "plain-again"), cancellationToken: Ct);
+        await LongHistoryGate.RunAsync(
+            Candidate(), [], market.Long, TrialLedger.Open(ledger2), "search-1", Settings(), new AllDataSymbolsWatchlist(),
+            Path.Combine(_root, "plain-repeat-again"), cancellationToken: Ct);
+        Assert.Equal(Hashes(Path.Combine(_root, "plain")), Hashes(Path.Combine(_root, "plain-again")));
+        Assert.Equal(Hashes(Path.Combine(_root, "plain-repeat")), Hashes(Path.Combine(_root, "plain-repeat-again")));
+        Assert.Equal(await File.ReadAllBytesAsync(Ledger, Ct), await File.ReadAllBytesAsync(ledger2, Ct));
+
+        // Survivorship without synthetic bars is likewise unaffected and byte-identical across runs.
+        await LongDailySurvivorship.RunAsync([Candidate()], market.Long, Settings(), new AllDataSymbolsWatchlist(), Path.Combine(_root, "surv-1"), Ct);
+        await LongDailySurvivorship.RunAsync([Candidate()], market.Long, Settings(), new AllDataSymbolsWatchlist(), Path.Combine(_root, "surv-2"), Ct);
+        Assert.Equal(Hashes(Path.Combine(_root, "surv-1")), Hashes(Path.Combine(_root, "surv-2")));
+        Assert.DoesNotContain("가상", await File.ReadAllTextAsync(Path.Combine(_root, "surv-1", LongDailySurvivorship.ReportFile), Ct), StringComparison.Ordinal);
+
+        // Pin the normalized outputs (dataVersion and line endings normalized so OS differences do not matter).
+        var longVersion = LongDailyBuild.ReadMeta(market.Long).DataVersion;
+        var combined = string.Join('\n',
+            new[]
+            {
+                Path.Combine(_root, "plain", LongHistoryGate.JsonFile),
+                Path.Combine(_root, "plain", LongHistoryGate.ReportFile),
+                Path.Combine(_root, "plain-repeat", LongHistoryGate.JsonFile),
+                Path.Combine(_root, "plain-repeat", LongHistoryGate.ReportFile),
+                Ledger,
+                Path.Combine(_root, "surv-1", LongDailySurvivorship.JsonFile),
+                Path.Combine(_root, "surv-1", LongDailySurvivorship.ReportFile)
+            }.Select(p => File.ReadAllText(p, Encoding.UTF8)
+                .ReplaceLineEndings("\n")
+                .Replace(longVersion, "<DATA_VERSION>", StringComparison.Ordinal)
+                .Replace(longVersion[..12], "<DATA_VER12>", StringComparison.Ordinal)));
+        Assert.Equal("1d5e43ebfd711498a4f3d870552cf23800f1529caed5ce75d308985395849f8f", Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(combined))));
+
         File.Delete(Ledger);
         await Gate("one", market.Synthetic);
         File.Delete(Ledger);
@@ -577,6 +617,118 @@ public sealed class SyntheticDelistedTests(SyntheticDelistedTests.Market market)
         var server = new DailyBarStore(Path.Combine(market.Synthetic, SyntheticDelisted.DailyFolder), DailyBarFile.SourceDataGoKr);
         Assert.Throws<FormatException>(() => server.TryRead(server.ListDates()[0]));
         Assert.Throws<FormatException>(() => SyntheticDelisted.Build(market.Long, [market.Kind], Path.GetDirectoryName(bDay)!, market.Factors, Path.Combine(_root, "from-synthetic")));
+
+        // As the server's Toss daily file in a minute-bar folder.
+        var tossDay = server.ListDates()[0];
+        var minuteRoot = Path.Combine(_root, "minute-data");
+        var tossTarget = DailyBarSources.TossPath(minuteRoot, tossDay);
+        Directory.CreateDirectory(Path.GetDirectoryName(tossTarget)!);
+        File.Copy(Path.Combine(market.Synthetic, SyntheticDelisted.DailyFolder, $"{tossDay:yyyy-MM-dd}.csv"), tossTarget);
+        Assert.Throws<InvalidDataException>(() => new DailyBarSources(minuteRoot, null).Toss(tossDay));
+
+        // In a search daily folder read by SearchDelistings.FromSearchFolder.
+        var searchFolder = Path.Combine(_root, "search-synthetic");
+        var searchDay = new DateOnly(2020, 1, 2);
+        new DailyBarStore(Path.Combine(searchFolder, LongDailyBuild.DailyFolder), SyntheticDelisted.Source)
+            .Write(searchDay, [Bar(Survivors[0], searchDay, 10_000m)]);
+        var searchMeta = new SearchDailyMeta(
+            SearchDailyJoin.FormatName, SearchDailyJoin.FormatVersion, searchDay, searchDay, searchDay, 1,
+            [new SearchDailySegment(SearchDailyJoin.InputNow, DailyBarFile.SourceDataGoKr, searchDay, searchDay, 1)],
+            0, 0, 0, null, searchDay, Survivors, null, "long-v", "data-v");
+        await File.WriteAllTextAsync(
+            Path.Combine(searchFolder, SearchDailyJoin.MetaFile),
+            JsonSerializer.Serialize(searchMeta, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }),
+            Ct);
+        Assert.Throws<InvalidDataException>(() => SearchDelistings.FromSearchFolder(searchFolder));
+    }
+
+    [Fact]
+    public async Task WhenNoSyntheticSymbolIsBought_BothMeasurementsMatch_AndTheReportWarns()
+    {
+        var report = await Gate("no-synthetic-buys", market.Synthetic, watchlist: new FixedWatchlist(Survivors));
+        var s = report.Synthetic!;
+
+        Assert.True(report.Passed);
+        Assert.Equal(LongHistoryGate.VerdictPassWithBias, report.Verdict);
+        Assert.Equal((true, true, 0, 0), (s.ListedOnlyPassed, s.Passed, s.IntervalsOfSynthetic, s.StuckSynthetic));
+        Assert.Equal((0m, 0m, 0m, 0), (s.TotalDifference, s.AnnualizedDifference, s.DrawdownDifference, s.IntervalsDifference));
+        Assert.Equal(report.Whole, s.Whole with { Source = report.Whole!.Source });
+        Assert.Contains("후보가 가상 종목을 한 번도 사지 않았다", await File.ReadAllTextAsync(Path.Combine(_root, "no-synthetic-buys", LongHistoryGate.ReportFile), Ct), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RepeatingTheSameSyntheticGate_UsesTheLedgersVerdict_WithoutReadingAgain()
+    {
+        var first = await Gate("syn-first", market.Synthetic);
+        var second = await LongHistoryGate.RunAsync(
+            Candidate(), [], market.Long, TrialLedger.Open(Ledger), "search-1", Settings(), new AllDataSymbolsWatchlist(),
+            Path.Combine(_root, "syn-second"), (_, _) => throw new InvalidOperationException("must not read"), Ct, market.Synthetic);
+
+        Assert.Equal((true, first.Passed, first.Verdict, first.GateReads), (second.AlreadyRead, second.Passed, second.Verdict, second.GateReads));
+    }
+
+    [Fact]
+    public void ADelistingDuringTheYearEndClosureBetweenPartAAndPartB_BelongsToPartA_AndEndsOnItsLastDay()
+    {
+        var root = Path.Combine(_root, "year-end");
+        var toss = Path.Combine(root, "toss");
+        var partB = new DailyBarStore(Path.Combine(root, "part-b"), DailyBarFile.SourceDataGoKr);
+        var aDays = Weekdays(new DateOnly(2009, 1, 2), new DateOnly(2009, 12, 30));
+        var bDays = Weekdays(new DateOnly(2010, 1, 4), new DateOnly(2010, 2, 26));
+        var all = aDays.Concat(bDays).ToList();
+        for (var s = 0; s < Survivors.Length; s++)
+        {
+            var bars = all.Select((d, i) => Bar(Survivors[s], d, Math.Round(50_000m * (1 + 0.1m * s) * Rise(i), 0))).ToList();
+            DailyHistoryFile.Write(Path.Combine(toss, "raw", Survivors[s] + ".csv"), Survivors[s], false, "toss-daily", bars);
+            DailyHistoryFile.Write(Path.Combine(toss, "adjusted", Survivors[s] + ".csv"), Survivors[s], true, "toss-daily", bars);
+            foreach (var bar in bars.Where(b => b.Date >= bDays[0]))
+            {
+                partB.Merge([bar]);
+            }
+        }
+
+        var bundle = Path.Combine(root, "toss.tar.gz");
+        DailyHistoryBundle.Pack(toss, Survivors, new HashSet<string>(), all[0], all[^1], "toss-daily", bundle);
+        var longFolder = Path.Combine(root, "long");
+        LongDailyBuild.Build(bundle, partB.RootDirectory, null, longFolder);
+
+        var kind = Path.Combine(root, "kind.xls");
+        const string yearEndCode = "199900";
+        File.WriteAllBytes(kind, KindHtml(
+        [
+            (Plain, "가짜둘", "2020-12-31", "감사의견 거절"),
+            (yearEndCode, "가짜연말", "2009-12-31", "최종부도")
+        ]));
+
+        var outFolder = Path.Combine(root, "synthetic");
+        var meta = SyntheticDelisted.Build(longFolder, [kind], market.Daily, market.Factors, outFolder);
+
+        Assert.Equal((1, 1), (meta.Symbols, meta.FailedAfterPartA)); // only Plain (2020) is after part A, not 2009-12-31
+        var barsMade = SyntheticBars(outFolder, yearEndCode);
+        Assert.Equal(new DateOnly(2009, 12, 30), barsMade[^1].Date);
+        var loaded = SyntheticDelisted.Load(outFolder, LongDailyBuild.ReadMeta(longFolder));
+        Assert.Equal(new DateOnly(2009, 12, 30), loaded.LastBars[yearEndCode]);
+    }
+
+    [Fact]
+    public async Task EmptyKindListAndMissingSyntheticFolder_ReturnUsageError()
+    {
+        Directory.CreateDirectory(_root);
+        var recipe = Path.Combine(_root, "recipe.json");
+        await File.WriteAllTextAsync(recipe, Recipe, Ct);
+        var output = new StringWriter();
+        var error = new StringWriter();
+
+        var emptyKind = await BacktestCommandLine.RunAsync(
+            ["long-daily", "synthetic", "--long-daily", market.Long, "--kind-delisted", ",", "--datago-daily", market.Daily, "--datago-factors", market.Factors, "--out", Path.Combine(_root, "empty-kind")],
+            output, error, cancellationToken: Ct);
+        var missingSynthetic = await BacktestCommandLine.RunAsync(
+            ["gate", "--recipe", recipe, "--long-daily", market.Long, "--synthetic", Path.Combine(_root, "missing"), "--ledger", Ledger, "--cash", "10000000", "--out", Path.Combine(_root, "missing-syn")],
+            output, error, cancellationToken: Ct);
+
+        Assert.Equal(BacktestCommandLine.ExitUsage, emptyKind);
+        Assert.Equal(BacktestCommandLine.ExitUsage, missingSynthetic);
+        Assert.Throws<InvalidDataException>(() => SyntheticDelisted.Build(market.Long, [], market.Daily, market.Factors, Path.Combine(_root, "empty-api")));
     }
 
     [Fact]

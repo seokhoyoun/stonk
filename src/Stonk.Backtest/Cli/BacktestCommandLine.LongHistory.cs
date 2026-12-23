@@ -135,6 +135,11 @@ public static partial class BacktestCommandLine
         var factors = options.Required("datago-factors");
         var outFolder = options.Required("out");
         options.RejectUnknown();
+        if (kindDelisted.Count == 0)
+        {
+            throw new UsageException("--kind-delisted 에 KIND 상장폐지현황 파일이 하나 이상 있어야 합니다 (쉼표로 여럿).");
+        }
+
         foreach (var (name, folder) in new[] { ("long-daily", longDaily), ("datago-daily", daily) })
         {
             if (!Directory.Exists(folder))
