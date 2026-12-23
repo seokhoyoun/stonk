@@ -9,6 +9,10 @@ namespace Stonk.Backtest.LongHistory;
 /// <summary>One delisting of KIND's list: a (code, date) pair (stonk#135: a code may be delisted more than once).</summary>
 public sealed record DelistingEvent(string Symbol, DateOnly Date);
 
+/// <summary>One readable row of KIND's download. The name and the reason are only sorted (<see cref="DelistingReasons"/>), never kept with a code.</summary>
+/// <param name="Reason">폐지사유 as written, or <c>null</c> when the table has no such column.</param>
+public sealed record KindDelistingRow(string Symbol, DateOnly Date, string CompanyName, string? Reason);
+
 /// <summary>
 /// KIND's 상장폐지현황 (stonk#135) as the long daily folder keeps it (<c>delisted.csv</c>: <c>symbol,date</c>, no company
 /// names or reasons), and the rule the gate uses with it (docs/long-history.md 2.5): a holding still held after its
@@ -92,10 +96,18 @@ public sealed partial class DelistingList
     /// </summary>
     public static (IReadOnlyList<DelistingEvent> Events, int Rows, int Unreadable) ReadKind(byte[] bytes)
     {
+        var (read, rows, unreadable) = ReadKindRows(bytes);
+        return ([.. read.Select(r => new DelistingEvent(r.Symbol, r.Date))], rows, unreadable);
+    }
+
+    /// <summary><see cref="ReadKind"/> with each row's company name and reason, for the synthetic bars (docs/long-history.md 2.6).</summary>
+    public static (IReadOnlyList<KindDelistingRow> Read, int Rows, int Unreadable) ReadKindRows(byte[] bytes)
+    {
         ArgumentNullException.ThrowIfNull(bytes);
         var html = Decode(bytes);
         int? codeColumn = null, dateColumn = null;
-        var events = new List<DelistingEvent>();
+        int nameColumn = -1, reasonColumn = -1;
+        var read = new List<KindDelistingRow>();
         int rows = 0, unreadable = 0;
         foreach (Match tr in RowPattern().Matches(html))
         {
@@ -107,6 +119,8 @@ public sealed partial class DelistingList
                 if (code >= 0 && date >= 0)
                 {
                     (codeColumn, dateColumn) = (code, date);
+                    nameColumn = cells.FindIndex(c => c == "회사명");
+                    reasonColumn = cells.FindIndex(c => c == "폐지사유");
                 }
 
                 continue;
@@ -128,7 +142,9 @@ public sealed partial class DelistingList
             if (MinuteBarFile.IsValidSymbol(symbol)
                 && DateOnly.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
             {
-                events.Add(new DelistingEvent(symbol, parsed));
+                read.Add(new KindDelistingRow(
+                    symbol, parsed, cells.ElementAtOrDefault(nameColumn) ?? string.Empty,
+                    reasonColumn < 0 ? null : cells.ElementAtOrDefault(reasonColumn) ?? string.Empty));
             }
             else
             {
@@ -141,7 +157,7 @@ public sealed partial class DelistingList
             throw new InvalidDataException("No table with the columns 종목코드 and 폐지일자 (is this KIND's 상장폐지현황 download?).");
         }
 
-        return (events, rows, unreadable);
+        return (read, rows, unreadable);
     }
 
     private static string Decode(byte[] bytes)

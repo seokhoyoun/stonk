@@ -147,6 +147,8 @@ public static class LongDailySurvivorship
                 continue;
             }
 
+            SyntheticDelisted.Refuse(content.Source, store.GetPath(date));
+
             foreach (var bar in content.Bars)
             {
                 symbolDays++;

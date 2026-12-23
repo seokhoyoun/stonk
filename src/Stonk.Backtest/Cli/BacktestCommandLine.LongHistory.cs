@@ -18,9 +18,14 @@ public static partial class BacktestCommandLine
             return LongDailyJoin(options, output);
         }
 
+        if (command == "synthetic")
+        {
+            return LongDailySynthetic(options, output);
+        }
+
         if (command != "build")
         {
-            throw new UsageException($"long-daily 다음에는 build, join, survivorship 가운데 하나가 옵니다 (받은 값 '{command}').");
+            throw new UsageException($"long-daily 다음에는 build, join, synthetic, survivorship 가운데 하나가 옵니다 (받은 값 '{command}').");
         }
 
         var bundle = options.Required("toss-bundle");
@@ -119,6 +124,48 @@ public static partial class BacktestCommandLine
         return ExitOk;
     }
 
+    /// <summary><c>long-daily synthetic</c>: made-up bars for part A's failed companies (docs/long-history.md 2.6). Counts only on the console.</summary>
+    private static int LongDailySynthetic(Options options, TextWriter output)
+    {
+        var longDaily = options.Required("long-daily");
+        var kindDelisted = options.Required("kind-delisted")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToList();
+        var daily = options.Required("datago-daily");
+        var factors = options.Required("datago-factors");
+        var outFolder = options.Required("out");
+        options.RejectUnknown();
+        if (kindDelisted.Count == 0)
+        {
+            throw new UsageException("--kind-delisted 에 KIND 상장폐지현황 파일이 하나 이상 있어야 합니다 (쉼표로 여럿).");
+        }
+
+        foreach (var (name, folder) in new[] { ("long-daily", longDaily), ("datago-daily", daily) })
+        {
+            if (!Directory.Exists(folder))
+            {
+                throw new UsageException($"--{name} 폴더 '{folder}'가 없습니다.");
+            }
+        }
+
+        foreach (var file in kindDelisted.Append(factors).Where(f => !File.Exists(f)))
+        {
+            throw new UsageException($"파일 '{file}'가 없습니다 (--kind-delisted, --datago-factors).");
+        }
+
+        var meta = SyntheticDelisted.Build(longDaily, kindDelisted, daily, factors, outFolder, line => output.WriteLine("  " + line));
+        output.WriteLine($"가상 상장폐지 종목 ({SyntheticDelisted.Notice}): {Path.GetFullPath(outFolder)}");
+        output.WriteLine($"  만든 종목 {meta.Symbols} (해마다: {SyntheticDelisted.Join(meta.SymbolsByYear)}), 일봉 {meta.Bars:N0}개.");
+        output.WriteLine($"  구간 A의 폐지 기록 {meta.ListRows}: 망해서 폐지 {meta.FailedByReason.Sum(c => c.Count)}, 망한 것이 아님 {meta.NotFailedByReason.Sum(c => c.Count)}, 모름 {meta.UnknownByReason.Sum(c => c.Count)}.");
+        output.WriteLine($"  망한 것: {SyntheticDelisted.Join(meta.FailedByReason)}");
+        output.WriteLine($"  뺀 것: {SyntheticDelisted.Join(meta.NotFailedByReason)}");
+        output.WriteLine($"  모름: {SyntheticDelisted.Join(meta.UnknownByReason)}");
+        output.WriteLine($"  망했지만 만들지 못한 것: {SyntheticDelisted.Join(meta.FailedNotMade)}");
+        output.WriteLine($"  본: 쓴 것 {meta.Templates.Used} / 후보 {meta.Templates.Candidates}, 뺀 까닭: {SyntheticDelisted.Join(meta.Templates.Rejected)}");
+        output.WriteLine($"  보고서: {Path.Combine(outFolder, SyntheticDelisted.ReportFile)} (수만). 종목·날은 {Path.Combine(outFolder, SyntheticDelisted.DetailFile)}: 연구용 PC에만, 이슈에 붙이지 않음.");
+        return ExitOk;
+    }
+
     private static async Task<int> GateAsync(Options options, TextWriter output, CancellationToken cancellationToken)
     {
         var recipePath = options.Required("recipe");
@@ -128,12 +175,18 @@ public static partial class BacktestCommandLine
         var cash = options.RequiredDecimal("cash");
         var searchKey = options.Value("search-key");
         var baselinesText = options.Value("baselines");
+        var synthetic = options.Value("synthetic");
         var common = CommonOptions.Read(options);
         options.RejectUnknown();
         common.Validate();
         if (!Directory.Exists(longDaily))
         {
             throw new UsageException($"--long-daily 폴더 '{longDaily}'가 없습니다 (long-daily build 로 만듭니다).");
+        }
+
+        if (synthetic is not null && !Directory.Exists(synthetic))
+        {
+            throw new UsageException($"--synthetic 폴더 '{synthetic}'가 없습니다 (long-daily synthetic 으로 만듭니다).");
         }
 
         var risk = common.LoadRisk();
@@ -156,9 +209,15 @@ public static partial class BacktestCommandLine
         var ledger = TrialLedger.Open(ledgerPath);
         output.WriteLine($"관문: {pick.Recipe.Describe()}");
         output.WriteLine($"  기간 {LongHistoryRules.GateFrom:yyyy-MM-dd} ~ {LongHistoryRules.GateTo:yyyy-MM-dd}, 기준 G1 수익 > 0, G2 낙폭 ≤ 30%, G3 보유 구간 ≥ 30, G4 연 20% 이상 (판 {LongHistoryRules.CriteriaVersion}, 상수).");
-        var report = await LongHistoryGate.RunAsync(pick, baselines, longDaily, ledger, searchKey, settings, watchlist, outFolder, cancellationToken: cancellationToken)
+        var report = await LongHistoryGate.RunAsync(pick, baselines, longDaily, ledger, searchKey, settings, watchlist, outFolder, syntheticFolder: synthetic, cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         output.WriteLine($"판정: {report.Verdict}{(report.AlreadyRead ? " (이미 읽은 관문: 장부의 판정)" : string.Empty)}. 관문을 읽은 횟수 K = {report.GateReads}.");
+        if (report.Synthetic is { } added)
+        {
+            output.WriteLine($"  지금 상장 종목만: {(added.ListedOnlyPassed ? "넘음" : "못 넘음")}, 가상 상장폐지 종목 {added.Made.Symbols}개를 더함: {(added.Passed ? "넘음" : "못 넘음")} ({added.Notice}). 둘 다 넘어야 합격입니다.");
+            output.WriteLine(string.Create(Invariant, $"  차이: 연 환산 {added.AnnualizedDifference:0.00%}, 최대 낙폭 {added.DrawdownDifference:0.00%}; 가상 종목 보유 구간 {added.IntervalsOfSynthetic} (0원이 된 것 {added.StuckSynthetic})."));
+        }
+
         foreach (var segment in report.Coverage)
         {
             output.WriteLine($"  구간 {segment.Part} {segment.From:yyyy-MM-dd} ~ {segment.To:yyyy-MM-dd}: {segment.Label}, {(segment.IncludesDelisted ? "상장폐지 포함" : "상장폐지 없음")}");
@@ -263,10 +322,19 @@ public static partial class BacktestCommandLine
                               구간 A(2000~2009)는 넣지 않고, 관문은 이 폴더를 거절합니다. 겹친 날의 대조와 경계 검사가
                               보고서에 나옵니다. 입력이 모자라거나 서로 다르면 까닭을 적고 폴더를 만들지 않으며,
                               종목과 날은 <out>.problems.csv 에 씁니다(연구용 PC에만).
+          long-daily synthetic
+                              가상 상장폐지 종목 (long-history.md 2.6): 구간 A(2000~2009)에 없는, 망해서 폐지된 종목의
+                              일봉을 2020년 뒤 실제 상장폐지 종목의 마지막 기간을 본으로 만듭니다. 가상 자료이며 실제
+                              가격이 아닙니다. 관문만 읽고, 진짜 일봉과 다른 폴더에 둡니다.
+                              --long-daily <긴 일봉 폴더> --kind-delisted <KIND 상장폐지현황 .xls[,.xls]>
+                              --datago-daily <mf-history 의 derived/daily> --datago-factors <factors.csv> --out <새 폴더>
+                              콘솔과 보고서에는 수만 나옵니다. 종목·날은 reports/synthetic-detail.csv 에만(연구용 PC에만).
           gate                탐색의 1등(또는 손으로 쓴 레시피)을 관문 기간에서 빠른 판으로 한 번 잽니다.
                               --recipe <형식 3 레시피> --long-daily <폴더> --ledger <search-ledger.json>
                               --cash <원> --out <폴더> [--search-key <탐색 확인값>] [--baselines <레시피,레시피>]
+                              [--synthetic <long-daily synthetic 폴더>]
                               [run 의 --symbols --feed-history --top-n --risk-settings 와 비용·체결 옵션]
+                              --synthetic 을 주면 가상 상장폐지 종목을 더해 한 번 더 재고, 둘 다 기준을 넘어야 합격입니다.
                               기준(상수, 넷 다): 세후 수익 > 0, 최대 낙폭 ≤ 30%, 보유 구간 ≥ 30, 연 환산 ≥ 20%.
                               끝까지 못 판 상장폐지 보유는 마지막 일봉 다음 거래일부터 0원으로 보고 판정합니다
                               (폴더에 KIND 목록이 있으면 그 목록, 없으면 지금 상장 목록으로 가름).

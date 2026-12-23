@@ -142,11 +142,15 @@ public sealed class TrialLedger
     /// The finished long-history gate read of <paramref name="key"/> (docs/long-history.md 4.2 point 1), or <c>null</c>
     /// when there is none: the same search's pick is never read again, its earlier verdict stands.
     /// </summary>
-    public GateRead? FinishedGateRead(string key)
+    public GateRead? FinishedGateRead(string key) => FinishedGateRead(g => string.Equals(g.Key, key, StringComparison.Ordinal));
+
+    /// <summary>The last finished gate read <paramref name="match"/> accepts, or <c>null</c>.</summary>
+    public GateRead? FinishedGateRead(Func<GateRead, bool> match)
     {
+        ArgumentNullException.ThrowIfNull(match);
         lock (_gate)
         {
-            return _gateReads?.LastOrDefault(g => string.Equals(g.Key, key, StringComparison.Ordinal) && g.Verdict is not null);
+            return _gateReads?.LastOrDefault(g => g.Verdict is not null && match(g));
         }
     }
 

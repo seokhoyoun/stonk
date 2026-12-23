@@ -35,6 +35,7 @@ symbol,open,high,low,close,volume
 | `toss-daily` | 서버 | 토스증권 캔들 조회 `GET /api/v1/candles?interval=1d&adjusted=false`. 국내 일봉은 **KRX와 넥스트레이드(NXT)를 합친 값**입니다: 거래량은 모든 매매 구분의 합이고(1분봉의 합과 다름), 종가는 "KRX·NXT 통합 마지막 체결가"(토스 FAQ)라 NXT에서 거래되는 종목은 KRX 공식 종가와 다를 수 있습니다. 상장폐지 종목은 토스가 `404`를 주므로 없습니다 |
 | `data-go-kr` | 연구용 PC | 공공데이터포털 금융위원회_주식시세정보(`raw/datago/stock-price/`)의 `mkp`, `hipr`, `lopr`, `clpr`, `trqu`. KRX 공식 값이고 상장폐지 종목도 있습니다. 시가가 0인 행(거래정지)은 넣지 않습니다. 다음 날 13시 뒤에 나옵니다 |
 | `krx-daily` | 연구용 PC (긴 일봉 폴더와, 그것을 이은 탐색용 일봉 폴더만) | KRX Open API 일별매매(`stk_bydd_trd`, `ksq_bydd_trd`, 2010~2019)의 `TDD_OPNPRC`, `TDD_HGPRC`, `TDD_LWPRC`, `TDD_CLSPRC`, `ACC_TRDVOL`. KRX 공식 값이고 상장폐지 종목도 있습니다. 시가가 0인 행(거래 없음)은 넣지 않습니다. `long-daily build --krx-daily`만 씁니다 ([long-history.md 2.4](long-history.md#24-krx-일별매매-20102019를-구간-b에-넣기-stonk141)) |
+| `synthetic` | 연구용 PC (가상 일봉 폴더의 `synthetic-daily/`만) | **가상 자료이며 실제 가격이 아닙니다.** 2000~2009년에 망해서 상장폐지된 종목을 `long-daily synthetic`이 꾸며 낸 일봉입니다. `gate --synthetic`만 읽고, 진짜 일봉 자리에 있으면 연구용 도구가 멈춥니다. 서버에 넣지 않습니다 ([long-history.md 2.6](long-history.md#26-구간-a의-가상-상장폐지-종목)) |
 
 토스 캔들의 `timestamp`는 `1d`에서 **그 거래일의 현지 자정을 한국 시간으로 적은 값**입니다 (예: `2026-03-25T00:00:00+09:00`은 2026-03-25). 받는 코드는 그 값을 한국 시간으로 읽어 날짜를 얻고, 자정이 아닌 캔들(국내 일봉이 아님)은 버립니다. 시험의 가짜 응답은 공식 명세(`openapi.json` 1.2.32)의 예시 `dailyCandles`, `lastPage`를 그대로 씁니다.
 

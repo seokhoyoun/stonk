@@ -57,7 +57,35 @@ public sealed record GateSurvivorEstimate(
 /// <param name="Holdings">The pick's holdings still held at the end without a bar on the last day.</param>
 public sealed record GateDelisting(string List, int? Events, string Rule, IReadOnlyList<StuckHolding> Holdings);
 
+/// <summary>
+/// The second measurement of part A (docs/long-history.md 2.6): the same candidate with the synthetic delisted symbols
+/// added. <b>Made-up bars, not prices anybody traded at.</b> The gate passes only when both measurements do.
+/// </summary>
+/// <param name="Notice"><see cref="SyntheticDelisted.Notice"/>.</param>
+/// <param name="Made">What the synthetic folder holds (counts only).</param>
+/// <param name="ListedOnlyPassed">Whether the first measurement (without them) passed the four criteria.</param>
+/// <param name="Passed">Whether this one did.</param>
+/// <param name="TotalDifference">This one minus the first, as the others.</param>
+/// <param name="IntervalsOfSynthetic">Holding intervals in synthetic symbols: 0 means the candidate never bought one.</param>
+/// <param name="StuckSynthetic">Synthetic holdings never sold, worth 0 from the trading day after their last bar.</param>
+public sealed record GateSynthetic(
+    string Notice,
+    SyntheticMeta Made,
+    bool ListedOnlyPassed,
+    bool Passed,
+    GateNumbers Whole,
+    GateNumbers WholeAtLastClose,
+    IReadOnlyList<GateCriterion> Criteria,
+    IReadOnlyList<GateRegimeResult> Regimes,
+    decimal TotalDifference,
+    decimal AnnualizedDifference,
+    decimal DrawdownDifference,
+    int IntervalsDifference,
+    int IntervalsOfSynthetic,
+    int StuckSynthetic);
+
 /// <summary>What the gate wrote into <c>gate.json</c>.</summary>
+/// <param name="Synthetic">The measurement with the synthetic delisted symbols, or <c>null</c> (not written) when none were given.</param>
 /// <param name="Coverage">The folder's stretches by source: dates, days, and whether delisted symbols are in them.</param>
 /// <param name="Whole">The whole gate with delisted holdings at 0 (<see cref="DelistedHoldings"/>): what the criteria judge.</param>
 /// <param name="WholeAtLastClose">The same run with delisted holdings kept at their last close (shown only).</param>
@@ -89,7 +117,8 @@ public sealed record GateReport(
     IReadOnlyList<string> Notes,
     IReadOnlyList<LongDailySegment> Coverage,
     GateDelisting? Delisting,
-    GateNumbers? WholeAtLastClose);
+    GateNumbers? WholeAtLastClose,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GateSynthetic? Synthetic = null);
 
 /// <summary>
 /// The long-history gate (docs/long-history.md 4, L6): the pick of one search (or one hand-written recipe) is measured
@@ -103,6 +132,13 @@ public static class LongHistoryGate
     public const string FormatName = "stonk-long-history-gate";
     /// <summary>Version 2 adds the coverage, the delisting rule and the whole gate at the last close.</summary>
     public const int FormatVersion = 2;
+
+    /// <summary>Version 3 adds <see cref="GateReport.Synthetic"/>; a gate without synthetic bars still writes version 2.</summary>
+    public const int SyntheticFormatVersion = 3;
+
+    /// <summary>The source mark of part A with the synthetic symbols.</summary>
+    public const string SyntheticLabel = "지금 상장 종목 + 가상 상장폐지 종목 (가상 자료이며 실제 가격이 아님)";
+
     public const string ReportFile = "gate-report.md";
     public const string JsonFile = "gate.json";
 
@@ -123,6 +159,7 @@ public static class LongHistoryGate
 
     /// <param name="searchKey">The search the pick came from (its fingerprint), or <c>null</c> for a hand-written recipe (then the recipe's SHA-256).</param>
     /// <param name="settings">Cash, costs, fills and risk; <see cref="BacktestSettings.From"/> and <see cref="BacktestSettings.To"/> are set here.</param>
+    /// <param name="syntheticFolder">A folder of <c>long-daily synthetic</c> made for this long daily folder, or <c>null</c>: then the result is byte for byte what it was before.</param>
     public static async Task<GateReport> RunAsync(
         GateCandidate pick,
         IReadOnlyList<GateCandidate> baselines,
@@ -133,7 +170,8 @@ public static class LongHistoryGate
         IWatchlistSource watchlist,
         string outFolder,
         Func<DateOnly, IReadOnlyDictionary<string, DailyBar>?, IReadOnlyDictionary<string, DailyBar>?>? onRead = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? syntheticFolder = null)
     {
         ArgumentNullException.ThrowIfNull(pick);
         ArgumentNullException.ThrowIfNull(baselines);
@@ -141,7 +179,12 @@ public static class LongHistoryGate
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(watchlist);
         var meta = LongDailyBuild.ReadMeta(longDailyFolder);
-        var key = $"{searchKey ?? "recipe:" + pick.Sha256}|{meta.DataVersion}|{LongHistoryRules.CriteriaVersion}";
+
+        // Read and checked before the ledger is written: a wrong folder must not cost a gate read.
+        var synthetic = syntheticFolder is null ? null : SyntheticDelisted.Load(syntheticFolder, meta);
+        var search = searchKey ?? "recipe:" + pick.Sha256;
+        var dataVersion = synthetic is null ? meta.DataVersion : $"{meta.DataVersion}{SyntheticKeyMark}{synthetic.Meta.DataVersion}";
+        var key = $"{search}|{dataVersion}|{LongHistoryRules.CriteriaVersion}";
         var ruleSettings = RuleSettings.FromRisk(settings.Risk);
 
         GateReport report;
@@ -150,7 +193,7 @@ public static class LongHistoryGate
             // Not a candidate of the fast engine: no ledger line, nothing read (4.1).
             report = Empty(pick, key, meta, VerdictNotApplicable, applicable: false, $"일봉만으로 돌 수 없는 후보 ({why})", ledger, watchlist);
         }
-        else if (ledger.FinishedGateRead(key) is { } earlier)
+        else if ((FailedWithSynthetic() ?? ledger.FinishedGateRead(key)) is { } earlier)
         {
             // The same search's pick is never read again: the ledger's verdict stands (4.2 point 1).
             report = Empty(pick, key, meta, earlier.Verdict!, applicable: true, null, ledger, watchlist) with
@@ -161,15 +204,145 @@ public static class LongHistoryGate
         }
         else
         {
-            var reads = ledger.RecordGateRead(key, pick.Sha256, LongHistoryRules.GateFrom, LongHistoryRules.GateTo, meta.DataVersion, LongHistoryRules.CriteriaVersion);
+            var reads = ledger.RecordGateRead(key, pick.Sha256, LongHistoryRules.GateFrom, LongHistoryRules.GateTo, dataVersion, LongHistoryRules.CriteriaVersion);
             ledger.Save(); // before the first bar is read: a read cut short still counts (4.2 point 2)
             report = await MeasureAsync(pick, baselines, longDailyFolder, meta, key, reads, settings, watchlist, onRead, cancellationToken).ConfigureAwait(false);
+            if (synthetic is not null)
+            {
+                // After the first measurement has let go of its bars: a whole gate's bars are large.
+                report = await AddSyntheticAsync(report, pick, longDailyFolder, meta, synthetic, settings, watchlist, onRead, cancellationToken).ConfigureAwait(false);
+            }
+
             ledger.RecordGateVerdict(key, report.Verdict);
             ledger.Save();
         }
 
         Write(report, outFolder);
         return report;
+
+        // Leaving the synthetic folder out must not undo a verdict it gave on the same search and data.
+        TrialLedger.GateRead? FailedWithSynthetic() => synthetic is not null
+            ? null
+            : ledger.FinishedGateRead(g => g.Verdict == VerdictFail
+                && g.Key.StartsWith($"{search}|{meta.DataVersion}{SyntheticKeyMark}", StringComparison.Ordinal)
+                && g.Key.EndsWith($"|{LongHistoryRules.CriteriaVersion}", StringComparison.Ordinal));
+    }
+
+    private const string SyntheticKeyMark = "+synthetic.";
+
+    /// <summary>A real day file of the long daily folder: never a synthetic one, and in part A only symbols listed today.</summary>
+    private static DailyBarFileContent? ReadReal(DailyBarStore store, DateOnly date, LongDailyMeta meta, IReadOnlySet<string> survivors)
+    {
+        var path = store.GetPath(date); // parts A and B differ in source: the file's own is kept
+        var content = DailyBarFile.TryRead(path);
+        if (content is not null)
+        {
+            SyntheticDelisted.Refuse(content.Source, path);
+            if ((meta.Boundary is null || date < meta.Boundary) && content.Bars.Any(b => !survivors.Contains(b.Symbol)))
+            {
+                throw new InvalidDataException($"{path}: 구간 A에 지금 상장 목록에 없는 종목이 있습니다. 가상 일봉이나 다른 자료가 섞였습니다. long-daily build를 다시 돌리십시오.");
+            }
+        }
+
+        return content;
+    }
+
+    /// <summary>
+    /// Measures the pick once more with the synthetic delisted symbols in part A, and lets the gate pass only when both
+    /// measurements pass: made-up bars can fail a candidate, never pass one.
+    /// </summary>
+    private static async Task<GateReport> AddSyntheticAsync(
+        GateReport first,
+        GateCandidate pick,
+        string folder,
+        LongDailyMeta meta,
+        SyntheticData synthetic,
+        BacktestSettings settings,
+        IWatchlistSource watchlist,
+        Func<DateOnly, IReadOnlyDictionary<string, DailyBar>?, IReadOnlyDictionary<string, DailyBar>?>? onRead,
+        CancellationToken cancellationToken)
+    {
+        var store = new DailyBarStore(Path.Combine(folder, LongDailyBuild.DailyFolder), DailyBarFile.SourceTossDaily);
+        var dates = store.ListDates().Where(d => d >= LongHistoryRules.GateFrom && d <= LongHistoryRules.GateTo).ToList();
+        var known = dates.ToHashSet();
+        if (synthetic.Bars.Keys.Any(d => !known.Contains(d)))
+        {
+            throw new InvalidDataException("가상 일봉이 긴 일봉 폴더에 없는 날에 있습니다. long-daily synthetic을 다시 돌리십시오.");
+        }
+
+        var factorsPath = Path.Combine(folder, LongDailyBuild.FactorsFile);
+        var adjustments = File.Exists(factorsPath) ? PriceAdjustments.Load(factorsPath) : PriceAdjustments.Empty;
+        var survivors = meta.Survivors.ToHashSet(StringComparer.Ordinal);
+        var segments = meta.SegmentsOrDerived().Select(s => s.Part == "A" ? s with { Label = SyntheticLabel } : s).ToList();
+        var list = DelistingList.Load(folder) is { } kind ? new DelistingList(kind.Events.Concat(synthetic.Delistings)) : null;
+
+        IReadOnlyDictionary<string, DailyBar>? Read(DateOnly date)
+        {
+            var day = ReadReal(store, date, meta, survivors)?.Bars.ToDictionary(b => b.Symbol, StringComparer.Ordinal);
+            if (day is not null && synthetic.LastBars.Keys.Any(day.ContainsKey))
+            {
+                throw new InvalidDataException($"{date:yyyy-MM-dd}: 가상 종목과 같은 종목코드의 진짜 일봉이 있습니다. long-daily synthetic을 다시 돌리십시오.");
+            }
+
+            if (synthetic.Bars.TryGetValue(date, out var made))
+            {
+                day ??= new Dictionary<string, DailyBar>(StringComparer.Ordinal);
+                foreach (var bar in made)
+                {
+                    day.Add(bar.Symbol, bar);
+                }
+            }
+
+            return onRead is null ? day : onRead(date, day);
+        }
+
+        var (from, to) = (dates[0], dates[^1]);
+        var result = await DailyBacktest.RunAsync(
+                new DailyBarHistory(dates, Read, adjustments), watchlist, settings with { From = from, To = to },
+                pick.Recipe.CreateRule(RuleSettings.FromRisk(settings.Risk)), adjustments, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+        var stuck = DelistedHoldings.Find(result, symbols =>
+        {
+            var last = new Dictionary<string, DateOnly>(StringComparer.Ordinal);
+            foreach (var symbol in symbols.Where(synthetic.LastBars.ContainsKey))
+            {
+                last[symbol] = synthetic.LastBars[symbol];
+            }
+
+            foreach (var (symbol, date) in DelistedHoldings.LastBarsBackward(store, dates, symbols.Where(s => !last.ContainsKey(s)).ToList()))
+            {
+                last[symbol] = date;
+            }
+
+            return last;
+        }, list, survivors);
+
+        var whole = Numbers(result, from, to, segments, settings.InitialCash, stuck);
+        var (criteria, passed, _) = Judge(whole, partAIncluded: true);
+        var both = first.Passed && passed;
+        var before = first.Whole!;
+        return first with
+        {
+            Version = SyntheticFormatVersion,
+            Passed = both,
+            Verdict = both ? first.Verdict : VerdictFail,
+            Notes =
+            [
+                .. first.Notes,
+                $"가상 상장폐지 종목({SyntheticDelisted.Notice}): 구간 A를 두 번 재어 둘 다 네 기준을 넘어야 합격이다. 가상 자료는 후보를 떨어뜨릴 수만 있다 (2.6).",
+                "가상 종목은 2020년 뒤 망한 종목의 마지막 기간을 폐지일에 맞춰 옮긴 것이다. 2010년 뒤에 폐지된 종목은 구간 A에 여전히 없다: 생존 편향이 다 없어진 것이 아니다 (2.6)."
+            ],
+            Synthetic = new GateSynthetic(
+                SyntheticDelisted.Notice, synthetic.Meta, first.Passed, passed, whole,
+                Numbers(result, from, to, segments, settings.InitialCash, []), criteria,
+                Regimes(result, segments, settings.InitialCash, stuck),
+                whole.TotalReturn - before.TotalReturn,
+                whole.AnnualizedReturn - before.AnnualizedReturn,
+                whole.MaxDrawdown - before.MaxDrawdown,
+                whole.HoldingIntervals - before.HoldingIntervals,
+                result.HoldingIntervals.Count(i => synthetic.LastBars.ContainsKey(i.Symbol)),
+                stuck.Count(s => synthetic.LastBars.ContainsKey(s.Symbol)))
+        };
     }
 
     private static async Task<GateReport> MeasureAsync(
@@ -206,7 +379,7 @@ public static class LongHistoryGate
                 throw new InvalidOperationException($"The gate asked for {date:yyyy-MM-dd}, after its last day {LongHistoryRules.GateTo:yyyy-MM-dd}.");
             }
 
-            var content = DailyBarFile.TryRead(store.GetPath(date)); // parts A and B differ in source: the file's own is kept
+            var content = ReadReal(store, date, meta, survivors);
             IReadOnlyDictionary<string, DailyBar>? day = content?.Bars
                 .Where(b => !survivorsOnly || survivors.Contains(b.Symbol))
                 .ToDictionary(b => b.Symbol, StringComparer.Ordinal);
@@ -503,6 +676,11 @@ public static class LongHistoryGate
             return b.ToString();
         }
 
+        if (r.Synthetic is { } both)
+        {
+            b.Append($"이 관문은 구간 A를 두 번 쟀다. **둘 다** 네 기준을 넘어야 합격이다 (2.6): 지금 상장 종목만 {(both.ListedOnlyPassed ? "넘음" : "못 넘음")}, 가상 상장폐지 종목을 더함 {(both.Passed ? "넘음" : "못 넘음")}. 바로 아래의 기준·국면 구간·상장폐지 보유는 지금 상장 종목만으로 잰 것이다.\n\n");
+        }
+
         b.Append("## 기준 (넷 다 넘어야 합격, 4.3)\n\n| # | 기준 | 값 | 기준값 | 결과 |\n| --- | --- | --- | --- | --- |\n");
         foreach (var c in r.Criteria)
         {
@@ -516,9 +694,26 @@ public static class LongHistoryGate
             b.Append($"위 숫자와 기준은 못 판 상장폐지 보유를 0원으로 본 셈이다. 마지막 종가로 둔 셈(보이기만 함): 총수익 {Percent(close.TotalReturn)}, 연 환산 {Percent(close.AnnualizedReturn)}, 최대 낙폭 {Percent(close.MaxDrawdown)}.\n\n");
         }
 
-        var annualOk = r.Criteria.First(c => c.Key == "G4").Passed;
-        var ddOk = r.Criteria.First(c => c.Key == "G2").Passed;
+        bool Reached(string criterion) => r.Criteria.First(c => c.Key == criterion).Passed && r.Synthetic?.Criteria.First(c => c.Key == criterion).Passed != false;
+        var annualOk = Reached("G4");
+        var ddOk = Reached("G2");
         b.Append($"목표(연 20% · 낙폭 30%): 공통 기간 <탐색 보고서를 보라>, 관문 기간 수익 {(annualOk ? "충족" : "미달")} · 기준, 낙폭 {(ddOk ? "충족" : "미달")} · 기준\n\n");
+
+        if (r.Synthetic is { } s)
+        {
+            b.Append($"## 가상 상장폐지 종목을 더한 성적 (2.6)\n\n**{s.Notice}.** 구간 A에 없는, 망해서 폐지된 종목을 가상 일봉으로 채워 같은 후보를 한 번 더 쟀다.\n\n");
+            b.Append("| # | 기준 | 지금 상장 종목만 | 가상 종목을 더함 | 기준값 | 가상 종목을 더한 결과 |\n| --- | --- | --- | --- | --- | --- |\n");
+            foreach (var (listed, added) in r.Criteria.Zip(s.Criteria))
+            {
+                b.Append($"| {added.Key} | {added.What} | {listed.Value} | {added.Value} | {added.Threshold} | {(added.Passed ? "넘음" : "못 넘음")} |\n");
+            }
+
+            var x = s.Whole;
+            b.Append($"\n차이 (가상 종목을 더함 − 지금 상장 종목만): 총수익 {Percent(s.TotalDifference)}, 연 환산 {Percent(s.AnnualizedDifference)}, 최대 낙폭 {Percent(s.DrawdownDifference)}, 보유 구간 {s.IntervalsDifference}.\n\n");
+            b.Append($"가상 종목을 더한 관문 전체: {x.TradingDays}거래일, 총수익 {Percent(x.TotalReturn)}, 연 환산 {Percent(x.AnnualizedReturn)}, 최대 낙폭 {Percent(x.MaxDrawdown)} ({Date(x.DrawdownPeak)} → {Date(x.DrawdownTrough)}). 마지막 종가로 둔 셈(보이기만 함): 총수익 {Percent(s.WholeAtLastClose.TotalReturn)}. 출처: {x.Source}.\n\n");
+            b.Append($"가상 종목을 산 보유 구간 {s.IntervalsOfSynthetic}, 끝까지 못 팔아 0원이 된 것 {s.StuckSynthetic}.{(s.IntervalsOfSynthetic == 0 ? " **후보가 가상 종목을 한 번도 사지 않았다: 이 재기는 상장폐지를 견디는지 보여 주지 못한다** (감시 종목을 정해 주었으면 가상 종목은 거기에 없다)." : string.Empty)}\n\n");
+            SyntheticDelisted.AppendCounts(b, s.Made);
+        }
 
         b.Append("## 국면 구간 (보이기만 한다, 4.4)\n\n");
         b.Append("| 구간 | 후보 | 날 | 총수익 | 연 환산 | 최대 낙폭 (정점 → 바닥) | 보유 구간 | 거래한 날 | 출처 |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
@@ -540,6 +735,11 @@ public static class LongHistoryGate
         }
 
         RegimeRows(r.Candidate, r.Regimes);
+        if (r.Synthetic is not null)
+        {
+            RegimeRows(r.Candidate + " (가상 종목을 더함)", r.Synthetic.Regimes);
+        }
+
         foreach (var baseline in r.Baselines)
         {
             if (baseline.NotAvailable is not null)

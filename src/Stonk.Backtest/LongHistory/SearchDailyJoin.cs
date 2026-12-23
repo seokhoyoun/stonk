@@ -612,7 +612,7 @@ public static class SearchDailyJoin
 
     private static InvalidDataException Stop(string message) => new(message);
 
-    private static bool Contains(string parent, string child)
+    internal static bool Contains(string parent, string child)
     {
         static string Full(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)) + Path.DirectorySeparatorChar;
         return Full(child).StartsWith(Full(parent), StringComparison.OrdinalIgnoreCase);
