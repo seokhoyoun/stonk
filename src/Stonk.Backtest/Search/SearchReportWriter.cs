@@ -427,6 +427,11 @@ public static class SearchReportWriter
         {
             WriteRegimes(json, outcome.Regimes);
         }
+
+        if (outcome.Addon is { } addon)
+        {
+            WriteMinuteAddon(json, addon, includeRankingLists: false);
+        }
     }
 
     private static void WriteBaselines(Utf8JsonWriter json, SearchOutcome outcome)
@@ -542,6 +547,16 @@ public static class SearchReportWriter
                 {
                     json.WriteString("base", "daily");
                     json.WriteString("ledgerStage", TrialLedger.StageDaily);
+                    if (outcome.Addon is not null)
+                    {
+                        json.WriteStartArray("addonBlocks");
+                        foreach (var block in outcome.Settings.AddonBlocks())
+                        {
+                            json.WriteStringValue(block.Name);
+                        }
+
+                        json.WriteEndArray();
+                    }
                 }
             }
 
@@ -655,6 +670,11 @@ public static class SearchReportWriter
                     if (outcome.Regimes.Count > 0)
                     {
                         WriteRegimes(json, outcome.Regimes);
+                    }
+
+                    if (outcome.Addon is { } addon)
+                    {
+                        WriteMinuteAddon(json, addon, includeRankingLists: true);
                     }
                 }
             }
@@ -841,21 +861,30 @@ public static class SearchReportWriter
         }
 
         AppendCriteria(b, outcome);
+        if (outcome.Addon is { } addon)
+        {
+            AppendMinuteAddon(b, addon);
+        }
+
         if (outcome.Settings.Holding)
         {
+            var gateNote = outcome.Addon is { Accepted: true } ? " (관문은 분봉 블록을 뺀 일봉 부분 R로 잽니다)" : "";
             b.AppendLine(outcome.Gate is { } gate
-                ? $"긴 과거 관문 ({gate.Name}): {(gate.Passed ? "통과" : "불합격, no-trade")}. {gate.Summary}"
+                ? $"긴 과거 관문 ({gate.Name}): {(gate.Passed ? "통과" : "불합격, no-trade")}. {gate.Summary}{gateNote}"
                 : outcome.PassedHoldout is null
                     ? "긴 과거 관문 (docs/long-history.md): 남겨 둔 기간을 넘은 후보가 없어 걸지 않았습니다."
-                    : "긴 과거 관문 (docs/long-history.md): 탐색이 아직 부르지 않습니다 (L7). 이 1등을 관문에 넘길 자리만 있고, 지금은 recipe.json으로 `stonk-research gate`를 따로 돌립니다 (L6).");
+                    : $"긴 과거 관문 (docs/long-history.md): 탐색이 아직 부르지 않습니다 (L7). 이 1등을 관문에 넘길 자리만 있고, 지금은 recipe.json으로 `stonk-research gate`를 따로 돌립니다 (L6){gateNote}.");
         }
 
         b.AppendLine();
         if (outcome.Chosen is { } chosen && RuleToWrite(outcome) is { } rule)
         {
+            var addonTag = outcome.Addon is { Accepted: true }
+                ? " (일봉 1등 R + 분봉 덧붙이기 받음: 확인 기간과 남겨 둔 기간 모두에서 R+A가 R보다 나았습니다)"
+                : " (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다)";
             b.AppendLine(rule.Blocks is { } blocks
-                ? $"레시피 (형식 {rule.FormatVersion}, 블록 조합): {DescribeBlocks(blocks)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다)."
-                : $"레시피: {rule.RuleType} {Numbers(rule.Numbers)} (1등. 확인 기간과 남겨 둔 기간 모두에서 내보내는 기준을 모두 만족했습니다).");
+                ? $"레시피 (형식 {rule.FormatVersion}, 블록 조합): {DescribeBlocks(blocks)}{addonTag}."
+                : $"레시피: {rule.RuleType} {Numbers(rule.Numbers)}{addonTag}.");
         }
         else if (outcome.Gate is { Passed: false })
         {
@@ -1119,6 +1148,162 @@ public static class SearchReportWriter
         b.AppendLine();
     }
 
+    /// <summary>The D6 minute-addon stage verdict, N₂/K₂, diff deflated Sharpe and holdout comparison (docs/daily-base-search.md 3, D6).</summary>
+    private static void WriteMinuteAddon(Utf8JsonWriter json, MinuteAddonOutcome addon, bool includeRankingLists)
+    {
+        json.WriteStartObject("minuteAddon");
+        json.WriteString("baseRule", addon.BaseKey);
+        json.WriteBoolean("accepted", addon.Accepted);
+        json.WriteString("reason", addon.DecisionReason);
+        json.WriteString("ledgerStage", TrialLedger.StageAddon);
+        WritePeriod(json, "period", addon.From, addon.To);
+        json.WriteNumber("tradingDays", addon.TradingDays);
+        WritePeriod(json, "holdoutPeriod", addon.HoldoutFrom, addon.HoldoutTo);
+        json.WriteNumber("holdoutDays", addon.HoldoutDays);
+        json.WriteNumber("trialsThisSearch", addon.CandidatesTried);
+        json.WriteNumber("trialsEarlierSearches", addon.EarlierTrials);
+        json.WriteNumber("earlierSearches", addon.EarlierSearches);
+        json.WriteNumber("totalTrials", addon.CandidatesTried + addon.EarlierTrials);
+        json.WriteNumber("holdoutReads", addon.HoldoutReads);
+        json.WriteNumber("backtestsRun", addon.BacktestsRun);
+        WriteDeflated(json, "checkDiffDeflatedSharpe", addon.CheckDiffDeflatedSharpe);
+        WriteDeflated(json, "holdoutDiffDeflatedSharpe", addon.HoldoutDiffDeflatedSharpe);
+        WriteDeflated(json, "holdoutSelfDeflatedSharpe", addon.HoldoutSelfDeflatedSharpe);
+        if (addon.BaseCheck is { } baseCheck)
+        {
+            WritePart(json, "baseCheck", baseCheck);
+        }
+
+        if (addon.Ranked.FirstOrDefault()?.Check is { } addonCheck)
+        {
+            WritePart(json, "addonCheck", addonCheck);
+        }
+
+        if (addon.BaseHoldout is { } baseHoldout)
+        {
+            WritePart(json, "baseHoldout", baseHoldout);
+        }
+
+        if (addon.AddonHoldout is { } addonHoldout)
+        {
+            WritePart(json, "addonHoldout", addonHoldout);
+        }
+
+        json.WriteString("picked", addon.Picked?.Key);
+        json.WriteString("chosen", addon.Chosen?.Key);
+        json.WriteStartArray("criteriaNotMet");
+        foreach (var criterion in addon.Criteria.Where(c => c.Met == false))
+        {
+            WriteCriterion(json, criterion);
+        }
+
+        json.WriteEndArray();
+        if (includeRankingLists)
+        {
+            json.WriteStartArray("folds");
+            foreach (var fold in addon.Folds)
+            {
+                json.WriteStartObject();
+                json.WriteNumber("fold", fold.Number);
+                WritePeriod(json, "searchPeriod", fold.SearchFrom, fold.SearchTo);
+                json.WriteNumber("searchDays", fold.SearchDays);
+                WritePeriod(json, "checkPeriod", fold.CheckFrom, fold.CheckTo);
+                json.WriteNumber("checkDays", fold.CheckDays);
+                json.WriteEndObject();
+            }
+
+            json.WriteEndArray();
+            json.WriteStartArray("criteria");
+            foreach (var criterion in addon.Criteria)
+            {
+                WriteCriterion(json, criterion);
+            }
+
+            json.WriteEndArray();
+            json.WriteStartArray("ranked");
+            for (var i = 0; i < addon.Ranked.Count; i++)
+            {
+                WriteCandidate(json, addon.Ranked[i], i + 1);
+            }
+
+            json.WriteEndArray();
+            json.WriteStartArray("excluded");
+            foreach (var candidate in addon.Excluded)
+            {
+                WriteCandidate(json, candidate, rank: null);
+            }
+
+            json.WriteEndArray();
+        }
+
+        json.WriteEndObject();
+    }
+
+    private static void AppendMinuteAddon(StringBuilder b, MinuteAddonOutcome addon)
+    {
+        b.AppendLine();
+        b.AppendLine("분봉 덧붙이기 단계 (docs/daily-base-search.md 3절, D6):");
+        b.AppendLine($"  기준 일봉 1등 R: {addon.BaseKey}");
+        b.AppendLine($"  분봉 기간: {Day(addon.From)} ~ {Day(addon.To)} (거래일 {addon.TradingDays}일, 남겨 둔 기간 {Day(addon.HoldoutFrom)} ~ {Day(addon.HoldoutTo)} {addon.HoldoutDays}일)");
+        foreach (var fold in addon.Folds)
+        {
+            b.AppendLine(
+                $"    접기 {fold.Number}: {Day(fold.SearchFrom)} ~ {Day(fold.SearchTo)} ({fold.SearchDays}일) -> " +
+                $"{Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)");
+        }
+
+        var totalN2 = addon.CandidatesTried + addon.EarlierTrials;
+        b.AppendLine(addon.EarlierSearches > 0
+            ? Inv($"  시도한 덧붙이기 후보 N₂ = 이번 탐색 {addon.CandidatesTried}개 + 같은 남겨 둔 기간·{TrialLedger.StageAddon} 단계의 이전 탐색 {addon.EarlierSearches}번의 {addon.EarlierTrials}개 = {totalN2}개 (시도 장부 {TrialLedger.FileName}).")
+            : Inv($"  시도한 덧붙이기 후보 N₂ = {totalN2}개 (시도 장부 {TrialLedger.FileName}에 같은 남겨 둔 기간·{TrialLedger.StageAddon} 단계의 이전 탐색이 없습니다)."));
+        if (addon.BaseCheck is { } baseCheck)
+        {
+            b.AppendLine(Inv(
+                $"  확인 기간 기준선 R (분봉 엔진, {Day(baseCheck.From)}~{Day(baseCheck.To)}): 하루 평균 {baseCheck.AverageDailyReturnRate:P3}, 합계 {baseCheck.TotalReturnRate:P2}, 최대 낙폭 {baseCheck.MaxDrawdownRate:P2}{IntervalsText(baseCheck)}"));
+        }
+
+        if (addon.Ranked.Count == 0)
+        {
+            b.AppendLine("  덧붙이기 순위에 든 후보가 없습니다.");
+        }
+        else
+        {
+            const int shown = 10;
+            for (var i = 0; i < Math.Min(shown, addon.Ranked.Count); i++)
+            {
+                var c = addon.Ranked[i];
+                var chk = c.Check!;
+                b.AppendLine(Inv(
+                    $"  {i + 1,3}. {Describe(c)} (접기 {c.Fold}): 차이 d 하루 평균 {chk.DiffAverageDailyReturnRate:P3}, R+A 합계 {chk.TotalReturnRate:P2}, 최대 낙폭 {chk.MaxDrawdownRate:P2}{IntervalsText(chk)}"));
+            }
+        }
+
+        if (addon.CheckDiffDeflatedSharpe is { } checkDiff)
+        {
+            b.AppendLine(Inv(
+                $"  확인 기간 차이 d: 하루 Sharpe {checkDiff.Sharpe:0.###}, 기준선(N₂={checkDiff.Trials}) {checkDiff.ExpectedMaxSharpe:0.###}, deflated Sharpe {checkDiff.Probability:0.0000}."));
+        }
+
+        if (addon.BaseHoldout is { } baseHeld && addon.AddonHoldout is { } addonHeld && addon.HoldoutDiffDeflatedSharpe is { } heldDiff)
+        {
+            b.AppendLine(Inv(
+                $"  남겨 둔 기간 (K₂={addon.HoldoutReads}, {Day(addonHeld.From)}~{Day(addonHeld.To)}): R(분봉) 합계 {baseHeld.TotalReturnRate:P2} vs R+A 합계 {addonHeld.TotalReturnRate:P2}, 차이 d 하루 평균 {addonHeld.DiffAverageDailyReturnRate:P3}, 차이 deflated Sharpe {heldDiff.Probability:0.0000}, R+A deflated Sharpe {addon.HoldoutSelfDeflatedSharpe!.Probability:0.0000}."));
+        }
+
+        foreach (var criterion in addon.Criteria)
+        {
+            var mark = criterion.Met switch
+            {
+                true => "[만족]",
+                false => "[못 미침]",
+                null => "[보지 않음]"
+            };
+            b.AppendLine($"  {mark} {criterion.Korean}: {criterion.Actual} (기준 {criterion.Required})");
+        }
+
+        b.AppendLine($"  덧붙이기 판정: {(addon.Accepted ? "받음 (R+A)" : "못 받음 (R만)")}. {addon.DecisionReason}.");
+    }
+
     /// <summary>The conditions of docs/rule-blocks.md 3.3, each met, not met or not looked at, and the deflated Sharpe ratios behind them.</summary>
     private static void AppendCriteria(StringBuilder b, SearchOutcome outcome)
     {
@@ -1323,6 +1508,11 @@ public static class SearchReportWriter
             json.WriteNumber("dividendNet", Math.Round(part.DividendNet, 0));
             json.WriteNumber("annualizedReturnRate", Math.Round(part.AnnualizedReturnRate, 6));
             json.WriteBoolean("meetsGoal", part.MeetsGoal);
+            if (part.DiffAverageDailyReturnRate is { } diffMean)
+            {
+                json.WriteNumber("diffAverageDailyReturnRate", Math.Round(diffMean, 6));
+            }
+
             if (part.StuckHoldings is { } stuck)
             {
                 // Counts only: the ranking and the recipe leave the research PC, the codes do not.

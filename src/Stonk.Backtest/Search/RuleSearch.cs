@@ -169,6 +169,12 @@ public sealed record SearchSettings
     /// <summary>The feed ranks the planted baselines buy with <see cref="Holding"/> (<c>--top-n</c>, 30).</summary>
     public int BaselineTopN { get; init; } = 30;
 
+    /// <summary>
+    /// Minute entry blocks to search in the D6 minute-addon stage (<c>--addon-types</c>, docs/daily-base-search.md 3.1);
+    /// <c>null</c> for every minute entry block in <see cref="BlockCatalog.Entries"/>. Only valid with <see cref="DailyBase"/>.
+    /// </summary>
+    public IReadOnlyList<string>? AddonTypes { get; init; }
+
     public void Validate()
     {
         if (Population < 2)
@@ -268,12 +274,42 @@ public sealed record SearchSettings
                 }
             }
 
+            if (AddonTypes is not null)
+            {
+                if (!DailyBase)
+                {
+                    throw new ArgumentException("AddonTypes (--addon-types) can only be used with the daily-base search (dailyBase=true).");
+                }
+
+                if (AddonTypes.Count == 0)
+                {
+                    throw new ArgumentException("AddonTypes (--addon-types) must list at least one minute entry block.");
+                }
+
+                foreach (var name in AddonTypes)
+                {
+                    if (!BlockCatalog.TryGetEntry(name, out _))
+                    {
+                        var hint = BlockCatalog.DailyEntries.Any(t => string.Equals(t.Name, name, StringComparison.Ordinal))
+                            ? " (daily blocks cannot be added in the minute-addon stage)"
+                            : "";
+                        throw new ArgumentException(
+                            $"'{name}' is not a minute entry block. Minute blocks: {string.Join(", ", BlockCatalog.Entries.Select(t => t.Name))}{hint}");
+                    }
+                }
+            }
+
             if (EntryBlocks().All(t => !t.StandsAlone))
             {
                 throw new ArgumentException("The entry blocks to search need at least one that can be used alone (time-window cannot).");
             }
 
             return;
+        }
+
+        if (AddonTypes is not null)
+        {
+            throw new ArgumentException("AddonTypes (--addon-types) can only be used with the daily-base search (dailyBase=true).");
         }
 
         foreach (var name in RuleTypes ?? [])
@@ -293,6 +329,10 @@ public sealed record SearchSettings
     /// <summary>The entry blocks the structure search may use, in catalog order (with <see cref="DailyBase"/>, daily blocks only; with <see cref="Holding"/>, daily blocks after minute ones).</summary>
     public IReadOnlyList<EntryBlockType> EntryBlocks() =>
         AllEntryBlocks().Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
+
+    /// <summary>The minute entry blocks the D6 minute-addon stage may append to the winning daily recipe, in catalog order.</summary>
+    public IReadOnlyList<EntryBlockType> AddonBlocks() =>
+        BlockCatalog.Entries.Where(t => AddonTypes is null || AddonTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
 
     private IEnumerable<EntryBlockType> AllEntryBlocks() =>
         DailyBase ? BlockCatalog.DailyEntries : Holding ? BlockCatalog.Entries.Concat(BlockCatalog.DailyEntries) : BlockCatalog.Entries;
@@ -390,10 +430,38 @@ public sealed record PartResult(
     /// <summary>Which engine measured it: <c>minute</c>, or <c>daily</c> for the fast daily-only engine (8.3).</summary>
     public string Engine { get; init; } = "minute";
 
+    /// <summary>
+    /// For D6 minute-addon candidates (docs/daily-base-search.md 3.2): mean of daily return differences
+    /// <c>d = r(R+A) − r(R)</c> against the base recipe <c>R</c> run on the same minute engine. <c>null</c> outside D6.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public decimal? DiffAverageDailyReturnRate { get; init; }
+
+    /// <summary>Return shape of <c>d = r(R+A) − r(R)</c> for D6 deflated Sharpe; <c>null</c> outside D6.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ReturnShape? DiffShape { get; init; }
+
     private static decimal Annualize(decimal total, int days) =>
         days <= 0 ? 0m
         : total <= -1m ? -1m
         : Math.Round((decimal)(Math.Pow((double)(1m + total), (double)HoldingPeriodSummary.TradingDaysPerYear / days) - 1.0), 10);
+
+    /// <summary>Daily liquidation returns for each day of <paramref name="result"/>.</summary>
+    public static (DateOnly Date, decimal Return)[] DailyLiquidationReturns(BacktestResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        var initial = result.Settings.InitialCash;
+        var returns = new (DateOnly Date, decimal Return)[result.Days.Count];
+        var previous = initial;
+        for (var i = 0; i < result.Days.Count; i++)
+        {
+            var value = result.Days[i].LiquidationValue ?? result.Days[i].EndEquity;
+            returns[i] = (result.Days[i].Date, previous == 0m ? 0m : value / previous - 1m);
+            previous = value;
+        }
+
+        return returns;
+    }
 
     /// <summary>
     /// One stretch measured on the daily liquidation value (docs/holding-period.md 8.2, 2 to 4): what selling everything
@@ -462,6 +530,45 @@ public sealed record PartResult(
             DividendNet = parts.DividendNet,
             StuckHoldings = result.StuckHoldings,
             Engine = result.Engine
+        };
+    }
+
+    /// <summary>
+    /// Liquidation-value result of a D6 minute-addon candidate <paramref name="addon"/> alongside the day-by-day return
+    /// difference <c>d = r(R+A) − r(R)</c> against <paramref name="baselineReturns"/> on the same trading days.
+    /// </summary>
+    public static PartResult OfLiquidationWithDiff(
+        BacktestResult addon,
+        IReadOnlyList<(DateOnly Date, decimal Return)> baselineReturns,
+        DateOnly from,
+        DateOnly to)
+    {
+        ArgumentNullException.ThrowIfNull(addon);
+        ArgumentNullException.ThrowIfNull(baselineReturns);
+        var part = OfLiquidation(addon, from, to);
+        var addonReturns = DailyLiquidationReturns(addon);
+        if (addonReturns.Length != baselineReturns.Count)
+        {
+            throw new InvalidOperationException(
+                $"Minute-addon candidate days ({addonReturns.Length}) did not match baseline R days ({baselineReturns.Count}) on {from:yyyy-MM-dd}..{to:yyyy-MM-dd}.");
+        }
+
+        var diffs = new decimal[addonReturns.Length];
+        for (var i = 0; i < addonReturns.Length; i++)
+        {
+            if (addonReturns[i].Date != baselineReturns[i].Date)
+            {
+                throw new InvalidOperationException(
+                    $"Minute-addon date mismatch at index {i}: {addonReturns[i].Date:yyyy-MM-dd} vs {baselineReturns[i].Date:yyyy-MM-dd}.");
+            }
+
+            diffs[i] = addonReturns[i].Return - baselineReturns[i].Return;
+        }
+
+        return part with
+        {
+            DiffAverageDailyReturnRate = diffs.Length == 0 ? 0m : diffs.Sum() / diffs.Length,
+            DiffShape = ReturnShape.Of(diffs)
         };
     }
 
@@ -657,6 +764,15 @@ public sealed record SearchOutcome(
 
     /// <summary>Summary metadata of the search daily folder when loaded from <c>long-daily join</c> (D5); <c>null</c> otherwise.</summary>
     public SearchDailyInfo? DailyInfo { get; init; }
+
+    /// <summary>Outcome of the D6 minute-addon stage (docs/daily-base-search.md 3, D6), or <c>null</c> when not run.</summary>
+    public MinuteAddonOutcome? Addon { get; init; }
+
+    /// <summary>
+    /// The daily-base winning candidate <c>R</c> before minute-addon promotion: equals <see cref="Chosen"/> unless the
+    /// D6 minute-addon stage accepted <c>R+A</c> (then <see cref="Chosen"/> is <c>R+A</c> and <see cref="BaseChosen"/> is <c>R</c>).
+    /// </summary>
+    public SearchCandidate? BaseChosen { get; init; }
 }
 
 /// <summary>
@@ -978,7 +1094,13 @@ public sealed class RuleSearch
                     : "ranks " + string.Join(",", ranks.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => r.Key + ":" + r.Value.ToString(CultureInfo.InvariantCulture))));
             }
 
-            return Convert.ToHexStringLower(hash.GetHashAndReset());
+            if (_source is null)
+            {
+                return Convert.ToHexStringLower(hash.GetHashAndReset());
+            }
+
+            // D6 minute-addon stage: include minute-block space and all minute bars in the fingerprint.
+            Text(BlockDefinitions.DescribeAddon(_settings.AddonBlocks()));
         }
 
         Span<byte> buffer = stackalloc byte[8 + 5 * 16 + 8];
@@ -1319,6 +1441,15 @@ public sealed class RuleSearch
             ? await MeasureRegimesAsync(top, folds, dates[0], rankingEnd, cancellationToken).ConfigureAwait(false)
             : [];
 
+        // D6 minute-addon stage (docs/daily-base-search.md 3): only when daily-base picked R and minute bars are given.
+        // Searches R + 1 minute entry block on minute days up to rankingEnd (never reading holdout), records N2 in ledger.
+        AddonSearchDraft? addonDraft = null;
+        if (picked is not null && _settings.DailyBase && _source is not null)
+        {
+            addonDraft = await RunMinuteAddonSearchAsync(picked, dates[0], periodEnd, plan, fingerprint, progress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         // The check part also chose the winner, so its check result flatters it. Only now,
         // with the choice made, is the held-back stretch read: by the picked candidate, once.
         PartResult? holdout = null;
@@ -1357,7 +1488,18 @@ public sealed class RuleSearch
             holdoutDeflated,
             top is null ? "순위에 든 후보가 없습니다" : "1등이 확인 기간의 기준을 못 넘어 남겨 둔 기간을 읽지 않았습니다");
         criteria.AddRange(holdoutCriteria);
-        var chosen = picked is not null && holdoutCriteria.All(c => c.Met == true) ? picked : null;
+        var dailyChosen = picked is not null && holdoutCriteria.All(c => c.Met == true) ? picked : null;
+
+        // D6 holdout evaluation (docs/daily-base-search.md 2.3, 3.2): only when R passed holdout AND R+A passed check.
+        MinuteAddonOutcome? addon = null;
+        if (addonDraft is not null)
+        {
+            addon = await FinalizeMinuteAddonAsync(addonDraft, dailyChosen, dates[0], periodEnd, plan, fingerprint, progress, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        var chosen = addon is { Accepted: true, Chosen: not null } ? addon.Chosen : dailyChosen;
+        var baseChosen = addon is not null ? dailyChosen : null;
 
         // Each baseline once: on the check part of the earliest fold it was checked in, with its rank if it has one.
         var baselines = baselineChecks
@@ -1412,14 +1554,18 @@ public sealed class RuleSearch
             LookbackTo = lookback.Count == 0 ? null : lookback[^1],
             LookbackDays = lookback.Count,
             Regimes = regimes,
-            DailyInfo = _dailyInfo
+            DailyInfo = _dailyInfo,
+            Addon = addon,
+            BaseChosen = baseChosen
         };
 
-        // The long-history gate (docs/long-history.md 4): once, on the candidate that passed the held-back stretch.
+        // The long-history gate (docs/long-history.md 4, daily-base-search 2.2): once, on the daily recipe R that passed
+        // the held-back stretch (even when R+A was accepted, the gate runs on R since part A has no minute bars).
         // A refusal makes the recipe no-trade; it never brings up the next candidate.
         if (chosen is not null && _gate is not null)
         {
-            var verdict = await _gate.RunAsync(chosen, outcome, cancellationToken).ConfigureAwait(false);
+            var gateTarget = dailyChosen ?? chosen;
+            var verdict = await _gate.RunAsync(gateTarget, outcome, cancellationToken).ConfigureAwait(false);
             outcome = outcome with { Gate = verdict, Chosen = verdict.Passed ? chosen : null };
         }
 
@@ -1479,11 +1625,13 @@ public sealed class RuleSearch
     /// search gathers its trials around whatever works, so that spread measures the edge found, not luck,
     /// and would set the bar above any pattern it finds (docs/rule-blocks.md 3.1).
     /// </summary>
-    private static DeflatedSharpeResult Deflate(PartResult part, long trials)
+    private static DeflatedSharpeResult Deflate(PartResult part, long trials) => DeflateShape(part.Shape, trials);
+
+    private static DeflatedSharpeResult DeflateShape(ReturnShape shape, long trials)
     {
-        var variance = DeflatedSharpe.NullVariance(part.Shape.Days);
+        var variance = DeflatedSharpe.NullVariance(shape.Days);
         var bar = DeflatedSharpe.ExpectedMaxSharpe(trials, variance);
-        return new DeflatedSharpeResult(trials, variance, bar, part.Shape.Sharpe, DeflatedSharpe.Probability(part.Shape, bar));
+        return new DeflatedSharpeResult(trials, variance, bar, shape.Sharpe, DeflatedSharpe.Probability(shape, bar));
     }
 
     /// <summary>
@@ -2009,6 +2157,633 @@ public sealed class RuleSearch
         }
 
         return list.AsReadOnly();
+    }
+
+    private sealed record AddonSearchDraft(
+        SearchCandidate BaseCandidate,
+        DateOnly From,
+        DateOnly To,
+        int TradingDays,
+        IReadOnlyList<SearchFold> Folds,
+        DateOnly HoldoutFrom,
+        DateOnly HoldoutTo,
+        int HoldoutDays,
+        int CandidatesTried,
+        int EarlierTrials,
+        int EarlierSearches,
+        int BacktestsRun,
+        IReadOnlyList<SearchCandidate> Ranked,
+        IReadOnlyList<SearchCandidate> Excluded,
+        PartResult? BaseCheck,
+        DeflatedSharpeResult? CheckDiffDeflatedSharpe,
+        IReadOnlyList<ExportCriterion> CheckCriteria,
+        SearchCandidate? Picked,
+        string? SkipReason);
+
+    private static string AddonCacheKey(string baseKey, string addonKey) => $"addon|{baseKey}|{addonKey}";
+
+    /// <summary>
+    /// Runs the search and check parts of the D6 minute-addon stage (docs/daily-base-search.md 3.1–3.3):
+    /// fixes the daily winning recipe <c>R</c> (<paramref name="baseCandidate"/>), evolves 1 minute entry block +
+    /// <c>decisionMinute</c> on minute-bar days up to <see cref="SearchPlan.RankingEnd"/>, scores every candidate by
+    /// <c>d = r(R+A) − r(R)</c> against <c>R</c> run on the same minute engine, and records <c>N₂</c> in the trial
+    /// ledger under stage <see cref="TrialLedger.StageAddon"/>. Never reads the held-back stretch.
+    /// </summary>
+    private async Task<AddonSearchDraft> RunMinuteAddonSearchAsync(
+        SearchCandidate baseCandidate,
+        DateOnly dailyFrom,
+        DateOnly periodEnd,
+        SearchPlan dailyPlan,
+        string? fingerprint,
+        Action<SearchEvent>? progress,
+        CancellationToken cancellationToken)
+    {
+        var allMinuteDates = _source!.ListDates();
+        var rankingDates = allMinuteDates.Where(d => d >= dailyFrom && d <= dailyPlan.RankingEnd).ToList();
+        var holdoutDates = allMinuteDates.Where(d => d >= dailyPlan.HoldoutFrom && d <= dailyPlan.HoldoutTo).ToList();
+        if (rankingDates.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"분봉 덧붙이기 단계(D6): 남겨 둔 기간 앞({Day(dailyFrom)}~{Day(dailyPlan.RankingEnd)})에 분봉 거래일이 없습니다.");
+        }
+
+        if (holdoutDates.Count < FoldPlan.MinHoldoutDays)
+        {
+            throw new InvalidOperationException(
+                $"분봉 덧붙이기 단계(D6): 남겨 둔 기간({Day(dailyPlan.HoldoutFrom)}~{Day(dailyPlan.HoldoutTo)})의 분봉 거래일이 {holdoutDates.Count}일뿐입니다 (최소 {FoldPlan.MinHoldoutDays}일 필요).");
+        }
+
+        IReadOnlyList<SearchFold> addonFolds;
+        try
+        {
+            addonFolds = FoldPlan.PlanFoldsByMonths(rankingDates, _settings.Folds, _settings.CheckShare);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new InvalidOperationException("분봉 덧붙이기 단계(D6) 기간이 너무 짧습니다: " + ex.Message, ex);
+        }
+
+        var addonFrom = rankingDates[0];
+        var addonTo = holdoutDates[^1];
+        var addonTradingDays = rankingDates.Count + holdoutDates.Count;
+        var baseSetting = baseCandidate.Blocks;
+        if (baseSetting is null || baseSetting.Entry.Count >= BlockCatalog.MaxEntryBlocks)
+        {
+            var reason = $"일봉 1등이 이미 진입 블록 {BlockCatalog.MaxEntryBlocks}개(한도)를 쓰고 있어 분봉 블록을 덧붙일 수 없습니다";
+            return new AddonSearchDraft(
+                baseCandidate, addonFrom, addonTo, addonTradingDays, addonFolds,
+                holdoutDates[0], holdoutDates[^1], holdoutDates.Count,
+                0, 0, 0, 0, [], [], null, null,
+                AddonCheckCriteria(null, null, reason), null, reason);
+        }
+
+        var space = new AddonSpace(baseSetting, _settings.AddonBlocks());
+        var addonBacktests = 0;
+        var addonTried = 0;
+        var checkedCandidates = new List<SearchCandidate>();
+        var baseCheckByFold = new Dictionary<int, PartResult>();
+
+        foreach (var fold in addonFolds)
+        {
+            var searchSource = new DateLimitedMinuteBarSource(_source!, fold.SearchTo);
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldSearchStarted, fold.Number, space.Name, 0,
+                $"분봉 덧붙이기(D6) 접기 {fold.Number}/{addonFolds.Count}: 찾는 기간 {Day(fold.SearchFrom)} ~ {Day(fold.SearchTo)} ({fold.SearchDays}일)"));
+
+            Lazy<Task<(PartResult Part, (DateOnly Date, decimal Return)[] Returns)>> searchBase = new(() =>
+                EvaluateMinuteBaselineAsync(baseSetting, searchSource, fold.SearchFrom, fold.SearchTo, () => Interlocked.Increment(ref addonBacktests), cancellationToken));
+
+            var evaluated = await SearchAddonSpaceAsync(
+                    fold, addonFolds.Count, space, baseCandidate.Key, searchSource, searchBase,
+                    () => Interlocked.Increment(ref addonBacktests), progress, cancellationToken)
+                .ConfigureAwait(false);
+            addonTried += evaluated.Count;
+
+            var kept = new List<Scored>();
+            foreach (var structure in evaluated.Values.GroupBy(s => s.Genome.Structure, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
+            {
+                var best = structure
+                    .Where(AddonQualifies)
+                    .OrderByDescending(s => s.Score)
+                    .ThenByDescending(s => s.Result.TotalReturnRate)
+                    .ThenBy(s => s.Genome.Key, StringComparer.Ordinal)
+                    .Take(_settings.KeepPerType)
+                    .ToList();
+                kept.AddRange(best);
+            }
+
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldSearchFinished, fold.Number, space.Name, 0,
+                $"분봉 덧붙이기(D6) 접기 {fold.Number}/{addonFolds.Count}: 찾기 끝. 기준선 R보다 나은 후보 {kept.Count}개를 확인합니다"));
+
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldCheckStarted, fold.Number, space.Name, 0,
+                $"분봉 덧붙이기(D6) 접기 {fold.Number}/{addonFolds.Count}: 확인 기간 {Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)"));
+
+            var checkSource = new DateLimitedMinuteBarSource(_source!, dailyPlan.RankingEnd);
+            var checkMeter = CpuMeter.Start();
+            var (baseCheckPart, baseCheckReturns) = await EvaluateMinuteBaselineAsync(
+                    baseSetting, checkSource, fold.CheckFrom, fold.CheckTo, () => Interlocked.Increment(ref addonBacktests), cancellationToken)
+                .ConfigureAwait(false);
+            baseCheckByFold[fold.Number] = baseCheckPart;
+
+            var checks = await EvaluateAddonAllAsync(
+                    kept.Select(k => (AddonGenome)k.Genome).ToList(),
+                    baseCandidate.Key,
+                    new Lazy<Task<(PartResult Part, (DateOnly Date, decimal Return)[] Returns)>>(() => Task.FromResult((baseCheckPart, baseCheckReturns))),
+                    checkSource,
+                    fold.CheckFrom,
+                    fold.CheckTo,
+                    () => Interlocked.Increment(ref addonBacktests),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            _checkpoint?.Save();
+
+            for (var i = 0; i < kept.Count; i++)
+            {
+                var check = checks[i];
+                var excluded = Samples(check) < _settings.MinTrades
+                    ? $"{check.HoldingIntervals} holding interval(s) on the check part, fewer than {_settings.MinTrades}"
+                    : null;
+                checkedCandidates.Add(kept[i].Genome.ToCandidate(fold.Number, kept[i].Result, check, excluded));
+            }
+
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.FoldCheckFinished, fold.Number, space.Name, 0,
+                $"분봉 덧붙이기(D6) 접기 {fold.Number}/{addonFolds.Count}: 확인 끝" + checkMeter.Stop().Describe(_settings.Threads)));
+        }
+
+        // Record N₂ in the trial ledger under stage="addon" (accumulated across any R on the same holdout, §3.3).
+        var earlierTrials = 0;
+        var earlierSearches = 0;
+        if (_ledger is not null)
+        {
+            earlierTrials = _ledger.EarlierTrials(fingerprint!, dailyPlan.HoldoutFrom, dailyPlan.HoldoutTo, TrialLedger.StageAddon);
+            earlierSearches = _ledger.EarlierSearches(fingerprint!, dailyPlan.HoldoutFrom, dailyPlan.HoldoutTo, TrialLedger.StageAddon);
+            _ledger.RecordTrials(fingerprint!, dailyFrom, periodEnd, dailyPlan.HoldoutFrom, dailyPlan.HoldoutTo, addonTried, TrialLedger.StageAddon);
+            _ledger.Save();
+        }
+
+        var unique = checkedCandidates
+            .GroupBy(c => c.Key, StringComparer.Ordinal)
+            .Select(g => g.OrderBy(c => c.Fold).First())
+            .ToList();
+        var ranked = unique
+            .Where(c => c.Excluded is null)
+            .OrderByDescending(c => Math.Round(c.Check!.DiffAverageDailyReturnRate ?? 0m, RankDecimals, MidpointRounding.AwayFromZero))
+            .ThenByDescending(c => c.Check!.TotalReturnRate)
+            .ThenBy(c => c.Check!.MaxDrawdownRate)
+            .ThenBy(c => c.Fold)
+            .ThenBy(c => c.Key, StringComparer.Ordinal)
+            .ToList();
+        var excludedList = unique.Where(c => c.Excluded is not null).OrderBy(c => c.Fold).ThenBy(c => c.Key, StringComparer.Ordinal).ToList();
+
+        var addonTop = ranked.FirstOrDefault();
+        var baseCheck = addonTop is not null
+            ? baseCheckByFold[addonTop.Fold]
+            : baseCheckByFold.GetValueOrDefault(addonFolds[0].Number);
+        DeflatedSharpeResult? checkDiffDeflated = addonTop?.Check?.DiffShape is { } diffShape
+            ? DeflateShape(diffShape, (long)addonTried + earlierTrials)
+            : null;
+        var checkCriteria = AddonCheckCriteria(addonTop?.Check, checkDiffDeflated, "순위에 든 분봉 덧붙이기 후보가 없습니다");
+        var addonPicked = addonTop is not null && checkCriteria.All(c => c.Met == true) ? addonTop : null;
+
+        return new AddonSearchDraft(
+            baseCandidate,
+            addonFrom,
+            addonTo,
+            addonTradingDays,
+            addonFolds,
+            holdoutDates[0],
+            holdoutDates[^1],
+            holdoutDates.Count,
+            addonTried,
+            earlierTrials,
+            earlierSearches,
+            addonBacktests,
+            ranked,
+            excludedList,
+            baseCheck,
+            checkDiffDeflated,
+            checkCriteria,
+            addonPicked,
+            null);
+    }
+
+    /// <summary>
+    /// Runs the shared-holdout comparison of <c>R</c> vs <c>R+A</c> on the minute engine (docs/daily-base-search.md 2.3,
+    /// 3.2 item 3, 3.3) only when <c>R</c> passed its own holdout AND <c>R+A</c> cleared all check criteria.
+    /// </summary>
+    private async Task<MinuteAddonOutcome> FinalizeMinuteAddonAsync(
+        AddonSearchDraft draft,
+        SearchCandidate? dailyChosen,
+        DateOnly dailyFrom,
+        DateOnly periodEnd,
+        SearchPlan dailyPlan,
+        string? fingerprint,
+        Action<SearchEvent>? progress,
+        CancellationToken cancellationToken)
+    {
+        var criteria = new List<ExportCriterion>(draft.CheckCriteria);
+        if (draft.SkipReason is not null)
+        {
+            criteria.AddRange(AddonHoldoutCriteria(null, null, null, draft.SkipReason));
+            return new MinuteAddonOutcome(
+                draft.BaseCandidate.Key, draft.From, draft.To, draft.TradingDays, draft.Folds,
+                draft.HoldoutFrom, draft.HoldoutTo, draft.HoldoutDays,
+                draft.CandidatesTried, draft.EarlierTrials, draft.EarlierSearches, draft.BacktestsRun,
+                draft.Ranked, draft.Excluded, draft.BaseCheck, draft.CheckDiffDeflatedSharpe, null,
+                null, null, null, null, 0, criteria, false, draft.SkipReason, null);
+        }
+
+        if (draft.Picked is null)
+        {
+            var reason = draft.Ranked.Count == 0
+                ? "분봉 덧붙이기 확인 기간에서 순위에 든 후보가 없어 R만 씁니다 (남겨 둔 기간을 읽지 않음)"
+                : "분봉 덧붙이기 1등이 확인 기간 기준을 못 넘어 R만 씁니다 (남겨 둔 기간을 읽지 않음)";
+            criteria.AddRange(AddonHoldoutCriteria(null, null, null, reason));
+            return new MinuteAddonOutcome(
+                draft.BaseCandidate.Key, draft.From, draft.To, draft.TradingDays, draft.Folds,
+                draft.HoldoutFrom, draft.HoldoutTo, draft.HoldoutDays,
+                draft.CandidatesTried, draft.EarlierTrials, draft.EarlierSearches, draft.BacktestsRun,
+                draft.Ranked, draft.Excluded, draft.BaseCheck, draft.CheckDiffDeflatedSharpe, null,
+                null, null, null, null, 0, criteria, false, reason, null);
+        }
+
+        if (dailyChosen is null)
+        {
+            const string reason = "일봉 1등 R이 남겨 둔 기간 기준을 못 넘어 덧붙이기 남겨 둔 기간을 읽지 않았습니다";
+            criteria.AddRange(AddonHoldoutCriteria(null, null, null, reason));
+            return new MinuteAddonOutcome(
+                draft.BaseCandidate.Key, draft.From, draft.To, draft.TradingDays, draft.Folds,
+                draft.HoldoutFrom, draft.HoldoutTo, draft.HoldoutDays,
+                draft.CandidatesTried, draft.EarlierTrials, draft.EarlierSearches, draft.BacktestsRun,
+                draft.Ranked, draft.Excluded, draft.BaseCheck, draft.CheckDiffDeflatedSharpe, draft.Picked,
+                null, null, null, null, 0, criteria, false, reason, null);
+        }
+
+        // Count K₂ before reading the held-back stretch (docs/daily-base-search.md 3.3).
+        var reads = 1;
+        if (_ledger is not null)
+        {
+            reads = _ledger.RecordHoldoutRead(
+                fingerprint!, dailyFrom, periodEnd, dailyPlan.HoldoutFrom, dailyPlan.HoldoutTo, draft.Picked.Key, TrialLedger.StageAddon);
+            _ledger.Save();
+        }
+
+        progress?.Invoke(new SearchEvent(
+            SearchEventKind.HoldoutStarted, 0, "minute-addon", 0,
+            $"분봉 덧붙이기(D6) 남겨 둔 기간 {Day(draft.HoldoutFrom)} ~ {Day(draft.HoldoutTo)} ({draft.HoldoutDays}일): R과 R+A를 분봉 엔진으로 한 번씩 돌립니다"));
+
+        var addonBacktests = draft.BacktestsRun;
+        var holdoutSource = new DateLimitedMinuteBarSource(_source!, periodEnd);
+        var (baseHoldout, baseHoldoutReturns) = await EvaluateMinuteBaselineAsync(
+                draft.BaseCandidate.Blocks!, holdoutSource, draft.HoldoutFrom, draft.HoldoutTo,
+                () => Interlocked.Increment(ref addonBacktests), cancellationToken)
+            .ConfigureAwait(false);
+
+        var pickedBlocks = draft.Picked.Blocks!;
+        var minuteEntry = pickedBlocks.Entry.First(e => BlockCatalog.TryGetEntry(e.Block, out _));
+        BlockCatalog.TryGetEntry(minuteEntry.Block, out var minuteType);
+        var addonGenome = new AddonGenome(
+            draft.BaseCandidate.Blocks!,
+            minuteType,
+            minuteType.Numbers.Select(n => minuteEntry.Numbers[n.Name]).ToArray(),
+            pickedBlocks.Holding!.Numbers[HoldingCatalog.DecisionMinute.Name]);
+        var addonHoldout = (await EvaluateAddonAllAsync(
+                [addonGenome],
+                draft.BaseCandidate.Key,
+                new Lazy<Task<(PartResult Part, (DateOnly Date, decimal Return)[] Returns)>>(() => Task.FromResult((baseHoldout, baseHoldoutReturns))),
+                holdoutSource,
+                draft.HoldoutFrom,
+                draft.HoldoutTo,
+                () => Interlocked.Increment(ref addonBacktests),
+                cancellationToken)
+            .ConfigureAwait(false))[0];
+        _checkpoint?.Save();
+
+        var holdoutDiffDeflated = DeflateShape(addonHoldout.DiffShape!, reads);
+        var holdoutSelfDeflated = Deflate(addonHoldout, reads);
+        var holdoutCriteria = AddonHoldoutCriteria(addonHoldout, holdoutDiffDeflated, holdoutSelfDeflated, "");
+        criteria.AddRange(holdoutCriteria);
+        var accepted = holdoutCriteria.All(c => c.Met == true);
+        var decisionReason = accepted
+            ? "확인 기간과 남겨 둔 기간 모두에서 분봉 덧붙이기 기준(차이 d > 0, 차이 deflated Sharpe >= 0.95, R+A 자체 기준)을 만족해 R+A를 레시피로 씁니다"
+            : "남겨 둔 기간에서 분봉 덧붙이기 기준을 못 넘어 R만 레시피로 씁니다";
+
+        progress?.Invoke(new SearchEvent(
+            SearchEventKind.HoldoutFinished, 0, "minute-addon", 0,
+            string.Create(
+                CultureInfo.InvariantCulture,
+                $"분봉 덧붙이기(D6) 남겨 둔 기간: R {baseHoldout.TotalReturnRate:P2} vs R+A {addonHoldout.TotalReturnRate:P2}, 차이 d 하루 평균 {addonHoldout.DiffAverageDailyReturnRate:P3}, 차이 DSR {holdoutDiffDeflated.Probability:0.0000} -> {(accepted ? "받음(R+A)" : "못 받음(R만)")}")));
+
+        return new MinuteAddonOutcome(
+            draft.BaseCandidate.Key,
+            draft.From,
+            draft.To,
+            draft.TradingDays,
+            draft.Folds,
+            draft.HoldoutFrom,
+            draft.HoldoutTo,
+            draft.HoldoutDays,
+            draft.CandidatesTried,
+            draft.EarlierTrials,
+            draft.EarlierSearches,
+            addonBacktests,
+            draft.Ranked,
+            draft.Excluded,
+            draft.BaseCheck,
+            draft.CheckDiffDeflatedSharpe,
+            draft.Picked,
+            baseHoldout,
+            addonHoldout,
+            holdoutDiffDeflated,
+            holdoutSelfDeflated,
+            reads,
+            criteria,
+            accepted,
+            decisionReason,
+            accepted ? draft.Picked : null);
+    }
+
+    private async Task<Dictionary<string, Scored>> SearchAddonSpaceAsync(
+        SearchFold fold,
+        int foldCount,
+        AddonSpace space,
+        string baseKey,
+        IMinuteBarSource searchSource,
+        Lazy<Task<(PartResult Part, (DateOnly Date, decimal Return)[] Returns)>> searchBase,
+        Action countBacktest,
+        Action<SearchEvent>? progress,
+        CancellationToken cancellationToken)
+    {
+        var random = new Random(unchecked(_settings.Seed * 733_129_357 + fold.Number * 12_979 + 31_337));
+        var evaluated = new Dictionary<string, Scored>(StringComparer.Ordinal);
+        var population = new List<Genome>(_settings.Population);
+        while (population.Count < _settings.Population)
+        {
+            population.Add(space.Random(random));
+        }
+
+        List<Scored> scored = [];
+        decimal? bestScore = null;
+        var bestByStructure = new Dictionary<string, decimal>(StringComparer.Ordinal);
+        var unchanged = 0;
+
+        for (var generation = 1; generation <= _settings.Generations; generation++)
+        {
+            if (LimitReached())
+            {
+                if (!_limitReached)
+                {
+                    _limitReached = true;
+                    progress?.Invoke(new SearchEvent(
+                        SearchEventKind.TimeLimitReached, fold.Number, space.Name, generation - 1,
+                        string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"탐색 시간이 한도 {SearchReportWriter.Duration(_settings.TimeLimit!.Value)}에 닿아 분봉 덧붙이기 새 세대를 시작하지 않습니다 " +
+                            $"(접기 {fold.Number}/{foldCount}, 세대 {generation - 1}/{_settings.Generations}까지)")));
+                }
+
+                break;
+            }
+
+            var started = _clock.GetTimestamp();
+            var meter = CpuMeter.Start();
+            var fresh = population.Where(g => !evaluated.ContainsKey(g.Key)).DistinctBy(g => g.Key).Cast<AddonGenome>().ToList();
+            var results = await EvaluateAddonAllAsync(fresh, baseKey, searchBase, searchSource, fold.SearchFrom, fold.SearchTo, countBacktest, cancellationToken)
+                .ConfigureAwait(false);
+            var used = meter.Stop();
+
+            var structureRose = false;
+            for (var i = 0; i < fresh.Count; i++)
+            {
+                var item = new Scored(fresh[i], results[i], AddonScore(results[i]));
+                evaluated[fresh[i].Key] = item;
+                if (AddonQualifies(item) && (!bestByStructure.TryGetValue(item.Genome.Structure, out var was) || item.Score > was))
+                {
+                    bestByStructure[item.Genome.Structure] = item.Score;
+                    structureRose = true;
+                }
+            }
+
+            scored = population
+                .Select(g => evaluated[g.Key])
+                .OrderByDescending(s => s.Score)
+                .ThenBy(s => s.Genome.Key, StringComparer.Ordinal)
+                .ToList();
+            CountSearchTime(_clock.GetElapsedTime(started));
+            _checkpoint?.Save();
+
+            var leader = scored[0];
+            if (bestScore is { } before && leader.Score <= before && !structureRose)
+            {
+                unchanged++;
+            }
+            else
+            {
+                bestScore = leader.Score;
+                unchanged = 0;
+            }
+
+            progress?.Invoke(new SearchEvent(
+                SearchEventKind.GenerationDone, fold.Number, space.Name, generation,
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"분봉 덧붙이기(D6) 접기 {fold.Number}/{foldCount} 세대 {generation}/{_settings.Generations}: " +
+                    $"시도 {evaluated.Count}개, 찾는 기간 1등 차이 d {leader.Result.DiffAverageDailyReturnRate:P3} (합계 {leader.Result.TotalReturnRate:P2}, 보유 {leader.Result.HoldingIntervals}개) {leader.Genome.Structure}") +
+                used.Describe(_settings.Threads)));
+
+            if (generation == _settings.Generations)
+            {
+                break;
+            }
+
+            if (_settings.StallGenerations > 0 && unchanged >= _settings.StallGenerations)
+            {
+                progress?.Invoke(new SearchEvent(
+                    SearchEventKind.StoppedEarly, fold.Number, space.Name, generation,
+                    $"분봉 덧붙이기(D6) 접기 {fold.Number}/{foldCount}: 1등의 성적이 {_settings.StallGenerations}세대 동안 나아지지 않아 멈춥니다 (세대 {generation}/{_settings.Generations})"));
+                break;
+            }
+
+            population = Breed(space, scored, random);
+        }
+
+        return evaluated;
+    }
+
+    private async Task<(PartResult Part, (DateOnly Date, decimal Return)[] Returns)> EvaluateMinuteBaselineAsync(
+        BlockRuleSetting baseSetting,
+        IMinuteBarSource source,
+        DateOnly from,
+        DateOnly to,
+        Action countBacktest,
+        CancellationToken cancellationToken)
+    {
+        var settings = _backtest with { From = from, To = to };
+        var rule = BlockCatalog.Create(baseSetting, _ruleSettings);
+        var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
+        var engine = new BacktestEngine(source, _watchlist, settings, _dailyBars, _adjustments, _delistings);
+        var result = await engine.RunAsync(strategy, cancellationToken).ConfigureAwait(false);
+        Interlocked.Increment(ref _backtestsRun);
+        countBacktest();
+        if (result.UsesSyntheticData)
+        {
+            Volatile.Write(ref _synthetic, true);
+        }
+
+        return (PartResult.OfLiquidation(result, from, to), PartResult.DailyLiquidationReturns(result));
+    }
+
+    private async Task<PartResult[]> EvaluateAddonAllAsync(
+        IReadOnlyList<AddonGenome> genomes,
+        string baseKey,
+        Lazy<Task<(PartResult Part, (DateOnly Date, decimal Return)[] Returns)>> baseline,
+        IMinuteBarSource source,
+        DateOnly from,
+        DateOnly to,
+        Action countBacktest,
+        CancellationToken cancellationToken)
+    {
+        var results = new PartResult[genomes.Count];
+        var toRun = new List<int>();
+        for (var i = 0; i < genomes.Count; i++)
+        {
+            var cacheKey = AddonCacheKey(baseKey, genomes[i].Key);
+            if (_checkpoint is not null && _checkpoint.TryGet(from, to, cacheKey, out var saved, out var savedSynthetic))
+            {
+                results[i] = saved;
+                Interlocked.Increment(ref _backtestsRun);
+                Interlocked.Increment(ref _reused);
+                countBacktest();
+                if (savedSynthetic)
+                {
+                    Volatile.Write(ref _synthetic, true);
+                }
+            }
+            else
+            {
+                toRun.Add(i);
+            }
+        }
+
+        if (toRun.Count == 0)
+        {
+            return results;
+        }
+
+        var (_, baseReturns) = await baseline.Value.ConfigureAwait(false);
+        var options = new ParallelOptions { MaxDegreeOfParallelism = _settings.Threads, CancellationToken = cancellationToken };
+        try
+        {
+            await Parallel.ForEachAsync(toRun, options, async (i, ct) =>
+            {
+                var genome = genomes[i];
+                var settings = _backtest with { From = from, To = to };
+                var rule = genome.CreateRule(_ruleSettings);
+                var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
+                var engine = new BacktestEngine(source, _watchlist, settings, _dailyBars, _adjustments, _delistings);
+                var backtest = await engine.RunAsync(strategy, ct).ConfigureAwait(false);
+                var part = PartResult.OfLiquidationWithDiff(backtest, baseReturns, from, to);
+                results[i] = part;
+                Interlocked.Increment(ref _backtestsRun);
+                countBacktest();
+                if (backtest.UsesSyntheticData)
+                {
+                    Volatile.Write(ref _synthetic, true);
+                }
+
+                _checkpoint?.Add(AddonCacheKey(baseKey, genome.Key), part, backtest.UsesSyntheticData);
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _checkpoint?.Save();
+            throw;
+        }
+
+        return results;
+    }
+
+    private bool AddonQualifies(Scored s) =>
+        Samples(s.Result) >= _settings.MinTrades
+        && s.Result.TotalReturnRate > 0m
+        && (s.Result.DiffAverageDailyReturnRate ?? 0m) > 0m;
+
+    private decimal AddonScore(PartResult result) =>
+        Samples(result) >= _settings.MinTrades && result.TotalReturnRate > 0m
+            ? result.DiffAverageDailyReturnRate ?? 0m
+            : -1m - (decimal)Math.Max(0, _settings.MinTrades - Samples(result)) / _settings.MinTrades + Math.Min(result.TotalReturnRate, 0m) / 10m;
+
+    private List<ExportCriterion> AddonCheckCriteria(PartResult? part, DeflatedSharpeResult? diffDeflated, string notLookedAt)
+    {
+        string Text(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
+        ExportCriterion Of(string name, string what, bool? met, string actual, string required) =>
+            new($"addon-check-{name}", $"덧붙이기 확인 기간의 {what}", met, actual, required);
+
+        if (part is null)
+        {
+            return
+            [
+                Of("diff-mean", "차이 d 하루 평균", null, notLookedAt, "> 0"),
+                Of("diff-deflated-sharpe", "차이 d deflated Sharpe", null, notLookedAt, Text($">= {DeflatedSharpe.Threshold:0.00}")),
+                Of("return", "R+A 세후 수익", null, notLookedAt, "> 0"),
+                Of("holding-intervals", "R+A 보유 구간", null, notLookedAt, Text($">= {_settings.MinTrades}")),
+                Of("held-days", "R+A 보유가 있던 날", null, notLookedAt, Text($">= {_settings.MinTradedDays}")),
+                Of("held-symbols", "R+A 보유한 종목", null, notLookedAt, Text($">= {_settings.MinTradedSymbols}"))
+            ];
+        }
+
+        var diffMean = part.DiffAverageDailyReturnRate ?? 0m;
+        return
+        [
+            Of("diff-mean", "차이 d 하루 평균", diffMean > 0m, Text($"{diffMean:P3}"), "> 0"),
+            Of("diff-deflated-sharpe", "차이 d deflated Sharpe", diffDeflated!.Passes, Text($"{diffDeflated.Probability:0.0000}"), Text($">= {DeflatedSharpe.Threshold:0.00}")),
+            Of("return", "R+A 세후 수익", part.TotalReturnRate > 0m && part.AverageDailyReturnRate > 0m,
+                Text($"total {part.TotalReturnRate:P2}, daily mean {part.AverageDailyReturnRate:P3}"), "> 0"),
+            Of("holding-intervals", "R+A 보유 구간", part.HoldingIntervals >= _settings.MinTrades, Text($"{part.HoldingIntervals}"), Text($">= {_settings.MinTrades}")),
+            Of("held-days", "R+A 보유가 있던 날", part.HeldDays >= _settings.MinTradedDays, Text($"{part.HeldDays}"), Text($">= {_settings.MinTradedDays}")),
+            Of("held-symbols", "R+A 보유한 종목", part.HeldSymbols >= _settings.MinTradedSymbols, Text($"{part.HeldSymbols}"), Text($">= {_settings.MinTradedSymbols}"))
+        ];
+    }
+
+    private List<ExportCriterion> AddonHoldoutCriteria(
+        PartResult? part,
+        DeflatedSharpeResult? diffDeflated,
+        DeflatedSharpeResult? selfDeflated,
+        string notLookedAt)
+    {
+        string Text(FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
+        ExportCriterion Of(string name, string what, bool? met, string actual, string required) =>
+            new($"addon-holdout-{name}", $"덧붙이기 남겨 둔 기간의 {what}", met, actual, required);
+
+        if (part is null)
+        {
+            return
+            [
+                Of("diff-mean", "차이 d 하루 평균", null, notLookedAt, "> 0"),
+                Of("diff-deflated-sharpe", "차이 d deflated Sharpe", null, notLookedAt, Text($">= {DeflatedSharpe.Threshold:0.00}")),
+                Of("return", "R+A 세후 수익", null, notLookedAt, "> 0"),
+                Of("holding-intervals", "R+A 보유 구간", null, notLookedAt, Text($">= {_settings.MinTrades}")),
+                Of("held-days", "R+A 보유가 있던 날", null, notLookedAt, Text($">= {_settings.MinTradedDays}")),
+                Of("held-symbols", "R+A 보유한 종목", null, notLookedAt, Text($">= {_settings.MinTradedSymbols}")),
+                Of("deflated-sharpe", "R+A deflated Sharpe", null, notLookedAt, Text($">= {DeflatedSharpe.Threshold:0.00}"))
+            ];
+        }
+
+        var diffMean = part.DiffAverageDailyReturnRate ?? 0m;
+        return
+        [
+            Of("diff-mean", "차이 d 하루 평균", diffMean > 0m, Text($"{diffMean:P3}"), "> 0"),
+            Of("diff-deflated-sharpe", "차이 d deflated Sharpe", diffDeflated!.Passes, Text($"{diffDeflated.Probability:0.0000}"), Text($">= {DeflatedSharpe.Threshold:0.00}")),
+            Of("return", "R+A 세후 수익", part.TotalReturnRate > 0m && part.AverageDailyReturnRate > 0m,
+                Text($"total {part.TotalReturnRate:P2}, daily mean {part.AverageDailyReturnRate:P3}"), "> 0"),
+            Of("holding-intervals", "R+A 보유 구간", part.HoldingIntervals >= _settings.MinTrades, Text($"{part.HoldingIntervals}"), Text($">= {_settings.MinTrades}")),
+            Of("held-days", "R+A 보유가 있던 날", part.HeldDays >= _settings.MinTradedDays, Text($"{part.HeldDays}"), Text($">= {_settings.MinTradedDays}")),
+            Of("held-symbols", "R+A 보유한 종목", part.HeldSymbols >= _settings.MinTradedSymbols, Text($"{part.HeldSymbols}"), Text($">= {_settings.MinTradedSymbols}")),
+            Of("deflated-sharpe", "R+A deflated Sharpe", selfDeflated!.Passes, Text($"{selfDeflated.Probability:0.0000}"), Text($">= {DeflatedSharpe.Threshold:0.00}"))
+        ];
     }
 
     /// <summary>Whether the candidate's rule may make any signal on the stretch, from its entry bars counted once per entry.</summary>

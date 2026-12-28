@@ -484,6 +484,7 @@ public static partial class BacktestCommandLine
         var threadsGiven = options.Value("threads") is not null;
         var noResume = OnOff(options, "resume") == false;
         var typesText = options.Value("types");
+        var addonTypesText = options.Value("addon-types");
         var adjustmentsPath = options.Value("adjustments");
         var dailyPath = options.Value("daily");
         var holding = OnOff(options, "holding") ?? false;
@@ -498,9 +499,9 @@ public static partial class BacktestCommandLine
             throw new UsageException("--base daily 는 --holding on 과 함께 씁니다 (docs/daily-base-search.md D5).");
         }
 
-        if (dailyBase && dataPath is not null)
+        if (addonTypesText is not null && (!dailyBase || dataPath is null))
         {
-            throw new UsageException("--base daily 는 일봉 폴더(--daily)만으로 돕니다. --data 는 주지 마십시오 (분봉 덧붙이기 단계 D6에서 씁니다).");
+            throw new UsageException("--addon-types 는 --base daily 와 --data <분봉 폴더> 를 함께 줄 때만 씁니다 (docs/daily-base-search.md D6).");
         }
 
         if (dailyBase && adjustmentsPath is not null)
@@ -524,6 +525,7 @@ public static partial class BacktestCommandLine
             StallGenerations = StallOption(options) ?? defaults.StallGenerations,
             Threads = options.Int("threads") ?? cpu.Threads,
             RuleTypes = typesText is null ? null : SplitList(typesText),
+            AddonTypes = addonTypesText is null ? null : SplitList(addonTypesText),
             Blocks = blocksGiven ?? (holding || defaults.Blocks),
             MaxEntryBlocks = options.Int("max-entry-blocks") ?? defaults.MaxEntryBlocks,
             RecipeFormat = options.Int("recipe-format"),
@@ -588,7 +590,7 @@ public static partial class BacktestCommandLine
             throw new UsageException("--recipe-id 는 영문자, 숫자, '.', '_', '-' 1~64자여야 합니다.");
         }
 
-        if (!dailyBase && !Directory.Exists(dataPath!) && !File.Exists(dataPath!))
+        if (dataPath is not null && !Directory.Exists(dataPath) && !File.Exists(dataPath))
         {
             throw new UsageException($"시세 폴더나 묶음 파일 '{dataPath}'가 없습니다.");
         }
@@ -611,7 +613,7 @@ public static partial class BacktestCommandLine
         }
 
         var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
-        using var data = dailyBase ? null : OpenedData.Open(dataPath!, output);
+        using var data = dataPath is null ? null : OpenedData.Open(dataPath, output);
         PreloadedMinuteBarSource? bars = null;
         FrozenWatchlist frozen;
         PriceAdjustments? adjustments;
@@ -624,9 +626,10 @@ public static partial class BacktestCommandLine
             var loading = System.Diagnostics.Stopwatch.StartNew();
             var (_, allDates) = SearchDailyFolder.Inspect(dailyPath!);
             var (_, activeDates, lookbackDates) = RuleSearch.SplitDailyDates(allDates, from, to);
+            SearchPlan dailyPlan;
             try
             {
-                FoldPlan.PlanByMonths(activeDates, search.Folds, search.CheckShare, search.HoldoutMonths);
+                dailyPlan = FoldPlan.PlanByMonths(activeDates, search.Folds, search.CheckShare, search.HoldoutMonths);
             }
             catch (ArgumentException ex)
             {
@@ -650,6 +653,29 @@ public static partial class BacktestCommandLine
 
             var loaded = SearchDailyFolder.Load(dailyPath!, keepSymbols);
             frozen = FrozenWatchlist.Freeze(watchlist, loaded.DailyBars, activeDates);
+            if (data is not null)
+            {
+                // D6 minute-addon stage: load minute bars for the active daily period and validate fold/holdout coverage early.
+                bars = PreloadedMinuteBarSource.Load(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), activeDates[0], activeDates[^1]);
+                var minuteDates = bars.ListDates();
+                var addonRankingDates = minuteDates.Where(d => d >= activeDates[0] && d <= dailyPlan.RankingEnd).ToList();
+                var addonHoldoutDates = minuteDates.Where(d => d >= dailyPlan.HoldoutFrom && d <= dailyPlan.HoldoutTo).ToList();
+                try
+                {
+                    FoldPlan.PlanFoldsByMonths(addonRankingDates, search.Folds, search.CheckShare);
+                }
+                catch (ArgumentException ex)
+                {
+                    throw new InvalidOperationException("분봉 덧붙이기 단계(D6) 기간이 너무 짧습니다: " + ex.Message, ex);
+                }
+
+                if (addonHoldoutDates.Count < FoldPlan.MinHoldoutDays)
+                {
+                    throw new InvalidOperationException(
+                        $"분봉 덧붙이기 단계(D6): 남겨 둔 기간({dailyPlan.HoldoutFrom:yyyy-MM-dd}~{dailyPlan.HoldoutTo:yyyy-MM-dd})의 분봉 거래일이 {addonHoldoutDates.Count}일뿐입니다 (최소 {FoldPlan.MinHoldoutDays}일 필요).");
+                }
+            }
+
             var heapMb = GC.GetTotalMemory(forceFullCollection: true) / (1024.0 * 1024.0);
             output.WriteLine(
                 $"일봉을 메모리에 올렸습니다 (일봉 기본 탐색 D5): {loaded.Meta.Days.ToString(Invariant)}일 " +
@@ -659,6 +685,13 @@ public static partial class BacktestCommandLine
                 $", 봉 {loaded.BarCount.ToString("N0", Invariant)}개, 힙 {heapMb.ToString("0", Invariant)}MB " +
                 $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개 " +
                 (threadsGiven ? "(--threads)." : $"({cpu.Reason}. 다르게 하려면 --threads)."));
+            if (bars is not null)
+            {
+                output.WriteLine(
+                    $"분봉 덧붙이기 단계(D6) 시세를 메모리에 올렸습니다: 파일 {bars.FileCount.ToString(Invariant)}개 (구조체 배열 {bars.PackedFileCount.ToString(Invariant)}개), " +
+                    $"봉 {bars.BarCount.ToString("N0", Invariant)}개, 쓸 분봉 블록 {string.Join(", ", search.AddonBlocks().Select(b => b.Name))}.");
+            }
+
             if (lookbackDates.Count > 0)
             {
                 output.WriteLine(
@@ -1363,13 +1396,17 @@ public static partial class BacktestCommandLine
                                      모든 후보를 날마다의 청산 가치로 재고, 거래 수 대신 보유 구간으로 기준을 봅니다.
                                      일봉 블록만 쓰는 여러 날 후보는 빠른 판, 나머지는 분봉 엔진으로 잽니다 (같은 날들).
                                      1등이 당일이고 분봉 블록만 쓰면 형식 2, 아니면 형식 3 레시피를 씁니다. --daily 필요.
-          --base <minute|daily>      탐색의 바탕 시세 (기본 minute). daily 는 --holding on 에서만 쓰며 분봉(--data)과
-                                     --adjustments 없이 long-daily join 으로 만든 탐색용 일봉 폴더(--daily)만으로 돕니다
-                                     (docs/daily-base-search.md D5). 일봉 진입 블록과 여러 날 보유 방식(days, rebalance, open)
-                                     및 기준 후보만 빠른 판으로 재고, 상장폐지 0원 규칙(D4)을 자동 적용합니다.
-                                     --from 이 없고 폴더가 2011-01-03 앞부터 있으면 2011-01-03부터 매매하며 앞 구간은
-                                     되돌아보기만 씁니다. 시도 장부는 단계 daily 로 따로 쌓고, 1등의 2020년 폭락·2022년
-                                     하락장 성적을 참고용으로 함께 적습니다.
+          --base <minute|daily>      탐색의 바탕 시세 (기본 minute). daily 는 --holding on 에서만 쓰며 --adjustments 없이
+                                     long-daily join 으로 만든 탐색용 일봉 폴더(--daily)만으로 돕니다 (docs/daily-base-search.md D5).
+                                     일봉 진입 블록과 여러 날 보유 방식(days, rebalance, open) 및 기준 후보만 빠른 판으로 재고,
+                                     상장폐지 0원 규칙(D4)을 자동 적용합니다. --from 이 없고 폴더가 2011-01-03 앞부터 있으면
+                                     2011-01-03부터 매매하며 앞 구간은 되돌아보기만 씁니다. 시도 장부는 단계 daily 로 따로 쌓고,
+                                     1등의 2020년 폭락·2022년 하락장 성적을 참고용으로 함께 적습니다.
+                                     여기에 --data <분봉 폴더/묶음> 을 함께 주면 일봉 1등 R에 분봉 진입 블록 1개와 decisionMinute 를
+                                     덧붙이는 단계(D6, 장부 단계 addon)까지 이어 돕니다. 차이 d 의 deflated Sharpe >= 0.95 와
+                                     R+A 자체 기준을 확인·남겨 둔 기간 모두에서 넘을 때만 R+A를 레시피로 쓰고, 못 넘으면 R만 씁니다.
+          --addon-types <a,b>        --base daily --data 와 함께 쓸 때 분봉 덧붙이기 단계(D6)에 쓸 분봉 진입 블록
+                                     (기본 분봉 블록 9개 모두).
           --daily <폴더>             --holding on 의 일봉 폴더 (--base minute 은 run 의 --daily 와 같음,
                                      --base daily 는 long-daily join 으로 만든 탐색용 일봉 폴더).
           --holdout-months <N>       --holding on 일 때 끝에서 남겨 두는 달 수 (기본: --base minute 은 6, 6 이상;
