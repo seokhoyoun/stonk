@@ -83,6 +83,28 @@ public sealed record WatchlistCoverage(int Days, long Watched, long WithData, in
         return days.AsReadOnly();
     }
 
+    /// <summary>
+    /// Each day's watchlist and how many of it had a daily bar (positive open and close, as
+    /// <see cref="DailyBacktest"/> requires), for the daily-base search without minute bars (docs/daily-base-search.md D5).
+    /// </summary>
+    public static IReadOnlyList<WatchlistDay> Measure(IWatchlistSource watchlist, Core.Strategies.DailyBarHistory daily, IEnumerable<DateOnly> dates)
+    {
+        ArgumentNullException.ThrowIfNull(watchlist);
+        ArgumentNullException.ThrowIfNull(daily);
+        ArgumentNullException.ThrowIfNull(dates);
+        var days = new List<WatchlistDay>();
+        foreach (var date in dates)
+        {
+            var raw = daily.RawDay(date);
+            var available = raw is null ? (IReadOnlyList<string>)[] : raw.Keys.Order(StringComparer.Ordinal).ToList().AsReadOnly();
+            var selection = watchlist.GetWatchlist(date, available);
+            var withData = raw is null ? 0 : selection.Symbols.Count(s => raw.TryGetValue(s, out var bar) && bar.Open > 0m && bar.Close > 0m);
+            days.Add(new WatchlistDay(date, selection.Symbols.Count, withData, selection.Origin));
+        }
+
+        return days.AsReadOnly();
+    }
+
     /// <summary>The report-head line, the same in the backtest and the search reports.</summary>
     public string Describe()
     {

@@ -33,6 +33,9 @@ internal sealed record HoldingGene(
     /// <summary>The styles, in the order the first generation draws them from (evenly, 8.1).</summary>
     public static readonly IReadOnlyList<HoldingStyle> Styles = [HoldingStyle.SameDay, HoldingStyle.Days, HoldingStyle.Rebalance, HoldingStyle.Open];
 
+    /// <summary>The multi-day styles for the daily-base search (docs/daily-base-search.md 2.1, D5): no same-day.</summary>
+    public static readonly IReadOnlyList<HoldingStyle> MultiDayStyles = [HoldingStyle.Days, HoldingStyle.Rebalance, HoldingStyle.Open];
+
     private const int MaxHoldDaysIndex = 0;
     private const int DecisionMinuteIndex = 1;
     private const int TargetPositionsIndex = 2;

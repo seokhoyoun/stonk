@@ -135,10 +135,36 @@ public sealed record SearchSettings
     /// </summary>
     public bool Holding { get; init; }
 
-    /// <summary>Calendar months held back at the end with <see cref="Holding"/> (decision 11: at least 6, 초안 6).</summary>
-    public int HoldoutMonths { get; init; } = DefaultHoldoutMonths;
+    /// <summary>
+    /// The daily-base search (docs/daily-base-search.md D5): ranks only multi-day candidates of daily blocks (and
+    /// baselines) on daily bars without a minute-bar folder, holds back 12 calendar months by default, records trials
+    /// under ledger stage <see cref="TrialLedger.StageDaily"/>, and displays 2020/2022 stress regimes for reference.
+    /// Off by default: the search is then byte-for-byte identical to before.
+    /// </summary>
+    public bool DailyBase { get; init; }
+
+    private int? _holdoutMonths;
+
+    /// <summary>
+    /// Calendar months held back at the end with <see cref="Holding"/>: 6 by default for the minute-base holding search
+    /// (decision 11), 12 by default for the daily-base search (owner's decision 2026-12-22, docs/daily-base-search.md 9).
+    /// </summary>
+    public int HoldoutMonths
+    {
+        get => _holdoutMonths ?? (DailyBase ? DefaultDailyHoldoutMonths : DefaultHoldoutMonths);
+        init => _holdoutMonths = value;
+    }
 
     public const int DefaultHoldoutMonths = 6;
+
+    /// <summary>Held-back calendar months for the daily-base search (docs/daily-base-search.md 9절 결정 3).</summary>
+    public const int DefaultDailyHoldoutMonths = 12;
+
+    /// <summary>
+    /// Default first traded day of the daily-base search when the daily folder starts earlier (2010 is lookback-only,
+    /// docs/daily-base-search.md 2.1, 초안).
+    /// </summary>
+    public static readonly DateOnly DefaultDailyBaseFrom = new(2011, 1, 3);
 
     /// <summary>The feed ranks the planted baselines buy with <see cref="Holding"/> (<c>--top-n</c>, 30).</summary>
     public int BaselineTopN { get; init; } = 30;
@@ -193,14 +219,22 @@ public sealed record SearchSettings
                 : $"The recipe format must be {RecipeFile.FormatVersion} or {RecipeFile.BlocksFormatVersion} (format {RecipeFile.HoldingFormatVersion} needs the holding dimension).");
         }
 
+        if (DailyBase && !Holding)
+        {
+            throw new ArgumentException("The daily-base search needs the holding dimension (holding=true).");
+        }
+
         if (Holding && !Blocks)
         {
             throw new ArgumentException("The holding dimension searches block combinations: it needs the structure search (blocks).");
         }
 
-        if (Holding && HoldoutMonths < DefaultHoldoutMonths)
+        var minHoldoutMonths = DailyBase ? DefaultDailyHoldoutMonths : DefaultHoldoutMonths;
+        if (Holding && HoldoutMonths < minHoldoutMonths)
         {
-            throw new ArgumentException($"The held-back stretch of the holding search must be at least {DefaultHoldoutMonths} months (decision 11).");
+            throw new ArgumentException(DailyBase
+                ? $"The held-back stretch of the daily-base search must be at least {DefaultDailyHoldoutMonths} months (docs/daily-base-search.md 9절 결정 3)."
+                : $"The held-back stretch of the holding search must be at least {DefaultHoldoutMonths} months (decision 11).");
         }
 
         if (Holding && (BaselineTopN < 1 || BaselineTopN > 1_000))
@@ -217,11 +251,20 @@ public sealed record SearchSettings
 
             foreach (var name in RuleTypes ?? [])
             {
-                if (!(Holding ? BlockCatalog.TryGetAnyEntry(name, out _) : BlockCatalog.TryGetEntry(name, out _)))
+                var allowed = DailyBase
+                    ? BlockCatalog.DailyEntries.Any(t => string.Equals(t.Name, name, StringComparison.Ordinal))
+                    : Holding
+                        ? BlockCatalog.TryGetAnyEntry(name, out _)
+                        : BlockCatalog.TryGetEntry(name, out _);
+                if (!allowed)
                 {
+                    var hint = DailyBase && BlockCatalog.TryGetEntry(name, out _)
+                        ? " (the daily-base search allows daily entry blocks only)"
+                        : !Holding && BlockCatalog.TryGetAnyEntry(name, out _)
+                            ? " (a daily block needs the holding dimension)"
+                            : "";
                     throw new ArgumentException(
-                        $"'{name}' is not an entry block. Blocks: {string.Join(", ", AllEntryBlocks().Select(t => t.Name))}" +
-                        (!Holding && BlockCatalog.TryGetAnyEntry(name, out _) ? " (a daily block needs the holding dimension)" : ""));
+                        $"'{name}' is not an entry block. Blocks: {string.Join(", ", AllEntryBlocks().Select(t => t.Name))}{hint}");
                 }
             }
 
@@ -247,11 +290,12 @@ public sealed record SearchSettings
     public IReadOnlyList<RuleType> Types() =>
         Searchable().Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
 
-    /// <summary>The entry blocks the structure search may use, in catalog order (with <see cref="Holding"/>, the daily blocks after the minute ones).</summary>
+    /// <summary>The entry blocks the structure search may use, in catalog order (with <see cref="DailyBase"/>, daily blocks only; with <see cref="Holding"/>, daily blocks after minute ones).</summary>
     public IReadOnlyList<EntryBlockType> EntryBlocks() =>
         AllEntryBlocks().Where(t => RuleTypes is null || RuleTypes.Contains(t.Name, StringComparer.Ordinal)).ToList();
 
-    private IEnumerable<EntryBlockType> AllEntryBlocks() => Holding ? BlockCatalog.Entries.Concat(BlockCatalog.DailyEntries) : BlockCatalog.Entries;
+    private IEnumerable<EntryBlockType> AllEntryBlocks() =>
+        DailyBase ? BlockCatalog.DailyEntries : Holding ? BlockCatalog.Entries.Concat(BlockCatalog.DailyEntries) : BlockCatalog.Entries;
 
     private static IEnumerable<RuleType> Searchable() => RuleCatalog.All.Where(t => t.Numbers.Count > 0);
 }
@@ -595,7 +639,55 @@ public sealed record SearchOutcome(
 
     /// <summary>The candidate the held-back stretch passed, before the gate: <see cref="Chosen"/> unless the gate refused it.</summary>
     public SearchCandidate? PassedHoldout { get; init; }
+
+    /// <summary>First day of the lookback-only stretch before <see cref="From"/> (daily-base search, docs/daily-base-search.md 2.1), or <c>null</c>.</summary>
+    public DateOnly? LookbackFrom { get; init; }
+
+    /// <summary>Last day of the lookback-only stretch before <see cref="From"/>, or <c>null</c>.</summary>
+    public DateOnly? LookbackTo { get; init; }
+
+    /// <summary>Trading days in the daily folder before <see cref="From"/> used only as lookback (never traded).</summary>
+    public int LookbackDays { get; init; }
+
+    /// <summary>
+    /// Reference-only stress regimes (2020 crash, 2022 bear market) measured on the top ranked candidate in daily-base
+    /// search (docs/daily-base-search.md 2.2, D5). Empty outside daily-base search; never used for ranking or criteria.
+    /// </summary>
+    public IReadOnlyList<SearchRegimeResult> Regimes { get; init; } = [];
+
+    /// <summary>Summary metadata of the search daily folder when loaded from <c>long-daily join</c> (D5); <c>null</c> otherwise.</summary>
+    public SearchDailyInfo? DailyInfo { get; init; }
 }
+
+/// <summary>
+/// One historical stress regime (2020 crash, 2022 bear market) shown for reference on the top ranked candidate
+/// of a daily-base search (docs/daily-base-search.md 2.2, D5). Never affects ranking or export criteria.
+/// </summary>
+public sealed record SearchRegimeResult(
+    string Key,
+    string Name,
+    DateOnly From,
+    DateOnly To,
+    DateOnly? CoveredFrom,
+    DateOnly? CoveredTo,
+    int TradingDays,
+    string Scope,
+    decimal TotalReturnRate,
+    decimal AnnualizedReturnRate,
+    decimal MaxDrawdownRate,
+    DateOnly? DrawdownPeak,
+    DateOnly? DrawdownTrough,
+    int HoldingIntervals,
+    int DaysWithFills,
+    string? NotAvailable);
+
+/// <summary>Non-sensitive metadata of a <c>long-daily join</c> folder used in a daily-base search, for reports and JSON.</summary>
+public sealed record SearchDailyInfo(
+    string DataVersion,
+    DateOnly? CashDividendFrom,
+    IReadOnlyList<SearchDailySegment> Segments,
+    int LoadedSymbols,
+    int TotalFolderSymbols);
 
 /// <summary>A planted baseline (<see cref="SearchBaselines"/>) as the search measured it.</summary>
 /// <param name="Fold">The fold whose check part <paramref name="Check"/> is (the earliest it was checked in).</param>
@@ -652,7 +744,7 @@ public sealed class RuleSearch
 {
     private const int TournamentSize = 3;
 
-    private readonly IMinuteBarSource _source;
+    private readonly IMinuteBarSource? _source;
     private readonly IWatchlistSource _watchlist;
     private readonly BacktestSettings _backtest;
     private readonly SearchSettings _settings;
@@ -664,6 +756,7 @@ public sealed class RuleSearch
     private readonly DailyBarHistory? _dailyBars;
     private readonly IChosenCandidateGate? _gate;
     private readonly SearchDelistings? _delistings;
+    private readonly SearchDailyInfo? _dailyInfo;
 
     // The planted baselines' keys and names (docs/holding-period.md 8.1); empty without the holding dimension.
     private readonly Dictionary<string, string> _baselines = new(StringComparer.Ordinal);
@@ -687,7 +780,7 @@ public sealed class RuleSearch
     private bool _synthetic;
     private bool _limitReached;
 
-    /// <param name="source">The bars, best loaded once (<see cref="PreloadedMinuteBarSource"/>).</param>
+    /// <param name="source">The minute bars, best loaded once (<see cref="PreloadedMinuteBarSource"/>); may be <c>null</c> when <see cref="SearchSettings.DailyBase"/> is true.</param>
     /// <param name="backtest">Cash, costs, fills, flatten and risk limits, as for any backtest. Its period is the search period.</param>
     /// <param name="checkpoint">
     /// Where finished backtests and the search time are saved after every generation and taken from
@@ -700,15 +793,16 @@ public sealed class RuleSearch
     /// <param name="clock">Measures the search time against the limit; tests give a clock that ticks per call.</param>
     /// <param name="dailyBars">
     /// With the holding dimension: the daily bars rules see (daily blocks, multi-day exits) and the fast engine runs
-    /// on (docs/holding-period.md 7.3, 8.3). <c>null</c>: no daily bars, every candidate on the minute engine.
+    /// on (docs/holding-period.md 7.3, 8.3). Required with <see cref="SearchSettings.DailyBase"/>.
     /// </param>
     /// <param name="gate">The long-history gate (docs/long-history.md), or <c>null</c> for none yet.</param>
     /// <param name="delistings">
     /// With the holding dimension: the delisting rule of the liquidation value (docs/daily-base-search.md D4), made from
     /// the whole daily folder. <c>null</c>, or no delisted symbol in it: every result, file and the resume check are as without it.
     /// </param>
+    /// <param name="dailyInfo">Optional metadata of the <c>long-daily join</c> folder (D5), for reports only.</param>
     public RuleSearch(
-        IMinuteBarSource source,
+        IMinuteBarSource? source,
         IWatchlistSource watchlist,
         BacktestSettings backtest,
         SearchSettings settings,
@@ -718,7 +812,8 @@ public sealed class RuleSearch
         PriceAdjustments? adjustments = null,
         DailyBarHistory? dailyBars = null,
         IChosenCandidateGate? gate = null,
-        SearchDelistings? delistings = null)
+        SearchDelistings? delistings = null,
+        SearchDailyInfo? dailyInfo = null)
     {
         _adjustments = adjustments;
         _dailyBars = dailyBars;
@@ -726,12 +821,25 @@ public sealed class RuleSearch
         _checkpoint = checkpoint;
         _ledger = ledger;
         _clock = clock ?? TimeProvider.System;
-        _source = source ?? throw new ArgumentNullException(nameof(source));
         _watchlist = watchlist ?? throw new ArgumentNullException(nameof(watchlist));
         _backtest = backtest ?? throw new ArgumentNullException(nameof(backtest));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _dailyInfo = dailyInfo;
         _backtest.Validate();
         _settings.Validate();
+        if (_settings.DailyBase)
+        {
+            if (_dailyBars is null)
+            {
+                throw new ArgumentException("The daily-base search requires daily bars.", nameof(dailyBars));
+            }
+
+            _source = source;
+        }
+        else
+        {
+            _source = source ?? throw new ArgumentNullException(nameof(source));
+        }
 
         // A same-day search holds nothing over night, so only the holding dimension values a delisted holding.
         _delistings = _settings.Holding && delistings is { Delisted.Count: > 0 } ? delistings : null;
@@ -745,6 +853,31 @@ public sealed class RuleSearch
                 _baselines[KeyOf(setting)] = name;
             }
         }
+    }
+
+    /// <summary>
+    /// Splits <paramref name="allDates"/> into active trading dates and the lookback-only prefix for the daily-base
+    /// search (docs/daily-base-search.md 2.1): when <paramref name="from"/> is omitted and the folder spans across
+    /// <see cref="SearchSettings.DefaultDailyBaseFrom"/> (2011-01-03), 2010 stays lookback-only.
+    /// </summary>
+    public static (DateOnly EffectiveFrom, IReadOnlyList<DateOnly> Active, IReadOnlyList<DateOnly> Lookback) SplitDailyDates(
+        IReadOnlyList<DateOnly> allDates,
+        DateOnly? from,
+        DateOnly? to)
+    {
+        ArgumentNullException.ThrowIfNull(allDates);
+        if (allDates.Count == 0)
+        {
+            return (from ?? SearchSettings.DefaultDailyBaseFrom, [], []);
+        }
+
+        var effectiveFrom = from
+            ?? (allDates[0] < SearchSettings.DefaultDailyBaseFrom && allDates[^1] >= SearchSettings.DefaultDailyBaseFrom
+                ? SearchSettings.DefaultDailyBaseFrom
+                : allDates[0]);
+        var active = allDates.Where(d => d >= effectiveFrom && (to is null || d <= to)).ToList();
+        var lookback = active.Count == 0 ? [] : allDates.Where(d => d < active[0]).ToList();
+        return (effectiveFrom, active, lookback);
     }
 
     /// <summary>Backtests whose result came from the checkpoint instead of being run (they still count in <see cref="SearchOutcome.BacktestsRun"/>).</summary>
@@ -805,6 +938,14 @@ public sealed class RuleSearch
                 // Only when some symbol is delisted, so a search without the rule keeps its state.
                 Text(_delistings.Digest());
             }
+
+            if (_settings.DailyBase)
+            {
+                // Only with the daily-base search (D5), so existing searches keep their fingerprint.
+                var (effectiveFrom, _, _) = SplitDailyDates(_dailyBars!.Dates, _backtest.From, _backtest.To);
+                Text(string.Create(CultureInfo.InvariantCulture, $"dailyBase from={effectiveFrom:yyyyMMdd}"));
+                Text(BlockDefinitions.DescribeDailyBase());
+            }
         }
 
         Text(JsonSerializer.Serialize(_backtest));
@@ -812,7 +953,8 @@ public sealed class RuleSearch
 
         // How the previous close is worked out (H4), and the factor table it reads, if any.
         Text(BasePriceBook.Revision);
-        if (_source.ListDates().Any(d => d < LongHistory.LongHistoryRules.ThirtyPercentLimitFrom))
+        var allDates = _settings.DailyBase ? _dailyBars!.Dates : _source!.ListDates();
+        if (allDates.Any(d => d < LongHistory.LongHistoryRules.ThirtyPercentLimitFrom))
         {
             // The ±15% band before 2015-06-15 (D3): only a search reaching those days depends on it.
             Text(DatedGuardBand.Revision);
@@ -820,9 +962,28 @@ public sealed class RuleSearch
 
         Text(_adjustments is null ? "adjustments none" : PriceAdjustmentDigest(_adjustments));
 
+        if (_settings.DailyBase)
+        {
+            // Daily bars are already hashed by DailyDigest above; hash each active day's watchlist and feed ranks.
+            var (_, active, _) = SplitDailyDates(_dailyBars!.Dates, _backtest.From, _backtest.To);
+            foreach (var date in active)
+            {
+                var raw = _dailyBars.RawDay(date);
+                var symbols = raw is null ? (IReadOnlyList<string>)[] : raw.Keys.Order(StringComparer.Ordinal).ToList();
+                var selection = _watchlist.GetWatchlist(date, symbols);
+                Text(string.Create(CultureInfo.InvariantCulture, $"{date:yyyyMMdd} | {selection.Origin} {string.Join(",", selection.Symbols)}"));
+                var ranks = selection.RanksOn(date);
+                Text(ranks is null
+                    ? "ranks none"
+                    : "ranks " + string.Join(",", ranks.OrderBy(r => r.Key, StringComparer.Ordinal).Select(r => r.Key + ":" + r.Value.ToString(CultureInfo.InvariantCulture))));
+            }
+
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
+        }
+
         Span<byte> buffer = stackalloc byte[8 + 5 * 16 + 8];
         Span<int> bits = stackalloc int[4];
-        foreach (var date in _source.ListDates())
+        foreach (var date in _source!.ListDates())
         {
             var symbols = _source.ListSymbols(date);
             var selection = _watchlist.GetWatchlist(date, symbols);
@@ -969,9 +1130,19 @@ public sealed class RuleSearch
     public async Task<SearchOutcome> RunAsync(Action<SearchEvent>? progress = null, CancellationToken cancellationToken = default)
     {
         var stopwatch = Stopwatch.StartNew();
-        var dates = _source.ListDates()
-            .Where(d => (_backtest.From is null || d >= _backtest.From) && (_backtest.To is null || d <= _backtest.To))
-            .ToList();
+        IReadOnlyList<DateOnly> dates;
+        IReadOnlyList<DateOnly> lookback = [];
+        if (_settings.DailyBase)
+        {
+            (_, dates, lookback) = SplitDailyDates(_dailyBars!.Dates, _backtest.From, _backtest.To);
+        }
+        else
+        {
+            dates = _source!.ListDates()
+                .Where(d => (_backtest.From is null || d >= _backtest.From) && (_backtest.To is null || d <= _backtest.To))
+                .ToList();
+        }
+
         CheckDelistings(dates);
 
         // With the holding dimension the period is cut by month, the last months held back (docs/holding-period.md 8.2, 7).
@@ -985,7 +1156,7 @@ public sealed class RuleSearch
         var rankingEnd = plan.RankingEnd;
         // One population per old rule type, or one of block combinations for the structure search.
         IReadOnlyList<SearchSpace> spaces = _settings.Blocks
-            ? [new BlockSpace(_settings.EntryBlocks(), _settings.MaxEntryBlocks, _settings.Holding, _settings.BaselineTopN)]
+            ? [new BlockSpace(_settings.EntryBlocks(), _settings.MaxEntryBlocks, _settings.Holding, _settings.BaselineTopN, _settings.DailyBase)]
             : _settings.Types().Select(t => (SearchSpace)new TypeSpace(t)).ToList();
         var foldTypes = new List<FoldTypeSummary>();
         var foldStructures = new List<FoldStructureSummary>();
@@ -997,7 +1168,7 @@ public sealed class RuleSearch
         foreach (var fold in folds)
         {
             // Everything after the search part is out of reach while searching.
-            var searchSource = new DateLimitedMinuteBarSource(_source, fold.SearchTo);
+            var searchSource = _settings.DailyBase ? null : new DateLimitedMinuteBarSource(_source!, fold.SearchTo);
             progress?.Invoke(new SearchEvent(
                 SearchEventKind.FoldSearchStarted, fold.Number, null, 0,
                 $"접기 {fold.Number}/{folds.Count}: 찾는 기간 {Day(fold.SearchFrom)} ~ {Day(fold.SearchTo)} ({fold.SearchDays}일)"));
@@ -1061,9 +1232,9 @@ public sealed class RuleSearch
             progress?.Invoke(new SearchEvent(
                 SearchEventKind.FoldCheckStarted, fold.Number, null, 0,
                 $"접기 {fold.Number}/{folds.Count}: 확인 기간 {Day(fold.CheckFrom)} ~ {Day(fold.CheckTo)} ({fold.CheckDays}일)"));
-            var checkSource = new DateLimitedMinuteBarSource(_source, rankingEnd);
+            var checkSource = _settings.DailyBase ? null : new DateLimitedMinuteBarSource(_source!, rankingEnd);
             var checkMeter = CpuMeter.Start();
-            var checks = await EvaluateAllAsync(kept.Select(k => k.Genome).ToList(), checkSource, fold.CheckFrom, fold.CheckTo, cancellationToken)
+            var checks = await EvaluateAllAsync(kept.Select(k => k.Genome).ToList(), checkSource, rankingEnd, fold.CheckFrom, fold.CheckTo, cancellationToken)
                 .ConfigureAwait(false);
             _checkpoint?.Save();
             for (var i = 0; i < kept.Count; i++)
@@ -1091,7 +1262,7 @@ public sealed class RuleSearch
                 var keptIndex = kept.FindIndex(k => k.Genome.Key == b.Key);
                 var baselineCheck = keptIndex >= 0
                     ? checks[keptIndex]
-                    : (await EvaluateAllAsync([BlockGenome.Of(SearchBaselines.Settings(_settings.BaselineTopN).First(x => x.Name == b.Name).Setting)], checkSource, fold.CheckFrom, fold.CheckTo, cancellationToken).ConfigureAwait(false))[0];
+                    : (await EvaluateAllAsync([BlockGenome.Of(SearchBaselines.Settings(_settings.BaselineTopN).First(x => x.Name == b.Name).Setting)], checkSource, rankingEnd, fold.CheckFrom, fold.CheckTo, cancellationToken).ConfigureAwait(false))[0];
                 baselineChecks[i] = b with { Check = baselineCheck };
             }
 
@@ -1101,16 +1272,17 @@ public sealed class RuleSearch
                 SearchEventKind.FoldCheckFinished, fold.Number, null, 0, $"접기 {fold.Number}/{folds.Count}: 확인 끝" + checkMeter.Stop().Describe(_settings.Threads)));
         }
 
-        // The trial ledger (docs/rule-blocks.md 3.1): every candidate tried on these days by any
-        // search of the same held-back stretch counts in N, this one's as soon as its search is done.
+        // The trial ledger (docs/rule-blocks.md 3.1, docs/daily-base-search.md 3.3): every candidate tried on these days
+        // by any search of the same held-back stretch and stage counts in N, this one's as soon as its search is done.
+        var ledgerStage = _settings.DailyBase ? TrialLedger.StageDaily : null;
         var fingerprint = _ledger is null ? null : _checkpoint?.Fingerprint ?? Fingerprint();
         var earlierTrials = 0;
         var earlierSearches = 0;
         if (_ledger is not null)
         {
-            earlierTrials = _ledger.EarlierTrials(fingerprint!, plan.HoldoutFrom, plan.HoldoutTo);
-            earlierSearches = _ledger.EarlierSearches(fingerprint!, plan.HoldoutFrom, plan.HoldoutTo);
-            _ledger.RecordTrials(fingerprint!, dates[0], periodEnd, plan.HoldoutFrom, plan.HoldoutTo, tried);
+            earlierTrials = _ledger.EarlierTrials(fingerprint!, plan.HoldoutFrom, plan.HoldoutTo, ledgerStage);
+            earlierSearches = _ledger.EarlierSearches(fingerprint!, plan.HoldoutFrom, plan.HoldoutTo, ledgerStage);
+            _ledger.RecordTrials(fingerprint!, dates[0], periodEnd, plan.HoldoutFrom, plan.HoldoutTo, tried, ledgerStage);
             _ledger.Save();
         }
 
@@ -1142,6 +1314,11 @@ public sealed class RuleSearch
         criteria.AddRange(PartCriteria("check", "확인 기간", top?.Check, checkDeflated, "순위에 든 후보가 없습니다"));
         var picked = top is not null && criteria.All(c => c.Met == true) ? top : null;
 
+        // Reference-only stress regimes (2020 crash, 2022 bear market) on the search+check stretch (never reads holdout).
+        var regimes = _settings.DailyBase && top is not null
+            ? await MeasureRegimesAsync(top, folds, dates[0], rankingEnd, cancellationToken).ConfigureAwait(false)
+            : [];
+
         // The check part also chose the winner, so its check result flatters it. Only now,
         // with the choice made, is the held-back stretch read: by the picked candidate, once.
         PartResult? holdout = null;
@@ -1152,7 +1329,7 @@ public sealed class RuleSearch
             var reads = 1;
             if (_ledger is not null)
             {
-                reads = _ledger.RecordHoldoutRead(fingerprint!, dates[0], periodEnd, plan.HoldoutFrom, plan.HoldoutTo, picked.Key);
+                reads = _ledger.RecordHoldoutRead(fingerprint!, dates[0], periodEnd, plan.HoldoutFrom, plan.HoldoutTo, picked.Key, ledgerStage);
                 _ledger.Save();
             }
 
@@ -1160,7 +1337,8 @@ public sealed class RuleSearch
                 SearchEventKind.HoldoutStarted, 0, picked.RuleType, 0,
                 $"남겨 둔 기간 {Day(plan.HoldoutFrom)} ~ {Day(plan.HoldoutTo)} ({plan.HoldoutDays}일): 고른 후보 하나만 한 번 돌립니다"));
             var genome = Genome.Of(picked);
-            holdout = (await EvaluateAllAsync([genome], new DateLimitedMinuteBarSource(_source, periodEnd), plan.HoldoutFrom, plan.HoldoutTo, cancellationToken)
+            var holdoutSource = _settings.DailyBase ? null : new DateLimitedMinuteBarSource(_source!, periodEnd);
+            holdout = (await EvaluateAllAsync([genome], holdoutSource, periodEnd, plan.HoldoutFrom, plan.HoldoutTo, cancellationToken)
                 .ConfigureAwait(false))[0];
             _checkpoint?.Save();
             holdoutDeflated = Deflate(holdout, reads);
@@ -1216,7 +1394,9 @@ public sealed class RuleSearch
             _watchlist.Describe(),
             stopwatch.Elapsed)
         {
-            WatchlistDays = WatchlistCoverage.Measure(_watchlist, _source, dates),
+            WatchlistDays = _settings.DailyBase
+                ? WatchlistCoverage.Measure(_watchlist, _dailyBars!, dates)
+                : WatchlistCoverage.Measure(_watchlist, _source!, dates),
             FoldStructures = foldStructures,
             SearchTime = SearchTime,
             TimeLimitReached = _limitReached,
@@ -1227,7 +1407,12 @@ public sealed class RuleSearch
             HoldoutDeflatedSharpe = holdoutDeflated,
             Criteria = criteria,
             Baselines = baselines,
-            PassedHoldout = chosen
+            PassedHoldout = chosen,
+            LookbackFrom = lookback.Count == 0 ? null : lookback[0],
+            LookbackTo = lookback.Count == 0 ? null : lookback[^1],
+            LookbackDays = lookback.Count,
+            Regimes = regimes,
+            DailyInfo = _dailyInfo
         };
 
         // The long-history gate (docs/long-history.md 4): once, on the candidate that passed the held-back stretch.
@@ -1258,7 +1443,11 @@ public sealed class RuleSearch
                 $"상장폐지를 가른 일봉이 {Day(_delistings.DataTo)}에 끝나 탐색의 끝({Day(dates[^1])})보다 이릅니다. 그 뒤의 상장폐지를 놓치므로 멈춥니다. 일봉 폴더를 새로 만들거나 탐색의 끝을 앞당기십시오.");
         }
 
-        var traded = dates.SelectMany(d => _source.ListSymbols(d).Where(s => _delistings.WorthlessOn(s, d) is not null)).Distinct(StringComparer.Ordinal).Count();
+        var traded = dates
+            .SelectMany(d => (_settings.DailyBase ? (_dailyBars!.RawDay(d)?.Keys ?? Enumerable.Empty<string>()) : _source!.ListSymbols(d))
+                .Where(s => _delistings.WorthlessOn(s, d) is not null))
+            .Distinct(StringComparer.Ordinal)
+            .Count();
         if (traded > 0)
         {
             throw new InvalidOperationException(
@@ -1364,7 +1553,7 @@ public sealed class RuleSearch
         int foldCount,
         int typeIndex,
         SearchSpace space,
-        IMinuteBarSource searchSource,
+        IMinuteBarSource? searchSource,
         Action<SearchEvent>? progress,
         CancellationToken cancellationToken)
     {
@@ -1407,7 +1596,7 @@ public sealed class RuleSearch
             var started = _clock.GetTimestamp();
             var meter = CpuMeter.Start();
             var fresh = population.Where(g => !evaluated.ContainsKey(g.Key)).DistinctBy(g => g.Key).ToList();
-            var results = await EvaluateAllAsync(fresh, searchSource, fold.SearchFrom, fold.SearchTo, cancellationToken).ConfigureAwait(false);
+            var results = await EvaluateAllAsync(fresh, searchSource, fold.SearchTo, fold.SearchFrom, fold.SearchTo, cancellationToken).ConfigureAwait(false);
             var used = meter.Stop();
             // A structure's leader among the candidates that could go on to the check rising
             // (or a structure getting its first such candidate) is progress too.
@@ -1562,7 +1751,8 @@ public sealed class RuleSearch
 
     private async Task<PartResult[]> EvaluateAllAsync(
         IReadOnlyList<Genome> genomes,
-        IMinuteBarSource source,
+        IMinuteBarSource? source,
+        DateOnly limitDate,
         DateOnly from,
         DateOnly to,
         CancellationToken cancellationToken)
@@ -1597,7 +1787,7 @@ public sealed class RuleSearch
             await Parallel.ForEachAsync(ordered, options, async (i, ct) =>
             {
                 var started = Stopwatch.GetTimestamp();
-                var (result, synthetic) = await EvaluateAsync(genomes[i], source, from, to, ct).ConfigureAwait(false);
+                var (result, synthetic) = await EvaluateAsync(genomes[i], source, limitDate, from, to, ct).ConfigureAwait(false);
                 results[i] = result;
                 _checkpoint?.Add(genomes[i].Key, result, synthetic);
                 var seconds = Stopwatch.GetElapsedTime(started).TotalSeconds;
@@ -1646,7 +1836,8 @@ public sealed class RuleSearch
     /// <summary>One candidate on one stretch of days: an ordinary backtest, nothing calculated twice.</summary>
     private async Task<(PartResult Result, bool Synthetic)> EvaluateAsync(
         Genome genome,
-        IMinuteBarSource source,
+        IMinuteBarSource? source,
+        DateOnly limitDate,
         DateOnly from,
         DateOnly to,
         CancellationToken cancellationToken)
@@ -1656,20 +1847,26 @@ public sealed class RuleSearch
         BacktestResult result;
         if (_settings.Holding && _dailyBars is not null && DailyBacktest.WhyNot(rule) is null)
         {
-            // Daily blocks only and a multi-day holding: the fast daily engine, on the same days (docs/holding-period.md 8.3).
-            result = await DailyBacktest.RunOnAsync(Skeleton((BlockRule)rule, source), _dailyBars, _watchlist, settings, rule, _adjustments, DailyBacktest.DefaultExtraTicks, _delistings, cancellationToken)
+            // Daily blocks only and a multi-day holding: the fast daily engine (docs/holding-period.md 8.3, daily-base-search D5).
+            var skeleton = _settings.DailyBase ? DailySkeleton((BlockRule)rule, limitDate) : Skeleton((BlockRule)rule, source!);
+            result = await DailyBacktest.RunOnAsync(skeleton, _dailyBars, _watchlist, settings, rule, _adjustments, DailyBacktest.DefaultExtraTicks, _delistings, cancellationToken)
                 .ConfigureAwait(false);
             Interlocked.Increment(ref _backtestsRun);
             return (PartResult.OfLiquidation(result, from, to), false);
         }
 
-        var engine = new BacktestEngine(source, _watchlist, settings, _settings.Holding ? _dailyBars : null, _adjustments, _delistings);
+        if (_settings.DailyBase)
+        {
+            throw new InvalidOperationException($"Daily-base search cannot run candidate '{genome.Key}' on the fast daily engine: {DailyBacktest.WhyNot(rule)}.");
+        }
+
+        var engine = new BacktestEngine(source!, _watchlist, settings, _settings.Holding ? _dailyBars : null, _adjustments, _delistings);
         var strategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
-        if (strategy is IFlatScreen screen && !MaySignal(genome, screen, source, settings))
+        if (strategy is IFlatScreen screen && !MaySignal(genome, screen, source!, settings))
         {
             // No bar to buy on: the same backtest as a rule that never trades (EntrySignals).
             result = await _noSignalResults.GetOrAdd(
-                (source, from, to),
+                (source!, from, to),
                 _ => new Lazy<Task<BacktestResult>>(() => engine.RunAsync(NeverSignal.Instance, CancellationToken.None))).Value.ConfigureAwait(false);
             Interlocked.Increment(ref _skippedWithoutSignal);
         }
@@ -1698,6 +1895,120 @@ public sealed class RuleSearch
             decision,
             d => new Lazy<IMinuteBarSource>(() => DailyBacktest.SkeletonSource(_dailyBars!, _backtest.Risk.MarketSession, d))).Value;
         return new DaySetMinuteBarSource(skeleton, source.ListDates());
+    }
+
+    /// <summary>
+    /// The fast engine's skeleton bars for the daily-base search (D5): every daily-bar day up to
+    /// <paramref name="limitDate"/> (including the lookback stretch for previous-close lookup, never past the limit).
+    /// </summary>
+    private IMinuteBarSource DailySkeleton(BlockRule rule, DateOnly limitDate)
+    {
+        var decision = rule.DecisionBar!.Value;
+        var skeleton = _skeletons.GetOrAdd(
+            decision,
+            d => new Lazy<IMinuteBarSource>(() => DailyBacktest.SkeletonSource(_dailyBars!, _backtest.Risk.MarketSession, d))).Value;
+        return new DateLimitedMinuteBarSource(skeleton, limitDate);
+    }
+
+    /// <summary>
+    /// Reference-only stress regimes (2020 crash, 2022 bear market) on the top ranked candidate over
+    /// [<paramref name="from"/>, <paramref name="rankingEnd"/>] (docs/daily-base-search.md 2.2, D5).
+    /// Never reads the held-back stretch and never changes the ranking, N or criteria.
+    /// </summary>
+    private async Task<IReadOnlyList<SearchRegimeResult>> MeasureRegimesAsync(
+        SearchCandidate top,
+        IReadOnlyList<SearchFold> folds,
+        DateOnly from,
+        DateOnly rankingEnd,
+        CancellationToken cancellationToken)
+    {
+        var regimes = LongHistoryRules.Regimes.Where(r => r.Key is "covid" or "bear-2022").ToList();
+        var rule = (BlockRule)Genome.Of(top).CreateRule(_ruleSettings);
+        var result = await DailyBacktest.RunOnAsync(
+                DailySkeleton(rule, rankingEnd),
+                _dailyBars!,
+                _watchlist,
+                _backtest with { From = from, To = rankingEnd },
+                rule,
+                _adjustments,
+                DailyBacktest.DefaultExtraTicks,
+                _delistings,
+                cancellationToken)
+            .ConfigureAwait(false);
+        var fold = folds.First(f => f.Number == top.Fold);
+        var list = new List<SearchRegimeResult>(regimes.Count);
+        foreach (var regime in regimes)
+        {
+            var days = result.Days.Where(d => d.Date >= regime.From && d.Date <= regime.To).ToList();
+            if (days.Count == 0)
+            {
+                list.Add(new SearchRegimeResult(
+                    regime.Key, regime.Name, regime.From, regime.To,
+                    null, null, 0, "", 0m, 0m, 0m, null, null, 0, 0,
+                    "자료 없음 (탐색·확인 기간에 그 날들이 없음)"));
+                continue;
+            }
+
+            var before = result.Days.LastOrDefault(d => d.Date < regime.From);
+            var start = before is null ? _backtest.InitialCash : before.LiquidationValue ?? before.EndEquity;
+            var peak = start;
+            DateOnly? peakDate = before?.Date;
+            var drawdown = 0m;
+            DateOnly? ddPeak = null;
+            DateOnly? ddTrough = null;
+            foreach (var day in days)
+            {
+                var value = day.LiquidationValue ?? day.EndEquity;
+                if (value > peak)
+                {
+                    peak = value;
+                    peakDate = day.Date;
+                    continue;
+                }
+
+                var rate = peak == 0m ? 0m : (peak - value) / peak;
+                if (rate > drawdown)
+                {
+                    drawdown = rate;
+                    ddPeak = peakDate;
+                    ddTrough = day.Date;
+                }
+            }
+
+            var end = days[^1].LiquidationValue ?? days[^1].EndEquity;
+            var total = start == 0m ? 0m : end / start - 1m;
+            var annualized = total <= -1m
+                ? -1m
+                : (decimal)(Math.Pow((double)(1m + total), (double)HoldingPeriodSummary.TradingDaysPerYear / days.Count) - 1.0);
+            var lastDay = result.Days[^1].Date;
+            var coveredFrom = days[0].Date;
+            var coveredTo = days[^1].Date;
+            var intervals = result.HoldingIntervals.Count(i => i.BoughtOn <= regime.To && (i.SoldOn ?? lastDay) >= regime.From);
+            var scope = coveredTo <= fold.SearchTo
+                ? "찾는 기간"
+                : coveredFrom >= fold.CheckFrom
+                    ? "확인 기간"
+                    : "찾는 기간·확인 기간 걸침";
+            list.Add(new SearchRegimeResult(
+                regime.Key,
+                regime.Name,
+                regime.From,
+                regime.To,
+                coveredFrom,
+                coveredTo,
+                days.Count,
+                scope,
+                Math.Round(total, 10),
+                Math.Round(annualized, 10),
+                Math.Round(drawdown, 10),
+                ddPeak,
+                ddTrough,
+                intervals,
+                days.Count(d => d.FillCount > 0),
+                null));
+        }
+
+        return list.AsReadOnly();
     }
 
     /// <summary>Whether the candidate's rule may make any signal on the stretch, from its entry bars counted once per entry.</summary>

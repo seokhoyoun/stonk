@@ -1,5 +1,6 @@
 using System.Globalization;
 using Stonk.Core.Interfaces;
+using Stonk.Core.Models;
 using Stonk.Core.Rules;
 using Stonk.Core.Rules.Blocks;
 
@@ -311,6 +312,7 @@ internal sealed class BlockSpace : SearchSpace
     private readonly int _maxEntryBlocks;
     private readonly bool _holding;
     private readonly int _baselineTopN;
+    private readonly IReadOnlyList<HoldingStyle> _styles;
 
     /// <param name="holding">
     /// The holding dimension (docs/holding-period.md 8.1): every candidate has holding genes, the first generation
@@ -318,7 +320,10 @@ internal sealed class BlockSpace : SearchSpace
     /// space draws exactly the same random numbers as before.
     /// </param>
     /// <param name="baselineTopN">The feed ranks the planted baselines buy (<c>--top-n</c>).</param>
-    public BlockSpace(IReadOnlyList<EntryBlockType> allowed, int maxEntryBlocks, bool holding = false, int baselineTopN = 30)
+    /// <param name="dailyBase">
+    /// The daily-base search (docs/daily-base-search.md D5): multi-day holding styles only (no same-day).
+    /// </param>
+    public BlockSpace(IReadOnlyList<EntryBlockType> allowed, int maxEntryBlocks, bool holding = false, int baselineTopN = 30, bool dailyBase = false)
     {
         if (allowed.Count == 0 || allowed.All(t => !t.StandsAlone))
         {
@@ -329,6 +334,7 @@ internal sealed class BlockSpace : SearchSpace
         _maxEntryBlocks = maxEntryBlocks;
         _holding = holding;
         _baselineTopN = baselineTopN;
+        _styles = dailyBase ? HoldingGene.MultiDayStyles : HoldingGene.Styles;
     }
 
     /// <summary>
@@ -362,7 +368,7 @@ internal sealed class BlockSpace : SearchSpace
 
             var exit = DrawAll(BlockGenome.ExitNumbers, random);
             var optional = BlockCatalog.OptionalExits.Select(_ => random.Next(2) == 1).ToArray();
-            var holding = _holding ? HoldingGene.Draw(HoldingGene.Styles[random.Next(HoldingGene.Styles.Count)], random, Draw) : null;
+            var holding = _holding ? HoldingGene.Draw(_styles[random.Next(_styles.Count)], random, Draw) : null;
             var genome = new BlockGenome(entries, exit, optional, holding);
             if (Fits(genome))
             {
@@ -409,7 +415,7 @@ internal sealed class BlockSpace : SearchSpace
             ChangeStructure(entries, random);
         }
 
-        var holding = _holding ? ChildHolding(first.Holding!, second.Holding!, random) : null;
+        var holding = _holding ? ChildHolding(first.Holding!, second.Holding!, _styles, random) : null;
         var child = new BlockGenome(entries, exit, optional, holding);
         return Fits(child) ? child : Invalid;
     }
@@ -419,7 +425,7 @@ internal sealed class BlockSpace : SearchSpace
     /// any other, optional genes switched with <see cref="HoldingSwitchChance"/>, and with <see cref="StyleChance"/>
     /// another style ("보유 방식 바꾸기", docs/holding-period.md 8.1).
     /// </summary>
-    private static HoldingGene ChildHolding(HoldingGene first, HoldingGene second, Random random)
+    private static HoldingGene ChildHolding(HoldingGene first, HoldingGene second, IReadOnlyList<HoldingStyle> styles, Random random)
     {
         var cadence = random.Next(2) == 0 ? first.Cadence : second.Cadence;
         var numbers = Mix(HoldingGene.NumberTypes, first.Numbers, second.Numbers, random);
@@ -443,8 +449,11 @@ internal sealed class BlockSpace : SearchSpace
         var gene = new HoldingGene(first.Style, cadence, numbers, weightOn, exits, exitsOn);
         if (random.NextDouble() < StyleChance)
         {
-            var others = HoldingGene.Styles.Where(s => s != gene.Style).ToList();
-            gene = gene.SwitchStyle(others[random.Next(others.Count)], random, Draw);
+            var others = styles.Where(s => s != gene.Style).ToList();
+            if (others.Count > 0)
+            {
+                gene = gene.SwitchStyle(others[random.Next(others.Count)], random, Draw);
+            }
         }
 
         return gene;
@@ -554,4 +563,12 @@ internal static class BlockDefinitions
                " | exits " + Numbers(HoldingCatalog.MultiDayExitNumbers) +
                string.Create(CultureInfo.InvariantCulture, $" | styleChance {BlockSpace.StyleChance} switchChance {BlockSpace.HoldingSwitchChance}");
     }
+
+    /// <summary>Raised when the daily-base search's candidate space changes (docs/daily-base-search.md D5).</summary>
+    public const int DailyBaseVersion = 1;
+
+    /// <summary>Multi-day styles for the daily-base search (no same-day, daily blocks only).</summary>
+    public static string DescribeDailyBase() =>
+        string.Create(CultureInfo.InvariantCulture, $"daily-base v{DailyBaseVersion} styles ") +
+        string.Join(",", HoldingGene.MultiDayStyles.Select(HoldingCatalog.NameOf));
 }

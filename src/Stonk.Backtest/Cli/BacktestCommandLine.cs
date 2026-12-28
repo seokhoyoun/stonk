@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Stonk.Backtest.Data;
+using Stonk.Backtest.LongHistory;
 using Stonk.Backtest.Reporting;
 using Stonk.Backtest.Search;
 using Stonk.Backtest.Synthetic;
@@ -465,7 +466,14 @@ public static partial class BacktestCommandLine
     /// </summary>
     private static async Task<int> SearchAsync(Options options, TextWriter output, CancellationToken cancellationToken)
     {
-        var dataPath = options.Required("data");
+        var baseChoice = options.Value("base") ?? "minute";
+        if (baseChoice is not ("minute" or "daily"))
+        {
+            throw new UsageException($"--base 는 minute 또는 daily 입니다 (받은 값 '{baseChoice}').");
+        }
+
+        var dailyBase = baseChoice == "daily";
+        var dataPath = dailyBase ? options.Value("data") : options.Required("data");
         var outDirectory = options.Required("out");
         var cash = options.RequiredDecimal("cash");
         var from = options.Date("from");
@@ -483,6 +491,21 @@ public static partial class BacktestCommandLine
         if (holding && blocksGiven == false)
         {
             throw new UsageException("--holding on 은 블록 조합을 찾습니다. --blocks off 와 함께 쓸 수 없습니다.");
+        }
+
+        if (dailyBase && !holding)
+        {
+            throw new UsageException("--base daily 는 --holding on 과 함께 씁니다 (docs/daily-base-search.md D5).");
+        }
+
+        if (dailyBase && dataPath is not null)
+        {
+            throw new UsageException("--base daily 는 일봉 폴더(--daily)만으로 돕니다. --data 는 주지 마십시오 (분봉 덧붙이기 단계 D6에서 씁니다).");
+        }
+
+        if (dailyBase && adjustmentsPath is not null)
+        {
+            throw new UsageException("--base daily 는 탐색용 일봉 폴더(--daily) 안의 factors.csv 를 씁니다. --adjustments 는 주지 마십시오.");
         }
 
         var search = new SearchSettings
@@ -505,7 +528,8 @@ public static partial class BacktestCommandLine
             MaxEntryBlocks = options.Int("max-entry-blocks") ?? defaults.MaxEntryBlocks,
             RecipeFormat = options.Int("recipe-format"),
             Holding = holding,
-            HoldoutMonths = options.Int("holdout-months") ?? defaults.HoldoutMonths,
+            DailyBase = dailyBase,
+            HoldoutMonths = options.Int("holdout-months") ?? (dailyBase ? SearchSettings.DefaultDailyHoldoutMonths : defaults.HoldoutMonths),
             BaselineTopN = common.TopN
         };
         var recipeId = options.Value("recipe-id");
@@ -531,7 +555,9 @@ public static partial class BacktestCommandLine
 
         if (holding && dailyPath is null)
         {
-            throw new UsageException("--holding on 은 --daily <일봉 폴더> 가 필요합니다 (일봉 블록, 날을 넘기는 청산, 빠른 판).");
+            throw new UsageException(dailyBase
+                ? "--base daily 는 long-daily join 으로 만든 탐색용 일봉 폴더(--daily <폴더>)가 필요합니다."
+                : "--holding on 은 --daily <일봉 폴더> 가 필요합니다 (일봉 블록, 날을 넘기는 청산, 빠른 판).");
         }
 
         if (dailyPath is not null && !Directory.Exists(dailyPath))
@@ -539,12 +565,30 @@ public static partial class BacktestCommandLine
             throw new UsageException($"--daily 폴더 '{dailyPath}'가 없습니다.");
         }
 
+        if (dailyBase)
+        {
+            if (File.Exists(Path.Combine(dailyPath!, SyntheticDelisted.MetaFile)))
+            {
+                throw new UsageException($"'{dailyPath}'는 가짜 시세 폴더({SyntheticDelisted.MetaFile})입니다. --base daily 는 long-daily join 으로 만든 탐색용 일봉 폴더만 받습니다.");
+            }
+
+            if (!SearchDailyJoin.IsSearchFolder(dailyPath!))
+            {
+                if (File.Exists(Path.Combine(dailyPath!, LongDailyBuild.MetaFile)))
+                {
+                    throw new UsageException($"'{dailyPath}'는 구간 A가 섞인 관문용 긴 일봉 폴더({LongDailyBuild.MetaFile})입니다. --base daily 는 long-daily join 으로 만든 탐색용 일봉 폴더({SearchDailyJoin.MetaFile})만 받습니다.");
+                }
+
+                throw new UsageException($"'{dailyPath}'에 {SearchDailyJoin.MetaFile}이 없습니다. --base daily 는 long-daily join 으로 만든 탐색용 일봉 폴더만 받습니다.");
+            }
+        }
+
         if (recipeId is not null && !RecipeIdPattern().IsMatch(recipeId))
         {
             throw new UsageException("--recipe-id 는 영문자, 숫자, '.', '_', '-' 1~64자여야 합니다.");
         }
 
-        if (!Directory.Exists(dataPath) && !File.Exists(dataPath))
+        if (!dailyBase && !Directory.Exists(dataPath!) && !File.Exists(dataPath!))
         {
             throw new UsageException($"시세 폴더나 묶음 파일 '{dataPath}'가 없습니다.");
         }
@@ -567,44 +611,117 @@ public static partial class BacktestCommandLine
         }
 
         var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
-        using var data = OpenedData.Open(dataPath, output);
-        watchlist = common.WithRecordedDays(watchlist, data.BarsDirectory);
-        var adjustments = LoadAdjustments(adjustmentsPath, output);
-        var dailyBars = dailyPath is null ? null : LoadDailyBars(data.BarsDirectory, dailyPath, adjustments, output);
+        using var data = dailyBase ? null : OpenedData.Open(dataPath!, output);
+        PreloadedMinuteBarSource? bars = null;
+        FrozenWatchlist frozen;
+        PriceAdjustments? adjustments;
+        DailyBarHistory? dailyBars;
+        SearchDelistings? delistings = null;
+        SearchDailyInfo? dailyInfo = null;
 
-        // The bars are read once; every backtest of the search reads them from memory.
-        var loading = System.Diagnostics.Stopwatch.StartNew();
-        var bars = PreloadedMinuteBarSource.Load(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), from, to);
-        var frozen = FrozenWatchlist.Freeze(watchlist, bars);
-        // The managed heap after loading (a full collection first): the bars are held as struct arrays (issue #129).
-        var heapMb = GC.GetTotalMemory(forceFullCollection: true) / (1024.0 * 1024.0);
-        output.WriteLine(
-            $"시세를 메모리에 올렸습니다: 파일 {bars.FileCount.ToString(Invariant)}개 (구조체 배열 {bars.PackedFileCount.ToString(Invariant)}개), " +
-            $"봉 {bars.BarCount.ToString(Invariant)}개, 힙 {heapMb.ToString("0", Invariant)}MB " +
-            $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개 " +
-            (threadsGiven ? "(--threads)." : $"({cpu.Reason}. 다르게 하려면 --threads)."));
-        output.WriteLine($"감시 종목: {frozen.Describe()}");
-
-        var periodDays = bars.ListDates().Where(d => (from is null || d >= from) && (to is null || d <= to)).ToList();
-        try
+        if (dailyBase)
         {
-            if (holding)
+            var loading = System.Diagnostics.Stopwatch.StartNew();
+            var (_, allDates) = SearchDailyFolder.Inspect(dailyPath!);
+            var (_, activeDates, lookbackDates) = RuleSearch.SplitDailyDates(allDates, from, to);
+            try
             {
-                FoldPlan.PlanByMonths(periodDays, search.Folds, search.CheckShare, search.HoldoutMonths);
+                FoldPlan.PlanByMonths(activeDates, search.Folds, search.CheckShare, search.HoldoutMonths);
             }
-            else
+            catch (ArgumentException ex)
             {
-                FoldPlan.Plan(periodDays, search.Folds, search.CheckShare, search.HoldoutShare);
+                throw new InvalidOperationException("기간이 탐색에 너무 짧습니다: " + ex.Message, ex);
             }
+
+            // Narrow daily bars in memory to symbols that ever appear in the watchlist (docs/daily-base-search.md 6.2);
+            // SearchDelistings is still built from every symbol in the folder.
+            HashSet<string>? keepSymbols = null;
+            if (common.FeedHistory is not null || common.Symbols is not null)
+            {
+                keepSymbols = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var date in activeDates)
+                {
+                    foreach (var symbol in watchlist.GetWatchlist(date, []).Symbols)
+                    {
+                        keepSymbols.Add(symbol);
+                    }
+                }
+            }
+
+            var loaded = SearchDailyFolder.Load(dailyPath!, keepSymbols);
+            frozen = FrozenWatchlist.Freeze(watchlist, loaded.DailyBars, activeDates);
+            var heapMb = GC.GetTotalMemory(forceFullCollection: true) / (1024.0 * 1024.0);
+            output.WriteLine(
+                $"일봉을 메모리에 올렸습니다 (일봉 기본 탐색 D5): {loaded.Meta.Days.ToString(Invariant)}일 " +
+                $"({loaded.Meta.From.ToString("yyyy-MM-dd", Invariant)} ~ {loaded.Meta.To.ToString("yyyy-MM-dd", Invariant)}), " +
+                $"종목 {loaded.LoadedSymbols.ToString("N0", Invariant)} / {loaded.TotalFolderSymbols.ToString("N0", Invariant)}개" +
+                (keepSymbols is not null ? " (감시 종목만 올림)" : "") +
+                $", 봉 {loaded.BarCount.ToString("N0", Invariant)}개, 힙 {heapMb.ToString("0", Invariant)}MB " +
+                $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개 " +
+                (threadsGiven ? "(--threads)." : $"({cpu.Reason}. 다르게 하려면 --threads)."));
+            if (lookbackDates.Count > 0)
+            {
+                output.WriteLine(
+                    $"되돌아보기만 (매매하지 않음): {lookbackDates[0].ToString("yyyy-MM-dd", Invariant)} ~ {lookbackDates[^1].ToString("yyyy-MM-dd", Invariant)} " +
+                    $"({lookbackDates.Count.ToString(Invariant)}거래일). 매매 시작일: {activeDates[0].ToString("yyyy-MM-dd", Invariant)}.");
+            }
+
+            var adjLastText = loaded.Adjustments.LastDate is { } adjLast ? $", {adjLast.ToString("yyyy-MM-dd", Invariant)}까지" : "";
+            output.WriteLine(
+                $"가격 조정 계수 표: {Path.Combine(dailyPath!, LongDailyBuild.FactorsFile)} ({loaded.Adjustments.Count.ToString("N0", Invariant)}행{adjLastText}). " +
+                $"상장폐지 0원 대상 종목(D4): {loaded.Delistings.Delisted.Count.ToString("N0", Invariant)}개.");
+            output.WriteLine($"감시 종목: {frozen.Describe()}");
+
+            dailyBars = loaded.DailyBars;
+            adjustments = loaded.Adjustments;
+            delistings = loaded.Delistings;
+            dailyInfo = new SearchDailyInfo(
+                loaded.Meta.DataVersion,
+                loaded.Meta.CashDividendFrom,
+                loaded.Meta.Segments,
+                loaded.LoadedSymbols,
+                loaded.TotalFolderSymbols);
         }
-        catch (ArgumentException ex)
+        else
         {
-            throw new InvalidOperationException("기간이 탐색에 너무 짧습니다: " + ex.Message, ex);
+            watchlist = common.WithRecordedDays(watchlist, data!.BarsDirectory);
+            adjustments = LoadAdjustments(adjustmentsPath, output);
+            dailyBars = dailyPath is null ? null : LoadDailyBars(data.BarsDirectory, dailyPath, adjustments, output);
+
+            // The bars are read once; every backtest of the search reads them from memory.
+            var loading = System.Diagnostics.Stopwatch.StartNew();
+            bars = PreloadedMinuteBarSource.Load(new FileMinuteBarSource(new MinuteBarStore(data.BarsDirectory)), from, to);
+            frozen = FrozenWatchlist.Freeze(watchlist, bars);
+            // The managed heap after loading (a full collection first): the bars are held as struct arrays (issue #129).
+            var heapMb = GC.GetTotalMemory(forceFullCollection: true) / (1024.0 * 1024.0);
+            output.WriteLine(
+                $"시세를 메모리에 올렸습니다: 파일 {bars.FileCount.ToString(Invariant)}개 (구조체 배열 {bars.PackedFileCount.ToString(Invariant)}개), " +
+                $"봉 {bars.BarCount.ToString(Invariant)}개, 힙 {heapMb.ToString("0", Invariant)}MB " +
+                $"({loading.Elapsed.TotalSeconds.ToString("0.0", Invariant)}초). 동시에 돌리는 검증 {search.Threads.ToString(Invariant)}개 " +
+                (threadsGiven ? "(--threads)." : $"({cpu.Reason}. 다르게 하려면 --threads)."));
+            output.WriteLine($"감시 종목: {frozen.Describe()}");
+
+            var periodDays = bars.ListDates().Where(d => (from is null || d >= from) && (to is null || d <= to)).ToList();
+            try
+            {
+                if (holding)
+                {
+                    FoldPlan.PlanByMonths(periodDays, search.Folds, search.CheckShare, search.HoldoutMonths);
+                }
+                else
+                {
+                    FoldPlan.Plan(periodDays, search.Folds, search.CheckShare, search.HoldoutShare);
+                }
+            }
+            catch (ArgumentException ex)
+            {
+                throw new InvalidOperationException("기간이 탐색에 너무 짧습니다: " + ex.Message, ex);
+            }
         }
 
         // Resume: the finished backtests of an earlier run of the same search are not run again.
         var checkpointPath = Path.Combine(outDirectory, SearchCheckpoint.FileName);
-        var fingerprint = new RuleSearch(bars, frozen, settings, search, adjustments: adjustments, dailyBars: dailyBars).Fingerprint();
+        var fingerprint = new RuleSearch(bars, frozen, settings, search, adjustments: adjustments, dailyBars: dailyBars, delistings: delistings, dailyInfo: dailyInfo).Fingerprint();
         var start = CheckpointStart.Fresh;
         var checkpoint = noResume
             ? SearchCheckpoint.Create(checkpointPath, fingerprint)
@@ -637,14 +754,15 @@ public static partial class BacktestCommandLine
                 ex);
         }
 
-        output.WriteLine(
-            $"시도 장부: {ledgerPath} (이전 탐색 {ledger.Count.ToString(Invariant)}번이 있습니다. 같은 남겨 둔 기간의 탐색이 시도한 후보는 모두 N에 들어갑니다).");
+        output.WriteLine(dailyBase
+            ? $"시도 장부: {ledgerPath} (이전 탐색 {ledger.Count.ToString(Invariant)}번이 있습니다. 같은 남겨 둔 기간·{TrialLedger.StageDaily} 단계의 탐색이 시도한 후보는 모두 N₁에 들어갑니다)."
+            : $"시도 장부: {ledgerPath} (이전 탐색 {ledger.Count.ToString(Invariant)}번이 있습니다. 같은 남겨 둔 기간의 탐색이 시도한 후보는 모두 N에 들어갑니다).");
         output.WriteLine(search.TimeLimit is { } limit
             ? $"탐색 시간 한도: {SearchReportWriter.Duration(limit)} (닿으면 새 세대를 시작하지 않고 그때까지 찾은 것으로 끝냅니다. 이어 하기 전의 탐색 시간도 셉니다)."
             : "탐색 시간 한도: 없음 (--time-limit off).");
         output.WriteLine();
 
-        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger, adjustments: adjustments, dailyBars: dailyBars);
+        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger, adjustments: adjustments, dailyBars: dailyBars, delistings: delistings, dailyInfo: dailyInfo);
         var outcome = await runner
             .RunAsync(e => output.WriteLine(e.Message), cancellationToken)
             .ConfigureAwait(false);
@@ -1245,8 +1363,17 @@ public static partial class BacktestCommandLine
                                      모든 후보를 날마다의 청산 가치로 재고, 거래 수 대신 보유 구간으로 기준을 봅니다.
                                      일봉 블록만 쓰는 여러 날 후보는 빠른 판, 나머지는 분봉 엔진으로 잽니다 (같은 날들).
                                      1등이 당일이고 분봉 블록만 쓰면 형식 2, 아니면 형식 3 레시피를 씁니다. --daily 필요.
-          --daily <폴더>             --holding on 의 일봉 폴더 (run 의 --daily 와 같음).
-          --holdout-months <N>       --holding on 일 때 끝에서 남겨 두는 달 수 (기본 6, 6 이상).
+          --base <minute|daily>      탐색의 바탕 시세 (기본 minute). daily 는 --holding on 에서만 쓰며 분봉(--data)과
+                                     --adjustments 없이 long-daily join 으로 만든 탐색용 일봉 폴더(--daily)만으로 돕니다
+                                     (docs/daily-base-search.md D5). 일봉 진입 블록과 여러 날 보유 방식(days, rebalance, open)
+                                     및 기준 후보만 빠른 판으로 재고, 상장폐지 0원 규칙(D4)을 자동 적용합니다.
+                                     --from 이 없고 폴더가 2011-01-03 앞부터 있으면 2011-01-03부터 매매하며 앞 구간은
+                                     되돌아보기만 씁니다. 시도 장부는 단계 daily 로 따로 쌓고, 1등의 2020년 폭락·2022년
+                                     하락장 성적을 참고용으로 함께 적습니다.
+          --daily <폴더>             --holding on 의 일봉 폴더 (--base minute 은 run 의 --daily 와 같음,
+                                     --base daily 는 long-daily join 으로 만든 탐색용 일봉 폴더).
+          --holdout-months <N>       --holding on 일 때 끝에서 남겨 두는 달 수 (기본: --base minute 은 6, 6 이상;
+                                     --base daily 는 12, 12 이상).
           --recipe-id <id>           레시피 id (기본 search-<기간 끝 YYYYMMDD>-seed<씨앗>).
           --valid-from, --valid-to <YYYY-MM-DD>
                                      레시피를 쓸 수 있는 날 (기본: 기간 끝 다음 평일부터 14일).
