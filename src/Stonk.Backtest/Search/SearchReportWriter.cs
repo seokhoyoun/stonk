@@ -206,7 +206,11 @@ public static class SearchReportWriter
             json.WriteString("note", NoPromise);
             json.WriteString(
                 "method",
-                (outcome.Settings.Blocks ? "genetic search of block combinations (entry structure and numbers) on the search part" : "genetic search of the rule numbers on the search part") +
+                (outcome.Settings.DailyBase
+                    ? "daily-base genetic search of multi-day daily-block combinations (entry structure, holding style and numbers) on the search part"
+                    : outcome.Settings.Blocks
+                        ? "genetic search of block combinations (entry structure and numbers) on the search part"
+                        : "genetic search of the rule numbers on the search part") +
                 ", ranked only by the later check part (walk-forward), " +
                 "then the chosen candidate run once on a held-back last stretch that neither the search nor the ranking read");
             json.WriteBoolean("syntheticData", outcome.UsesSyntheticData);
@@ -396,9 +400,33 @@ public static class SearchReportWriter
         json.WriteString("scoredOn", "daily liquidation value after costs, tax and dividends");
         json.WriteNumber("goalAnnualReturnRate", HoldingPeriodSummary.GoalAnnualReturn);
         json.WriteNumber("goalMaxDrawdownRate", HoldingPeriodSummary.GoalMaxDrawdown);
+        if (outcome.Settings.DailyBase)
+        {
+            json.WriteString("base", "daily");
+            json.WriteString("ledgerStage", TrialLedger.StageDaily);
+            if (outcome.LookbackDays > 0 && outcome.LookbackFrom is { } lbFrom && outcome.LookbackTo is { } lbTo)
+            {
+                WritePeriod(json, "lookbackPeriod", lbFrom, lbTo);
+                json.WriteNumber("lookbackDays", outcome.LookbackDays);
+            }
+
+            if (outcome.DailyInfo is { } info)
+            {
+                json.WriteString("dailyDataVersion", info.DataVersion);
+                if (info.CashDividendFrom is { } divFrom)
+                {
+                    json.WriteString("cashDividendFrom", Day(divFrom));
+                }
+            }
+        }
+
         json.WriteEndObject();
         WriteBaselines(json, outcome);
         WriteGate(json, outcome);
+        if (outcome.Settings.DailyBase && outcome.Regimes.Count > 0)
+        {
+            WriteRegimes(json, outcome.Regimes);
+        }
     }
 
     private static void WriteBaselines(Utf8JsonWriter json, SearchOutcome outcome)
@@ -510,6 +538,11 @@ public static class SearchReportWriter
                 json.WriteNumber("holdoutMonths", outcome.Settings.HoldoutMonths);
                 json.WriteNumber("baselineTopN", outcome.Settings.BaselineTopN);
                 json.WriteNumber("serverMaxPositionWeightPercent", outcome.Backtest.Risk.MaxPositionWeightPercent);
+                if (outcome.Settings.DailyBase)
+                {
+                    json.WriteString("base", "daily");
+                    json.WriteString("ledgerStage", TrialLedger.StageDaily);
+                }
             }
 
             json.WriteNumber("initialCash", outcome.Backtest.InitialCash);
@@ -606,6 +639,24 @@ public static class SearchReportWriter
             {
                 WriteBaselines(json, outcome);
                 WriteGate(json, outcome);
+                if (outcome.Settings.DailyBase)
+                {
+                    if (outcome.LookbackDays > 0 && outcome.LookbackFrom is { } lbFrom && outcome.LookbackTo is { } lbTo)
+                    {
+                        WritePeriod(json, "lookbackPeriod", lbFrom, lbTo);
+                        json.WriteNumber("lookbackDays", outcome.LookbackDays);
+                    }
+
+                    if (outcome.DailyInfo is { } info)
+                    {
+                        WriteDailyInfo(json, info);
+                    }
+
+                    if (outcome.Regimes.Count > 0)
+                    {
+                        WriteRegimes(json, outcome.Regimes);
+                    }
+                }
             }
 
             json.WriteStartArray("ranked");
@@ -662,6 +713,11 @@ public static class SearchReportWriter
 
         b.AppendLine();
         b.AppendLine($"기간: {Day(outcome.From)} ~ {Day(outcome.To)} (거래일 {outcome.TradingDays}일)");
+        if (outcome.Settings.DailyBase && outcome.LookbackDays > 0 && outcome.LookbackFrom is { } lbFrom && outcome.LookbackTo is { } lbTo)
+        {
+            b.AppendLine($"되돌아보기만 (매매하지 않음): {Day(lbFrom)} ~ {Day(lbTo)} (거래일 {outcome.LookbackDays}일)");
+        }
+
         b.AppendLine($"감시 종목: {outcome.WatchlistDescription}");
         b.AppendLine(WatchlistCoverage.Of(outcome.WatchlistDays).Describe());
         b.AppendLine(Inv($"시작 금액 {outcome.Backtest.InitialCash:N0}원, 매수 한 번의 한도 {outcome.Backtest.Risk.MaxSingleOrderAmount:N0}원 (탐색이 바꾸지 않습니다)."));
@@ -675,9 +731,33 @@ public static class SearchReportWriter
         b.AppendLine(TimeText(outcome));
         if (outcome.Settings.Holding)
         {
-            b.AppendLine(
-                "보유 방식 차원 (docs/holding-period.md 8): 후보마다 보유 방식(당일·N일·리밸런싱·기한 없음)도 함께 찾고, 모든 후보를 날마다의 청산 가치(비용·거래세·배당세 뒤)로 잽니다. " +
-                "일봉 블록만 쓰고 여러 날 보유인 후보는 빠른 판(일봉만)으로, 나머지는 분봉 엔진으로 잽니다. N은 모든 보유 방식을 합친 하나입니다.");
+            if (outcome.Settings.DailyBase)
+            {
+                b.AppendLine(
+                    "일봉 기본 탐색 (docs/daily-base-search.md D5): 분봉 없이 일봉 폴더만으로, 일봉 진입 블록과 여러 날 보유 방식(N일·리밸런싱·기한 없음) 조합 및 기준 후보만 빠른 판(일봉만)으로 잽니다. " +
+                    "모든 후보는 날마다의 청산 가치(비용·거래세·배당세·상장폐지 0원 처리 뒤)로 잽니다. 시도 장부 단계: daily (N₁·K₁은 같은 남겨 둔 기간의 daily 탐색만 합침).");
+                if (outcome.DailyInfo is { } dailyInfo)
+                {
+                    var segs = string.Join(", ", dailyInfo.Segments.Select(s => $"{s.Source} {Day(s.From)}~{Day(s.To)}({s.Days}일)"));
+                    b.AppendLine(Inv($"일봉 자료 판: {dailyInfo.DataVersion}, 메모리에 올린 종목 {dailyInfo.LoadedSymbols:N0} / 전체 {dailyInfo.TotalFolderSymbols:N0}개 ({segs})."));
+                    if (dailyInfo.CashDividendFrom is { } divFrom && outcome.From < divFrom)
+                    {
+                        b.AppendLine($"주의: 현금 배당은 {Day(divFrom)}부터만 들어 있습니다. 그 앞 구간은 배당이 빠진 보수적 성적입니다.");
+                    }
+                }
+
+                if (outcome.From < new DateOnly(2015, 1, 1))
+                {
+                    b.AppendLine("주의: 2010~2014년 재무 피드는 연간 결산 기준 TTM입니다 (분기 결산은 2015년부터).");
+                }
+            }
+            else
+            {
+                b.AppendLine(
+                    "보유 방식 차원 (docs/holding-period.md 8): 후보마다 보유 방식(당일·N일·리밸런싱·기한 없음)도 함께 찾고, 모든 후보를 날마다의 청산 가치(비용·거래세·배당세 뒤)로 잽니다. " +
+                    "일봉 블록만 쓰고 여러 날 보유인 후보는 빠른 판(일봉만)으로, 나머지는 분봉 엔진으로 잽니다. N은 모든 보유 방식을 합친 하나입니다.");
+            }
+
             b.AppendLine(Inv(
                 $"보유 구간이 {outcome.Settings.MinTrades}개보다 적은 후보는 순위에서 뺍니다 (찾는 기간과 확인 기간 각각). 종목 비중 한도가 없는 후보는 서버 값 Risk:MaxPositionWeightPercent {outcome.Backtest.Risk.MaxPositionWeightPercent}%로 돌았습니다."));
         }
@@ -755,6 +835,11 @@ public static class SearchReportWriter
         }
 
         AppendStuckHoldings(b, outcome, listStuckHoldings);
+        if (outcome.Settings.DailyBase && outcome.Regimes.Count > 0)
+        {
+            AppendRegimes(b, outcome.Regimes);
+        }
+
         AppendCriteria(b, outcome);
         if (outcome.Settings.Holding)
         {
@@ -922,14 +1007,127 @@ public static class SearchReportWriter
     public static string Duration(TimeSpan time) =>
         time.TotalHours >= 1d ? Inv($"{time.TotalHours:0.##}시간") : time.TotalMinutes >= 1d ? Inv($"{time.TotalMinutes:0.#}분") : Inv($"{time.TotalSeconds:0.#}초");
 
+    private static void WriteDailyInfo(Utf8JsonWriter json, SearchDailyInfo info)
+    {
+        json.WriteStartObject("dailyData");
+        json.WriteString("dataVersion", info.DataVersion);
+        if (info.CashDividendFrom is { } divFrom)
+        {
+            json.WriteString("cashDividendFrom", Day(divFrom));
+        }
+        else
+        {
+            json.WriteNull("cashDividendFrom");
+        }
+
+        json.WriteNumber("loadedSymbols", info.LoadedSymbols);
+        json.WriteNumber("totalFolderSymbols", info.TotalFolderSymbols);
+        json.WriteStartArray("segments");
+        foreach (var s in info.Segments)
+        {
+            json.WriteStartObject();
+            json.WriteString("source", s.Source);
+            WritePeriod(json, "period", s.From, s.To);
+            json.WriteNumber("days", s.Days);
+            json.WriteEndObject();
+        }
+
+        json.WriteEndArray();
+        json.WriteEndObject();
+    }
+
+    private static void WriteRegimes(Utf8JsonWriter json, IReadOnlyList<SearchRegimeResult> regimes)
+    {
+        json.WriteStartArray("regimes");
+        foreach (var r in regimes)
+        {
+            json.WriteStartObject();
+            json.WriteString("key", r.Key);
+            json.WriteString("name", r.Name);
+            json.WriteBoolean("referenceOnly", true);
+            WritePeriod(json, "period", r.From, r.To);
+            json.WriteString("scope", r.Scope);
+            json.WriteNumber("tradingDays", r.TradingDays);
+            if (r.CoveredFrom is { } cf && r.CoveredTo is { } ct)
+            {
+                WritePeriod(json, "coveredPeriod", cf, ct);
+            }
+            else
+            {
+                json.WriteNull("coveredPeriod");
+            }
+
+            if (r.NotAvailable is { } na)
+            {
+                json.WriteString("notAvailable", na);
+            }
+            else
+            {
+                json.WriteNumber("totalReturnRate", Math.Round(r.TotalReturnRate, 6));
+                json.WriteNumber("annualizedReturnRate", Math.Round(r.AnnualizedReturnRate, 6));
+                json.WriteNumber("maxDrawdownRate", Math.Round(r.MaxDrawdownRate, 6));
+                if (r.DrawdownPeak is { } peak)
+                {
+                    json.WriteString("drawdownPeak", Day(peak));
+                }
+                else
+                {
+                    json.WriteNull("drawdownPeak");
+                }
+
+                if (r.DrawdownTrough is { } trough)
+                {
+                    json.WriteString("drawdownTrough", Day(trough));
+                }
+                else
+                {
+                    json.WriteNull("drawdownTrough");
+                }
+
+                json.WriteNumber("holdingIntervals", r.HoldingIntervals);
+                json.WriteNumber("daysWithFills", r.DaysWithFills);
+            }
+
+            json.WriteEndObject();
+        }
+
+        json.WriteEndArray();
+    }
+
+    private static void AppendRegimes(StringBuilder b, IReadOnlyList<SearchRegimeResult> regimes)
+    {
+        b.AppendLine("국면 구간 (1등 참고용, 순위·기준에 쓰지 않으며 남겨 둔 기간을 읽지 않음. docs/daily-base-search.md 2.2):");
+        foreach (var r in regimes)
+        {
+            if (r.NotAvailable is { } na)
+            {
+                b.AppendLine($"  {r.Name} ({Day(r.From)}~{Day(r.To)}): 해당 없음 ({na})");
+                continue;
+            }
+
+            var covered = r.CoveredFrom is { } cf && r.CoveredTo is { } ct && (cf > r.From || ct < r.To)
+                ? $"실제 {Day(cf)}~{Day(ct)}, "
+                : "";
+            var scope = string.IsNullOrEmpty(r.Scope) ? "" : $"{r.Scope}, ";
+            var ddRange = r.DrawdownPeak is { } peak && r.DrawdownTrough is { } trough
+                ? $" ({Day(peak)}->{Day(trough)})"
+                : "";
+            b.AppendLine(Inv(
+                $"  {r.Name} ({Day(r.From)}~{Day(r.To)}, {covered}{scope}{r.TradingDays}거래일): 합계 {r.TotalReturnRate:P2}, 연 환산 {r.AnnualizedReturnRate:P2}, 최대 낙폭 {r.MaxDrawdownRate:P2}{ddRange}, 보유 구간 {r.HoldingIntervals}개, 체결일 {r.DaysWithFills}일"));
+        }
+
+        b.AppendLine();
+    }
+
     /// <summary>The conditions of docs/rule-blocks.md 3.3, each met, not met or not looked at, and the deflated Sharpe ratios behind them.</summary>
     private static void AppendCriteria(StringBuilder b, SearchOutcome outcome)
     {
         b.AppendLine("레시피를 내보내는 기준 (모두 만족해야 합니다. docs/rule-blocks.md 3.3):");
         var trials = outcome.CandidatesTried + outcome.EarlierTrials;
+        var stageText = outcome.Settings.DailyBase ? $"·{TrialLedger.StageDaily} 단계" : "";
         b.AppendLine(outcome.EarlierSearches > 0
-            ? Inv($"  시도한 후보 N = 이번 탐색 {outcome.CandidatesTried}개 + 같은 남겨 둔 기간의 이전 탐색 {outcome.EarlierSearches}번의 {outcome.EarlierTrials}개 = {trials}개 (시도 장부 {TrialLedger.FileName}).")
-            : Inv($"  시도한 후보 N = {trials}개 (시도 장부 {TrialLedger.FileName}에 같은 남겨 둔 기간의 이전 탐색이 없습니다)."));
+            ? Inv($"  시도한 후보 N = 이번 탐색 {outcome.CandidatesTried}개 + 같은 남겨 둔 기간{stageText}의 이전 탐색 {outcome.EarlierSearches}번의 {outcome.EarlierTrials}개 = {trials}개 (시도 장부 {TrialLedger.FileName}).")
+            : Inv($"  시도한 후보 N = {trials}개 (시도 장부 {TrialLedger.FileName}에 같은 남겨 둔 기간{stageText}의 이전 탐색이 없습니다)."));
         if (outcome.CheckDeflatedSharpe is { } check)
         {
             b.AppendLine(Inv(

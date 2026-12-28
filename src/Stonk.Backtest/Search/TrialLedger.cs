@@ -23,6 +23,10 @@ namespace Stonk.Backtest.Search;
 public sealed class TrialLedger
 {
     public const string FileName = "search-ledger.json";
+    /// <summary>Stage of the daily-base search (docs/daily-base-search.md 3.3, D5).</summary>
+    public const string StageDaily = "daily";
+    /// <summary>Stage of the minute-addon search (docs/daily-base-search.md 3.3, D6).</summary>
+    public const string StageAddon = "addon";
     private const string Kind = "stonk-search-ledger";
     private const int Version = 1;
 
@@ -91,50 +95,52 @@ public sealed class TrialLedger
         return new TrialLedger(path, saved.Searches, saved.GateReads);
     }
 
-    /// <summary>Candidates tried by the other searches of this held-back stretch.</summary>
-    public int EarlierTrials(string fingerprint, DateOnly holdoutFrom, DateOnly holdoutTo)
+    /// <summary>Candidates tried by the other searches of this held-back stretch (and stage, when set).</summary>
+    public int EarlierTrials(string fingerprint, DateOnly holdoutFrom, DateOnly holdoutTo, string? stage = null)
     {
         lock (_gate)
         {
-            return Others(fingerprint, holdoutFrom, holdoutTo).Sum(e => e.CandidatesTried);
+            return Others(fingerprint, holdoutFrom, holdoutTo, stage).Sum(e => e.CandidatesTried);
         }
     }
 
-    /// <summary>The other searches of this held-back stretch.</summary>
-    public int EarlierSearches(string fingerprint, DateOnly holdoutFrom, DateOnly holdoutTo)
+    /// <summary>The other searches of this held-back stretch (and stage, when set).</summary>
+    public int EarlierSearches(string fingerprint, DateOnly holdoutFrom, DateOnly holdoutTo, string? stage = null)
     {
         lock (_gate)
         {
-            return Others(fingerprint, holdoutFrom, holdoutTo).Count();
+            return Others(fingerprint, holdoutFrom, holdoutTo, stage).Count();
         }
     }
 
     /// <summary>Records the candidates this search tried; a search run again keeps the larger count.</summary>
-    public void RecordTrials(string fingerprint, DateOnly from, DateOnly to, DateOnly holdoutFrom, DateOnly holdoutTo, int candidatesTried)
+    public void RecordTrials(string fingerprint, DateOnly from, DateOnly to, DateOnly holdoutFrom, DateOnly holdoutTo, int candidatesTried, string? stage = null)
     {
         lock (_gate)
         {
-            var entry = Own(fingerprint, from, to, holdoutFrom, holdoutTo);
+            var entry = Own(fingerprint, from, to, holdoutFrom, holdoutTo, stage);
             entry.CandidatesTried = Math.Max(entry.CandidatesTried, candidatesTried);
         }
     }
 
     /// <summary>
     /// Records that this search's pick <paramref name="candidate"/> reads the held-back stretch, and
-    /// returns how many times it has been read by any search (each search's different picks each count once), this one included.
+    /// returns how many times it has been read by any search of the same stage (each search's different picks each count once), this one included.
     /// </summary>
-    public int RecordHoldoutRead(string fingerprint, DateOnly from, DateOnly to, DateOnly holdoutFrom, DateOnly holdoutTo, string candidate)
+    public int RecordHoldoutRead(string fingerprint, DateOnly from, DateOnly to, DateOnly holdoutFrom, DateOnly holdoutTo, string candidate, string? stage = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(candidate);
         lock (_gate)
         {
-            var entry = Own(fingerprint, from, to, holdoutFrom, holdoutTo);
+            var entry = Own(fingerprint, from, to, holdoutFrom, holdoutTo, stage);
             if (!entry.HoldoutReads.Contains(candidate, StringComparer.Ordinal))
             {
                 entry.HoldoutReads.Add(candidate);
             }
 
-            return _entries.Where(e => e.HoldoutFrom == holdoutFrom && e.HoldoutTo == holdoutTo).Sum(e => e.HoldoutReads.Count);
+            return _entries
+                .Where(e => e.HoldoutFrom == holdoutFrom && e.HoldoutTo == holdoutTo && string.Equals(e.Stage, stage, StringComparison.Ordinal))
+                .Sum(e => e.HoldoutReads.Count);
         }
     }
 
@@ -226,26 +232,35 @@ public sealed class TrialLedger
         File.Move(temporary, Path, overwrite: true);
     }
 
-    private IEnumerable<Entry> Others(string fingerprint, DateOnly holdoutFrom, DateOnly holdoutTo) =>
-        _entries.Where(e => e.HoldoutFrom == holdoutFrom && e.HoldoutTo == holdoutTo && !string.Equals(e.Fingerprint, fingerprint, StringComparison.Ordinal));
+    private IEnumerable<Entry> Others(string fingerprint, DateOnly holdoutFrom, DateOnly holdoutTo, string? stage) =>
+        _entries.Where(e =>
+            e.HoldoutFrom == holdoutFrom
+            && e.HoldoutTo == holdoutTo
+            && string.Equals(e.Stage, stage, StringComparison.Ordinal)
+            && !string.Equals(e.Fingerprint, fingerprint, StringComparison.Ordinal));
 
-    private Entry Own(string fingerprint, DateOnly from, DateOnly to, DateOnly holdoutFrom, DateOnly holdoutTo)
+    private Entry Own(string fingerprint, DateOnly from, DateOnly to, DateOnly holdoutFrom, DateOnly holdoutTo, string? stage)
     {
         ArgumentException.ThrowIfNullOrEmpty(fingerprint);
-        var entry = _entries.FirstOrDefault(e => string.Equals(e.Fingerprint, fingerprint, StringComparison.Ordinal));
+        var entry = _entries.FirstOrDefault(e =>
+            string.Equals(e.Fingerprint, fingerprint, StringComparison.Ordinal)
+            && string.Equals(e.Stage, stage, StringComparison.Ordinal));
         if (entry is null)
         {
-            entry = new Entry { Fingerprint = fingerprint, From = from, To = to, HoldoutFrom = holdoutFrom, HoldoutTo = holdoutTo };
+            entry = new Entry { Fingerprint = fingerprint, Stage = stage, From = from, To = to, HoldoutFrom = holdoutFrom, HoldoutTo = holdoutTo };
             _entries.Add(entry);
         }
 
         return entry;
     }
 
-    /// <summary>One search: its fingerprint, its period and held-back stretch, the candidates it tried, the picks that read the held-back stretch.</summary>
+    /// <summary>One search: its fingerprint, optional stage (<c>daily</c>, <c>addon</c>), its period and held-back stretch, the candidates it tried, the picks that read the held-back stretch.</summary>
     private sealed class Entry
     {
         public string Fingerprint { get; set; } = "";
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? Stage { get; set; }
 
         public DateOnly From { get; set; }
 

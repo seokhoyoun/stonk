@@ -330,6 +330,23 @@ public sealed class FrozenWatchlist : IWatchlistSource
         return new FrozenWatchlist(days, watchlist.Describe());
     }
 
+    /// <summary>Freezes each trading day's watchlist from <paramref name="daily"/> without minute bars (docs/daily-base-search.md D5).</summary>
+    public static FrozenWatchlist Freeze(IWatchlistSource watchlist, Core.Strategies.DailyBarHistory daily, IEnumerable<DateOnly>? dates = null)
+    {
+        ArgumentNullException.ThrowIfNull(watchlist);
+        ArgumentNullException.ThrowIfNull(daily);
+        var days = new Dictionary<DateOnly, WatchlistSelection>();
+        foreach (var date in dates ?? daily.Dates)
+        {
+            var raw = daily.RawDay(date);
+            var available = raw is null ? (IReadOnlyList<string>)[] : raw.Keys.Order(StringComparer.Ordinal).ToList().AsReadOnly();
+            var selection = watchlist.GetWatchlist(date, available);
+            days[date] = selection with { Symbols = selection.Symbols.ToList().AsReadOnly() };
+        }
+
+        return new FrozenWatchlist(days, watchlist.Describe());
+    }
+
     public WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData) =>
         _days.TryGetValue(tradingDate, out var selection) ? selection : new WatchlistSelection([], "none");
 

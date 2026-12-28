@@ -214,6 +214,7 @@ internal sealed class DailySkeletonSource : IMinuteBarSource
     private readonly TimeOnly[] _openTimes;
     private readonly TimeOnly _closeTime;
     private readonly Dictionary<(DateOnly, string), MinuteBarFileContent?> _cache = [];
+    private readonly Dictionary<DateOnly, IReadOnlyList<string>> _symbols = [];
     private readonly object _gate = new();
 
     public DailySkeletonSource(DailyBarHistory daily, TimeOnly marketOpen, TimeOnly decision, TimeOnly closeBar)
@@ -229,8 +230,19 @@ internal sealed class DailySkeletonSource : IMinuteBarSource
 
     public IReadOnlyList<DateOnly> ListDates() => _daily.Dates;
 
-    public IReadOnlyList<string> ListSymbols(DateOnly date) =>
-        _daily.RawDay(date) is { } day ? day.Keys.Order(StringComparer.Ordinal).ToList().AsReadOnly() : [];
+    public IReadOnlyList<string> ListSymbols(DateOnly date)
+    {
+        lock (_gate)
+        {
+            if (!_symbols.TryGetValue(date, out var list))
+            {
+                list = _daily.RawDay(date) is { } day ? day.Keys.Order(StringComparer.Ordinal).ToList().AsReadOnly() : [];
+                _symbols[date] = list;
+            }
+
+            return list;
+        }
+    }
 
     public MinuteBarFileContent? TryRead(DateOnly date, string symbol)
     {
