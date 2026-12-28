@@ -666,10 +666,10 @@ public sealed class DailyBaseSearchTests : IDisposable
         Assert.Equal(BacktestCommandLine.ExitUsage, e2);
         Assert.Contains("--holding on", m2, StringComparison.Ordinal);
 
-        // --base daily with --data
-        var (e3, m3) = await Run("search", "--holding", "on", "--base", "daily", "--data", emptyDir, "--daily", searchStubDir, "--out", outDir, "--cash", "10000000");
+        // --addon-types without --data (D6 requires --base daily + --data)
+        var (e3, m3) = await Run("search", "--holding", "on", "--base", "daily", "--daily", searchStubDir, "--addon-types", "vwap-below", "--out", outDir, "--cash", "10000000");
         Assert.Equal(BacktestCommandLine.ExitUsage, e3);
-        Assert.Contains("--data", m3, StringComparison.Ordinal);
+        Assert.Contains("--addon-types", m3, StringComparison.Ordinal);
 
         // --base daily with --adjustments
         var (e4, m4) = await Run("search", "--holding", "on", "--base", "daily", "--daily", searchStubDir, "--adjustments", adjFile, "--out", outDir, "--cash", "10000000");

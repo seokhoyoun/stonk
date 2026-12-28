@@ -74,7 +74,8 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 | `--max-entry-blocks` | 2 | `--blocks on`일 때 진입 블록을 몇 개까지 AND로 묶을지 (1~3). `--blocks on` 없이 주면 사용법 오류 |
 | `--recipe-format` | `--holding on`이면 3, `--blocks on`이면 2, 아니면 1 | 쓰는 레시피의 형식 (`1`, `2`, `3`. 아래 "레시피의 형식"). 탐색과 순위는 바뀌지 않고 쓰는 파일만 바뀐다. 이어 하기의 확인값에 들어가지 않는다. `3`은 `--holding on`에서만 |
 | `--holding` | off | `on`이면 보유 방식도 찾는다 (아래 "보유 방식도 찾기"). `--blocks on`을 뜻하고(`--blocks off`와 함께 주면 사용법 오류) `--daily`가 있어야 한다 |
-| `--base` | `minute` | `daily`면 일봉 기본 탐색([daily-base-search.md](daily-base-search.md) D5): `--holding on`에서만 쓰며 `--data`·`--adjustments` 없이 `long-daily join` 폴더(`--daily`)만으로 돈다. 일봉 진입 블록과 여러 날 보유(`days`, `rebalance`, `open`)·기준 후보만 빠른 판으로 재고, `--from`이 없고 폴더가 2011-01-03 앞부터 있으면 2011-01-03부터 매매하며 앞 구간은 되돌아보기만 쓴다. 상장폐지 0원(D4)을 자동 적용하고, 피드/종목 목록이 있으면 감시 종목만 메모리에 올린다. 시도 장부는 `stage="daily"`로 따로 쌓고, 1등의 2020년 폭락·2022년 하락장 성적을 참고용으로 표시한다 |
+| `--base` | `minute` | `daily`면 일봉 기본 탐색([daily-base-search.md](daily-base-search.md) D5): `--holding on`에서만 쓰며 `--adjustments` 없이 `long-daily join` 폴더(`--daily`)만으로 돈다. 일봉 진입 블록과 여러 날 보유(`days`, `rebalance`, `open`)·기준 후보만 빠른 판으로 재고, `--from`이 없고 폴더가 2011-01-03 앞부터 있으면 2011-01-03부터 매매하며 앞 구간은 되돌아보기만 쓴다. 상장폐지 0원(D4)을 자동 적용하고, 피드/종목 목록이 있으면 감시 종목만 메모리에 올린다. 시도 장부는 `stage="daily"`로 따로 쌓고, 1등의 2020년 폭락·2022년 하락장 성적을 참고용으로 표시한다. 여기에 `--data <분봉 폴더/묶음>`을 함께 주면 일봉 1등 R에 분봉 진입 블록 1개 + `decisionMinute`를 덧붙이는 **분봉 덧붙이기 단계(D6, 장부 단계 `addon`)**까지 이어 돌고, 차이 `d`의 deflated Sharpe ≥ 0.95와 `R+A` 자체 기준을 확인·남겨 둔 기간 모두에서 넘을 때만 `R+A`를 레시피로 쓴다 |
+| `--addon-types` | 분봉 블록 9개 모두 | `--base daily --data`와 함께 쓸 때 분봉 덧붙이기 단계(D6)에 쓸 분봉 진입 블록 목록(쉼표로). `--base daily --data` 없이 주거나 일봉 블록 이름을 주면 사용법 오류 |
 | `--daily` | 없음 | `--holding on`의 일봉 폴더 (`--base minute`은 `run --daily`와 같고, `--base daily`는 `long-daily join` 폴더). `--holding on` 없이 주면 사용법 오류 |
 | `--holdout-months` | 6 (`--base daily`는 12) | `--holding on`일 때 남겨 둔 기간: 마지막 몇 **달**(`--base minute`은 6 이상, `--base daily`는 12 이상). `--holding on`이면 `--holdout-share`는 쓰지 않는다 (주면 사용법 오류) |
 | `--recipe-id` | `search-<기간 끝 YYYYMMDD>-seed<씨앗>` | 레시피 id |
@@ -454,7 +455,15 @@ VM의 vCPU를 다른 VM과 나눠 쓰는 경우(호스트가 시간을 가져가
 - 2010-01-04부터 있는 시세에서 `--from`을 주지 않으면 2010년은 되돌아보기만 쓰고 2011-01-03부터 매매하며, 남겨 둔 기간은 기본 마지막 12달이다.
 - 시도 장부(`search-ledger.json`)의 `daily` 단계가 이전 `null` 단계·`addon` 단계와 섞이지 않고 `N₁`을 따로 쌓으며, `stage=null` 항목은 JSON에 `stage` 필드를 쓰지 않아 예전 장부와 바이트 호환된다.
 - 2020년 폭락·2022년 하락장 국면 성적이 1등 참고용(`referenceOnly: true`)으로 보고서와 `search-ranking.json`에 실리며, 2022년이 남겨 둔 기간과 겹치면 남겨 둔 기간 앞날까지만 잰다.
-- `long-daily join` 꼴 폴더로 CLI 끝까지 돌리면 D4 상장폐지 0원 규칙이 자동 켜지고, 감시 종목만 메모리에 올려도 전체 종목을 올린 것과 순위·레시피가 바이트까지 같다. 잘못된 옵션(`--data`, `--adjustments`, `--holdout-months 6`, 분봉 블록 `--types`, 관문용 `long-daily.json`·`synthetic.json` 폴더)은 사용법 오류(끝 코드 2)로 거절한다.
+- `long-daily join` 꼴 폴더로 CLI 끝까지 돌리면 D4 상장폐지 0원 규칙이 자동 켜지고, 감시 종목만 메모리에 올려도 전체 종목을 올린 것과 순위·레시피가 바이트까지 같다. 잘못된 옵션(`--addon-types` 단독, `--adjustments`, `--holdout-months 6`, 분봉 블록 `--types`, 관문용 `long-daily.json`·`synthetic.json` 폴더)은 사용법 오류(끝 코드 2)로 거절한다.
+
+`tests/Stonk.Tests/Backtest/MinuteAddonSearchTests.cs` (`--holding on --base daily --data`, D6, 모두 지어낸 일봉·분봉으로):
+
+- 장중 무늬가 없는 시세에서는 분봉 덧붙이기가 거절되고 남겨 둔 기간을 읽지 않으며(`K₂ = 0`), 일봉 1등 `R`만 레시피로 나간다.
+- 11:00 장중 급락(-4%) 무늬를 심은 시세에서는 `vwap-below`를 덧붙인 `R+A`가 확인·남겨 둔 기간 모두에서 차이 `d > 0`·차이 deflated Sharpe ≥ 0.95·`R+A` 자체 기준을 넘어 형식 3 레시피로 채택되고, `evidence.minuteAddon`에 판정·`N₂`·`K₂`가 기록된다.
+- 시도 장부(`search-ledger.json`)의 `addon` 단계가 서로 다른 `R`·씨앗에 걸쳐 `N₂`를 누적하며 `daily` 단계(`N₁`)와 섞이지 않는다.
+- 같은 씨앗이면 스레드 수(1 vs 4)와 상관없이 순위·레시피가 바이트까지 같고, 분봉 덧붙이기 세대 중간에 끊고 이어 돌려도 바이트까지 같다.
+- `long-daily join` 꼴 일봉 폴더와 분봉 폴더로 CLI 끝까지 돌고, `--addon-types`에 일봉 블록을 주면 사용법 오류(끝 코드 2)로 거절한다.
 
 이슈 #129 (탐색의 구조 고치기, 결과는 바뀌지 않음):
 

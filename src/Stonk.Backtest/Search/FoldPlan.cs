@@ -121,6 +121,29 @@ public static class FoldPlan
         }
 
         var earlier = dates.Take(holdoutStart).ToList();
+        IReadOnlyList<SearchFold> plan;
+        try
+        {
+            plan = PlanFoldsByMonths(earlier, folds, checkShare);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException($"After holding back the last {holdoutMonths} month(s) ({holdoutDays} of {dates.Count} trading days), {ex.Message}", ex);
+        }
+
+        return new SearchPlan(plan, dates[holdoutStart], dates[^1], holdoutDays);
+    }
+
+    /// <summary>
+    /// Cuts <paramref name="earlier"/> (days already before the held-back stretch) into at most <paramref name="folds"/>
+    /// month-aligned walk-forward folds (used by <see cref="PlanByMonths"/> and the D6 minute-addon stage).
+    /// </summary>
+    /// <exception cref="ArgumentException">The period is too short.</exception>
+    public static IReadOnlyList<SearchFold> PlanFoldsByMonths(IReadOnlyList<DateOnly> earlier, int folds, decimal checkShare)
+    {
+        ArgumentNullException.ThrowIfNull(earlier);
+        CheckOptions(folds, checkShare);
+        static int MonthOf(DateOnly d) => d.Year * 12 + d.Month - 1;
 
         // The first trading day of each month of the earlier days, but the very first day (that month may be partial).
         var monthStarts = new List<int>();
@@ -137,8 +160,7 @@ public static class FoldPlan
         if (candidates.Count == 0)
         {
             throw new ArgumentException(
-                $"After holding back the last {holdoutMonths} month(s) ({holdoutDays} of {dates.Count} trading days), the {earlier.Count} days before " +
-                $"have no month start that leaves at least {MinSearchDays} search days and {MinCheckDaysPerFold} check days.");
+                $"the {earlier.Count} days before have no month start that leaves at least {MinSearchDays} search days and {MinCheckDaysPerFold} check days.");
         }
 
         // The month start nearest to the wanted share (the earlier one on a tie).
@@ -154,7 +176,7 @@ public static class FoldPlan
             plan.Add(new SearchFold(k + 1, earlier[0], earlier[start - 1], start, earlier[start], earlier[^1], earlier.Count - start));
         }
 
-        return new SearchPlan(plan.AsReadOnly(), dates[holdoutStart], dates[^1], holdoutDays);
+        return plan.AsReadOnly();
     }
 
     /// <summary>Throws <see cref="ArgumentException"/> for a fold count or check share that can never work.</summary>

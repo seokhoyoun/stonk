@@ -571,4 +571,14 @@ internal static class BlockDefinitions
     public static string DescribeDailyBase() =>
         string.Create(CultureInfo.InvariantCulture, $"daily-base v{DailyBaseVersion} styles ") +
         string.Join(",", HoldingGene.MultiDayStyles.Select(HoldingCatalog.NameOf));
+
+    /// <summary>Raised when the D6 minute-addon candidate space changes (docs/daily-base-search.md 3.1, D6).</summary>
+    public const int AddonVersion = 1;
+
+    /// <summary>The minute entry blocks and decisionMinute range used by the D6 minute-addon stage.</summary>
+    public static string DescribeAddon(IReadOnlyList<EntryBlockType> blocks) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"minute-addon v{AddonVersion} blocks={string.Join(",", blocks.Select(b => b.Name))} " +
+            $"decisionMinute={HoldingCatalog.DecisionMinute.Min}..{HoldingCatalog.DecisionMinute.Max} switchChance={AddonSpace.BlockSwitchChance}");
 }
