@@ -158,6 +158,11 @@ public sealed class FastBlockRule : ITradingStrategy, IFlatScreen, IHeldScreen
     {
         ArgumentNullException.ThrowIfNull(bars);
         var last = bars[^1];
+        if (_dailyOnlyBuyBar is not null && _multiDay)
+        {
+            return last.Time >= _marketOpen && last.Close > 0m && IsDailyOnlyBuyBar(last.Time);
+        }
+
         var day = CatchUp(last.Symbol, bars, previousClose);
         return last.Time >= _marketOpen
             && last.Close > 0m
@@ -180,6 +185,23 @@ public sealed class FastBlockRule : ITradingStrategy, IFlatScreen, IHeldScreen
     public Task<TradeSignal?> EvaluateAsync(StrategyContext context, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(context);
+        if (_dailyOnlyBuyBar is not null && _multiDay)
+        {
+            if (context.Position is { Quantity: > 0 })
+            {
+                return _rule.DecisionBar is { } decision && context.LastBar.Time == decision
+                    ? _rule.EvaluateAsync(context, cancellationToken)
+                    : NoSignal;
+            }
+
+            return context.LastBar.CloseTime < _rule.ExitBy
+                && context.LastBar.Time >= _marketOpen
+                && context.LastPrice > 0m
+                && IsDailyOnlyBuyBar(context.LastBar.Time)
+                    ? _rule.EvaluateAsync(context, cancellationToken)
+                    : NoSignal;
+        }
+
         var day = CatchUp(context);
 
         if (context.Position is { Quantity: > 0 } held)

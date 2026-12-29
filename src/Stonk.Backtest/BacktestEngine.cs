@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using Stonk.Backtest.Data;
 using Stonk.Backtest.LongHistory;
+using Stonk.Backtest.Search;
 using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
@@ -192,6 +193,7 @@ public sealed class BacktestEngine
     private sealed class Run
     {
         private readonly IMinuteBarSource _source;
+        private readonly IFastSkeletonSource? _fastSkeleton;
         private readonly IWatchlistSource _watchlist;
         private readonly BacktestSettings _settings;
         private readonly ITradingStrategy _strategy;
@@ -199,7 +201,7 @@ public sealed class BacktestEngine
         private readonly RiskGuard _riskGuard;
         private readonly TimeZoneInfo _zone;
         private readonly MarketSessionConfig _session;
-        private readonly DailyBarHistory? _dailyBars;
+        private readonly IndexedDailyBars? _indexedDaily;
         private readonly PriceAdjustments? _adjustments;
         private readonly SearchDelistings? _delistings;
         private readonly BasePriceBook _basePrices;
@@ -247,10 +249,11 @@ public sealed class BacktestEngine
             SearchDelistings? delistings)
         {
             _delistings = delistings;
-            _dailyBars = dailyBars;
+            _indexedDaily = dailyBars is null ? null : IndexedDailyBars.For(dailyBars);
             _adjustments = adjustments;
             _basePrices = BasePriceBook.FromTable(adjustments);
             _source = source;
+            _fastSkeleton = FastSkeletonHelper.TryUnwrap(source);
             _watchlist = watchlist;
             _settings = settings;
             _strategy = strategy;
@@ -267,22 +270,30 @@ public sealed class BacktestEngine
         public async Task<BacktestResult> ExecuteAsync(CancellationToken cancellationToken)
         {
             var allDates = _source.ListDates();
-            var dates = allDates
-                .Where(d => (_settings.From is null || d >= _settings.From) && (_settings.To is null || d <= _settings.To))
-                .ToList();
+            var (sortedUniqueDates, strictlyAscending) = PrepareSortedDates(allDates);
+            var ranAny = false;
 
-            if (dates.Count == 0)
+            for (var i = 0; i < allDates.Count; i++)
             {
-                _notes.Add("기간 안에 시세가 있는 날이 없습니다.");
+                var date = allDates[i];
+                if ((_settings.From is not null && date < _settings.From)
+                    || (_settings.To is not null && date > _settings.To))
+                {
+                    continue;
+                }
+
+                ranAny = true;
+                cancellationToken.ThrowIfCancellationRequested();
+                var index = strictlyAscending ? i : IndexOf(allDates, date);
+                DateOnly? previousDate = index > 0 ? allDates[index - 1] : null;
+                var daysBeforeCount = strictlyAscending ? i : LowerBound(sortedUniqueDates, date);
+                await RunDayAsync(date, previousDate, sortedUniqueDates, daysBeforeCount, cancellationToken).ConfigureAwait(false);
+                _lastRunDate = date;
             }
 
-            foreach (var date in dates)
+            if (!ranAny)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var index = IndexOf(allDates, date);
-                DateOnly? previousDate = index > 0 ? allDates[index - 1] : null;
-                await RunDayAsync(date, previousDate, allDates, cancellationToken).ConfigureAwait(false);
-                _lastRunDate = date;
+                _notes.Add("기간 안에 시세가 있는 날이 없습니다.");
             }
 
             return new BacktestResult(
@@ -307,7 +318,12 @@ public sealed class BacktestEngine
             };
         }
 
-        private async Task RunDayAsync(DateOnly date, DateOnly? previousDate, IReadOnlyList<DateOnly> allDates, CancellationToken cancellationToken)
+        private async Task RunDayAsync(
+            DateOnly date,
+            DateOnly? previousDate,
+            DateOnly[] sortedUniqueDates,
+            int daysBeforeCount,
+            CancellationToken cancellationToken)
         {
             // Money from yesterday's sales is usable today under either proceeds rule.
             _account.StartDay();
@@ -329,7 +345,11 @@ public sealed class BacktestEngine
             var fillsBefore = _fills.Count;
             var tradesBefore = _trades.Count;
 
-            var selection = _watchlist.GetWatchlist(date, _source.ListSymbols(date));
+            var dayClose = DayClose(date, _session);
+            var useFastSkeleton = _fastSkeleton is not null && _fastSkeleton.MatchesSession(_session.MarketOpenTime, dayClose);
+            var selection = _watchlist is FrozenWatchlist
+                ? _watchlist.GetWatchlist(date, [])
+                : _watchlist.GetWatchlist(date, _source.ListSymbols(date));
 
             // Watched symbols, plus anything still held (it has to be priced and sold).
             var dayBars = new Dictionary<string, IReadOnlyList<MinuteBar>>(StringComparer.Ordinal);
@@ -339,7 +359,7 @@ public sealed class BacktestEngine
             {
                 // Look up yesterday's close first: loading today's file replaces the remembered close.
                 var previousClose = previousDate is null ? null : LastCloseOn(previousDate.Value, symbol);
-                var bars = LoadSessionBars(date, symbol);
+                var bars = LoadSessionBars(date, symbol, useFastSkeleton);
                 if (bars.Count == 0)
                 {
                     continue;
@@ -361,20 +381,26 @@ public sealed class BacktestEngine
 
             // A multi-day holding is asked every day whether it is in today's list or not (docs/holding-period.md 6.4);
             // a same-day one is bought from the list the same day, so nothing changes for it.
-            var watchedSet = new HashSet<string>(watched, StringComparer.Ordinal);
-            watched.AddRange(_account.Positions
-                .Select(p => p.Symbol)
-                .Where(s => dayBars.ContainsKey(s) && !watchedSet.Contains(s) && _account.HoldingStyleOf(s) is { } style && style != HoldingStyle.SameDay)
-                .Order(StringComparer.Ordinal));
-            var dailyBars = _dailyBars;
-            var dayData = new StrategyDayData(
+            if (_account.Positions.Count > 0)
+            {
+                var watchedSet = new HashSet<string>(watched, StringComparer.Ordinal);
+                watched.AddRange(_account.Positions
+                    .Select(p => p.Symbol)
+                    .Where(s => dayBars.ContainsKey(s) && !watchedSet.Contains(s) && _account.HoldingStyleOf(s) is { } style && style != HoldingStyle.SameDay)
+                    .Order(StringComparer.Ordinal));
+            }
+
+            var dayData = new FastStrategyDayData(
                 date,
-                allDates,
-                dailyBars is null ? null : symbol => dailyBars.Before(symbol, date),
+                sortedUniqueDates,
+                daysBeforeCount,
+                _indexedDaily,
                 selection.RanksOn(date),
-                adjustments: _adjustments);
+                _adjustments);
             var cursors = dayBars.Keys.ToDictionary(s => s, _ => 0, StringComparer.Ordinal);
-            var timeline = Timeline(dayBars.Values.ToArray());
+            var timeline = dayBars.Count == 0
+                ? (IReadOnlyList<TimeOnly>)[]
+                : useFastSkeleton ? _fastSkeleton!.FixedTimeline : Timeline(dayBars.Values.ToArray());
             var current = new Dictionary<string, MinuteBar>(StringComparer.Ordinal);
             var flattened = false;
 
@@ -496,7 +522,7 @@ public sealed class BacktestEngine
             }
 
             // The flatten sells only same-day holdings: a multi-day one is carried over night (docs/holding-period.md 7.1).
-            Record(_account.CloseDay(date, DayClose(date, _session), _settings.FlattenAt is not null, sameDayOnly: true));
+            Record(_account.CloseDay(date, dayClose, _settings.FlattenAt is not null, sameDayOnly: true));
 
             if (_account.Cash < 0m)
             {
@@ -505,7 +531,20 @@ public sealed class BacktestEngine
             }
 
             var endEquity = _account.Equity;
-            var dayFills = _fills.Skip(fillsBefore).ToList();
+            var fillCount = _fills.Count - fillsBefore;
+            var tradedAmount = 0m;
+            var commission = 0m;
+            var tax = 0m;
+            var spreadSlippageCost = 0m;
+            for (var i = fillsBefore; i < _fills.Count; i++)
+            {
+                var fill = _fills[i];
+                tradedAmount += fill.Amount;
+                commission += fill.Commission;
+                tax += fill.Tax;
+                spreadSlippageCost += fill.SpreadSlippageCost;
+            }
+
             _days.Add(new DayResult(
                 Date: date,
                 StartEquity: startEquity,
@@ -513,12 +552,12 @@ public sealed class BacktestEngine
                 NetPnL: endEquity - startEquity,
                 ReturnRate: startEquity == 0m ? 0m : (endEquity - startEquity) / startEquity,
                 CumulativeReturnRate: endEquity / _settings.InitialCash - 1m,
-                FillCount: dayFills.Count,
+                FillCount: fillCount,
                 ClosedTradeCount: _trades.Count - tradesBefore,
-                TradedAmount: dayFills.Sum(f => f.Amount),
-                Commission: dayFills.Sum(f => f.Commission),
-                Tax: dayFills.Sum(f => f.Tax),
-                SpreadSlippageCost: dayFills.Sum(f => f.SpreadSlippageCost),
+                TradedAmount: tradedAmount,
+                Commission: commission,
+                Tax: tax,
+                SpreadSlippageCost: spreadSlippageCost,
                 EndCash: _account.Cash + _account.UnsettledProceeds,
                 OpenPositions: _account.Positions.Count,
                 WatchedSymbols: selection.Symbols.Count,
@@ -697,8 +736,21 @@ public sealed class BacktestEngine
             }
         }
 
-        private IReadOnlyList<MinuteBar> LoadSessionBars(DateOnly date, string symbol)
+        private IReadOnlyList<MinuteBar> LoadSessionBars(DateOnly date, string symbol, bool useFastSkeleton)
         {
+            if (useFastSkeleton)
+            {
+                var skeletonBars = _fastSkeleton!.TryReadSessionBars(date, symbol);
+                if (skeletonBars is null)
+                {
+                    return [];
+                }
+
+                _dataSources.Add(_fastSkeleton.SourceName);
+                _lastCloseRead[symbol] = (date, skeletonBars[^1].Close);
+                return skeletonBars;
+            }
+
             var content = _source.TryRead(date, symbol);
             if (content is null)
             {
@@ -735,6 +787,11 @@ public sealed class BacktestEngine
             if (_lastCloseRead.TryGetValue(symbol, out var known) && known.Date == date)
             {
                 return known.Close;
+            }
+
+            if (_fastSkeleton is not null)
+            {
+                return _fastSkeleton.TryGetLastClose(date, symbol);
             }
 
             var content = _source.TryRead(date, symbol);
@@ -837,6 +894,56 @@ public sealed class BacktestEngine
             _rejections.Add(new RejectedOrder(
                 date, time, request.Symbol, request.Side, request.Type, request.Quantity, request.Price, stage, reason));
 
+        private static (DateOnly[] SortedUnique, bool StrictlyAscending) PrepareSortedDates(IReadOnlyList<DateOnly> allDates)
+        {
+            var count = allDates.Count;
+            if (count == 0)
+            {
+                return ([], true);
+            }
+
+            var strictlyAscending = true;
+            var copy = new DateOnly[count];
+            copy[0] = allDates[0];
+            for (var i = 1; i < count; i++)
+            {
+                var current = allDates[i];
+                copy[i] = current;
+                if (current <= allDates[i - 1])
+                {
+                    strictlyAscending = false;
+                }
+            }
+
+            if (strictlyAscending)
+            {
+                return (copy, true);
+            }
+
+            Array.Sort(copy);
+            var unique = 1;
+            for (var i = 1; i < count; i++)
+            {
+                if (copy[i] != copy[unique - 1])
+                {
+                    copy[unique++] = copy[i];
+                }
+            }
+
+            if (unique != count)
+            {
+                Array.Resize(ref copy, unique);
+            }
+
+            return (copy, false);
+        }
+
+        private static int LowerBound(DateOnly[] sorted, DateOnly target)
+        {
+            var idx = Array.BinarySearch(sorted, target);
+            return idx >= 0 ? idx : ~idx;
+        }
+
         private static int IndexOf(IReadOnlyList<DateOnly> dates, DateOnly date)
         {
             for (var i = 0; i < dates.Count; i++)
@@ -849,5 +956,73 @@ public sealed class BacktestEngine
 
             return -1;
         }
+    }
+
+    /// <summary>
+    /// Backtest-only <see cref="IStrategyDayData"/> matching <see cref="StrategyDayData"/> semantics while sharing the
+    /// run's already-sorted trading-day array and <see cref="IndexedDailyBars"/> without per-day sorting or locks.
+    /// </summary>
+    private sealed class FastStrategyDayData(
+        DateOnly day,
+        DateOnly[] sortedUniqueDates,
+        int daysBeforeCount,
+        IndexedDailyBars? indexedDaily,
+        IReadOnlyDictionary<string, int>? ranks,
+        PriceAdjustments? adjustments) : IStrategyDayData
+    {
+        private Dictionary<string, IReadOnlyList<DailyBar>>? _dailyCache;
+
+        public DateOnly Day => day;
+
+        public IReadOnlyList<DailyBar> DailyBars(string symbol)
+        {
+            ArgumentNullException.ThrowIfNull(symbol);
+            if (indexedDaily is null)
+            {
+                return [];
+            }
+
+            _dailyCache ??= new Dictionary<string, IReadOnlyList<DailyBar>>(StringComparer.Ordinal);
+            if (!_dailyCache.TryGetValue(symbol, out var bars))
+            {
+                bars = indexedDaily.Before(symbol, day);
+                _dailyCache[symbol] = bars;
+            }
+
+            return bars;
+        }
+
+        public int? Rank(string symbol) => ranks is not null && ranks.TryGetValue(symbol, out var rank) ? rank : null;
+
+        public bool RanksKnown => ranks is not null;
+
+        public DateOnly? PreviousTradingDay => daysBeforeCount == 0 ? null : sortedUniqueDates[daysBeforeCount - 1];
+
+        public int? TradingDaysSince(DateOnly since)
+        {
+            if (since > day)
+            {
+                return null;
+            }
+
+            if (since == day)
+            {
+                return 0;
+            }
+
+            if (daysBeforeCount == 0 || sortedUniqueDates[0] > since)
+            {
+                return null;
+            }
+
+            var after = sortedUniqueDates.AsSpan(0, daysBeforeCount).BinarySearch(since);
+            var firstAfter = after >= 0 ? after + 1 : ~after;
+            return daysBeforeCount - firstAfter + 1;
+        }
+
+        public HoldingInfo? Holding(string symbol) => null;
+
+        public decimal CumulativeDividendFactor(string symbol, DateOnly since) =>
+            adjustments is null || adjustments.Count == 0 || since >= day ? 1m : adjustments.AsOf(day).CumulativeDividend(symbol, since);
     }
 }

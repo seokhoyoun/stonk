@@ -27,7 +27,7 @@ public static class DailyBacktest
     public const string SourceName = "daily-skeleton";
 
     /// <summary>Why <paramref name="strategy"/> cannot run on daily bars only, or <c>null</c> when it can.</summary>
-    public static string? WhyNot(ITradingStrategy strategy) => strategy switch
+    public static string? WhyNot(ITradingStrategy strategy) => (strategy is Search.FastBlockRule fast ? fast.Reference : strategy) switch
     {
         BlockRule { Holding: null } => "a format 2 combination is same-day and reads minute bars",
         BlockRule { Holding.IsMultiDay: false } => "a same-day holding reads minute bars (exitByMinute and the minute exits)",
@@ -56,7 +56,7 @@ public static class DailyBacktest
             throw new ArgumentException($"This rule cannot run on daily bars only: {problem}.", nameof(strategy));
         }
 
-        var rule = (BlockRule)strategy;
+        var rule = strategy is Search.FastBlockRule fast ? fast.Reference : (BlockRule)strategy;
         var source = SkeletonSource(daily, settings.Risk.MarketSession, rule.DecisionBar!.Value);
         return await RunOnAsync(source, daily, watchlist, settings, strategy, adjustments, extraTicks, delistings, cancellationToken).ConfigureAwait(false);
     }
@@ -205,66 +205,131 @@ public sealed record EngineComparison(
 }
 
 /// <summary>
+/// Fast path for <see cref="BacktestEngine"/> over a <see cref="DailySkeletonSource"/> (directly or through
+/// <see cref="Search.DateLimitedMinuteBarSource"/> / <see cref="Search.DaySetMinuteBarSource"/>): avoids caching
+/// ephemeral skeleton bars in <c>RegularSessionCache</c>/<c>TimelineCache</c> and skips allocating bars just to read
+/// yesterday's close.
+/// </summary>
+internal interface IFastSkeletonSource
+{
+    bool MatchesSession(TimeOnly open, TimeOnly close);
+
+    IReadOnlyList<TimeOnly> FixedTimeline { get; }
+
+    string SourceName { get; }
+
+    MinuteBar[]? TryReadSessionBars(DateOnly date, string symbol);
+
+    decimal? TryGetLastClose(DateOnly date, string symbol);
+}
+
+internal static class FastSkeletonHelper
+{
+    public static IFastSkeletonSource? TryUnwrap(IMinuteBarSource source) => source switch
+    {
+        DailySkeletonSource s => s,
+        Search.DateLimitedMinuteBarSource d => TryUnwrap(d.Inner) is { } inner ? new DateLimitedSkeleton(inner, d.LastDate) : null,
+        Search.DaySetMinuteBarSource ds => TryUnwrap(ds.Inner) is { } inner ? new DaySetSkeleton(inner, ds) : null,
+        _ => null
+    };
+
+    private sealed class DateLimitedSkeleton(IFastSkeletonSource inner, DateOnly lastDate) : IFastSkeletonSource
+    {
+        public bool MatchesSession(TimeOnly open, TimeOnly close) => inner.MatchesSession(open, close);
+
+        public IReadOnlyList<TimeOnly> FixedTimeline => inner.FixedTimeline;
+
+        public string SourceName => inner.SourceName;
+
+        public MinuteBar[]? TryReadSessionBars(DateOnly date, string symbol) =>
+            date <= lastDate ? inner.TryReadSessionBars(date, symbol) : null;
+
+        public decimal? TryGetLastClose(DateOnly date, string symbol) =>
+            date <= lastDate ? inner.TryGetLastClose(date, symbol) : null;
+    }
+
+    private sealed class DaySetSkeleton(IFastSkeletonSource inner, Search.DaySetMinuteBarSource gate) : IFastSkeletonSource
+    {
+        public bool MatchesSession(TimeOnly open, TimeOnly close) => inner.MatchesSession(open, close);
+
+        public IReadOnlyList<TimeOnly> FixedTimeline => inner.FixedTimeline;
+
+        public string SourceName => inner.SourceName;
+
+        public MinuteBar[]? TryReadSessionBars(DateOnly date, string symbol) =>
+            gate.Allows(date) ? inner.TryReadSessionBars(date, symbol) : null;
+
+        public decimal? TryGetLastClose(DateOnly date, string symbol) =>
+            gate.Allows(date) ? inner.TryGetLastClose(date, symbol) : null;
+    }
+}
+
+/// <summary>
 /// Minute "bars" made from daily bars for <see cref="DailyBacktest"/>: per symbol and day, the open at the market open,
 /// at the decision bar and the three bars after it, and the close at the last minute. Prices as they traded.
+/// Stateless and lock-free: builds ephemeral bars directly from <see cref="IndexedDailyBars"/> so sharing one skeleton
+/// per decision minute across a full search adds essentially zero retained memory.
 /// </summary>
-internal sealed class DailySkeletonSource : IMinuteBarSource
+internal sealed class DailySkeletonSource : IMinuteBarSource, IFastSkeletonSource
 {
-    private readonly DailyBarHistory _daily;
+    private readonly IndexedDailyBars _index;
     private readonly TimeOnly[] _openTimes;
     private readonly TimeOnly _closeTime;
-    private readonly Dictionary<(DateOnly, string), MinuteBarFileContent?> _cache = [];
-    private readonly Dictionary<DateOnly, IReadOnlyList<string>> _symbols = [];
-    private readonly object _gate = new();
+    private readonly TimeOnly[] _timeline;
 
     public DailySkeletonSource(DailyBarHistory daily, TimeOnly marketOpen, TimeOnly decision, TimeOnly closeBar)
     {
-        _daily = daily;
+        _index = IndexedDailyBars.For(daily);
         _openTimes = new[] { marketOpen, decision, decision.AddMinutes(1), decision.AddMinutes(2), decision.AddMinutes(3) }
             .Where(t => t < closeBar)
             .Distinct()
             .Order()
             .ToArray();
         _closeTime = closeBar;
+        _timeline = new TimeOnly[_openTimes.Length + 1];
+        Array.Copy(_openTimes, _timeline, _openTimes.Length);
+        _timeline[_openTimes.Length] = closeBar;
     }
 
-    public IReadOnlyList<DateOnly> ListDates() => _daily.Dates;
+    public IReadOnlyList<TimeOnly> FixedTimeline => _timeline;
 
-    public IReadOnlyList<string> ListSymbols(DateOnly date)
+    public string SourceName => DailyBacktest.SourceName;
+
+    public bool MatchesSession(TimeOnly open, TimeOnly close) =>
+        (_openTimes.Length == 0 ? _closeTime >= open : _openTimes[0] >= open) && _closeTime <= close;
+
+    public IReadOnlyList<DateOnly> ListDates() => _index.Dates;
+
+    public IReadOnlyList<string> ListSymbols(DateOnly date) => _index.ListSymbols(date);
+
+    public decimal? TryGetLastClose(DateOnly date, string symbol) =>
+        _index.TryGetRawBar(date, symbol) is { } bar && bar.Open > 0m && bar.Close > 0m ? bar.Close : null;
+
+    public MinuteBar[]? TryReadSessionBars(DateOnly date, string symbol)
     {
-        lock (_gate)
+        var bar = _index.TryGetRawBar(date, symbol);
+        if (bar is null || bar.Open <= 0m || bar.Close <= 0m)
         {
-            if (!_symbols.TryGetValue(date, out var list))
-            {
-                list = _daily.RawDay(date) is { } day ? day.Keys.Order(StringComparer.Ordinal).ToList().AsReadOnly() : [];
-                _symbols[date] = list;
-            }
-
-            return list;
+            return null;
         }
+
+        var count = _openTimes.Length;
+        var bars = new MinuteBar[count + 1];
+        var open = bar.Open;
+        var volume = bar.Volume;
+        for (var i = 0; i < count; i++)
+        {
+            bars[i] = new MinuteBar(symbol, date, _openTimes[i], open, open, open, open, volume);
+        }
+
+        var close = bar.Close;
+        bars[count] = new MinuteBar(symbol, date, _closeTime, close, close, close, close, volume);
+        return bars;
     }
 
     public MinuteBarFileContent? TryRead(DateOnly date, string symbol)
     {
-        lock (_gate)
-        {
-            if (_cache.TryGetValue((date, symbol), out var known))
-            {
-                return known;
-            }
-
-            MinuteBarFileContent? content = null;
-            if (_daily.RawDay(date) is { } day && day.TryGetValue(symbol, out var bar) && bar.Open > 0m && bar.Close > 0m)
-            {
-                var bars = _openTimes
-                    .Select(t => new MinuteBar(symbol, date, t, bar.Open, bar.Open, bar.Open, bar.Open, bar.Volume))
-                    .Append(new MinuteBar(symbol, date, _closeTime, bar.Close, bar.Close, bar.Close, bar.Close, bar.Volume))
-                    .ToList();
-                content = new MinuteBarFileContent(symbol, date, DailyBacktest.SourceName, bars.AsReadOnly(), false);
-            }
-
-            _cache[(date, symbol)] = content;
-            return content;
-        }
+        var bars = TryReadSessionBars(date, symbol);
+        return bars is null ? null : new MinuteBarFileContent(symbol, date, DailyBacktest.SourceName, bars, false);
     }
 }
