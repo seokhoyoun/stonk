@@ -47,8 +47,8 @@ public static partial class ManualFactorFile
     }
 
     /// <summary>
-    /// Reads every line and checks it: the header; a 6-character code; a <c>yyyy-MM-dd</c> date within the gate
-    /// (<see cref="LongHistoryRules.GateFrom"/> ~ <see cref="LongHistoryRules.GateTo"/>); a factor within
+    /// Reads every line and checks it: the header; a 6-character code; a <c>yyyy-MM-dd</c> date within the long-daily folder
+    /// (<see cref="LongHistoryRules.GateFrom"/> ~ <see cref="LongHistoryRules.LongDailyTo"/>); a factor within
     /// <see cref="MinFactor"/> ~ <see cref="MaxFactor"/> and more than <see cref="LongDailyBuild.RatioTolerance"/> away from
     /// 1; a kind of <c>split-merge</c>, <c>rights</c>, <c>relisting</c>, <c>other</c> or empty (then split-merge near a
     /// common ratio, else rights below 1 and other above); no (code, date) twice. The note (everything after the fourth
@@ -95,9 +95,9 @@ public static partial class ManualFactorFile
                 continue;
             }
 
-            if (date < LongHistoryRules.GateFrom || date > LongHistoryRules.GateTo)
+            if (date < LongHistoryRules.GateFrom || date > LongHistoryRules.LongDailyTo)
             {
-                problems.Add($"{source}:{number}: {date:yyyy-MM-dd} is outside {LongHistoryRules.GateFrom:yyyy-MM-dd} ~ {LongHistoryRules.GateTo:yyyy-MM-dd}.");
+                problems.Add($"{source}:{number}: {date:yyyy-MM-dd} is outside {LongHistoryRules.GateFrom:yyyy-MM-dd} ~ {LongHistoryRules.LongDailyTo:yyyy-MM-dd}.");
                 continue;
             }
 

@@ -217,7 +217,7 @@ public sealed class LongHistoryTests(LongHistoryTests.Market market) : IDisposab
 
         Assert.Equal(Boundary, meta.Boundary);
         Assert.Equal(new DateOnly(2000, 1, 4), dates[0]);
-        Assert.Equal(LongHistoryRules.GateTo, dates[^1]); // data.go.kr had days into 2023: none of them is here
+        Assert.Equal(LongHistoryRules.LongDailyTo, dates[^1]); // data.go.kr had days into 2023: none of them is here
         Assert.Equal(DailyBarFile.SourceTossDaily, DailyBarFile.TryRead(store.GetPath(new DateOnly(2019, 12, 31)))!.Source);
         Assert.Equal(DailyBarFile.SourceDataGoKr, DailyBarFile.TryRead(store.GetPath(Boundary))!.Source);
         Assert.DoesNotContain(DailyBarFile.TryRead(store.GetPath(new DateOnly(2019, 12, 31)))!.Bars, b => b.Symbol == Delisted);
@@ -236,7 +236,7 @@ public sealed class LongHistoryTests(LongHistoryTests.Market market) : IDisposab
         var estimated = Assert.Single(rows, r => r.Flags.Contains(LongDailyBuild.EstimatedFlag));
         Assert.Equal((Survivors[0], SplitInA, 0.2m, PriceAdjustmentKind.SplitMerge), (estimated.Symbol, estimated.Date, estimated.Factor, estimated.Kind));
         Assert.Contains(rows, r => r.Symbol == Survivors[1] && r.Date == SplitInB && !r.Flags.Contains(LongDailyBuild.EstimatedFlag)); // part B: data.go.kr's
-        Assert.DoesNotContain(rows, r => r.Date > LongHistoryRules.GateTo);
+        Assert.DoesNotContain(rows, r => r.Date > LongHistoryRules.LongDailyTo);
         Assert.Equal(new LongDailyOverlap(DataGoRows: 1, EstimatedRows: 1, Matched: 1), result.Overlap);
     }
 
@@ -251,7 +251,7 @@ public sealed class LongHistoryTests(LongHistoryTests.Market market) : IDisposab
     }
 
     [Fact]
-    public async Task ARisingMarket_PassesG1AndG2_FailsG3WithItsFewHoldings_AndTheReportShowsEveryRegimeAndTheBiasEstimate()
+    public async Task ARisingMarket_PassesG1AndG2_FailsG3WithItsFewHoldings_AndTheReportShowsPartARegimesWithoutReadingAfter2009()
     {
         var (folder, _) = market.Rising;
         var ledger = TrialLedger.Open(Path.Combine(_root, "ledger.json"));
@@ -272,17 +272,19 @@ public sealed class LongHistoryTests(LongHistoryTests.Market market) : IDisposab
         Assert.True(g["G1"] && g["G2"] && !g["G3"], string.Join("; ", report.Criteria.Select(c => $"{c.Key} {c.Value}")));
         Assert.Equal(LongHistoryGate.VerdictFail, report.Verdict);
         Assert.True(latest <= LongHistoryRules.GateTo);
+        Assert.Equal(LongHistoryRules.GateTo, latest);
         Assert.Equal(LongHistoryRules.GateTo, report.ReadTo);
-        Assert.Equal(["dotcom", "gfc", "covid", "bear-2022"], report.Regimes.Select(r => r.Key));
+        Assert.Equal(["dotcom", "gfc"], report.Regimes.Select(r => r.Key));
         Assert.All(report.Regimes, r => Assert.NotEmpty(r.Rows));
         Assert.Contains(LongHistoryRules.SurvivorLabel, report.Regimes[0].Rows[0].Source, StringComparison.Ordinal);
-        Assert.Equal(LongHistoryRules.AllSymbolsLabel, report.Regimes[3].Rows[0].Source);
-        Assert.NotNull(report.SurvivorEstimate);
-        Assert.True(report.SurvivorEstimate!.MissingSymbolDays > 0);
+        Assert.Contains(LongHistoryRules.SurvivorLabel, report.Regimes[1].Rows[0].Source, StringComparison.Ordinal);
+        Assert.Null(report.SurvivorEstimate); // Part B (2010–2022) is outside the 2000–2009 gate period (D7)
         Assert.Equal(1, report.GateReads);
         var text = File.ReadAllText(Path.Combine(_root, "gate", LongHistoryGate.ReportFile));
-        Assert.Contains("생존 편향 어림", text, StringComparison.Ordinal);
+        Assert.Contains("2000년 닷컴 붕괴", text, StringComparison.Ordinal);
         Assert.Contains("2008년 금융위기", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("2020년 폭락", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("2022년 하락장", text, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -405,6 +407,6 @@ public sealed class LongHistoryTests(LongHistoryTests.Market market) : IDisposab
         Assert.Equal(File.ReadAllBytes(Path.Combine(_root, "gate-0", LongHistoryGate.JsonFile)), File.ReadAllBytes(Path.Combine(_root, "gate-1", LongHistoryGate.JsonFile)));
         Assert.Equal(File.ReadAllBytes(Path.Combine(_root, "gate-0", LongHistoryGate.ReportFile)), File.ReadAllBytes(Path.Combine(_root, "gate-1", LongHistoryGate.ReportFile)));
         using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(_root, "gate-0", LongHistoryGate.JsonFile)));
-        Assert.Equal("2026-12-20", json.RootElement.GetProperty("criteriaVersion").GetString());
+        Assert.Equal("2026-12-22", json.RootElement.GetProperty("criteriaVersion").GetString());
     }
 }

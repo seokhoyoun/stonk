@@ -471,14 +471,77 @@ public static class SearchReportWriter
         json.WriteEndArray();
     }
 
-    /// <summary>The long-history gate (docs/long-history.md): its verdict, or that none is attached yet.</summary>
+    /// <summary>The long-history gate (docs/long-history.md 7 L7, docs/daily-base-search.md D7): its verdict, or that none is attached.</summary>
     private static void WriteGate(Utf8JsonWriter json, SearchOutcome outcome)
     {
         json.WriteStartObject("longHistoryGate");
         if (outcome.Gate is { } gate)
         {
             json.WriteString("name", gate.Name);
-            json.WriteBoolean("passed", gate.Passed);
+            if (!gate.Applicable)
+            {
+                json.WriteBoolean("applicable", false);
+                json.WriteNull("passed");
+            }
+            else
+            {
+                json.WriteBoolean("passed", gate.Passed);
+            }
+
+            if (gate.Verdict is not null)
+            {
+                json.WriteString("verdict", gate.Verdict);
+            }
+
+            if (gate.GateFrom is { } gateFrom && gate.GateTo is { } gateTo)
+            {
+                WritePeriod(json, "period", gateFrom, gateTo);
+            }
+
+            if (gate.ReadFrom is { } readFrom && gate.ReadTo is { } readTo)
+            {
+                WritePeriod(json, "readPeriod", readFrom, readTo);
+            }
+
+            if (gate.HasSurvivorBias is { } bias)
+            {
+                json.WriteBoolean("survivorBias", bias);
+                if (bias)
+                {
+                    json.WriteString("survivorLabel", LongHistory.LongHistoryRules.SurvivorLabel);
+                }
+            }
+
+            if (gate.GateReads is { } reads)
+            {
+                json.WriteNumber("gateReads", reads);
+            }
+
+            if (gate.DataVersion is not null)
+            {
+                json.WriteString("dataVersion", gate.DataVersion);
+            }
+
+            if (gate.CriteriaVersion is not null)
+            {
+                json.WriteString("criteriaVersion", gate.CriteriaVersion);
+            }
+
+            if (gate.AlreadyRead is { } alreadyRead)
+            {
+                json.WriteBoolean("alreadyRead", alreadyRead);
+            }
+
+            if (gate.UsedSynthetic is { } usedSynthetic)
+            {
+                json.WriteBoolean("syntheticDelisted", usedSynthetic);
+            }
+
+            if (gate.MeasuredOnDailyBaseOnly == true)
+            {
+                json.WriteBoolean("measuredOnDailyBaseOnly", true);
+            }
+
             json.WriteString("summary", gate.Summary);
         }
         else
@@ -870,10 +933,12 @@ public static class SearchReportWriter
         {
             var gateNote = outcome.Addon is { Accepted: true } ? " (관문은 분봉 블록을 뺀 일봉 부분 R로 잽니다)" : "";
             b.AppendLine(outcome.Gate is { } gate
-                ? $"긴 과거 관문 ({gate.Name}): {(gate.Passed ? "통과" : "불합격, no-trade")}. {gate.Summary}{gateNote}"
+                ? !gate.Applicable
+                    ? $"긴 과거 관문 ({gate.Name}): {gate.Verdict ?? "해당 없음"} (레시피 유지). {gate.Summary}"
+                    : $"긴 과거 관문 ({gate.Name}): {(gate.Passed ? gate.Verdict ?? "통과" : "불합격, no-trade")}. {gate.Summary}{gateNote}"
                 : outcome.PassedHoldout is null
                     ? "긴 과거 관문 (docs/long-history.md): 남겨 둔 기간을 넘은 후보가 없어 걸지 않았습니다."
-                    : $"긴 과거 관문 (docs/long-history.md): 탐색이 아직 부르지 않습니다 (L7). 이 1등을 관문에 넘길 자리만 있고, 지금은 recipe.json으로 `stonk-research gate`를 따로 돌립니다 (L6){gateNote}.");
+                    : $"긴 과거 관문 (docs/long-history.md): --gate-long-daily 를 주지 않아 부르지 않았습니다. 이 1등을 관문에 걸려면 --gate-long-daily 를 주거나 recipe.json으로 `stonk-research gate`를 따로 돌립니다{gateNote}.");
         }
 
         b.AppendLine();
@@ -886,7 +951,7 @@ public static class SearchReportWriter
                 ? $"레시피 (형식 {rule.FormatVersion}, 블록 조합): {DescribeBlocks(blocks)}{addonTag}."
                 : $"레시피: {rule.RuleType} {Numbers(rule.Numbers)}{addonTag}.");
         }
-        else if (outcome.Gate is { Passed: false })
+        else if (outcome.Gate is { Applicable: true, Passed: false })
         {
             b.AppendLine("레시피: no-trade (매매하지 않음). 1등이 긴 과거 관문을 넘지 못했습니다 (2등을 걸지 않습니다).");
         }
@@ -918,7 +983,7 @@ public static class SearchReportWriter
     }
 
     private static string NoTradeReason(SearchOutcome outcome) =>
-        outcome.Gate is { Passed: false } gate
+        outcome.Gate is { Applicable: true, Passed: false } gate
             ? $"the top candidate passed the held-back stretch but not the long-history gate ({gate.Name}): {gate.Summary}"
             : outcome.Chosen is not null
             ? outcome.Settings.WrittenRecipeFormat == RecipeFile.FormatVersion ? NeedsFormat2 : NotABlockCombination

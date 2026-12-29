@@ -446,7 +446,7 @@ public sealed class SyntheticDelistedTests(SyntheticDelistedTests.Market market)
         Assert.Equal(s.Whole.MaxDrawdown - both.Whole!.MaxDrawdown, s.DrawdownDifference);
         Assert.Equal(["G1", "G2", "G3", "G4"], s.Criteria.Select(c => c.Key));
         Assert.Equal(plain.Criteria.Select(c => c.Threshold), s.Criteria.Select(c => c.Threshold));
-        Assert.Equal("2026-12-20", both.CriteriaVersion);
+        Assert.Equal("2026-12-22", both.CriteriaVersion);
         Assert.Equal((1, 2), (plain.GateReads, both.GateReads)); // other data: one more read, not two
 
         var text = await File.ReadAllTextAsync(Path.Combine(_root, "both", LongHistoryGate.ReportFile), Ct);
@@ -541,7 +541,7 @@ public sealed class SyntheticDelistedTests(SyntheticDelistedTests.Market market)
                 .ReplaceLineEndings("\n")
                 .Replace(longVersion, "<DATA_VERSION>", StringComparison.Ordinal)
                 .Replace(longVersion[..12], "<DATA_VER12>", StringComparison.Ordinal)));
-        Assert.Equal("1d5e43ebfd711498a4f3d870552cf23800f1529caed5ce75d308985395849f8f", Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(combined))));
+        Assert.Equal("6f8ca50f10de3bf382d63cf528681fd156fe06120175df9b702f6a1c1398a6c9", Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(combined))));
 
         File.Delete(Ledger);
         await Gate("one", market.Synthetic);

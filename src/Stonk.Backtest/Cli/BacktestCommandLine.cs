@@ -487,6 +487,8 @@ public static partial class BacktestCommandLine
         var addonTypesText = options.Value("addon-types");
         var adjustmentsPath = options.Value("adjustments");
         var dailyPath = options.Value("daily");
+        var gateLongDaily = options.Value("gate-long-daily");
+        var gateSynthetic = options.Value("gate-synthetic");
         var holding = OnOff(options, "holding") ?? false;
         var blocksGiven = OnOff(options, "blocks");
         if (holding && blocksGiven == false)
@@ -507,6 +509,16 @@ public static partial class BacktestCommandLine
         if (dailyBase && adjustmentsPath is not null)
         {
             throw new UsageException("--base daily 는 탐색용 일봉 폴더(--daily) 안의 factors.csv 를 씁니다. --adjustments 는 주지 마십시오.");
+        }
+
+        if (gateSynthetic is not null && gateLongDaily is null)
+        {
+            throw new UsageException("--gate-synthetic 은 --gate-long-daily 와 함께 씁니다 (docs/daily-base-search.md D7).");
+        }
+
+        if (gateLongDaily is not null && !holding)
+        {
+            throw new UsageException("--gate-long-daily 는 --holding on 과 함께 씁니다 (긴 과거 관문은 여러 날 보유 일봉 후보만 잽니다).");
         }
 
         var search = new SearchSettings
@@ -567,6 +579,31 @@ public static partial class BacktestCommandLine
             throw new UsageException($"--daily 폴더 '{dailyPath}'가 없습니다.");
         }
 
+        if (gateLongDaily is not null && !Directory.Exists(gateLongDaily))
+        {
+            throw new UsageException($"--gate-long-daily 폴더 '{gateLongDaily}'가 없습니다 (long-daily build 로 만듭니다).");
+        }
+
+        if (gateSynthetic is not null && !Directory.Exists(gateSynthetic))
+        {
+            throw new UsageException($"--gate-synthetic 폴더 '{gateSynthetic}'가 없습니다 (long-daily synthetic 으로 만듭니다).");
+        }
+
+        if (gateLongDaily is not null)
+        {
+            // Validate long-daily and optional synthetic metadata before loading bars so wrong folders fail fast.
+            var gateMeta = LongDailyBuild.ReadMeta(gateLongDaily);
+            if (gateSynthetic is not null)
+            {
+                var synMeta = SyntheticDelisted.ReadMeta(gateSynthetic);
+                if (!string.Equals(synMeta.LongDataVersion, gateMeta.DataVersion, StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException(
+                        "가상 일봉 폴더가 다른 긴 일봉 폴더로 만든 것입니다 (자료의 판이 다름). 이 긴 일봉 폴더로 long-daily synthetic을 다시 돌리십시오.");
+                }
+            }
+        }
+
         if (dailyBase)
         {
             if (File.Exists(Path.Combine(dailyPath!, SyntheticDelisted.MetaFile)))
@@ -612,7 +649,8 @@ public static partial class BacktestCommandLine
             throw new UsageException(ex.Message);
         }
 
-        var watchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
+        var rawWatchlist = await common.LoadWatchlistAsync(risk, cancellationToken).ConfigureAwait(false);
+        var watchlist = rawWatchlist;
         using var data = dataPath is null ? null : OpenedData.Open(dataPath, output);
         PreloadedMinuteBarSource? bars = null;
         FrozenWatchlist frozen;
@@ -752,9 +790,30 @@ public static partial class BacktestCommandLine
             }
         }
 
+        // The trial ledger: every search written to this folder on the same held-back stretch raises N (docs/rule-blocks.md 3.1),
+        // and the long-history gate (docs/long-history.md 4.2, D7) records its reads in the same ledger.
+        var ledgerPath = Path.Combine(outDirectory, TrialLedger.FileName);
+        TrialLedger ledger;
+        try
+        {
+            ledger = TrialLedger.Open(ledgerPath);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new InvalidOperationException(
+                $"시도 장부 {ledgerPath}를 읽을 수 없어 멈춥니다 ({ex.Message}). 장부 없이 돌면 시도한 후보 수 N을 0부터 세게 되므로 " +
+                "그냥 지나가지 않습니다. 파일을 고치거나, 그 기간의 이전 탐색을 세지 않아도 된다면 지우고 다시 돌리십시오.",
+                ex);
+        }
+
+        var gateOutDirectory = Path.Combine(outDirectory, "gate");
+        IChosenCandidateGate? gate = gateLongDaily is null
+            ? null
+            : new LongHistoryCandidateGate(gateLongDaily, ledger, settings, rawWatchlist, gateOutDirectory, gateSynthetic);
+
         // Resume: the finished backtests of an earlier run of the same search are not run again.
         var checkpointPath = Path.Combine(outDirectory, SearchCheckpoint.FileName);
-        var fingerprint = new RuleSearch(bars, frozen, settings, search, adjustments: adjustments, dailyBars: dailyBars, delistings: delistings, dailyInfo: dailyInfo).Fingerprint();
+        var fingerprint = new RuleSearch(bars, frozen, settings, search, adjustments: adjustments, dailyBars: dailyBars, gate: gate, delistings: delistings, dailyInfo: dailyInfo).Fingerprint();
         var start = CheckpointStart.Fresh;
         var checkpoint = noResume
             ? SearchCheckpoint.Create(checkpointPath, fingerprint)
@@ -772,30 +831,24 @@ public static partial class BacktestCommandLine
             _ when noResume => $"이어 하지 않습니다 (--resume off). 처음부터 돌고, 상태는 {checkpointPath}에 새로 씁니다.",
             _ => $"상태를 세대마다 {checkpointPath}에 씁니다. 끊기면 같은 명령을 다시 돌리면 이어서 돕니다."
         });
-        // The trial ledger: every search written to this folder on the same held-back stretch raises N (docs/rule-blocks.md 3.1).
-        var ledgerPath = Path.Combine(outDirectory, TrialLedger.FileName);
-        TrialLedger ledger;
-        try
-        {
-            ledger = TrialLedger.Open(ledgerPath);
-        }
-        catch (InvalidDataException ex)
-        {
-            throw new InvalidOperationException(
-                $"시도 장부 {ledgerPath}를 읽을 수 없어 멈춥니다 ({ex.Message}). 장부 없이 돌면 시도한 후보 수 N을 0부터 세게 되므로 " +
-                "그냥 지나가지 않습니다. 파일을 고치거나, 그 기간의 이전 탐색을 세지 않아도 된다면 지우고 다시 돌리십시오.",
-                ex);
-        }
 
         output.WriteLine(dailyBase
             ? $"시도 장부: {ledgerPath} (이전 탐색 {ledger.Count.ToString(Invariant)}번이 있습니다. 같은 남겨 둔 기간·{TrialLedger.StageDaily} 단계의 탐색이 시도한 후보는 모두 N₁에 들어갑니다)."
             : $"시도 장부: {ledgerPath} (이전 탐색 {ledger.Count.ToString(Invariant)}번이 있습니다. 같은 남겨 둔 기간의 탐색이 시도한 후보는 모두 N에 들어갑니다).");
+        if (gate is not null)
+        {
+            output.WriteLine(
+                $"긴 과거 관문(D7): {gateLongDaily} ({LongHistoryRules.GateFrom.ToString("yyyy-MM-dd", Invariant)} ~ {LongHistoryRules.GateTo.ToString("yyyy-MM-dd", Invariant)}, 기준 판 {LongHistoryRules.CriteriaVersion})" +
+                (gateSynthetic is not null ? $", 가상 상장폐지 종목: {gateSynthetic}" : string.Empty) +
+                ". 남겨 둔 기간을 넘은 1등(분봉 덧붙이기 채택 시 일봉 부분 R)에 한 번 겁니다.");
+        }
+
         output.WriteLine(search.TimeLimit is { } limit
             ? $"탐색 시간 한도: {SearchReportWriter.Duration(limit)} (닿으면 새 세대를 시작하지 않고 그때까지 찾은 것으로 끝냅니다. 이어 하기 전의 탐색 시간도 셉니다)."
             : "탐색 시간 한도: 없음 (--time-limit off).");
         output.WriteLine();
 
-        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger, adjustments: adjustments, dailyBars: dailyBars, delistings: delistings, dailyInfo: dailyInfo);
+        var runner = new RuleSearch(bars, frozen, settings, search, checkpoint, ledger, adjustments: adjustments, dailyBars: dailyBars, gate: gate, delistings: delistings, dailyInfo: dailyInfo);
         var outcome = await runner
             .RunAsync(e => output.WriteLine(e.Message), cancellationToken)
             .ConfigureAwait(false);
@@ -822,7 +875,10 @@ public static partial class BacktestCommandLine
         output.Write(report);
         output.WriteLine();
         output.WriteLine($"결과 폴더: {outDirectory}");
-        output.WriteLine($"  {SearchReportWriter.ReportFile}, {SearchReportWriter.RankingFile}, {SearchReportWriter.RecipeFileName}, {SearchReportWriter.DailyFile}");
+        var gateFiles = outcome.Gate is not null && File.Exists(Path.Combine(gateOutDirectory, LongHistoryGate.ReportFile))
+            ? $", gate/{LongHistoryGate.ReportFile}, gate/{LongHistoryGate.JsonFile}"
+            : string.Empty;
+        output.WriteLine($"  {SearchReportWriter.ReportFile}, {SearchReportWriter.RankingFile}, {SearchReportWriter.RecipeFileName}, {SearchReportWriter.DailyFile}{gateFiles}");
 
         // The server logs this hash and puts it in each virtual day's result: the same
         // hash there means the very file written here (docs/recipes.md).
@@ -1409,6 +1465,12 @@ public static partial class BacktestCommandLine
                                      (기본 분봉 블록 9개 모두).
           --daily <폴더>             --holding on 의 일봉 폴더 (--base minute 은 run 의 --daily 와 같음,
                                      --base daily 는 long-daily join 으로 만든 탐색용 일봉 폴더).
+          --gate-long-daily <폴더>   긴 과거 관문(docs/long-history.md L7, docs/daily-base-search.md D7): long-daily build
+                                     폴더를 주면 남겨 둔 기간을 넘은 1등(분봉 덧붙이기 채택 시 일봉 부분 R)에 관문(2000-01-04
+                                     ~ 2009-12-30)을 한 번 걸고, 불합격이면 no-trade 레시피를 씁니다 (--holding on 필요).
+                                     결과는 <out>/gate/gate-report.md, gate.json 과 recipe.json 의 evidence 에 적습니다.
+          --gate-synthetic <폴더>    --gate-long-daily 와 함께 쓸 때 구간 A 가상 상장폐지 종목(long-daily synthetic)을
+                                     더해 관문을 한 번 더 재고, 둘 다 넘어야 합격입니다.
           --holdout-months <N>       --holding on 일 때 끝에서 남겨 두는 달 수 (기본: --base minute 은 6, 6 이상;
                                      --base daily 는 12, 12 이상).
           --recipe-id <id>           레시피 id (기본 search-<기간 끝 YYYYMMDD>-seed<씨앗>).

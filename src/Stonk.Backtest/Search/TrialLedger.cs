@@ -162,7 +162,7 @@ public sealed class TrialLedger
 
     /// <summary>
     /// Records, before anything of the gate is read, that <paramref name="candidate"/> reads the gate period (4.2 point 2;
-    /// a read cut short still counts), and returns how many reads that period now has (K), this one included.
+    /// a read cut short still counts), and returns how many reads that period and criteria version now have (K), this one included.
     /// </summary>
     public int RecordGateRead(string key, string candidate, DateOnly from, DateOnly to, string dataVersion, string criteriaVersion)
     {
@@ -175,16 +175,16 @@ public sealed class TrialLedger
             {
                 Key = key, Candidate = candidate, From = from, To = to, DataVersion = dataVersion, CriteriaVersion = criteriaVersion
             });
-            return GateReadCountLocked(from, to);
+            return GateReadCountLocked(from, to, criteriaVersion);
         }
     }
 
-    /// <summary>How many times the gate period from <paramref name="from"/> to <paramref name="to"/> has been read (K).</summary>
-    public int GateReadCount(DateOnly from, DateOnly to)
+    /// <summary>How many times the gate period from <paramref name="from"/> to <paramref name="to"/> (and <paramref name="criteriaVersion"/>, when given) has been read (K).</summary>
+    public int GateReadCount(DateOnly from, DateOnly to, string? criteriaVersion = null)
     {
         lock (_gate)
         {
-            return GateReadCountLocked(from, to);
+            return GateReadCountLocked(from, to, criteriaVersion);
         }
     }
 
@@ -200,7 +200,9 @@ public sealed class TrialLedger
         }
     }
 
-    private int GateReadCountLocked(DateOnly from, DateOnly to) => _gateReads?.Count(g => g.From == from && g.To == to) ?? 0;
+    private int GateReadCountLocked(DateOnly from, DateOnly to, string? criteriaVersion) =>
+        _gateReads?.Count(g => g.From == from && g.To == to
+            && (criteriaVersion is null || string.Equals(g.CriteriaVersion, criteriaVersion, StringComparison.Ordinal))) ?? 0;
 
     /// <summary>Writes the ledger (nothing for one kept in memory).</summary>
     public void Save()

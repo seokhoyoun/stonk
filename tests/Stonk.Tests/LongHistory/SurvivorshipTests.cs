@@ -125,7 +125,7 @@ public sealed class SurvivorshipTests : IDisposable
     {
         var day = new Dictionary<string, int>(StringComparer.Ordinal) { [Delisted] = 1, [Survivors[0]] = 2, [Survivors[1]] = 3, [Survivors[2]] = 4 };
         return new RankedWatchlist(
-            Weekdays(Boundary, LongHistoryRules.GateTo).ToDictionary(d => d, IReadOnlyDictionary<string, int> (_) => day),
+            Weekdays(Boundary, LongHistoryRules.LongDailyTo).ToDictionary(d => d, IReadOnlyDictionary<string, int> (_) => day),
             topN);
     }
 
@@ -168,7 +168,7 @@ public sealed class SurvivorshipTests : IDisposable
             [Candidate("mf", MagicFormulaHolding), Candidate("same-day", SameDayRecipe)], folder, Settings(), Ranks(), Path.Combine(_root, "out"), Ct);
 
         Assert.Equal(Boundary, report.From);
-        Assert.Equal(LongHistoryRules.GateTo, report.To);
+        Assert.Equal(LongHistoryRules.LongDailyTo, report.To);
         var delistedDays = Weekdays(Boundary, DelistedLastBar).Count;
         Assert.Equal(delistedDays, report.MissingSymbolDays);
         Assert.Equal((delistedDays + (Survivors.Length * report.TradingDays)), report.SymbolDays);
