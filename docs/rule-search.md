@@ -77,6 +77,8 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 | `--base` | `minute` | `daily`면 일봉 기본 탐색([daily-base-search.md](daily-base-search.md) D5): `--holding on`에서만 쓰며 `--adjustments` 없이 `long-daily join` 폴더(`--daily`)만으로 돈다. 일봉 진입 블록과 여러 날 보유(`days`, `rebalance`, `open`)·기준 후보만 빠른 판으로 재고, `--from`이 없고 폴더가 2011-01-03 앞부터 있으면 2011-01-03부터 매매하며 앞 구간은 되돌아보기만 쓴다. 상장폐지 0원(D4)을 자동 적용하고, 피드/종목 목록이 있으면 감시 종목만 메모리에 올린다. 시도 장부는 `stage="daily"`로 따로 쌓고, 1등의 2020년 폭락·2022년 하락장 성적을 참고용으로 표시한다. 여기에 `--data <분봉 폴더/묶음>`을 함께 주면 일봉 1등 R에 분봉 진입 블록 1개 + `decisionMinute`를 덧붙이는 **분봉 덧붙이기 단계(D6, 장부 단계 `addon`)**까지 이어 돌고, 차이 `d`의 deflated Sharpe ≥ 0.95와 `R+A` 자체 기준을 확인·남겨 둔 기간 모두에서 넘을 때만 `R+A`를 레시피로 쓴다 |
 | `--addon-types` | 분봉 블록 9개 모두 | `--base daily --data`와 함께 쓸 때 분봉 덧붙이기 단계(D6)에 쓸 분봉 진입 블록 목록(쉼표로). `--base daily --data` 없이 주거나 일봉 블록 이름을 주면 사용법 오류 |
 | `--daily` | 없음 | `--holding on`의 일봉 폴더 (`--base minute`은 `run --daily`와 같고, `--base daily`는 `long-daily join` 폴더). `--holding on` 없이 주면 사용법 오류 |
+| `--gate-long-daily` | 없음 | 긴 과거 관문([long-history.md](long-history.md) L7, [daily-base-search.md](daily-base-search.md) D7): `long-daily build` 폴더를 주면 남겨 둔 기간을 넘은 1등(분봉 덧붙이기 채택 시 일봉 부분 `R`)에 2000-01-04 ~ 2009-12-30 관문을 한 번 걸고, 불합격이면 `no-trade` 레시피를 쓴다. 결과는 `<out>/gate/gate-report.md`, `gate.json`과 `recipe.json`의 `evidence.longHistoryGate`에 적는다 (`--holding on` 필요) |
+| `--gate-synthetic` | 없음 | `--gate-long-daily`와 함께 쓸 때 구간 A 가상 상장폐지 종목(`long-daily synthetic` 폴더)을 더해 관문을 한 번 더 재고 둘 다 넘어야 합격. `--gate-long-daily` 없이 주면 사용법 오류 |
 | `--holdout-months` | 6 (`--base daily`는 12) | `--holding on`일 때 남겨 둔 기간: 마지막 몇 **달**(`--base minute`은 6 이상, `--base daily`는 12 이상). `--holding on`이면 `--holdout-share`는 쓰지 않는다 (주면 사용법 오류) |
 | `--recipe-id` | `search-<기간 끝 YYYYMMDD>-seed<씨앗>` | 레시피 id |
 | `--valid-from`, `--valid-to` | 기간 끝 다음 평일부터 14일 | 레시피를 쓸 수 있는 날 |
@@ -194,7 +196,7 @@ dotnet run --project src/Stonk.Backtest.Cli -c Release -- search --data ~/stonk-
 - **기간**: 분봉과 일봉이 다 있는 공통 기간. 남겨 둔 기간은 마지막 `--holdout-months`달, 접기는 달의 첫 거래일에서 나눈다.
 - **이어 하기의 확인값**에 보유 정의의 판(방식, 숫자와 범위, 바꾸는 확률), 기준 후보의 정의, `--holdout-months`, 빠른 판의 틱, **일봉 전체의 지문**과 날마다의 순위가 더해진다. `--holding off`의 확인값은 바뀌지 않았다.
 - **보고서와 순위 파일**: 후보마다 연 환산 수익, 최대 낙폭, **목표**(비용·세금·배당 뺀 연 20% 이상, 최대 낙폭 30% 이내) 충족 여부, 보유 구간·보유한 날·종목, 손익의 밤 몫(갭)과 장중·비용 몫, 배당. `search-ranking.json`의 기간마다 `engine`, `holdingIntervals`, `heldDays`, `heldSymbols`, `gapPnL`, `intradayPnL`, `dividendNet`, `annualizedReturnRate`, `meetsGoal`, 후보마다 `holding`, `rebalance`, `baseline`, 그리고 `baselines`와 `longHistoryGate`. 목표는 보여 줄 뿐 레시피를 내는 기준이 아니다 (기준은 그대로 deflated Sharpe 0.95 등).
-- **긴 일봉 관문** ([long-history.md](long-history.md)): 고른 1등을 넘길 자리(`IChosenCandidateGate`)만 있다. 탐색이 관문을 부르는 것(L7)은 아직이라 보고서와 순위 파일에 그렇게 적고, 지금은 쓴 `recipe.json`으로 `stonk-research gate`(L6)를 따로 돌린다. 붙이면 남겨 둔 기간을 넘은 1등 하나에 한 번 돌고, 떨어지면 레시피는 `no-trade`다.
+- **긴 일봉 관문** ([long-history.md](long-history.md) L7, [daily-base-search.md](daily-base-search.md) D7): `--gate-long-daily <긴 일봉 폴더>`(선택 `--gate-synthetic <가상 일봉 폴더>`)를 주면 `LongHistoryCandidateGate`가 남겨 둔 기간을 넘은 1등(분봉 덧붙이기 채택 시 일봉 부분 `R`)에 2000-01-04 ~ 2009-12-30 관문을 한 번 돌리고 `<out>/gate/`와 `evidence.longHistoryGate`에 판정·기간·편향 표시·`K`·기준 판(`2026-12-22`)을 적는다. 불합격이면 레시피는 `no-trade`이고 2등을 걸지 않는다. 당일·분봉 후보("해당 없음")는 장부에 적지 않고 레시피를 유지한다. `--gate-long-daily`를 주지 않으면 이전과 바이트까지 같다.
 
 ### 상장폐지된 보유는 0원 (daily-base-search D4)
 
@@ -464,6 +466,14 @@ VM의 vCPU를 다른 VM과 나눠 쓰는 경우(호스트가 시간을 가져가
 - 시도 장부(`search-ledger.json`)의 `addon` 단계가 서로 다른 `R`·씨앗에 걸쳐 `N₂`를 누적하며 `daily` 단계(`N₁`)와 섞이지 않는다.
 - 같은 씨앗이면 스레드 수(1 vs 4)와 상관없이 순위·레시피가 바이트까지 같고, 분봉 덧붙이기 세대 중간에 끊고 이어 돌려도 바이트까지 같다.
 - `long-daily join` 꼴 일봉 폴더와 분봉 폴더로 CLI 끝까지 돌고, `--addon-types`에 일봉 블록을 주면 사용법 오류(끝 코드 2)로 거절한다.
+
+`tests/Stonk.Tests/Backtest/DailyGateIntegrationTests.cs` (`--gate-long-daily`, D7 / L7, 모두 지어낸 일봉·분봉으로):
+
+- 관문 기간이 2000-01-04 ~ 2009-12-30을 넘지 않고(읽은 날 확인), 기준 판이 `2026-12-22`로 올라가면 같은 장부의 이전 판(`2026-12-20`)과 섞이지 않고 `K`를 1부터 새로 센다.
+- `LongHistoryCandidateGate`를 붙인 탐색이 관문 없는 탐색과 순위가 100% 같고(관문이 순위를 바꾸지 않음), 이어 하기 확인값에 관문 자료·기준 판이 반영되며, 합격 시 `evidence.longHistoryGate`와 `<out>/gate/`를 쓰고 불합격 시 2등을 올리지 않고 `no-trade`를 쓴다. 같은 장부로 다시 돌리면 관문 일봉을 다시 읽지 않는다.
+- D6 분봉 덧붙이기가 `R+A`를 채택해도 관문은 일봉 부분 `R`로 돌고(`measuredOnDailyBaseOnly: true`), 관문 통과 시 `R+A` 레시피를 유지하며 불합격 시 `no-trade`가 된다.
+- 관문 해당 없음(`Applicable = false`) 후보는 레시피를 유지하고 관문 장부에 적지 않는다.
+- CLI `--gate-long-daily` 끝까지 실행과 잘못된 옵션 조합(`--gate-synthetic` 단독, `--holding on` 없음, 없는 폴더, 탐색용 일봉 폴더 오지정) 거절을 검증한다.
 
 이슈 #129 (탐색의 구조 고치기, 결과는 바뀌지 않음):
 

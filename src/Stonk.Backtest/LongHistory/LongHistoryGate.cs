@@ -273,7 +273,7 @@ public static class LongHistoryGate
         var factorsPath = Path.Combine(folder, LongDailyBuild.FactorsFile);
         var adjustments = File.Exists(factorsPath) ? PriceAdjustments.Load(factorsPath) : PriceAdjustments.Empty;
         var survivors = meta.Survivors.ToHashSet(StringComparer.Ordinal);
-        var segments = meta.SegmentsOrDerived().Select(s => s.Part == "A" ? s with { Label = SyntheticLabel } : s).ToList();
+        var segments = GateSegments(meta, dates).Select(s => s.Part == "A" ? s with { Label = SyntheticLabel } : s).ToList();
         var list = DelistingList.Load(folder) is { } kind ? new DelistingList(kind.Events.Concat(synthetic.Delistings)) : null;
 
         IReadOnlyDictionary<string, DailyBar>? Read(DateOnly date)
@@ -367,7 +367,7 @@ public static class LongHistoryGate
         var factorsPath = Path.Combine(folder, LongDailyBuild.FactorsFile);
         var adjustments = File.Exists(factorsPath) ? PriceAdjustments.Load(factorsPath) : PriceAdjustments.Empty;
         var survivors = meta.Survivors.ToHashSet(StringComparer.Ordinal);
-        var segments = meta.SegmentsOrDerived();
+        var segments = GateSegments(meta, dates);
         var delistingList = DelistingList.Load(folder);
         long bSymbolDays = 0;
         var bMissing = 0;
@@ -516,11 +516,42 @@ public static class LongHistoryGate
         return (criteria, passed, !passed ? VerdictFail : partAIncluded ? VerdictPassWithBias : VerdictPass);
     }
 
+    private static IReadOnlyList<LongDailySegment> GateSegments(LongDailyMeta meta, IReadOnlyList<DateOnly>? readDates)
+    {
+        var list = new List<LongDailySegment>();
+        foreach (var segment in meta.SegmentsOrDerived())
+        {
+            if (segment.To < LongHistoryRules.GateFrom || segment.From > LongHistoryRules.GateTo)
+            {
+                continue;
+            }
+
+            var from = segment.From < LongHistoryRules.GateFrom ? LongHistoryRules.GateFrom : segment.From;
+            var to = segment.To > LongHistoryRules.GateTo ? LongHistoryRules.GateTo : segment.To;
+            if (readDates is not null)
+            {
+                var days = readDates.Where(d => d >= from && d <= to).ToList();
+                if (days.Count == 0)
+                {
+                    continue;
+                }
+
+                list.Add(segment with { From = days[0], To = days[^1], Days = days.Count });
+            }
+            else
+            {
+                list.Add(segment with { From = from, To = to });
+            }
+        }
+
+        return list;
+    }
+
     private static GateReport Empty(GateCandidate pick, string key, LongDailyMeta meta, string verdict, bool applicable, string? reason, TrialLedger ledger, IWatchlistSource watchlist) =>
         new(FormatName, FormatVersion, verdict, Passed: false, applicable, reason, AlreadyRead: false, pick.Label, pick.Sha256, key,
-            ledger.GateReadCount(LongHistoryRules.GateFrom, LongHistoryRules.GateTo), LongHistoryRules.GateFrom, LongHistoryRules.GateTo,
+            ledger.GateReadCount(LongHistoryRules.GateFrom, LongHistoryRules.GateTo, LongHistoryRules.CriteriaVersion), LongHistoryRules.GateFrom, LongHistoryRules.GateTo,
             null, null, meta.Boundary, meta.DataVersion, LongHistoryRules.CriteriaVersion, null, [], [], [], null, watchlist.Describe(), [],
-            meta.SegmentsOrDerived(), null, null);
+            GateSegments(meta, readDates: null), null, null);
 
     private static GateDelisting Delisting(LongDailyMeta meta, DelistingList? list, IReadOnlyList<StuckHolding> stuck) =>
         list is null
@@ -653,7 +684,7 @@ public static class LongHistoryGate
         b.Append($"| 후보 | {r.Candidate} (`{r.CandidateSha256[..Math.Min(12, r.CandidateSha256.Length)]}`) |\n");
         b.Append($"| 관문 기간 | {Date(r.GateFrom)} ~ {Date(r.GateTo)} (읽은 날 {Date(r.ReadFrom)} ~ {Date(r.ReadTo)}) |\n");
         b.Append($"| 구간 B 첫날 | {Date(r.Boundary)} (그 앞은 구간 A: {LongHistoryRules.SurvivorLabel}) |\n");
-        b.Append($"| 관문을 읽은 횟수 K | {r.GateReads} (이 관문 기간, 모든 탐색) |\n");
+        b.Append($"| 관문을 읽은 횟수 K | {r.GateReads} (이 관문 기간·기준 판 {r.CriteriaVersion}, 모든 탐색) |\n");
         b.Append($"| 자료의 판 / 기준의 판 | `{r.DataVersion[..Math.Min(12, r.DataVersion.Length)]}` / {r.CriteriaVersion} |\n");
         b.Append($"| 감시 종목 | {r.Watchlist} |\n");
         b.Append($"| 상장폐지 목록 | {(r.Delisting is { } list ? $"{list.List}{(list.Events is { } eventCount ? $", {eventCount}건" : string.Empty)}" : "-")} |\n\n");

@@ -773,6 +773,9 @@ public sealed record SearchOutcome(
     /// D6 minute-addon stage accepted <c>R+A</c> (then <see cref="Chosen"/> is <c>R+A</c> and <see cref="BaseChosen"/> is <c>R</c>).
     /// </summary>
     public SearchCandidate? BaseChosen { get; init; }
+
+    /// <summary>This search's deterministic fingerprint when tracked by a trial ledger or chosen-candidate gate.</summary>
+    public string? SearchFingerprint { get; init; }
 }
 
 /// <summary>
@@ -810,20 +813,40 @@ public sealed record SearchDailyInfo(
 /// <param name="Rank">Its place in the ranking, or <c>null</c> when it is not ranked (not kept, or excluded).</param>
 public sealed record BaselineResult(string Name, string Key, int Fold, PartResult Search, PartResult? Check, int? Rank);
 
-/// <summary>What a gate after the held-back stretch said about the chosen candidate (docs/long-history.md 4).</summary>
+/// <summary>What a gate after the held-back stretch said about the chosen candidate (docs/long-history.md 4, D7).</summary>
 /// <param name="Name">The gate's name, as in the report and the recipe's evidence.</param>
-/// <param name="Passed">False makes the recipe no-trade; the ranking does not change.</param>
-/// <param name="Summary">One line for the report.</param>
-public sealed record GateVerdict(string Name, bool Passed, string Summary);
+/// <param name="Passed">False (when <paramref name="Applicable"/> is true) makes the recipe no-trade; the ranking does not change.</param>
+/// <param name="Summary">One deterministic line for the report and evidence.</param>
+public sealed record GateVerdict(
+    string Name,
+    bool Passed,
+    string Summary,
+    bool Applicable = true,
+    string? Verdict = null,
+    DateOnly? GateFrom = null,
+    DateOnly? GateTo = null,
+    DateOnly? ReadFrom = null,
+    DateOnly? ReadTo = null,
+    bool? HasSurvivorBias = null,
+    int? GateReads = null,
+    string? DataVersion = null,
+    string? CriteriaVersion = null,
+    bool? AlreadyRead = null,
+    bool? UsedSynthetic = null,
+    bool? MeasuredOnDailyBaseOnly = null,
+    string? ReportDirectory = null);
 
 /// <summary>
-/// The place for the long-history gate (docs/long-history.md 7, L7): run once per search on the candidate that passed
-/// the held-back stretch, after the choice, never on another. It records its own read in the trial ledger before it
-/// reads (4.2). The search only calls it and writes its verdict; it is built elsewhere (L6).
+/// The place for the long-history gate (docs/long-history.md 7, L7; docs/daily-base-search.md D7): run once per search
+/// on the candidate that passed the held-back stretch, after the choice, never on another. It records its own read in
+/// the trial ledger before it reads (4.2). The search only calls it and writes its verdict.
 /// </summary>
 public interface IChosenCandidateGate
 {
     string Name { get; }
+
+    /// <summary>Optional deterministic identity folded into <see cref="RuleSearch.Fingerprint"/> (long-daily data version and criteria version, L7).</summary>
+    string? FingerprintToken => null;
 
     Task<GateVerdict> RunAsync(SearchCandidate chosen, SearchOutcome outcome, CancellationToken cancellationToken);
 }
@@ -1077,6 +1100,11 @@ public sealed class RuleSearch
         }
 
         Text(_adjustments is null ? "adjustments none" : PriceAdjustmentDigest(_adjustments));
+        if (_gate?.FingerprintToken is { Length: > 0 } gateToken)
+        {
+            // Only when a gate is attached (docs/long-history.md L7, D7), so searches without a gate keep their fingerprint.
+            Text(gateToken);
+        }
 
         if (_settings.DailyBase)
         {
@@ -1397,7 +1425,7 @@ public sealed class RuleSearch
         // The trial ledger (docs/rule-blocks.md 3.1, docs/daily-base-search.md 3.3): every candidate tried on these days
         // by any search of the same held-back stretch and stage counts in N, this one's as soon as its search is done.
         var ledgerStage = _settings.DailyBase ? TrialLedger.StageDaily : null;
-        var fingerprint = _ledger is null ? null : _checkpoint?.Fingerprint ?? Fingerprint();
+        var fingerprint = _ledger is null && _gate is null ? null : _checkpoint?.Fingerprint ?? Fingerprint();
         var earlierTrials = 0;
         var earlierSearches = 0;
         if (_ledger is not null)
@@ -1556,17 +1584,20 @@ public sealed class RuleSearch
             Regimes = regimes,
             DailyInfo = _dailyInfo,
             Addon = addon,
-            BaseChosen = baseChosen
+            BaseChosen = baseChosen,
+            SearchFingerprint = fingerprint
         };
 
-        // The long-history gate (docs/long-history.md 4, daily-base-search 2.2): once, on the daily recipe R that passed
+        // The long-history gate (docs/long-history.md 4, daily-base-search 2.2, D7): once, on the daily recipe R that passed
         // the held-back stretch (even when R+A was accepted, the gate runs on R since part A has no minute bars).
-        // A refusal makes the recipe no-trade; it never brings up the next candidate.
+        // A refusal makes the recipe no-trade; it never brings up the next candidate. Not-applicable candidates (same-day
+        // or minute-only rules outside daily-base mode) keep their recipe and are not written to the gate ledger.
         if (chosen is not null && _gate is not null)
         {
             var gateTarget = dailyChosen ?? chosen;
             var verdict = await _gate.RunAsync(gateTarget, outcome, cancellationToken).ConfigureAwait(false);
-            outcome = outcome with { Gate = verdict, Chosen = verdict.Passed ? chosen : null };
+            var rejected = verdict.Applicable && !verdict.Passed;
+            outcome = outcome with { Gate = verdict, Chosen = rejected ? null : chosen };
         }
 
         return outcome;
@@ -2070,7 +2101,7 @@ public sealed class RuleSearch
         DateOnly rankingEnd,
         CancellationToken cancellationToken)
     {
-        var regimes = LongHistoryRules.Regimes.Where(r => r.Key is "covid" or "bear-2022").ToList();
+        var regimes = LongHistoryRules.SearchRegimes;
         var rule = (BlockRule)Genome.Of(top).CreateRule(_ruleSettings);
         var result = await DailyBacktest.RunOnAsync(
                 DailySkeleton(rule, rankingEnd),

@@ -80,7 +80,7 @@ public sealed record SurvivorshipReport(
 
 /// <summary>
 /// The survivor-bias measurement on part B (docs/long-history.md 2.3 point 3, 7.2): each recipe runs twice with the fast
-/// daily engine over part B of a long daily folder (its first day through <see cref="LongHistoryRules.GateTo"/>), once on
+/// daily engine over part B of a long daily folder (its first day through <see cref="LongHistoryRules.LongDailyTo"/>), once on
 /// every symbol data.go.kr had that day (delisted ones included) and once on the symbols listed today only (the Toss
 /// list: the condition part A is built under). The difference is the yardstick for how optimistic part A is. It ranks
 /// nothing and writes no ledger line: it is a measurement of the data, not a choice of a candidate.
@@ -124,10 +124,10 @@ public static class LongDailySurvivorship
         }
 
         var store = new DailyBarStore(Path.Combine(longDailyFolder, LongDailyBuild.DailyFolder), DailyBarFile.SourceTossDaily);
-        var dates = store.ListDates().Where(d => d >= boundary && d <= LongHistoryRules.GateTo).ToList();
+        var dates = store.ListDates().Where(d => d >= boundary && d <= LongHistoryRules.LongDailyTo).ToList();
         if (dates.Count == 0)
         {
-            throw new InvalidOperationException($"'{longDailyFolder}' has no daily bar between {boundary:yyyy-MM-dd} and {LongHistoryRules.GateTo:yyyy-MM-dd}.");
+            throw new InvalidOperationException($"'{longDailyFolder}' has no daily bar between {boundary:yyyy-MM-dd} and {LongHistoryRules.LongDailyTo:yyyy-MM-dd}.");
         }
 
         var factorsPath = Path.Combine(longDailyFolder, LongDailyBuild.FactorsFile);
@@ -160,9 +160,9 @@ public static class LongDailySurvivorship
         var notListed = lastBar.Keys.Where(s => !survivors.Contains(s)).ToList();
         IReadOnlyDictionary<string, DailyBar>? Read(DateOnly date, bool survivorsOnly)
         {
-            if (date > LongHistoryRules.GateTo)
+            if (date > LongHistoryRules.LongDailyTo)
             {
-                throw new InvalidOperationException($"The measurement asked for {date:yyyy-MM-dd}, after the gate's last day {LongHistoryRules.GateTo:yyyy-MM-dd}.");
+                throw new InvalidOperationException($"The measurement asked for {date:yyyy-MM-dd}, after the long daily folder's last day {LongHistoryRules.LongDailyTo:yyyy-MM-dd}.");
             }
 
             return DailyBarFile.TryRead(store.GetPath(date))?.Bars

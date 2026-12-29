@@ -141,7 +141,7 @@ public sealed record LongDailyOverlap(int DataGoRows, int EstimatedRows, int Mat
 /// &lt;out&gt;/reports/long-daily.md    rows, survivor counts, the overlaps, gaps beyond the day's price limit
 /// </code>
 /// On a day more than one source has, data.go.kr wins over KRX and both win over Toss (part B has every symbol, part A
-/// only those listed today). Nothing after <see cref="LongHistoryRules.GateTo"/> goes in: the gate cannot read the
+/// only those listed today). Nothing after <see cref="LongHistoryRules.LongDailyTo"/> goes in: the gate cannot read the
 /// common period because the folder does not have it. Same inputs, same bytes.
 /// </summary>
 public static class LongDailyBuild
@@ -284,7 +284,7 @@ public static class LongDailyBuild
         var dailyFolder = Path.Combine(outFolder, DailyFolder);
         Directory.CreateDirectory(dailyFolder);
         var dataGoStore = dataGoDaily is null ? null : new DailyBarStore(dataGoDaily, DailyBarFile.SourceDataGoKr);
-        var dataGoDates = dataGoStore?.ListDates().Where(d => d >= LongHistoryRules.GateFrom && d <= LongHistoryRules.GateTo).ToList() ?? [];
+        var dataGoDates = dataGoStore?.ListDates().Where(d => d >= LongHistoryRules.GateFrom && d <= LongHistoryRules.LongDailyTo).ToList() ?? [];
         var dataGoDateSet = dataGoDates.ToHashSet();
         DateOnly? dataGoFirst = dataGoDates.Count == 0 ? null : dataGoDates[0];
 
@@ -305,7 +305,7 @@ public static class LongDailyBuild
         // The part B gap check (docs/long-history.md 5.3): the open against the symbol's last part B close times the day's factor.
         var dataGoPriceFactors = (dataGoFactors is null || dataGoFirst is null
                 ? []
-                : PriceAdjustmentFile.Read(dataGoFactors).Where(r => r.Date >= dataGoFirst.Value && r.Date <= LongHistoryRules.GateTo && r.HasPriceFactor))
+                : PriceAdjustmentFile.Read(dataGoFactors).Where(r => r.Date >= dataGoFirst.Value && r.Date <= LongHistoryRules.LongDailyTo && r.HasPriceFactor))
             .ToDictionary(r => (r.Symbol, r.Date), r => r.Factor);
         var bLast = new Dictionary<string, (DateOnly Date, decimal Close)>(StringComparer.Ordinal);
         var bGaps = new List<(string Symbol, DateOnly Date, decimal Ratio)>();
@@ -352,7 +352,7 @@ public static class LongDailyBuild
             var previous = new Dictionary<string, KrxDailyRow>(StringComparer.Ordinal);
             foreach (var date in KrxDailyBars.ListDays(krxDaily))
             {
-                if (date < LongHistoryRules.GateFrom || date > LongHistoryRules.GateTo)
+                if (date < LongHistoryRules.GateFrom || date > LongHistoryRules.LongDailyTo)
                 {
                     ignored++;
                     continue;
@@ -445,7 +445,7 @@ public static class LongDailyBuild
         }
 
         DateOnly? boundary = krxDays.Count > 0 ? krxDays[0] : dataGoFirst;
-        var aEnd = boundary is { } first ? first.AddDays(-1) : LongHistoryRules.GateTo;
+        var aEnd = boundary is { } first ? first.AddDays(-1) : LongHistoryRules.LongDailyTo;
 
         // Part A: the Toss raw history before the boundary, turned into day files year by year (one symbol's whole
         // history is read once; a year's rows wait in a temporary file).
@@ -465,7 +465,7 @@ public static class LongDailyBuild
                 var adjusted = DailyHistoryFile.Read(Path.Combine(tossFolder, DailyHistoryFile.AdjustedFolder, symbol + DailyHistoryFile.FileExtension)).Bars;
                 var factors = EstimateFactors(raw, adjusted);
                 estimated.AddRange(factors.Where(f => f.Date >= LongHistoryRules.GateFrom && f.Date <= aEnd));
-                overlapCandidates.AddRange(factors.Where(f => boundary is { } b && f.Date >= b && f.Date <= LongHistoryRules.GateTo));
+                overlapCandidates.AddRange(factors.Where(f => boundary is { } b && f.Date >= b && f.Date <= LongHistoryRules.LongDailyTo));
                 var byDate = factors.ToDictionary(f => f.Date, f => f.Factor);
                 for (var i = 0; i < raw.Count; i++)
                 {
@@ -542,7 +542,7 @@ public static class LongDailyBuild
             // The factor table: part A estimated, part B KRX's from its 대비 then data.go.kr's (never a day after the gate).
             var dataGoRows = dataGoFactors is null
                 ? []
-                : PriceAdjustmentFile.Read(dataGoFactors).Where(r => r.Date >= LongHistoryRules.GateFrom && r.Date <= LongHistoryRules.GateTo).ToList();
+                : PriceAdjustmentFile.Read(dataGoFactors).Where(r => r.Date >= LongHistoryRules.GateFrom && r.Date <= LongHistoryRules.LongDailyTo).ToList();
             DateOnly? dataGoCut = dataGoFirst ?? (krxDays.Count > 0 ? krxDays[^1].AddDays(1) : boundary);
             var dataGoKept = dataGoRows.Where(r => dataGoCut is null || r.Date >= dataGoCut.Value).ToList();
             var table = estimated.Concat(krxFactors).Concat(dataGoKept).ToList();
@@ -594,7 +594,7 @@ public static class LongDailyBuild
                 var ended = lastBar.Where(p => !survivorSet.Contains(p.Key) && p.Value < lastDay).ToList();
                 delistingResult = new LongDailyDelisting(
                     kindDelisted!.Count, kindRows, kindUnreadable, delisting.Events.Count,
-                    delisting.Events.Count(e => boundary is { } b && e.Date >= b && e.Date <= LongHistoryRules.GateTo),
+                    delisting.Events.Count(e => boundary is { } b && e.Date >= b && e.Date <= LongHistoryRules.LongDailyTo),
                     ended.Count,
                     ended.Count(p => delisting.DelistedOnOrAfter(p.Key, p.Value) is not null));
             }
@@ -810,7 +810,7 @@ public static class LongDailyBuild
         b.Append("# 긴 일봉 폴더 (long-daily build)\n\n");
         b.Append("docs/long-history.md L4·L5, 2.4·2.5. 시세 값은 이 보고서에 없다.\n\n");
         b.Append("| 항목 | 값 |\n| --- | --- |\n");
-        b.Append($"| 기간 | {D(m.From)} ~ {D(m.To)} (관문 끝 {D(LongHistoryRules.GateTo)} 뒤는 넣지 않음) |\n");
+        b.Append($"| 기간 | {D(m.From)} ~ {D(m.To)} (긴 일봉 끝 {D(LongHistoryRules.LongDailyTo)} 뒤는 넣지 않음) |\n");
         foreach (var segment in m.SegmentsOrDerived())
         {
             b.Append($"| 구간 {segment.Part} (`{segment.Source}`) | {D(segment.From)} ~ {D(segment.To)}, {segment.Days}일, {(segment.IncludesDelisted ? "상장폐지 종목 포함" : "상장폐지 종목 없음")}: {segment.Label} |\n");

@@ -300,9 +300,9 @@ public static partial class BacktestCommandLine
 
     private const string LongHistoryHelpText = """
 
-        긴 과거 관문 (docs/long-history.md L4~L6):
+        긴 과거 관문 (docs/long-history.md L4~L7, docs/daily-base-search.md D7):
           long-daily build    서버의 토스 긴 일봉 묶음(Stonk.Worker market-data daily-history pack)과 공공데이터포털
-                              일봉으로 관문이 읽을 폴더를 만듭니다. 2022-11-22 뒤의 날은 넣지 않습니다.
+                              일봉으로 긴 일봉 폴더를 만듭니다. 2022-11-22 뒤의 날은 넣지 않습니다.
                               --toss-bundle <묶음> --out <새 폴더>
                               [--datago-daily <mf-history 의 derived/daily>] [--datago-factors <factors.csv>]
                               [--krx-daily <KRX 일별매매 폴더: stk_bydd_trd/, ksq_bydd_trd/>]
@@ -329,7 +329,9 @@ public static partial class BacktestCommandLine
                               --long-daily <긴 일봉 폴더> --kind-delisted <KIND 상장폐지현황 .xls[,.xls]>
                               --datago-daily <mf-history 의 derived/daily> --datago-factors <factors.csv> --out <새 폴더>
                               콘솔과 보고서에는 수만 나옵니다. 종목·날은 reports/synthetic-detail.csv 에만(연구용 PC에만).
-          gate                탐색의 1등(또는 손으로 쓴 레시피)을 관문 기간에서 빠른 판으로 한 번 잽니다.
+          gate                탐색의 1등(또는 손으로 쓴 레시피)을 관문 기간(2000-01-04 ~ 2009-12-30, 구간 A)에서 빠른 판으로
+                              한 번 잽니다. search 에 --gate-long-daily [--gate-synthetic] 을 주면 탐색이 남겨 둔 기간 뒤에
+                              자동으로 부릅니다.
                               --recipe <형식 3 레시피> --long-daily <폴더> --ledger <search-ledger.json>
                               --cash <원> --out <폴더> [--search-key <탐색 확인값>] [--baselines <레시피,레시피>]
                               [--synthetic <long-daily synthetic 폴더>]
@@ -338,10 +340,10 @@ public static partial class BacktestCommandLine
                               기준(상수, 넷 다): 세후 수익 > 0, 최대 낙폭 ≤ 30%, 보유 구간 ≥ 30, 연 환산 ≥ 20%.
                               끝까지 못 판 상장폐지 보유는 마지막 일봉 다음 거래일부터 0원으로 보고 판정합니다
                               (폴더에 KIND 목록이 있으면 그 목록, 없으면 지금 상장 목록으로 가름).
-                              장부에 먼저 적고 읽습니다. 같은 탐색(같은 --search-key, 같은 자료)은 다시 읽지 않습니다.
+                              장부에 먼저 적고 읽습니다. 같은 탐색(같은 --search-key, 같은 자료·기준 판)은 다시 읽지 않습니다.
                               불합격이면 no-trade. gate-report.md 와 gate.json 을 씁니다.
           long-daily survivorship
-                              생존 편향 재기 (long-history.md 7.2): 레시피마다 구간 B(공공데이터포털 첫날 ~ 2022-11-22)를
+                              생존 편향 재기 (long-history.md 7.2): 레시피마다 구간 B(2010-01-04 ~ 2022-11-22)를
                               (가) 전 종목(상장폐지 포함) (나) 지금 상장 종목만(토스 목록)으로 두 번 잽니다.
                               --long-daily <폴더> --recipe <레시피[,레시피...]> --cash <원> --out <폴더>
                               [run 의 --feed-history --top-n --symbols --risk-settings 와 비용·체결 옵션]

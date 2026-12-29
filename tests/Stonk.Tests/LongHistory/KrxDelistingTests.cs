@@ -87,9 +87,6 @@ public sealed class KrxDelistingTests : IDisposable
     private static DailyBar Bar(string symbol, DateOnly date, decimal price) =>
         new(symbol, date, Math.Round(price * 0.995m, 0), price, Math.Round(price * 0.99m, 0), price, 1_000);
 
-    /// <summary>The raw price of survivor 0, which splits 1:5 on <see cref="SplitDay"/> (before it the raw price is five times the value).</summary>
-    private static decimal Raw(int symbol, int i, DateOnly date) => symbol == 0 && date < SplitDay ? Value(symbol, i) * 5m : Value(symbol, i);
-
     private static Dictionary<string, string> KrxRow(DailyBar bar, decimal previousClose, long listedShares, bool noTrade = false) => new()
     {
         ["BAS_DD"] = bar.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture),
@@ -112,21 +109,37 @@ public sealed class KrxDelistingTests : IDisposable
     private sealed record Inputs(string Bundle, string DataGo, string Krx, string Kind);
 
     /// <summary>Writes the Toss bundle, KRX's files, data.go.kr's daily bars and KIND's list (cp949 HTML).</summary>
-    private Inputs Write()
+    private Inputs Write(int yearShift = 0, string sub = "default")
     {
-        var toss = Path.Combine(_root, "toss-history");
-        var days = Weekdays(TossFrom, End);
-        var krx = Path.Combine(_root, "krx");
-        var dataGo = new DailyBarStore(Path.Combine(_root, "datago"), DailyBarFile.SourceDataGoKr);
+        DateOnly Shift(DateOnly d) => yearShift == 0 ? d : d.AddYears(yearShift);
+        var tossFrom = Shift(TossFrom);
+        var krxFrom = Shift(KrxFrom);
+        var krxTo = Shift(KrxTo);
+        var dataGoFrom = Shift(DataGoFrom);
+        var end = yearShift == 0 ? End : new DateOnly(2009, 12, 30);
+        var closedDay = Shift(ClosedDay);
+        var delistedLastBar = Shift(DelistedLastBar);
+        var delistedOn = Shift(DelistedOn);
+        var movedOn = Shift(MovedOn);
+        var haltedLastBar = Shift(HaltedLastBar);
+        var haltedNoTrade = Shift(HaltedNoTrade);
+        var splitDay = Shift(SplitDay);
+        var otherCloseDay = Shift(OtherCloseDay);
+
+        var dir = Path.Combine(_root, "inputs-" + sub);
+        var toss = Path.Combine(dir, "toss-history");
+        var days = Weekdays(tossFrom, end);
+        var krx = Path.Combine(dir, "krx");
+        var dataGo = new DailyBarStore(Path.Combine(dir, "datago"), DailyBarFile.SourceDataGoKr);
         var krxDays = new SortedDictionary<DateOnly, (List<Dictionary<string, string>> Kospi, List<Dictionary<string, string>> Kosdaq)>();
         var dataGoDays = new SortedDictionary<DateOnly, List<DailyBar>>();
         var lastKrxClose = new Dictionary<string, decimal>(StringComparer.Ordinal); // KRX's 대비 is from the last traded close
-        foreach (var d in days.Where(d => d >= KrxFrom && d <= KrxTo))
+        foreach (var d in days.Where(d => d >= krxFrom && d <= krxTo))
         {
             krxDays[d] = ([], []);
         }
 
-        foreach (var d in days.Where(d => d >= DataGoFrom))
+        foreach (var d in days.Where(d => d >= dataGoFrom))
         {
             dataGoDays[d] = [];
         }
@@ -139,15 +152,16 @@ public sealed class KrxDelistingTests : IDisposable
             for (var i = 0; i < days.Count; i++)
             {
                 var date = days[i];
-                var bar = Bar(Survivors[s], date, Raw(s, i, date));
+                var rawPrice = s == 0 && date < splitDay ? Value(s, i) * 5m : Value(s, i);
+                var bar = Bar(Survivors[s], date, rawPrice);
                 raw.Add(bar);
                 adjusted.Add(Bar(Survivors[s], date, Value(s, i)));
-                if (krxDays.TryGetValue(date, out var krxDay) && date != ClosedDay)
+                if (krxDays.TryGetValue(date, out var krxDay) && date != closedDay)
                 {
                     var previous = lastKrxClose.GetValueOrDefault(bar.Symbol, bar.Close);
-                    var basePrice = s == 0 && date == SplitDay ? previous / 5m : previous;
-                    var shares = s == 0 && date >= SplitDay ? 5_000_000L : 1_000_000L;
-                    var krxBar = s == 1 && date == OtherCloseDay ? bar with { Close = bar.Close + 10m, High = bar.Close + 10m } : bar;
+                    var basePrice = s == 0 && date == splitDay ? previous / 5m : previous;
+                    var shares = s == 0 && date >= splitDay ? 5_000_000L : 1_000_000L;
+                    var krxBar = s == 1 && date == otherCloseDay ? bar with { Close = bar.Close + 10m, High = bar.Close + 10m } : bar;
                     krxDay.Kospi.Add(KrxRow(krxBar, basePrice, shares));
                     lastKrxClose[bar.Symbol] = bar.Close;
                 }
@@ -163,22 +177,22 @@ public sealed class KrxDelistingTests : IDisposable
         }
 
         // The other three: KRX's 코스닥 file only (the moved one in 유가증권 from its move, and in data.go.kr).
-        var others = new[] { (Delisted, 2, DelistedLastBar), (Moved, 3, End), (Halted, 4, HaltedLastBar) };
+        var others = new[] { (Delisted, 2, delistedLastBar), (Moved, 3, end), (Halted, 4, haltedLastBar) };
         foreach (var (symbol, s, last) in others)
         {
             var krxIndex = 0;
-            foreach (var date in days.Where(d => d >= KrxFrom && d <= last))
+            foreach (var date in days.Where(d => d >= krxFrom && d <= last))
             {
                 var bar = Bar(symbol, date, Value(s, krxIndex));
                 krxIndex++;
-                if (krxDays.TryGetValue(date, out var krxDay) && date != ClosedDay)
+                if (krxDays.TryGetValue(date, out var krxDay) && date != closedDay)
                 {
                     var previous = lastKrxClose.GetValueOrDefault(symbol, bar.Close);
-                    var noTrade = symbol == Halted && date == HaltedNoTrade;
+                    var noTrade = symbol == Halted && date == haltedNoTrade;
                     var row = noTrade
                         ? KrxRow(bar with { Close = previous, High = previous }, previous, 1_000_000L, noTrade: true) // the close carried, 대비 0
                         : KrxRow(bar, previous, 1_000_000L);
-                    (symbol == Moved && date >= MovedOn ? krxDay.Kospi : krxDay.Kosdaq).Add(row);
+                    (symbol == Moved && date >= movedOn ? krxDay.Kospi : krxDay.Kosdaq).Add(row);
                     lastKrxClose[symbol] = noTrade ? previous : bar.Close;
                 }
 
@@ -191,7 +205,7 @@ public sealed class KrxDelistingTests : IDisposable
 
         foreach (var (date, (kospi, kosdaq)) in krxDays)
         {
-            var closed = date == ClosedDay;
+            var closed = date == closedDay;
             foreach (var (service, rows) in new[] { ("stk_bydd_trd", kospi), ("ksq_bydd_trd", kosdaq) })
             {
                 var path = Path.Combine(krx, service, date.ToString("yyyyMMdd", CultureInfo.InvariantCulture) + ".json");
@@ -205,13 +219,13 @@ public sealed class KrxDelistingTests : IDisposable
             dataGo.Write(date, bars);
         }
 
-        var bundle = Path.Combine(_root, "toss.tar.gz");
-        DailyHistoryBundle.Pack(toss, Survivors, new HashSet<string>(), TossFrom, End, "toss-daily", bundle);
+        var bundle = Path.Combine(dir, "toss.tar.gz");
+        DailyHistoryBundle.Pack(toss, Survivors, new HashSet<string>(), tossFrom, end, "toss-daily", bundle);
 
-        var kind = Path.Combine(_root, "kind-kosdaq.xls");
+        var kind = Path.Combine(dir, "kind-kosdaq.xls");
         File.WriteAllBytes(kind, KindHtml(
-            ("1", "가짜회사90", Delisted, "2010-07-01", "감사의견 거절"),
-            ("2", "가짜회사70", Moved, "2010-09-01", "유가증권시장 이전상장"),
+            ("1", "가짜회사90", Delisted, delistedOn.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), "감사의견 거절"),
+            ("2", "가짜회사70", Moved, movedOn.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), "유가증권시장 이전상장"),
             ("3", "가짜회사90", Delisted, "2001-03-02", "피흡수합병"),
             ("4", "가짜회사00", "", "2010-01-01", "-")));
         return new Inputs(bundle, dataGo.RootDirectory, krx, kind);
@@ -245,9 +259,10 @@ public sealed class KrxDelistingTests : IDisposable
         return new("1등", read.Recipe!, "krx-test-sha");
     }
 
-    private Task<GateReport> Gate(string folder, string name) => LongHistoryGate.RunAsync(
-        Candidate(), [], folder, TrialLedger.Open(Path.Combine(_root, name + "-ledger.json")), "search-krx", Settings(),
-        new AllDataSymbolsWatchlist(), Path.Combine(_root, name), cancellationToken: Ct);
+    private Task<GateReport> Gate(string folder, string name, Func<DateOnly, IReadOnlyDictionary<string, DailyBar>?, IReadOnlyDictionary<string, DailyBar>?>? onRead = null) =>
+        LongHistoryGate.RunAsync(
+            Candidate(), [], folder, TrialLedger.Open(Path.Combine(_root, name + "-ledger.json")), "search-krx", Settings(),
+            new AllDataSymbolsWatchlist(), Path.Combine(_root, name), onRead, cancellationToken: Ct);
 
     [Fact]
     public void AKrxFile_ReadsStringNumbersWithCommas_LeavesANoTradeRowWithoutABar_AndAClosedDayIsEmpty()
@@ -360,10 +375,32 @@ public sealed class KrxDelistingTests : IDisposable
     }
 
     [Fact]
-    public async Task TheGate_ShowsTheStretchesAndDelistedCoverage_AndJudgesWithTheDelistedHoldingAtZero()
+    public async Task TheGate_NeverReadsPartB_After2009_12_30()
     {
         var inputs = Write();
-        var folder = Path.Combine(_root, "long");
+        var folder = Path.Combine(_root, "long-boundary");
+        LongDailyBuild.Build(inputs.Bundle, inputs.DataGo, null, folder, null, inputs.Krx, [inputs.Kind]);
+
+        var readDates = new List<DateOnly>();
+        var report = await Gate(folder, "gate-boundary", (d, day) =>
+        {
+            readDates.Add(d);
+            return day;
+        });
+
+        Assert.NotEmpty(readDates);
+        Assert.All(readDates, d => Assert.True(d <= LongHistoryRules.GateTo, $"Gate read {d:yyyy-MM-dd} past {LongHistoryRules.GateTo:yyyy-MM-dd}"));
+        Assert.Equal(LongHistoryRules.GateTo, report.ReadTo);
+        var seg = Assert.Single(report.Coverage);
+        Assert.Equal(("A", DailyBarFile.SourceTossDaily, false), (seg.Part, seg.Source, seg.IncludesDelisted));
+        Assert.Equal(LongHistoryRules.GateTo, seg.To);
+    }
+
+    [Fact]
+    public async Task TheGate_ShowsTheStretchesAndDelistedCoverage_AndJudgesWithTheDelistedHoldingAtZero()
+    {
+        var inputs = Write(yearShift: -1, sub: "gate-2009");
+        var folder = Path.Combine(_root, "long-2009");
         LongDailyBuild.Build(inputs.Bundle, inputs.DataGo, null, folder, null, inputs.Krx, [inputs.Kind]);
 
         var report = await Gate(folder, "gate");
@@ -373,7 +410,7 @@ public sealed class KrxDelistingTests : IDisposable
         Assert.Equal(DelistedHoldings.RuleWithList, delisting.Rule);
         Assert.Equal(3, delisting.Events);
         var delisted = Assert.Single(delisting.Holdings, h => h.Symbol == Delisted);
-        Assert.Equal((true, DelistedLastBar, (DateOnly?)DelistedOn), (delisted.Delisted, delisted.LastBar, delisted.DelistedOn));
+        Assert.Equal((true, DelistedLastBar.AddYears(-1), (DateOnly?)DelistedOn.AddYears(-1)), (delisted.Delisted, delisted.LastBar, delisted.DelistedOn));
         var halted = Assert.Single(delisting.Holdings, h => h.Symbol == Halted);
         Assert.False(halted.Delisted); // not in KIND's list: a halt, kept at its last close
         Assert.DoesNotContain(delisting.Holdings, h => h.Symbol == Moved); // its bars go on after its 코스닥 delisting
@@ -383,7 +420,7 @@ public sealed class KrxDelistingTests : IDisposable
         Assert.Equal(Math.Round(report.WholeAtLastClose.TotalReturn - drop, 6), Math.Round(report.Whole.TotalReturn, 6));
         Assert.Equal(report.Whole.TotalReturn > 0m, report.Criteria.Single(c => c.Key == "G1").Passed);
         Assert.Equal(
-            $"{LongHistoryRules.SurvivorLabel} ~ 2010-01-01, 그 뒤 {LongHistoryRules.KrxLabel} ~ 2010-11-30, 그 뒤 {LongHistoryRules.AllSymbolsLabel}",
+            $"{LongHistoryRules.SurvivorLabel} ~ 2009-01-02, 그 뒤 {LongHistoryRules.KrxLabel} ~ 2009-11-30, 그 뒤 {LongHistoryRules.AllSymbolsLabel}",
             report.Whole.Source);
 
         var text = File.ReadAllText(Path.Combine(_root, "gate", LongHistoryGate.ReportFile));
@@ -400,7 +437,7 @@ public sealed class KrxDelistingTests : IDisposable
     [Fact]
     public async Task WithoutKindsList_TheGateFallsBackToTodaysListedList_SoTheHaltedSymbolCountsAsDelistedToo()
     {
-        var inputs = Write();
+        var inputs = Write(yearShift: -1, sub: "gate-no-kind-2009");
         var folder = Path.Combine(_root, "long-no-kind");
         LongDailyBuild.Build(inputs.Bundle, inputs.DataGo, null, folder, null, inputs.Krx);
 
