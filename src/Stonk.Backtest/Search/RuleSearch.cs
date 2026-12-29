@@ -2028,7 +2028,8 @@ public sealed class RuleSearch
         {
             // Daily blocks only and a multi-day holding: the fast daily engine (docs/holding-period.md 8.3, daily-base-search D5).
             var skeleton = _settings.DailyBase ? DailySkeleton((BlockRule)rule, limitDate) : Skeleton((BlockRule)rule, source!);
-            result = await DailyBacktest.RunOnAsync(skeleton, _dailyBars, _watchlist, settings, rule, _adjustments, DailyBacktest.DefaultExtraTicks, _delistings, cancellationToken)
+            var dailyStrategy = _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule;
+            result = await DailyBacktest.RunOnAsync(skeleton, _dailyBars, _watchlist, settings, dailyStrategy, _adjustments, DailyBacktest.DefaultExtraTicks, _delistings, cancellationToken)
                 .ConfigureAwait(false);
             Interlocked.Increment(ref _backtestsRun);
             return (PartResult.OfLiquidation(result, from, to), false);
@@ -2108,7 +2109,7 @@ public sealed class RuleSearch
                 _dailyBars!,
                 _watchlist,
                 _backtest with { From = from, To = rankingEnd },
-                rule,
+                _settings.ScreenEntries ? EntryScreen.Wrap(rule) : rule,
                 _adjustments,
                 DailyBacktest.DefaultExtraTicks,
                 _delistings,

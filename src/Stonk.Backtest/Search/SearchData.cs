@@ -293,6 +293,8 @@ public sealed class DateLimitedMinuteBarSource : IMinuteBarSource
 
     public DateOnly LastDate { get; }
 
+    internal IMinuteBarSource Inner => _inner;
+
     public IReadOnlyList<DateOnly> ListDates() => _dates;
 
     public IReadOnlyList<string> ListSymbols(DateOnly date) => date <= LastDate ? _inner.ListSymbols(date) : [];
@@ -369,6 +371,10 @@ public sealed class DaySetMinuteBarSource : IMinuteBarSource
         _days = (days ?? throw new ArgumentNullException(nameof(days))).ToHashSet();
         _dates = inner.ListDates().Where(_days.Contains).ToList().AsReadOnly();
     }
+
+    internal IMinuteBarSource Inner => _inner;
+
+    internal bool Allows(DateOnly date) => _days.Contains(date);
 
     public IReadOnlyList<DateOnly> ListDates() => _dates;
 

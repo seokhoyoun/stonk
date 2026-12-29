@@ -17,4 +17,8 @@
     <Using Include="Stonk.Core.Trading.Simulation" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Stonk.Tests" />
+  </ItemGroup>
+
 </Project>
