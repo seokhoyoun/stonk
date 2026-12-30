@@ -219,7 +219,7 @@ public sealed class DailyGateIntegrationTests : IDisposable
     /// 2010-01-04 ~ 2010-03-31 (Part B, data.go.kr) so tests verify the gate stops strictly at 2009-12-30.
     /// When <paramref name="crash2008"/> is true, every symbol crashes sharply in late 2008 to trip G2 (&gt;30% DD).
     /// </summary>
-    private string BuildLongDailyFolder(string name, bool crash2008)
+    private string BuildLongDailyFolder(string name, bool crash2008, bool steadyRising = false)
     {
         var work = Path.Combine(_root, "build-" + name);
         var toss = Path.Combine(work, "toss");
@@ -244,7 +244,9 @@ public sealed class DailyGateIntegrationTests : IDisposable
             for (var s = 0; s < SymbolCount; s++)
             {
                 var isWinner = groupA ? s < 5 : s >= 5;
-                var drift = crash2008 ? 0.996 : isWinner ? 1.004 : 0.999;
+                var waveA = (d / 40) % 2 == 0;
+                var steadyWinner = waveA ? s < 5 : s >= 5;
+                var drift = crash2008 ? 0.996 : steadyRising ? (steadyWinner ? 1.008 : 0.998) : isWinner ? 1.004 : 0.999;
                 var p = Tick(close[s] * (decimal)drift);
                 var bar = new DailyBar(Symbol(s), date, p, p, p, p, 100_000);
                 perSymbol[Symbol(s)].Add(bar);
@@ -706,5 +708,299 @@ public sealed class DailyGateIntegrationTests : IDisposable
             new StringWriter(), err4, cancellationToken: Ct);
         Assert.Equal(BacktestCommandLine.ExitFailed, e4);
         Assert.Contains(SearchDailyJoin.MetaFile, err4.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FeedHistoryStartingAfter2009_MfRankOrExitRankCandidate_IsNotApplicable_WithoutTouchingLedger()
+    {
+        var longDaily = BuildLongDailyFolder("no-feed-mfrank", crash2008: false);
+        var feeds2010 = WriteFeedHistory("from-2010", new DateOnly(2010, 4, 1), new DateOnly(2010, 4, 15));
+        var kst = MarketTimeZone.Resolve("Asia/Seoul");
+        var open = new TimeOnly(9, 0);
+        var feedWatchlist = await DatedFeedWatchlist.LoadAsync(feeds2010, 5, fallback: null, kst, open, Ct);
+        var feedWithSymbolsFallback = await DatedFeedWatchlist.LoadAsync(feeds2010, 5, new FixedWatchlist([Symbols[0]]), kst, open, Ct);
+
+        const string mfRankRecipeJson = """
+            {
+              "kind": "stonk-recipe",
+              "formatVersion": 3,
+              "id": "d7-nofeed-mfrank-0001",
+              "createdAt": "2026-12-22T18:00:00+09:00",
+              "validFrom": "2027-01-04",
+              "validTo": "2027-03-31",
+              "rule": {
+                "type": "blocks",
+                "holding": { "kind": "rebalance", "rebalance": "monthly", "numbers": { "decisionMinute": 30, "targetPositions": 5 } },
+                "entry": [ { "block": "mf-rank", "numbers": { "topN": 5 } } ],
+                "exit": { "numbers": { "stopLossPercent": 50 } }
+              }
+            }
+            """;
+
+        const string exitRankOnlyRecipeJson = """
+            {
+              "kind": "stonk-recipe",
+              "formatVersion": 3,
+              "id": "d7-nofeed-exitrank-0001",
+              "createdAt": "2026-12-22T18:00:00+09:00",
+              "validFrom": "2027-01-04",
+              "validTo": "2027-03-31",
+              "rule": {
+                "type": "blocks",
+                "holding": { "kind": "open", "numbers": { "decisionMinute": 30, "targetPositions": 5 } },
+                "entry": [ { "block": "above-ma", "numbers": { "period": 10 } } ],
+                "exit": { "numbers": { "exitRank": 20 } }
+              }
+            }
+            """;
+
+        var mfRankRead = RecipeFile.Parse(mfRankRecipeJson, acceptHoldingFormat: true);
+        var exitRankRead = RecipeFile.Parse(exitRankOnlyRecipeJson, acceptHoldingFormat: true);
+        Assert.True(mfRankRead.Recipe is not null, mfRankRead.Problem);
+        Assert.True(exitRankRead.Recipe is not null, exitRankRead.Problem);
+        var mfRankRecipe = mfRankRead.Recipe!;
+        var exitRankRecipe = exitRankRead.Recipe!;
+        Assert.True(LongHistoryGate.UsesFeedRanks(mfRankRecipe));
+        Assert.True(LongHistoryGate.UsesFeedRanks(exitRankRecipe));
+
+        var ledgerPath = Path.Combine(_root, "ledger-no-feed-mfrank.json");
+        var ledger = TrialLedger.Open(ledgerPath);
+
+        // 1. mf-rank candidate with feeds starting 2010-04-01 -> NotApplicable, zero bar reads, ledger untouched.
+        var mfReport = await LongHistoryGate.RunAsync(
+            new GateCandidate("1등", mfRankRecipe, "sha-mfrank"),
+            [],
+            longDaily,
+            ledger,
+            "search-mfrank",
+            Backtest(),
+            feedWatchlist,
+            Path.Combine(_root, "gate-nofeed-mfrank"),
+            onRead: (_, _) => throw new InvalidOperationException("must not read bars when gate has no feed ranks"),
+            cancellationToken: Ct);
+
+        Assert.False(mfReport.Applicable);
+        Assert.False(mfReport.Passed);
+        Assert.Equal(LongHistoryGate.VerdictNotApplicable, mfReport.Verdict);
+        Assert.Contains("mf-rank/exitRank", mfReport.NotApplicableReason, StringComparison.Ordinal);
+        Assert.Equal(0, mfReport.GateReads);
+        Assert.False(File.Exists(ledgerPath));
+
+        // 2. exitRank-only candidate with explicit --symbols fallback -> still NotApplicable (no ranks in 2000–2009).
+        var exitRankReport = await LongHistoryGate.RunAsync(
+            new GateCandidate("1등", exitRankRecipe, "sha-exitrank"),
+            [],
+            longDaily,
+            ledger,
+            "search-exitrank",
+            Backtest(),
+            feedWithSymbolsFallback,
+            Path.Combine(_root, "gate-nofeed-exitrank"),
+            onRead: (_, _) => throw new InvalidOperationException("must not read bars when gate has no feed ranks"),
+            cancellationToken: Ct);
+
+        Assert.False(exitRankReport.Applicable);
+        Assert.Equal(LongHistoryGate.VerdictNotApplicable, exitRankReport.Verdict);
+        Assert.Equal(0, ledger.GateReadCount(LongHistoryRules.GateFrom, LongHistoryRules.GateTo, LongHistoryRules.CriteriaVersion));
+
+        // 3. Full RuleSearch + LongHistoryCandidateGate with feeds starting after 2009: mf-rank winner is NOT rejected into no-trade.
+        var searchFrom = new DateOnly(2023, 1, 2);
+        var searchTo = new DateOnly(2025, 12, 30);
+        var market = BuildSearchMarket(searchFrom, searchTo, minuteFrom: new DateOnly(2099, 1, 1), intradayDip: false);
+        var searchFeedsDir = WriteFeedHistory("search-2023-2025", searchFrom, searchTo);
+        var searchFeedWatchlist = await DatedFeedWatchlist.LoadAsync(searchFeedsDir, 5, fallback: null, kst, open, Ct);
+        var searchLedger = TrialLedger.Open(Path.Combine(_root, "ledger-search-nofeed.json"));
+        var gate = new LongHistoryCandidateGate(longDaily, searchLedger, Backtest(), searchFeedWatchlist, Path.Combine(_root, "gate-search-nofeed"));
+        var settings = DailySearchSettings() with { RuleTypes = [BlockCatalog.MfRank] };
+
+        var outcome = await new RuleSearch(
+            null, searchFeedWatchlist, Backtest(), settings, ledger: searchLedger, dailyBars: market.Daily, gate: gate).RunAsync(null, Ct);
+
+        Assert.NotNull(outcome.Chosen);
+        Assert.NotNull(outcome.Gate);
+        Assert.False(outcome.Gate.Applicable);
+        Assert.Equal(LongHistoryGate.VerdictNotApplicable, outcome.Gate.Verdict);
+        Assert.Equal(0, searchLedger.GateReadCount(LongHistoryRules.GateFrom, LongHistoryRules.GateTo, LongHistoryRules.CriteriaVersion));
+
+        var recipeBytes = SearchReportWriter.FormatRecipe(outcome, Stamp());
+        Assert.NotEqual(RuleCatalog.NoTrade, RecipeFile.Parse(recipeBytes, acceptHoldingFormat: true).Recipe!.RuleType);
+        using var recipeDoc = JsonDocument.Parse(recipeBytes);
+        var gateJson = recipeDoc.RootElement.GetProperty("evidence").GetProperty("longHistoryGate");
+        Assert.False(gateJson.GetProperty("applicable").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, gateJson.GetProperty("passed").ValueKind);
+        Assert.Contains("해당 없음 (레시피 유지)", SearchReportWriter.FormatReport(outcome, Stamp()), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FeedHistoryStartingAfter2009_PureDailyBlockCandidate_FallsBackToAllDataSymbols_AndPreservesExplicitSymbols()
+    {
+        var passFolder = BuildLongDailyFolder("no-feed-daily-pass", crash2008: false, steadyRising: true);
+        var failFolder = BuildLongDailyFolder("no-feed-daily-fail", crash2008: true);
+        var feeds2010 = WriteFeedHistory("daily-from-2010", new DateOnly(2010, 4, 1), new DateOnly(2010, 4, 15));
+        var kst = MarketTimeZone.Resolve("Asia/Seoul");
+        var open = new TimeOnly(9, 0);
+        var feedWatchlist = await DatedFeedWatchlist.LoadAsync(feeds2010, 5, fallback: null, kst, open, Ct);
+        var singleSymbolFallback = await DatedFeedWatchlist.LoadAsync(feeds2010, 5, new FixedWatchlist([Symbols[0]]), kst, open, Ct);
+
+        const string pureDailyRecipeJson = """
+            {
+              "kind": "stonk-recipe",
+              "formatVersion": 3,
+              "id": "d7-nofeed-daily-0001",
+              "createdAt": "2026-12-22T18:00:00+09:00",
+              "validFrom": "2027-01-04",
+              "validTo": "2027-03-31",
+              "rule": {
+                "type": "blocks",
+                "holding": { "kind": "days", "numbers": { "decisionMinute": 30, "maxHoldDays": 10, "targetPositions": 5 } },
+                "entry": [ { "block": "momentum", "numbers": { "lookbackDays": 20, "minReturnPercent": 0 } } ],
+                "exit": { "numbers": { "stopLossPercent": 50 } }
+              }
+            }
+            """;
+
+        const string mfBaselineJson = """
+            {
+              "kind": "stonk-recipe",
+              "formatVersion": 3,
+              "id": "d7-nofeed-baseline-mf",
+              "createdAt": "2026-12-22T18:00:00+09:00",
+              "validFrom": "2027-01-04",
+              "validTo": "2027-03-31",
+              "rule": {
+                "type": "blocks",
+                "holding": { "kind": "rebalance", "rebalance": "monthly", "numbers": { "decisionMinute": 30, "targetPositions": 5 } },
+                "entry": [ { "block": "mf-rank", "numbers": { "topN": 5 } } ],
+                "exit": { "numbers": { "stopLossPercent": 30, "exitRank": 20 } }
+              }
+            }
+            """;
+
+        var pureDailyRead = RecipeFile.Parse(pureDailyRecipeJson, acceptHoldingFormat: true);
+        var mfBaselineRead = RecipeFile.Parse(mfBaselineJson, acceptHoldingFormat: true);
+        Assert.True(pureDailyRead.Recipe is not null, pureDailyRead.Problem);
+        Assert.True(mfBaselineRead.Recipe is not null, mfBaselineRead.Problem);
+        var pureDailyRecipe = pureDailyRead.Recipe!;
+        var mfBaselineRecipe = mfBaselineRead.Recipe!;
+        Assert.False(LongHistoryGate.UsesFeedRanks(pureDailyRecipe));
+
+        // 1. Rising 2008–2009 market with feeds starting 2010: falls back to all symbols with daily bars, trades > 0, passes,
+        //    records K = 1, notes the fallback, and marks mf-rank baseline NotAvailable instead of 0.00%.
+        var passLedger = TrialLedger.Open(Path.Combine(_root, "ledger-daily-pass.json"));
+        var passOut = Path.Combine(_root, "gate-daily-pass");
+        var passReport = await LongHistoryGate.RunAsync(
+            new GateCandidate("1등", pureDailyRecipe, "sha-daily-pass"),
+            [new GateCandidate("마법공식 레시피 (9절)", mfBaselineRecipe, "sha-base-mf")],
+            passFolder,
+            passLedger,
+            "search-daily-pass",
+            Backtest(),
+            feedWatchlist,
+            passOut,
+            cancellationToken: Ct);
+
+        Assert.True(passReport.Applicable);
+        Assert.True(passReport.Passed, string.Join("; ", passReport.Criteria.Select(c => $"{c.Key}={c.Value}({c.Passed})")));
+        Assert.Equal(1, passReport.GateReads);
+        Assert.True(passReport.Whole!.HoldingIntervals >= LongHistoryRules.MinIntervals);
+        Assert.Contains(passReport.Notes, n => n.Contains("모든 종목을 감시 종목으로 썼다", StringComparison.Ordinal));
+        var baseline = Assert.Single(passReport.Baselines);
+        Assert.Null(baseline.Whole);
+        Assert.Contains("마법공식 피드 없음", baseline.NotAvailable, StringComparison.Ordinal);
+
+        var passMd = await File.ReadAllTextAsync(Path.Combine(passOut, LongHistoryGate.ReportFile), Ct);
+        Assert.Contains("관문 기간에 피드가 없는 날은 그날 일봉이 있는 모든 종목으로 대체", passMd, StringComparison.Ordinal);
+        Assert.Contains("마법공식 레시피 (9절): 해당 없음 (관문 기간에 마법공식 피드 없음)", passMd, StringComparison.Ordinal);
+
+        // 2. Crashing 2008–2009 market with feeds starting 2010: fallback evaluates and genuinely fails the gate.
+        var failLedger = TrialLedger.Open(Path.Combine(_root, "ledger-daily-fail.json"));
+        var failReport = await LongHistoryGate.RunAsync(
+            new GateCandidate("1등", pureDailyRecipe, "sha-daily-fail"),
+            [],
+            failFolder,
+            failLedger,
+            "search-daily-fail",
+            Backtest(),
+            feedWatchlist,
+            Path.Combine(_root, "gate-daily-fail"),
+            cancellationToken: Ct);
+
+        Assert.True(failReport.Applicable);
+        Assert.False(failReport.Passed);
+        Assert.Equal(LongHistoryGate.VerdictFail, failReport.Verdict);
+        Assert.Equal(1, failReport.GateReads);
+
+        // 3. Explicit --symbols fallback (1 symbol only) must NOT be overridden to AllDataSymbolsWatchlist.
+        var fixedLedger = TrialLedger.Open(Path.Combine(_root, "ledger-daily-fixed.json"));
+        var fixedReport = await LongHistoryGate.RunAsync(
+            new GateCandidate("1등", pureDailyRecipe, "sha-daily-fixed"),
+            [],
+            passFolder,
+            fixedLedger,
+            "search-daily-fixed",
+            Backtest(),
+            singleSymbolFallback,
+            Path.Combine(_root, "gate-daily-fixed"),
+            cancellationToken: Ct);
+
+        Assert.True(fixedReport.Applicable);
+        Assert.DoesNotContain(fixedReport.Notes, n => n.Contains("모든 종목을 감시 종목으로 썼다", StringComparison.Ordinal));
+        // With only 1 symbol in the explicit fallback vs 10 symbols in all-data fallback, holding intervals are strictly fewer.
+        Assert.True(fixedReport.Whole!.HoldingIntervals < passReport.Whole!.HoldingIntervals);
+    }
+
+    [Fact]
+    public async Task Cli_SearchWithGateLongDaily_RealisticPost2009Feeds_HandlesMfRankNotApplicable()
+    {
+        var searchFrom = new DateOnly(2023, 1, 2);
+        var searchTo = new DateOnly(2025, 12, 30);
+        var market = BuildSearchMarket(searchFrom, searchTo, minuteFrom: new DateOnly(2099, 1, 1), intradayDip: false);
+        var searchDaily = WriteSearchDailyFolder("cli-post2009", market);
+        var feeds = WriteFeedHistory("cli-post2009", searchFrom, searchTo); // realistic: zero feeds in 2000–2009
+        var longDaily = BuildLongDailyFolder("cli-post2009", crash2008: false);
+        var outDir = Path.Combine(_root, "cli-post2009-out");
+
+        var output = new StringWriter();
+        var error = new StringWriter();
+        var exit = await BacktestCommandLine.RunAsync(
+            [
+                "search",
+                "--holding", "on",
+                "--base", "daily",
+                "--daily", searchDaily,
+                "--gate-long-daily", longDaily,
+                "--feed-history", feeds,
+                "--types", BlockCatalog.MfRank,
+                "--top-n", "5",
+                "--cash", "10000000",
+                "--out", outDir,
+                "--seed", "11",
+                "--population", "12",
+                "--generations", "2",
+                "--folds", "2",
+                "--min-trades", "5",
+                "--min-traded-days", "3",
+                "--min-traded-symbols", "2",
+                "--keep", "3",
+                "--stall-generations", "off",
+                "--time-limit", "off",
+                "--threads", "2"
+            ],
+            output,
+            error,
+            cancellationToken: Ct);
+
+        Assert.Equal(BacktestCommandLine.ExitOk, exit);
+        Assert.Empty(error.ToString());
+
+        var recipeBytes = await File.ReadAllBytesAsync(Path.Combine(outDir, SearchReportWriter.RecipeFileName), Ct);
+        var parsed = RecipeFile.Parse(recipeBytes, acceptHoldingFormat: true);
+        Assert.NotNull(parsed.Recipe);
+        Assert.NotEqual(RuleCatalog.NoTrade, parsed.Recipe!.RuleType);
+
+        using var gateDoc = JsonDocument.Parse(await File.ReadAllBytesAsync(Path.Combine(outDir, "gate", LongHistoryGate.JsonFile), Ct));
+        Assert.False(gateDoc.RootElement.GetProperty("applicable").GetBoolean());
+        Assert.Equal(LongHistoryGate.VerdictNotApplicable, gateDoc.RootElement.GetProperty("verdict").GetString());
+        Assert.Equal(0, gateDoc.RootElement.GetProperty("gateReads").GetInt32());
     }
 }
