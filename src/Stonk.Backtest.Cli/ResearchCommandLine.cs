@@ -252,6 +252,10 @@ public static class ResearchCommandLine
                               재무와 보통주 발행주식 수를 2015년 뒤 API 답과 같은 꼴로 derived/dart-old/ 에 씁니다.
                               파일 없음(013/014)은 state/old-missing.json 에. 하루 몫을 다 쓰면 멈추고 다음 날 이어 받습니다.
                               보고서는 reports/dart-old.md. 다음은 mf-history filings.
+          mf-history fetch --dart-orig [--dir <폴더>] [--config <설정 파일>]
+                              2015 회계연도 이후 정정본 값이 들어온 기간마다 정정 접수일보다 앞선 원래 제출본의 XBRL(fnlttXbrl.xml)을
+                              raw/dart/orig/ 로 받아 derived/dart-orig/ 에 씁니다(P2). 파일 없음(013/014)은 state/orig-missing.json 에.
+                              하루 몫을 다 쓰면 멈추고 다음 날 이어 받습니다. 보고서는 reports/dart-orig.md. 다음은 mf-history filings.
           mf-history fetch --dart-dividends [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--dir <폴더>] [--config <설정 파일>]
                               OpenDART 거래소 수시공시(pblntf_ty=I, I001, corp_cls=Y/K, last_reprt_at=N)에서
                               '현금ㆍ현물배당결정' 목록(자회사·주주명부폐쇄 제외)과 원문 ZIP(document.xml)을

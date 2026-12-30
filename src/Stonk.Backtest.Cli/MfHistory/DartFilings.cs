@@ -86,13 +86,16 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         public bool HasCurrentLines { get; init; }
     }
 
-    /// <summary>How a period's statements were read, for the report: the 2015-on API, or fiscal 2009–2014's XBRL or document tables.</summary>
+    /// <summary>How a period's statements were read, for the report: the 2015-on API, P2 pre-correction XBRL, or fiscal 2009–2014's XBRL or document tables.</summary>
     public static string SourceOf(FilingPeriod p) => p.Source switch
     {
         DartOldParser.SourceXbrl => "XBRL",
         DartOldParser.SourceDocument => "원문 표",
+        DartOriginalReports.SourceOrigXbrl => "정정 전 XBRL",
         _ => "API"
     };
+
+    private static bool IsOldAnnual(FilingPeriod p) => p.Source is DartOldParser.SourceXbrl or DartOldParser.SourceDocument;
 
     public sealed record CompanyFilings(
         int Version,
@@ -154,28 +157,88 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                 .ToList();
             var end = new DateOnly(period.EndYear, period.EndMonth, DateTime.DaysInMonth(period.EndYear, period.EndMonth));
             var fiscalYearEnd = string.Create(CultureInfo.InvariantCulture, $"{period.FiscalYearEnd:0000}-{(period.FiscalYearEndsInDecember ? 12 : company.AccMt):00}");
-            var basic = new FilingPeriod(end, period.ReprtCode, DartFinancialStatements.ReprtName(period.ReprtCode), fiscalYearEnd, reports, Status.NoStatements);
+            FilingPeriod Basic(IReadOnlyList<Report> versionReports) => new(
+                end, period.ReprtCode, DartFinancialStatements.ReprtName(period.ReprtCode), fiscalYearEnd, versionReports, Status.NoStatements);
 
             if (DartFinancialStatements.FindAnswer(store, period) is not { } answer)
             {
-                result.Add(basic);
+                result.Add(Basic(reports));
                 continue;
             }
 
             var filed = PointInTime.ValuesFiled(company.Filings!.Where(f => period.ReceiptNumbers.Contains(f.RceptNo)), answer.RceptNo);
-            basic = basic with
+            var apiIndex = reports.FindIndex(r => r.RceptNo == answer.RceptNo);
+            var earlierIndices = filed is { FromCorrection: true } && apiIndex >= 0
+                ? Enumerable.Range(0, apiIndex)
+                    .Where(i => reports[i].Filed < filed.Value.Filed && store.Exists(DartOriginalReports.AnswerFile(company.CorpCode, reports[i].RceptNo)))
+                    .ToList()
+                : [];
+
+            if (earlierIndices.Count == 0)
             {
-                FsDiv = answer.FsDiv,
-                BsnsYear = answer.Year,
-                ValuesRceptNo = answer.RceptNo,
-                ValuesFiled = filed?.Filed,
-                ValuesFromCorrection = filed?.FromCorrection
-            };
-            result.Add(WithValues(basic, answer.Body, deriveOperatingIncome: false));
+                var basic = Basic(reports) with
+                {
+                    FsDiv = answer.FsDiv,
+                    BsnsYear = answer.Year,
+                    ValuesRceptNo = answer.RceptNo,
+                    ValuesFiled = filed?.Filed,
+                    ValuesFromCorrection = filed?.FromCorrection
+                };
+                result.Add(WithValues(basic, answer.Body, deriveOperatingIncome: false));
+                continue;
+            }
+
+            // P2: emit each readable earlier version (from fetch --dart-orig) followed by the final API version.
+            // Unreadable reports before the first readable version stay attached to it (P3 wait); unreadable
+            // intermediate filings (e.g. attachment-only corrections without XBRL) stay with the already-known
+            // version before them so they do not pull a later correction prematurely into publicPeriods.
+            var versionIndices = earlierIndices.Append(apiIndex).ToList();
+            for (var k = 0; k < versionIndices.Count; k++)
+            {
+                var idx = versionIndices[k];
+                var start = k == 0 ? 0 : idx;
+                var stop = k == versionIndices.Count - 1 ? reports.Count : versionIndices[k + 1];
+                var slice = reports.Skip(start).Take(stop - start).ToList();
+                if (k == versionIndices.Count - 1)
+                {
+                    var apiBasic = Basic(slice) with
+                    {
+                        FsDiv = answer.FsDiv,
+                        BsnsYear = answer.Year,
+                        ValuesRceptNo = answer.RceptNo,
+                        ValuesFiled = filed!.Value.Filed,
+                        ValuesFromCorrection = filed.Value.FromCorrection
+                    };
+                    result.Add(WithValues(apiBasic, answer.Body, deriveOperatingIncome: false));
+                    continue;
+                }
+
+                var version = reports[idx];
+                var body = store.ReadGzip(DartOriginalReports.AnswerFile(company.CorpCode, version.RceptNo));
+                string? fsDiv = null;
+                using (var json = JsonDocument.Parse(body))
+                {
+                    fsDiv = json.RootElement.TryGetProperty("fs_div", out var f) ? f.GetString() : null;
+                }
+
+                var origBasic = Basic(slice) with
+                {
+                    FsDiv = fsDiv,
+                    BsnsYear = answer.Year,
+                    ValuesRceptNo = version.RceptNo,
+                    ValuesFiled = version.Filed,
+                    ValuesFromCorrection = version.Correction,
+                    Source = DartOriginalReports.SourceOrigXbrl
+                };
+                result.Add(WithValues(origBasic, body, deriveOperatingIncome: false));
+            }
         }
 
         // The quarter's three months: the report's own amount for 1분기, 반기, 3분기 (DART gives three months);
         // annual less the same fiscal year's third-quarter nine months for the fourth (docs, 2 "TTM").
+        // When multiple versions exist (P2), each annual version pairs with the latest 3Q known when it was filed
+        // (never peeking at a later 3Q correction); if none was known yet, the earliest readable 3Q is used and
+        // FourthQuarter sets QuarterKnownFrom to the later date (P3 wait).
         for (var i = 0; i < result.Count; i++)
         {
             var p = result[i];
@@ -191,7 +254,12 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
             }
 
             var thirdEnd = new DateOnly(p.End.Year, p.End.Month, 1).AddMonths(-3);
-            var third = result.FirstOrDefault(q => q.ReprtCode == "11014" && q.End.Year == thirdEnd.Year && q.End.Month == thirdEnd.Month);
+            var thirds = result.Where(q => q.ReprtCode == "11014" && q.End.Year == thirdEnd.Year && q.End.Month == thirdEnd.Month).ToList();
+            var third = (p.ValuesFiled is { } af
+                    ? thirds.LastOrDefault(q => q.Status == Status.Ok && q.ValuesFiled is { } qf && qf <= af)
+                    : null)
+                ?? thirds.FirstOrDefault(q => q.Status == Status.Ok)
+                ?? thirds.FirstOrDefault();
             result[i] = FourthQuarter(p, third);
         }
 
@@ -417,6 +485,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         var blankCells = ok.Sum(p => p.Blank!.Count);
         var blankRequired = ok.Sum(p => p.Blank!.Count(required.Contains));
         var fromCorrection = ok.Count(p => p.ValuesFromCorrection == true);
+        var origXbrl = ok.Count(p => p.Source == DartOriginalReports.SourceOrigXbrl);
         var annual = ok.Where(p => p.ReprtCode == "11011").ToList();
         var noQuarter = annual.Where(p => p.QuarterProblem is not null).ToList();
         var annualOnly = noQuarter.Count(p => p.End.Year <= HistoryBuild.LastAnnualOnlyFiscalYear);
@@ -430,9 +499,9 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         {
             string.Create(inv, $"계정 맞추기: 회사 {all.Count:N0}개, (회사, 기간) {periods.Count:N0}개 가운데 재무제표를 읽은 것 {ok.Count:N0}개 (계정 표 {table.Version}, {table.Source})"),
             string.Create(inv, $"  계정 표 빈칸 비율 {Pct(blankCells, cells)} ({blankCells:N0} / {cells:N0}칸), 필수 줄(영업이익·유동자산·유동부채)을 못 찾은 칸 {blankRequired:N0}"),
-            string.Create(inv, $"  값이 정정본의 것인 기간 {fromCorrection:N0}개 (P3: 정정 접수일부터 씀), 4분기 3개월 영업이익을 못 만든 사업보고서 {noQuarter.Count:N0} / {annual.Count:N0} (그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 {annualOnly:N0}: 분기보고서를 받지 않는 해라 예상된 것, build는 연간 영업이익을 TTM으로 씀)"),
+            string.Create(inv, $"  값이 정정본의 것인 기간 {fromCorrection:N0}개 (정정 전 XBRL(P2)로 채운 판 {origXbrl:N0}개), 4분기 3개월 영업이익을 못 만든 사업보고서 {noQuarter.Count:N0} / {annual.Count:N0} (그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 {annualOnly:N0}: 분기보고서를 받지 않는 해라 예상된 것, build는 연간 영업이익을 TTM으로 씀)"),
             string.Create(inv, $"  필수 줄을 못 찾은 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.Blank!.Any(required.Contains))):N0}개 (회사마다의 수는 보고서에)"),
-            string.Create(inv, $"  영업이익 줄이 없어 정의(매출액 − 매출원가 − 판매비와관리비)로 계산한 2009~2014 사업보고서 {ok.Count(p => p.OperatingIncomeBy is not null):N0}, 계산도 못 한 것 {ok.Count(p => p.Source is not null && p.Blank!.Contains("OperatingIncome")):N0} (보고서의 \"영업이익을 정의로 계산한 기간\")")
+            string.Create(inv, $"  영업이익 줄이 없어 정의(매출액 − 매출원가 − 판매비와관리비)로 계산한 2009~2014 사업보고서 {ok.Count(p => p.OperatingIncomeBy is not null):N0}, 계산도 못 한 것 {ok.Count(p => IsOldAnnual(p) && p.Blank!.Contains("OperatingIncome")):N0} (보고서의 \"영업이익을 정의로 계산한 기간\")")
         };
 
         var md = new StringBuilder();
@@ -447,21 +516,21 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         md.AppendLine(inv, $"- 필수 줄을 못 찾은 칸: {blankRequired:N0}. 유동자산이나 유동부채가 없는 기간 {notSplit:N0}개 (지금 스크리너처럼 \"미구분 재무제표\"로 빠짐; 그 가운데 재무상태표에 유동·비유동 줄이 하나도 없는 기간 {ok.Count(p => p.BalanceSheetSplit == false && !p.HasCurrentLines):N0}). 사업연도·읽은 방식마다는 아래 표");
         md.AppendLine(inv, $"- 손익을 포괄손익계산서(CIS)에서 읽은 기간: {cis:N0}");
         md.AppendLine(inv, $"- 손익 줄이 본문 순서가 아닌 기간 (영업이익 줄 뒤에 매출액·매출원가 머리 줄; OpenDART `ord`가 본문 순서가 아님): {outOfOrder.Count:N0}, 회사 {all.Count(c => c.Periods.Any(p => p.Status == Status.Ok && p.IncomeOutOfOrder == true)):N0}. 줄의 자리로 매출액 안인지 알 수 없어 지주사 조정 줄을 읽지 않습니다 (영업이익은 그대로)");
-        md.AppendLine(inv, $"- 값이 정정본의 것인 기간: {fromCorrection:N0} (P3: 그 기간은 정정 접수일부터 씀, 그전에는 앞 분기까지)");
+        md.AppendLine(inv, $"- 값이 정정본의 것인 기간: {fromCorrection:N0}; 정정 전 원래 제출본 XBRL(P2, `fetch --dart-orig`)로 채운 판: {origXbrl:N0} (없는 기간은 P3: 정정 접수일부터 씀, 그전에는 앞 분기까지)");
         md.AppendLine(inv, $"- 4분기 3개월 영업이익 (사업보고서 − 3분기 누적): 사업보고서 {annual.Count:N0}개 가운데 못 만듦 {noQuarter.Count:N0}");
         foreach (var g in noQuarter.GroupBy(p => p.QuarterProblem!).OrderByDescending(g => g.Count()))
         {
             md.AppendLine(inv, $"  - {g.Key}: {g.Count():N0}");
         }
 
-        md.AppendLine(inv, $"  - 그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 (`fetch --dart-old`의 사업보고서, 분기보고서는 받지 않음: 예상된 것이고 `build`는 연간 영업이익을 TTM으로 씀): {annualOnly:N0}; 그 뒤: {noQuarter.Count - annualOnly:N0}");
+        md.AppendLine(inv, $"  - 그 가운데 {HistoryBuild.LastAnnualOnlyFiscalYear} 사업연도까지 (2009~2014는 `fetch --dart-old`, 2015는 OpenDART API가 사업보고서부터만 제공해 분기보고서 없음: 예상된 것이고 `build`는 연간 영업이익을 TTM으로 씀): {annualOnly:N0}; 그 뒤: {noQuarter.Count - annualOnly:N0}");
 
         md.AppendLine(inv, $"- 오늘({today:yyyy-MM-dd})의 피드에 쓸 수 있는 최근 기간은 접수일 규칙 `--filing-lag-days {filingLagDays}`(접수일 ≤ 그날 − {filingLagDays}일)로 셉니다");
         md.AppendLine();
 
         md.AppendLine("## 필수 줄을 못 찾은 칸과 유동자산·유동부채가 없는 기간 (사업연도·읽은 방식마다)");
         md.AppendLine();
-        md.AppendLine("사업연도는 `bsns_year`(없으면 기간 끝의 해). 읽은 방식: API는 2015년부터의 전체 재무제표, XBRL과 원문 표는 2009~2014 사업보고서(`fetch --dart-old`). \"유동·비유동 줄 없음\"은 재무상태표에 유동자산·유동부채·비유동… 줄이 하나도 없는 기간(유동성 순서로 적는 금융업 꼴이거나 표를 잘못 읽음)이고, 나머지는 줄은 있으나 계정 표가 맞추지 못한 것입니다.");
+        md.AppendLine("사업연도는 `bsns_year`(없으면 기간 끝의 해). 읽은 방식: API는 2015년부터의 전체 재무제표, 정정 전 XBRL은 `fetch --dart-orig`(P2), XBRL과 원문 표는 2009~2014 사업보고서(`fetch --dart-old`). \"유동·비유동 줄 없음\"은 재무상태표에 유동자산·유동부채·비유동… 줄이 하나도 없는 기간(유동성 순서로 적는 금융업 꼴이거나 표를 잘못 읽음)이고, 나머지는 줄은 있으나 계정 표가 맞추지 못한 것입니다.");
         md.AppendLine();
         md.AppendLine("| 사업연도 | 읽은 방식 | 읽은 기간 | 필수 줄 못 찾은 칸 | 영업이익 없음 | 유동자산 없음 | 유동부채 없음 | 유동자산·유동부채가 없는 기간 | 그 가운데 유동·비유동 줄 없음 |");
         md.AppendLine("| --- | --- | --- | --- | --- | --- | --- | --- | --- |");
@@ -561,7 +630,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
     private static void DerivedOperatingIncome(StringBuilder md, List<FilingPeriod> ok)
     {
         var inv = CultureInfo.InvariantCulture;
-        var old = ok.Where(p => p.Source is not null).ToList();
+        var old = ok.Where(IsOldAnnual).ToList();
         md.AppendLine("## 영업이익을 정의로 계산한 기간 (2009~2014 사업보고서)");
         md.AppendLine();
         md.AppendLine("2012년 개정 전 K-IFRS는 영업이익 줄을 요구하지 않아, 2011 사업연도 XBRL 대부분에 그 줄이 없습니다 (stonk#120). 영업이익 줄이 없는 2009~2014 사업보고서는 개정 K-IFRS의 정의로 계산해 채웁니다: **매출액 − 매출원가 − 판매비와관리비**, 매출액이나 매출원가가 없으면 **매출총이익 − 판매비와관리비** (기타영업수익·비용은 넣지 않음: 2012 사업연도부터의 영업이익과 같은 정의). 판매비와관리비가 없거나, 영업수익 − 영업비용 꼴(금융업·지주사)이면 비워 둡니다. 2015년부터의 API 기간은 계산하지 않습니다 (줄이 없으면 계정 표가 못 맞춘 이름). 위 표의 \"영업이익 없음\"은 계산하고도 남은 수입니다.");
@@ -621,7 +690,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
         var notRead = 0;
         foreach (var c in all)
         {
-            var fy2009 = c.Periods.Where(p => p.Source is not null && p.End.Year == DartOldReports.FirstYear).ToList();
+            var fy2009 = c.Periods.Where(p => IsOldAnnual(p) && p.End.Year == DartOldReports.FirstYear).ToList();
             if (fy2009.Count == 0)
             {
                 continue;

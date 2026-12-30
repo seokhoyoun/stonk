@@ -36,10 +36,10 @@ public static partial class DartOldParser
     public const string SourceXbrl = "xbrl";
     public const string SourceDocument = "document";
 
-    /// <summary>One statement line, in the statement's order. Amount in KRW; null for a head with no amount.</summary>
-    public sealed record Line(string Statement, string AccountId, string Name, decimal? Amount);
+    /// <summary>One statement line, in the statement's order. Amount in the statement's currency; null for a head with no amount.</summary>
+    public sealed record Line(string Statement, string AccountId, string Name, decimal? Amount, decimal? CumulativeAmount = null);
 
-    public sealed record Statements(string FsDiv, IReadOnlyList<Line> Lines)
+    public sealed record Statements(string FsDiv, IReadOnlyList<Line> Lines, string Currency = "KRW")
     {
         public bool HasBalance => Lines.Any(l => l.Statement == "BS" && l.Amount is not null);
 
@@ -112,8 +112,12 @@ public static partial class DartOldParser
 
     private sealed record Context(DateOnly? Instant, DateOnly? Start, DateOnly? End, IReadOnlyList<string> Members);
 
-    /// <summary>Reads the statements of one filing's XBRL ZIP for the year ending <paramref name="periodEnd"/>.</summary>
-    public static Reading ReadXbrl(byte[] zip, DateOnly periodEnd)
+    /// <summary>
+    /// Reads the statements of one filing's XBRL ZIP for the period ending <paramref name="periodEnd"/>:
+    /// annual (<c>11011</c>, 12-month income) or interim (<c>11013</c> 1Q, <c>11012</c> H1, <c>11014</c> 3Q:
+    /// 3-month income in <see cref="Line.Amount"/> and YTD cumulative in <see cref="Line.CumulativeAmount"/>).
+    /// </summary>
+    public static Reading ReadXbrl(byte[] zip, DateOnly periodEnd, string reprtCode = "11011")
     {
         if (Entries(zip) is not { } entries)
         {
@@ -144,6 +148,25 @@ public static partial class DartOldParser
             return new Reading(null, null, "XBRL 인스턴스(.xbrl)가 없음");
         }
 
+        // Units: unit id → ISO 4217 currency code (e.g. "iso4217:KRW" → "KRW").
+        var units = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var u in root.Elements().Where(e => e.Name.LocalName == "unit"))
+        {
+            var id = (string?)u.Attribute("id");
+            var measure = u.Elements().FirstOrDefault(e => e.Name.LocalName == "measure")?.Value.Trim();
+            if (id is null || string.IsNullOrEmpty(measure))
+            {
+                continue;
+            }
+
+            var colon = measure.IndexOf(':', StringComparison.Ordinal);
+            var code = colon >= 0 ? measure[(colon + 1)..].Trim() : measure;
+            if (code.Length == 3 && code.All(char.IsAsciiLetterUpper))
+            {
+                units[id] = code;
+            }
+        }
+
         // Contexts.
         var contexts = new Dictionary<string, Context>(StringComparer.Ordinal);
         foreach (var c in root.Elements().Where(e => e.Name.LocalName == "context"))
@@ -163,8 +186,8 @@ public static partial class DartOldParser
             contexts[id] = new Context(Date("instant"), Date("startDate"), Date("endDate"), members);
         }
 
-        // Facts: concept key → context id → value (the first one).
-        var facts = new Dictionary<string, Dictionary<string, decimal>>(StringComparer.Ordinal);
+        // Facts: concept key → context id → (value, currency) (the first one).
+        var facts = new Dictionary<string, Dictionary<string, (decimal Value, string? Currency)>>(StringComparer.Ordinal);
         foreach (var e in root.Elements())
         {
             if ((string?)e.Attribute("contextRef") is not { } contextRef || e.HasElements)
@@ -178,14 +201,16 @@ public static partial class DartOldParser
                 continue;
             }
 
+            var unitRef = (string?)e.Attribute("unitRef");
+            var currency = unitRef is not null && units.TryGetValue(unitRef, out var cur) ? cur : null;
             var prefix = e.GetPrefixOfNamespace(e.Name.Namespace) ?? string.Empty;
             var key = ConceptKey(Family(prefix, e.Name.NamespaceName), e.Name.LocalName);
             if (!facts.TryGetValue(key, out var byContext))
             {
-                facts[key] = byContext = new Dictionary<string, decimal>(StringComparer.Ordinal);
+                facts[key] = byContext = new Dictionary<string, (decimal, string?)>(StringComparer.Ordinal);
             }
 
-            byContext.TryAdd(contextRef, value);
+            byContext.TryAdd(contextRef, (value, currency));
         }
 
         var labels = Labels(docs);
@@ -215,49 +240,122 @@ public static partial class DartOldParser
             return c.Members.Count == 1 && c.Members[0].EndsWith("ConsolidatedMember", StringComparison.Ordinal) ? "CFS" : null;
         }
 
-        bool Current(Context c, string statement) => statement == "BS"
-            ? c.Instant == periodEnd
-            : c.End == periodEnd && c.Start is { } s && (periodEnd.DayNumber - s.DayNumber) is >= 300 and <= 400;
+        bool Current(Context c, string statement)
+        {
+            if (statement == "BS")
+            {
+                return c.Instant == periodEnd;
+            }
+
+            if (c.End != periodEnd || c.Start is not { } s)
+            {
+                return false;
+            }
+
+            var days = periodEnd.DayNumber - s.DayNumber;
+            return reprtCode == "11011" ? days is >= 300 and <= 400 : days is >= 70 and <= 110;
+        }
+
+        bool Cumulative(Context c)
+        {
+            if (c.End != periodEnd || c.Start is not { } s)
+            {
+                return false;
+            }
+
+            var days = periodEnd.DayNumber - s.DayNumber;
+            return reprtCode switch
+            {
+                "11012" => days is >= 150 and <= 210,
+                "11014" => days is >= 240 and <= 295,
+                _ => false
+            };
+        }
 
         Statements Build(string fs)
         {
             var lines = new List<Line>();
-            foreach (var statement in new[] { "BS", "IS", "CIS" })
-            {
-                var role = roles.Where(r => r.Kind.Statement == statement && (r.Kind.FsDiv == fs || r.Kind.FsDiv is null))
-                    .OrderBy(r => r.Kind.FsDiv is null ? 1 : 0)
-                    .ThenBy(r => r.Role, StringComparer.Ordinal)
-                    .FirstOrDefault();
-                if (role.Concepts is null)
-                {
-                    continue;
-                }
+            string? statementCurrency = null;
 
-                foreach (var concept in role.Concepts)
+            List<Line> ReadRole(List<string> concepts, string statement, ref string? currency)
+            {
+                var roleLines = new List<Line>(concepts.Count);
+                foreach (var concept in concepts)
                 {
                     decimal? amount = null;
+                    decimal? cumulative = null;
                     if (facts.TryGetValue(concept, out var byContext))
                     {
-                        foreach (var (contextRef, value) in byContext)
+                        foreach (var (contextRef, fact) in byContext)
                         {
-                            if (contexts.TryGetValue(contextRef, out var c) && KindOfContext(c) == fs && Current(c, statement))
+                            if (!contexts.TryGetValue(contextRef, out var c) || KindOfContext(c) != fs)
                             {
-                                amount = value;
-                                break;
+                                continue;
+                            }
+
+                            if (amount is null && Current(c, statement))
+                            {
+                                amount = fact.Value;
+                                currency ??= fact.Currency;
+                            }
+
+                            if (statement != "BS" && cumulative is null && Cumulative(c))
+                            {
+                                cumulative = fact.Value;
+                                currency ??= fact.Currency;
                             }
                         }
                     }
 
+                    if (statement != "BS" && reprtCode == "11013" && amount is not null)
+                    {
+                        cumulative = amount;
+                    }
+
                     var (family, local) = SplitKey(concept);
-                    lines.Add(new Line(
+                    roleLines.Add(new Line(
                         statement,
                         family == "entity" ? DartLine.NoStandardId : concept,
                         labels.GetValueOrDefault(concept) ?? local,
-                        amount));
+                        amount,
+                        cumulative));
                 }
+
+                return roleLines;
             }
 
-            return new Statements(fs, lines);
+            foreach (var statement in new[] { "BS", "IS", "CIS" })
+            {
+                var matching = roles.Where(r => r.Kind.Statement == statement && (r.Kind.FsDiv == fs || r.Kind.FsDiv is null))
+                    .OrderBy(r => r.Kind.FsDiv is null ? 1 : 0)
+                    .ThenBy(r => r.Role, StringComparer.Ordinal)
+                    .ToList();
+                if (matching.Count == 0)
+                {
+                    continue;
+                }
+
+                List<Line>? chosen = null;
+                string? chosenCurrency = null;
+                foreach (var role in matching)
+                {
+                    string? roleCurrency = null;
+                    var candidate = ReadRole(role.Concepts, statement, ref roleCurrency);
+                    chosen ??= candidate;
+                    chosenCurrency ??= roleCurrency;
+                    if (candidate.Any(l => l.Amount is not null))
+                    {
+                        chosen = candidate;
+                        chosenCurrency = roleCurrency;
+                        break;
+                    }
+                }
+
+                statementCurrency ??= chosenCurrency;
+                lines.AddRange(chosen!);
+            }
+
+            return new Statements(fs, lines, statementCurrency ?? "KRW");
         }
 
         var consolidated = Build("CFS");
@@ -1195,17 +1293,17 @@ public static partial class DartOldParser
     /// <c>fs_div</c>, <c>common_shares</c> and, when the count is another version's of the same period, its receipt
     /// number <c>common_shares_from</c> added at the top.
     /// </summary>
-    public static byte[] ToAnswer(string corpCode, string rceptNo, int bsnsYear, string source, Statements statements, long? commonShares, string? commonSharesFrom = null)
+    public static byte[] ToAnswer(string corpCode, string rceptNo, int bsnsYear, string source, Statements statements, long? commonShares, string? commonSharesFrom = null, string reprtCode = "11011")
     {
         var inv = CultureInfo.InvariantCulture;
         var ord = new Dictionary<string, int>(StringComparer.Ordinal);
         var list = statements.Lines.Select(l =>
         {
             ord[l.Statement] = ord.GetValueOrDefault(l.Statement) + 1;
-            return new Dictionary<string, string>
+            var row = new Dictionary<string, string>
             {
                 ["rcept_no"] = rceptNo,
-                ["reprt_code"] = "11011",
+                ["reprt_code"] = reprtCode,
                 ["bsns_year"] = bsnsYear.ToString(inv),
                 ["corp_code"] = corpCode,
                 ["sj_div"] = l.Statement,
@@ -1213,8 +1311,14 @@ public static partial class DartOldParser
                 ["account_nm"] = l.Name,
                 ["thstrm_amount"] = l.Amount is { } a ? decimal.Round(a, 0).ToString("0", inv) : string.Empty,
                 ["ord"] = ord[l.Statement].ToString(inv),
-                ["currency"] = "KRW"
+                ["currency"] = statements.Currency
             };
+            if (l.CumulativeAmount is { } cum)
+            {
+                row["thstrm_add_amount"] = decimal.Round(cum, 0).ToString("0", inv);
+            }
+
+            return row;
         }).ToList();
         var answer = new Dictionary<string, object?>
         {
