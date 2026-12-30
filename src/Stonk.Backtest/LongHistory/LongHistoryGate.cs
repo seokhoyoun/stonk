@@ -7,6 +7,7 @@ using Stonk.Core.Interfaces;
 using Stonk.Core.MarketData;
 using Stonk.Core.Models;
 using Stonk.Core.Rules;
+using Stonk.Core.Rules.Blocks;
 using Stonk.Core.Strategies;
 
 namespace Stonk.Backtest.LongHistory;
@@ -187,11 +188,28 @@ public static class LongHistoryGate
         var key = $"{search}|{dataVersion}|{LongHistoryRules.CriteriaVersion}";
         var ruleSettings = RuleSettings.FromRisk(settings.Risk);
 
+        var store = new DailyBarStore(Path.Combine(longDailyFolder, LongDailyBuild.DailyFolder), DailyBarFile.SourceTossDaily);
+        var gateDates = store.ListDates().Where(d => d >= LongHistoryRules.GateFrom && d <= LongHistoryRules.GateTo).ToList();
+        var (hasFeedRanksInGate, hasNoFeedDaysInGate) = InspectWatchlistInGate(watchlist, gateDates);
+
         GateReport report;
         if (DailyBacktest.WhyNot(pick.Recipe.CreateRule(ruleSettings)) is { } why)
         {
             // Not a candidate of the fast engine: no ledger line, nothing read (4.1).
             report = Empty(pick, key, meta, VerdictNotApplicable, applicable: false, $"일봉만으로 돌 수 없는 후보 ({why})", ledger, watchlist);
+        }
+        else if (gateDates.Count > 0 && UsesFeedRanks(pick.Recipe) && !hasFeedRanksInGate)
+        {
+            // No magic-formula feed ranks in 2000–2009: mf-rank / exitRank cannot be tested (docs/long-history.md 3.2, 4.1).
+            report = Empty(
+                pick,
+                key,
+                meta,
+                VerdictNotApplicable,
+                applicable: false,
+                $"관문 기간({LongHistoryRules.GateFrom:yyyy-MM-dd}~{LongHistoryRules.GateTo:yyyy-MM-dd})에 마법공식 피드 순위가 없어 mf-rank/exitRank 후보는 시험할 수 없음 (docs/long-history.md 3.2)",
+                ledger,
+                watchlist);
         }
         else if ((FailedWithSynthetic() ?? ledger.FinishedGateRead(key)) is { } earlier)
         {
@@ -204,13 +222,21 @@ public static class LongHistoryGate
         }
         else
         {
+            // Pure daily-block rules (no mf-rank/exitRank): days in 2000–2009 without a feed fall back to all symbols
+            // with a daily bar that day (docs/long-history.md 3.2, 4.1). Explicit --symbols fallbacks ("no-feed/fixed")
+            // and actual feed days pass through untouched.
+            var useNoFeedFallback = !UsesFeedRanks(pick.Recipe) && hasNoFeedDaysInGate;
+            var effectiveWatchlist = useNoFeedFallback
+                ? new NoFeedFallbackWatchlist(watchlist, new AllDataSymbolsWatchlist())
+                : watchlist;
+
             var reads = ledger.RecordGateRead(key, pick.Sha256, LongHistoryRules.GateFrom, LongHistoryRules.GateTo, dataVersion, LongHistoryRules.CriteriaVersion);
             ledger.Save(); // before the first bar is read: a read cut short still counts (4.2 point 2)
-            report = await MeasureAsync(pick, baselines, longDailyFolder, meta, key, reads, settings, watchlist, onRead, cancellationToken).ConfigureAwait(false);
+            report = await MeasureAsync(pick, baselines, longDailyFolder, meta, key, reads, settings, effectiveWatchlist, onRead, hasFeedRanksInGate, useNoFeedFallback, cancellationToken).ConfigureAwait(false);
             if (synthetic is not null)
             {
                 // After the first measurement has let go of its bars: a whole gate's bars are large.
-                report = await AddSyntheticAsync(report, pick, longDailyFolder, meta, synthetic, settings, watchlist, onRead, cancellationToken).ConfigureAwait(false);
+                report = await AddSyntheticAsync(report, pick, longDailyFolder, meta, synthetic, settings, effectiveWatchlist, onRead, cancellationToken).ConfigureAwait(false);
             }
 
             ledger.RecordGateVerdict(key, report.Verdict);
@@ -226,6 +252,67 @@ public static class LongHistoryGate
             : ledger.FinishedGateRead(g => g.Verdict == VerdictFail
                 && g.Key.StartsWith($"{search}|{meta.DataVersion}{SyntheticKeyMark}", StringComparison.Ordinal)
                 && g.Key.EndsWith($"|{LongHistoryRules.CriteriaVersion}", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="recipe"/> depends on daily magic-formula feed ranks
+    /// (<see cref="BlockCatalog.MfRank"/> entry block or <see cref="HoldingCatalog.ExitRank"/> exit; docs/long-history.md 3.2).
+    /// </summary>
+    public static bool UsesFeedRanks(Recipe recipe)
+    {
+        ArgumentNullException.ThrowIfNull(recipe);
+        if (recipe.Blocks is not { } blocks)
+        {
+            return false;
+        }
+
+        return blocks.Entry.Any(e => string.Equals(e.Block, BlockCatalog.MfRank, StringComparison.Ordinal))
+            || blocks.ExitNumbers.ContainsKey(HoldingCatalog.ExitRank.Name);
+    }
+
+    private static (bool HasFeedRanks, bool HasNoFeedDays) InspectWatchlistInGate(
+        IWatchlistSource watchlist,
+        IReadOnlyList<DateOnly> gateDates)
+    {
+        var hasFeedRanks = false;
+        var hasNoFeedDays = false;
+        foreach (var date in gateDates)
+        {
+            var selection = watchlist.GetWatchlist(date, []);
+            if (selection.RanksOn(date) is { Count: > 0 })
+            {
+                hasFeedRanks = true;
+            }
+            else if (selection.Symbols.Count == 0 && string.Equals(selection.Origin, "no-feed", StringComparison.Ordinal))
+            {
+                hasNoFeedDays = true;
+            }
+
+            if (hasFeedRanks && hasNoFeedDays)
+            {
+                break;
+            }
+        }
+
+        return (hasFeedRanks, hasNoFeedDays);
+    }
+
+    private sealed class NoFeedFallbackWatchlist(IWatchlistSource inner, IWatchlistSource fallback) : IWatchlistSource
+    {
+        public WatchlistSelection GetWatchlist(DateOnly tradingDate, IReadOnlyList<string> symbolsWithData)
+        {
+            var selection = inner.GetWatchlist(tradingDate, symbolsWithData);
+            if (selection.Symbols.Count == 0 && string.Equals(selection.Origin, "no-feed", StringComparison.Ordinal))
+            {
+                var fb = fallback.GetWatchlist(tradingDate, symbolsWithData);
+                return fb with { Origin = $"no-feed/{fb.Origin}" };
+            }
+
+            return selection;
+        }
+
+        public string Describe() =>
+            $"관문 기간에 피드가 없는 날은 그날 일봉이 있는 모든 종목으로 대체 ({inner.Describe()})";
     }
 
     private const string SyntheticKeyMark = "+synthetic.";
@@ -355,6 +442,8 @@ public static class LongHistoryGate
         BacktestSettings settings,
         IWatchlistSource watchlist,
         Func<DateOnly, IReadOnlyDictionary<string, DailyBar>?, IReadOnlyDictionary<string, DailyBar>?>? onRead,
+        bool hasFeedRanksInGate,
+        bool useNoFeedFallback,
         CancellationToken cancellationToken)
     {
         var store = new DailyBarStore(Path.Combine(folder, LongDailyBuild.DailyFolder), DailyBarFile.SourceTossDaily);
@@ -426,6 +515,12 @@ public static class LongHistoryGate
                 continue;
             }
 
+            if (!hasFeedRanksInGate && UsesFeedRanks(baseline.Recipe))
+            {
+                baselineResults.Add(new GateBaselineResult(baseline.Label, null, [], "해당 없음 (관문 기간에 마법공식 피드 없음)"));
+                continue;
+            }
+
             var baseResult = await DailyBacktest.RunAsync(history, watchlist, run, rule, adjustments, cancellationToken: cancellationToken).ConfigureAwait(false);
             var baseStuck = Stuck(baseResult, dates);
             baselineResults.Add(new GateBaselineResult(
@@ -477,6 +572,11 @@ public static class LongHistoryGate
         notes.Add(delistingList is null
             ? $"상장폐지: {DelistedHoldings.RuleWithoutList}. 판정은 이 셈으로 하고, 마지막 종가로 둔 셈은 보이기만 한다 (2.5)."
             : $"상장폐지: {DelistedHoldings.RuleWithList}. 판정은 이 셈으로 하고, 마지막 종가로 둔 셈은 보이기만 한다 (2.5).");
+        if (useNoFeedFallback)
+        {
+            notes.Add("관문 기간에 마법공식 피드가 없는 날은 그날 일봉이 있는 모든 종목을 감시 종목으로 썼다 (docs/long-history.md 3.2).");
+        }
+
         if (partAIncluded)
         {
             notes.Add($"구간 A({(meta.Boundary is null ? "관문 전체" : $"~ {meta.Boundary.Value.AddDays(-1):yyyy-MM-dd}")})는 지금 상장 종목만 있다: 수익은 높게, 낙폭은 얕게 나온다. 합격은 필요조건일 뿐이고 불합격은 믿을 만하다 (2.3).");
@@ -784,13 +884,23 @@ public static class LongHistoryGate
 
         b.Append("| (모든 구간) | 현금 | - | 0.00% | 0.00% | 0.00% | 0 | 0 | 견줄 자리 |\n\n");
 
-        if (r.Baselines.Count > 0)
+        if (r.Baselines.Any(x => x.Whole is not null))
         {
             b.Append("## 기준 후보 (견줄 자리, 합격할 필요 없음)\n\n| 후보 | 총수익 | 연 환산 | 최대 낙폭 | 보유 구간 |\n| --- | --- | --- | --- | --- |\n");
             foreach (var baseline in r.Baselines.Where(x => x.Whole is not null))
             {
                 var n = baseline.Whole!;
                 b.Append($"| {baseline.Label} | {Percent(n.TotalReturn)} | {Percent(n.AnnualizedReturn)} | {Percent(n.MaxDrawdown)} | {n.HoldingIntervals} |\n");
+            }
+
+            b.Append('\n');
+        }
+        else if (r.Baselines.Count > 0)
+        {
+            b.Append("## 기준 후보 (견줄 자리, 합격할 필요 없음)\n\n");
+            foreach (var baseline in r.Baselines)
+            {
+                b.Append($"- {baseline.Label}: {baseline.NotAvailable ?? "해당 없음"}\n");
             }
 
             b.Append('\n');

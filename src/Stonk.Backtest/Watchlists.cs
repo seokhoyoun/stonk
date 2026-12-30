@@ -257,11 +257,16 @@ public sealed class DatedFeedWatchlist : IWatchlistSource
     {
         var open = MarketTimeZone.ToInstant(_marketTimeZone, tradingDate, _marketOpen);
 
-        // Newest feed that already existed when the market opened that day.
+        // Newest feed that already existed when the market opened that day (_feeds is sorted by GeneratedAt).
         MagicFormulaFeed? chosen = null;
         foreach (var feed in _feeds)
         {
-            if (feed.GeneratedAt < open && feed.AsOfDate <= tradingDate)
+            if (feed.GeneratedAt >= open)
+            {
+                break;
+            }
+
+            if (feed.AsOfDate <= tradingDate)
             {
                 chosen = feed;
             }
