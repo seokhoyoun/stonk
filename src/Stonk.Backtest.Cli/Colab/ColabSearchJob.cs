@@ -83,10 +83,13 @@ public sealed class ColabSearchJob
     public const string SessionId = "stonk-research";
     public const string CheckpointFile = "search-checkpoint.json";
     public const string LedgerFile = "search-ledger.json";
+    public const string GateReportFile = "gate/gate-report.md";
+    public const string GateJsonFile = "gate/gate.json";
 
     public static readonly IReadOnlyList<string> ResultFiles =
     [
-        "search-report.txt", "search-ranking.json", "recipe.json", "daily.csv", CheckpointFile, LedgerFile
+        "search-report.txt", "search-ranking.json", "recipe.json", "daily.csv", CheckpointFile, LedgerFile,
+        GateReportFile, GateJsonFile
     ];
 
     private readonly ColabApi _api;
@@ -294,7 +297,7 @@ public sealed class ColabSearchJob
                 }
                 else
                 {
-                    await _runner.RunAsync(session, RemoteScripts.ClearOut([CheckpointFile, LedgerFile], _layout), cancellationToken).ConfigureAwait(false);
+                    await _runner.RunAsync(session, RemoteScripts.ClearOut([CheckpointFile, LedgerFile, GateReportFile, GateJsonFile], _layout), cancellationToken).ConfigureAwait(false);
                     await SendCheckpointAsync(files, localOut, cancellationToken).ConfigureAwait(false);
                 }
 
@@ -497,7 +500,12 @@ public sealed class ColabSearchJob
         {
             var name = file.GetProperty("name").GetString()!;
             var want = file.GetProperty("sha256").GetString()!;
-            var target = Path.Combine(localOut, name);
+            var target = Path.Combine(localOut, name.Replace('/', Path.DirectorySeparatorChar));
+            if (Path.GetDirectoryName(target) is { } parent)
+            {
+                Directory.CreateDirectory(parent);
+            }
+
             var incoming = target + ".incoming";
             var watch = Stopwatch.StartNew();
             var size = await files.DownloadAsync(file.GetProperty("path").GetString()!, incoming, cancellationToken).ConfigureAwait(false);

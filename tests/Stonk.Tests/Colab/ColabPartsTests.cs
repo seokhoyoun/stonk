@@ -496,6 +496,83 @@ public sealed class ColabSearchInputsTests : IDisposable
             SearchInputs.Parse(["--data", Path.Combine(_root, "data"), "--out", "o", "--cash", "1", "--risk-settings", "missing.json"]).CheckLocalPaths());
         Assert.Throws<ResearchUsageException>(() =>
             SearchInputs.Parse(["--data", Path.Combine(_root, "data"), "--out", "o", "--cash", "1", "--daily", Path.Combine(_root, "no-daily")]).CheckLocalPaths());
+        Assert.Throws<ResearchUsageException>(() =>
+            SearchInputs.Parse(["--holding", "on", "--base", "daily", "--daily", Path.Combine(_root, "daily"), "--gate-long-daily", Path.Combine(_root, "no-gate"), "--out", "o", "--cash", "1"]).CheckLocalPaths());
+        Assert.Throws<ResearchUsageException>(() =>
+            SearchInputs.Parse(["--holding", "on", "--base", "daily", "--daily", Path.Combine(_root, "daily"), "--gate-long-daily", Path.Combine(_root, "daily"), "--gate-synthetic", Path.Combine(_root, "no-syn"), "--out", "o", "--cash", "1"]).CheckLocalPaths());
+    }
+
+    [Fact]
+    public void DailyBase_AllowsOmittingData_RequiresDaily_AndRejectsGateSyntheticWithoutGateLongDaily()
+    {
+        var dailyOnly = SearchInputs.Parse(["--holding", "on", "--base", "daily", "--daily", Path.Combine(_root, "daily"), "--out", "o", "--cash", "1"]);
+        Assert.True(dailyOnly.IsDailyBase);
+        Assert.Null(dailyOnly.Data);
+        dailyOnly.CheckLocalPaths();
+        var selection = dailyOnly.Select();
+        Assert.Equal(0, selection.Days);
+        Assert.Null(selection.FirstDay);
+        Assert.All(selection.Entries, e => Assert.StartsWith("daily/", e.Name, StringComparison.Ordinal));
+
+        Assert.Throws<ResearchUsageException>(() =>
+            SearchInputs.Parse(["--holding", "on", "--base", "daily", "--out", "o", "--cash", "1"]));
+        Assert.Throws<ResearchUsageException>(() =>
+            SearchInputs.Parse(["--holding", "on", "--base", "daily", "--daily", Path.Combine(_root, "daily"), "--gate-synthetic", "s", "--out", "o", "--cash", "1"]));
+    }
+
+    [Fact]
+    public void GateLongDailyAndSynthetic_RemoteArgsAndSelect_FilterOutPost2009BarsAndReports()
+    {
+        var gateDir = Path.Combine(_root, "long-daily");
+        Directory.CreateDirectory(Path.Combine(gateDir, "daily"));
+        Directory.CreateDirectory(Path.Combine(gateDir, "reports"));
+        File.WriteAllText(Path.Combine(gateDir, "long-daily.json"), "{}");
+        File.WriteAllText(Path.Combine(gateDir, "factors.csv"), "f");
+        File.WriteAllText(Path.Combine(gateDir, "delisted.csv"), "d");
+        File.WriteAllText(Path.Combine(gateDir, "daily", "2000-01-04.csv"), "a");
+        File.WriteAllText(Path.Combine(gateDir, "daily", "2009-12-30.csv"), "b");
+        File.WriteAllText(Path.Combine(gateDir, "daily", "2010-01-04.csv"), "after-gate");
+        File.WriteAllText(Path.Combine(gateDir, "reports", "factor-review.csv"), "private");
+
+        var synDir = Path.Combine(_root, "synthetic");
+        Directory.CreateDirectory(Path.Combine(synDir, "synthetic-daily"));
+        Directory.CreateDirectory(Path.Combine(synDir, "reports"));
+        File.WriteAllText(Path.Combine(synDir, "synthetic.json"), "{}");
+        File.WriteAllText(Path.Combine(synDir, "delisted.csv"), "d");
+        File.WriteAllText(Path.Combine(synDir, "synthetic-daily", "2005-05-02.csv"), "s");
+        File.WriteAllText(Path.Combine(synDir, "reports", "synthetic-detail.csv"), "private");
+
+        var inputs = SearchInputs.Parse(
+        [
+            "--holding", "on", "--base", "daily",
+            "--daily", Path.Combine(_root, "daily"),
+            "--feed-history", Path.Combine(_root, "feeds"),
+            "--gate-long-daily", gateDir,
+            "--gate-synthetic", synDir,
+            "--out", Path.Combine(_root, "out"),
+            "--cash", "10000000"
+        ]);
+        inputs.CheckLocalPaths();
+
+        var remoteArgs = inputs.RemoteArgs(new RemoteLayout()).ToList();
+        Assert.Equal("/content/stonk/input/daily", remoteArgs[remoteArgs.IndexOf("--daily") + 1]);
+        Assert.Equal("/content/stonk/input/gate-long-daily", remoteArgs[remoteArgs.IndexOf("--gate-long-daily") + 1]);
+        Assert.Equal("/content/stonk/input/gate-synthetic", remoteArgs[remoteArgs.IndexOf("--gate-synthetic") + 1]);
+        Assert.DoesNotContain("--data", remoteArgs);
+
+        var names = inputs.Select().Entries.Select(e => e.Name).ToList();
+        Assert.Contains("gate-long-daily/long-daily.json", names);
+        Assert.Contains("gate-long-daily/factors.csv", names);
+        Assert.Contains("gate-long-daily/delisted.csv", names);
+        Assert.Contains("gate-long-daily/daily/2000-01-04.csv", names);
+        Assert.Contains("gate-long-daily/daily/2009-12-30.csv", names);
+        Assert.DoesNotContain("gate-long-daily/daily/2010-01-04.csv", names);
+        Assert.DoesNotContain("gate-long-daily/reports/factor-review.csv", names);
+
+        Assert.Contains("gate-synthetic/synthetic.json", names);
+        Assert.Contains("gate-synthetic/delisted.csv", names);
+        Assert.Contains("gate-synthetic/synthetic-daily/2005-05-02.csv", names);
+        Assert.DoesNotContain("gate-synthetic/reports/synthetic-detail.csv", names);
     }
 }
 
@@ -683,6 +760,9 @@ public sealed class ColabRemoteScriptsTests : IDisposable
             for a in "$@"; do if [ "$prev" = "--out" ]; then out="$a"; fi; prev="$a"; done
             echo '{"gen":1}' > "$out/search-checkpoint.json"
             echo '{"id":"r"}' > "$out/recipe.json"
+            mkdir -p "$out/gate"
+            echo '# gate' > "$out/gate/gate-report.md"
+            echo '{}' > "$out/gate/gate.json"
             if [ "$FAKE_SLEEP" != "" ]; then trap 'echo stopped; exit 1' INT; sleep 30 & wait; fi
             echo "done"
             exit 3
@@ -708,9 +788,9 @@ public sealed class ColabRemoteScriptsTests : IDisposable
         Assert.Contains("done", lines);
         Assert.Equal(JsonValueKind.Object, done.GetProperty("checkpoint").ValueKind);
 
-        var files = Run(python, RemoteScripts.Files(["recipe.json", "search-report.txt"], layout));
+        var files = Run(python, RemoteScripts.Files(["recipe.json", "search-report.txt", ColabSearchJob.GateReportFile, ColabSearchJob.GateJsonFile], layout));
         var names = files.GetProperty("files").EnumerateArray().Select(f => f.GetProperty("name").GetString()).ToList();
-        Assert.Equal(["recipe.json", "colab-search.log"], names);
+        Assert.Equal(["recipe.json", ColabSearchJob.GateReportFile, ColabSearchJob.GateJsonFile, "colab-search.log"], names);
 
         // A second start of a running job does nothing; stop sends SIGINT and waits.
         Environment.SetEnvironmentVariable("FAKE_SLEEP", "1");
@@ -729,8 +809,8 @@ public sealed class ColabRemoteScriptsTests : IDisposable
             Environment.SetEnvironmentVariable("FAKE_SLEEP", null);
         }
 
-        var cleared = Run(python, RemoteScripts.ClearOut(["search-checkpoint.json"], layout));
-        Assert.Single(cleared.GetProperty("removed").EnumerateArray());
+        var cleared = Run(python, RemoteScripts.ClearOut(["search-checkpoint.json", ColabSearchJob.GateReportFile, ColabSearchJob.GateJsonFile], layout));
+        Assert.Equal(3, cleared.GetProperty("removed").GetArrayLength());
     }
 
     [Fact]

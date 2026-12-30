@@ -2,6 +2,7 @@ using System.Formats.Tar;
 using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
+using Stonk.Backtest.LongHistory;
 
 namespace Stonk.Backtest.Cli.Colab;
 
@@ -31,7 +32,8 @@ public sealed record PackResult(string Path, long Bytes, int Files, int Days, Da
 
 /// <summary>
 /// The <c>search</c> options the driver passes through, with the local paths it must carry to the runtime:
-/// <c>--data</c> (only the days the search reads), <c>--risk-settings</c>, <c>--feed-history</c>, <c>--adjustments</c>, <c>--daily</c>,
+/// <c>--data</c> (only the days the search reads; optional when <c>--base daily</c> is set), <c>--risk-settings</c>,
+/// <c>--feed-history</c>, <c>--adjustments</c>, <c>--daily</c>, <c>--gate-long-daily</c>, <c>--gate-synthetic</c>,
 /// and <c>--out</c> (stays on the research PC: the checkpoint and the results are copied back into it).
 /// </summary>
 public sealed class SearchInputs
@@ -45,9 +47,11 @@ public sealed class SearchInputs
 
     public IReadOnlyList<(string Name, string Value)> Options { get; }
 
-    public string Data => Value("data")!;
+    public string? Data => Value("data");
 
     public string Out => Value("out")!;
+
+    public bool IsDailyBase => string.Equals(Value("base"), "daily", StringComparison.OrdinalIgnoreCase);
 
     public DateOnly? From => Date("from");
 
@@ -57,7 +61,8 @@ public sealed class SearchInputs
 
     /// <summary>
     /// Reads <c>--name value</c> pairs exactly as the search command takes them (every option has a value;
-    /// <c>--param</c> may repeat). Needs <c>--data</c>, <c>--out</c> and <c>--cash</c>; adds <c>--threads 8</c> when not given.
+    /// <c>--param</c> may repeat). Needs <c>--out</c>, <c>--cash</c>, and either <c>--daily</c> (with <c>--base daily</c>)
+    /// or <c>--data</c>; adds <c>--threads 8</c> when not given.
     /// </summary>
     public static SearchInputs Parse(IReadOnlyList<string> args)
     {
@@ -84,12 +89,34 @@ public sealed class SearchInputs
             options.Add((key, args[i + 1]));
         }
 
-        foreach (var required in new[] { "data", "out", "cash" })
+        var isDailyBase = string.Equals(
+            options.FirstOrDefault(o => o.Item1 == "base").Item2,
+            "daily",
+            StringComparison.OrdinalIgnoreCase);
+
+        if (isDailyBase)
+        {
+            if (!options.Any(o => o.Item1 == "daily"))
+            {
+                throw new ResearchUsageException("search 옵션 --base daily 에는 --daily <일봉 폴더>가 필요합니다 (colab search ... -- --holding on --base daily --daily <일봉 폴더> --out <결과 폴더> --cash <시작 금액> ...).");
+            }
+        }
+        else if (!options.Any(o => o.Item1 == "data"))
+        {
+            throw new ResearchUsageException("search 옵션 --data 가 필요합니다 (colab search ... -- --data <시세 폴더> --out <결과 폴더> --cash <시작 금액> ...).");
+        }
+
+        foreach (var required in new[] { "out", "cash" })
         {
             if (!options.Any(o => o.Item1 == required))
             {
                 throw new ResearchUsageException($"search 옵션 --{required} 가 필요합니다 (colab search ... -- --data <시세 폴더> --out <결과 폴더> --cash <시작 금액> ...).");
             }
+        }
+
+        if (options.Any(o => o.Item1 == "gate-synthetic") && !options.Any(o => o.Item1 == "gate-long-daily"))
+        {
+            throw new ResearchUsageException("search 옵션 --gate-synthetic 는 --gate-long-daily 와 함께 써야 합니다.");
         }
 
         if (!options.Any(o => o.Item1 == "threads"))
@@ -106,9 +133,9 @@ public sealed class SearchInputs
     /// <summary>Checks that the local paths exist before anything is created on Colab.</summary>
     public void CheckLocalPaths()
     {
-        if (!Directory.Exists(Data) && !File.Exists(Data))
+        if (Data is { } data && !Directory.Exists(data) && !File.Exists(data))
         {
-            throw new ResearchUsageException($"시세 폴더나 묶음 파일 '{Data}'가 없습니다.");
+            throw new ResearchUsageException($"시세 폴더나 묶음 파일 '{data}'가 없습니다.");
         }
 
         foreach (var name in new[] { "risk-settings", "adjustments" })
@@ -119,14 +146,12 @@ public sealed class SearchInputs
             }
         }
 
-        if (Value("feed-history") is { } feeds && !Directory.Exists(feeds))
+        foreach (var name in new[] { "feed-history", "daily", "gate-long-daily", "gate-synthetic" })
         {
-            throw new ResearchUsageException($"--feed-history 폴더 '{feeds}'가 없습니다.");
-        }
-
-        if (Value("daily") is { } daily && !Directory.Exists(daily))
-        {
-            throw new ResearchUsageException($"--daily 폴더 '{daily}'가 없습니다.");
+            if (Value(name) is { } dir && !Directory.Exists(dir))
+            {
+                throw new ResearchUsageException($"--{name} 폴더 '{dir}'가 없습니다.");
+            }
         }
     }
 
@@ -145,6 +170,8 @@ public sealed class SearchInputs
                 "adjustments" => layout.InputDir + "/adjustments/" + Path.GetFileName(value),
                 "feed-history" => layout.InputDir + "/feeds",
                 "daily" => layout.InputDir + "/daily",
+                "gate-long-daily" => layout.InputDir + "/gate-long-daily",
+                "gate-synthetic" => layout.InputDir + "/gate-synthetic",
                 _ => value
             });
         }
@@ -178,40 +205,44 @@ public sealed class SearchInputs
     /// <summary>
     /// The files the runtime needs, each with its path in the runtime's input folder: <c>data/</c> (the selected day
     /// folders and the files at the top of the price folder, or the bundle file), <c>risk/</c>, <c>adjustments/</c>,
-    /// <c>feeds/</c>, <c>daily/</c>. Both ways of sending (one pack, or Drive) send exactly these.
+    /// <c>feeds/</c>, <c>daily/</c>, <c>gate-long-daily/</c> (only gate dates 2000–2009 and metadata, no <c>reports/</c>),
+    /// and <c>gate-synthetic/</c> (no <c>reports/</c>). Both ways of sending (one pack, or Drive) send exactly these.
     /// </summary>
     public InputSelection Select()
     {
         var entries = new List<(string Source, string Name)>();
         int days = 0;
         DateOnly? firstDay = null, lastDay = null;
-        if (File.Exists(Data))
+        if (Data is { } data)
         {
-            entries.Add((Data, "data/" + Path.GetFileName(Data)));
-        }
-        else
-        {
-            var byDate = new Dictionary<DateOnly, string>();
-            foreach (var directory in Directory.EnumerateDirectories(Data))
+            if (File.Exists(data))
             {
-                if (DateOnly.TryParseExact(Path.GetFileName(directory), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                entries.Add((data, "data/" + Path.GetFileName(data)));
+            }
+            else
+            {
+                var byDate = new Dictionary<DateOnly, string>();
+                foreach (var directory in Directory.EnumerateDirectories(data))
                 {
-                    byDate[date] = directory;
+                    if (DateOnly.TryParseExact(Path.GetFileName(directory), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                    {
+                        byDate[date] = directory;
+                    }
                 }
-            }
 
-            var selected = SelectDays(byDate.Keys.ToList(), From, To);
-            days = selected.Count;
-            firstDay = selected.Count > 0 ? selected[0] : null;
-            lastDay = selected.Count > 0 ? selected[^1] : null;
-            foreach (var file in Directory.EnumerateFiles(Data).Order(StringComparer.Ordinal))
-            {
-                entries.Add((file, "data/" + Path.GetFileName(file)));
-            }
+                var selected = SelectDays(byDate.Keys.ToList(), From, To);
+                days = selected.Count;
+                firstDay = selected.Count > 0 ? selected[0] : null;
+                lastDay = selected.Count > 0 ? selected[^1] : null;
+                foreach (var file in Directory.EnumerateFiles(data).Order(StringComparer.Ordinal))
+                {
+                    entries.Add((file, "data/" + Path.GetFileName(file)));
+                }
 
-            foreach (var date in selected)
-            {
-                AddTree(entries, byDate[date], "data/" + date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                foreach (var date in selected)
+                {
+                    AddTree(entries, byDate[date], "data/" + date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                }
             }
         }
 
@@ -233,6 +264,16 @@ public sealed class SearchInputs
         if (Value("daily") is { } daily)
         {
             AddTree(entries, daily, "daily");
+        }
+
+        if (Value("gate-long-daily") is { } gateLongDaily)
+        {
+            AddGateLongDaily(entries, gateLongDaily, "gate-long-daily");
+        }
+
+        if (Value("gate-synthetic") is { } gateSynthetic)
+        {
+            AddGateSynthetic(entries, gateSynthetic, "gate-synthetic");
         }
 
         return new InputSelection(entries, days, firstDay, lastDay);
@@ -278,6 +319,52 @@ public sealed class SearchInputs
         foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
         {
             var relative = Path.GetRelativePath(directory, file).Replace('\\', '/');
+            entries.Add((file, prefix + "/" + relative));
+        }
+    }
+
+    /// <summary>
+    /// Adds only what <see cref="LongHistoryGate"/> reads from a <c>long-daily build</c> folder:
+    /// metadata/factors/delistings and daily bars within <see cref="LongHistoryRules.GateFrom"/>..
+    /// <see cref="LongHistoryRules.GateTo"/> (2000–2009). Skips <c>reports/</c> (research-PC-only tables)
+    /// and 2010+ daily bars that the gate never reads.
+    /// </summary>
+    private static void AddGateLongDaily(List<(string, string)> entries, string directory, string prefix)
+    {
+        var dailyPrefix = LongDailyBuild.DailyFolder + "/";
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+        {
+            var relative = Path.GetRelativePath(directory, file).Replace('\\', '/');
+            if (relative.StartsWith("reports/", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (relative.StartsWith(dailyPrefix, StringComparison.Ordinal)
+                && DateOnly.TryParseExact(Path.GetFileNameWithoutExtension(relative), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date)
+                && (date < LongHistoryRules.GateFrom || date > LongHistoryRules.GateTo))
+            {
+                continue;
+            }
+
+            entries.Add((file, prefix + "/" + relative));
+        }
+    }
+
+    /// <summary>
+    /// Adds everything <see cref="SyntheticDelisted.Load"/> reads from a <c>long-daily synthetic</c> folder
+    /// (<c>synthetic.json</c>, <c>delisted.csv</c>, <c>synthetic-daily/*.csv</c>), skipping <c>reports/</c>.
+    /// </summary>
+    private static void AddGateSynthetic(List<(string, string)> entries, string directory, string prefix)
+    {
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
+        {
+            var relative = Path.GetRelativePath(directory, file).Replace('\\', '/');
+            if (relative.StartsWith("reports/", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             entries.Add((file, prefix + "/" + relative));
         }
     }

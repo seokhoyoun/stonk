@@ -295,6 +295,48 @@ public sealed class ColabSearchJobTests : IDisposable
         Assert.NotEqual(a, ColabSearchJob.JobId("abc", ["search", "--cash", "2"], "0.25.0"));
         Assert.NotEqual(a, ColabSearchJob.JobId("abc", ["search", "--cash", "1"], "0.25.1"));
     }
+
+    [Fact]
+    public async Task DailyBaseWithGate_RunsWithoutMinuteData_AndFetchesNestedGateReportsIntoLocalOutGate()
+    {
+        var dailyDir = Path.Combine(_root, "daily");
+        var gateDir = Path.Combine(_root, "long-daily");
+        Directory.CreateDirectory(dailyDir);
+        Directory.CreateDirectory(Path.Combine(gateDir, "daily"));
+        File.WriteAllText(Path.Combine(dailyDir, "search-daily.json"), "{}");
+        File.WriteAllText(Path.Combine(gateDir, "long-daily.json"), "{}");
+        File.WriteAllText(Path.Combine(gateDir, "daily", "2008-01-02.csv"), "bar");
+
+        var inputs = SearchInputs.Parse(
+        [
+            "--holding", "on", "--base", "daily",
+            "--daily", dailyDir,
+            "--gate-long-daily", gateDir,
+            "--out", Out, "--cash", "10000000"
+        ]);
+
+        _colab.PollsBeforeExit = 1;
+        _colab.BeforeExecute = step =>
+        {
+            if (step == "files")
+            {
+                var disk = _colab.Disks[_colab.Created.Single()];
+                disk.Files["/content/stonk/out/gate/gate-report.md"] = Encoding.UTF8.GetBytes("# gate report");
+                disk.Files["/content/stonk/out/gate/gate.json"] = Encoding.UTF8.GetBytes("{\"verdict\":\"해당 없음\"}");
+            }
+        };
+
+        var exit = await Job().RunAsync(inputs, Options, CancellationToken.None);
+
+        Assert.Equal(0, exit);
+        var args = _colab.StartedArgs!.Select(a => a!.GetValue<string>()).ToList();
+        Assert.DoesNotContain("--data", args);
+        Assert.Equal("/content/stonk/input/daily", args[args.IndexOf("--daily") + 1]);
+        Assert.Equal("/content/stonk/input/gate-long-daily", args[args.IndexOf("--gate-long-daily") + 1]);
+
+        Assert.Equal("# gate report", File.ReadAllText(Path.Combine(Out, "gate", "gate-report.md")));
+        Assert.Equal("{\"verdict\":\"해당 없음\"}", File.ReadAllText(Path.Combine(Out, "gate", "gate.json")));
+    }
 }
 
 internal static class FakeColabExtensions
