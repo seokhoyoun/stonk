@@ -118,7 +118,7 @@ stonk-research colab delete --all
 
 기본(`--inputs drive`)은 **구글 드라이브를 거친다** (#105, 대표 결정). 런타임 주소로 직접 올리는 길은 호출마다 붙는 지연이 커서(1KB 받기에 25초, 9.7MB 올리기에 63초) 느리다. 런타임은 `drive.mount()`를 쓰지 않는다 (API로 만든 런타임에는 승인 창이 없다). **Drive API로 필요한 파일만 직접 받는다.**
 
-**무엇을 보내는가**는 예전과 같다: `--from`~`--to` 안의 거래일과 `--from` 바로 앞 거래일 하나(탐색이 전날 종가에 읽는다). `--from`/`--to`가 없으면 시세 폴더의 모든 날. 시세 폴더 맨 위의 파일들과 `--risk-settings`, `--adjustments`, `--feed-history` 폴더, `--daily` 폴더도 함께(일봉 폴더는 통째로 `input/daily/`로, 시세 폴더 밖이라 서버 묶음에서는 오지 않고 연구용 PC의 조각으로 가며 바뀐 조각만 올라간다). `--daily`를 주지 않으면 예전과 같다. 연구용 PC와 **똑같은 파일**이라 체크포인트를 PC와 Colab이 서로 이어 쓸 수 있다 (`sync`가 더한 `extra/` 묶음과 data.go.kr 종가까지 이미 들어 있다).
+**무엇을 보내는가**는 예전과 같다: `--from`~`--to` 안의 거래일과 `--from` 바로 앞 거래일 하나(탐색이 전날 종가에 읽는다). `--from`/`--to`가 없으면 시세 폴더의 모든 날. `--base daily`에서는 `--data`(분봉 폴더)가 선택이다(없으면 `--daily`만으로 일봉 단독 탐색, 함께 주면 분봉 덧붙이기까지). 시세 폴더 맨 위의 파일들과 `--risk-settings`, `--adjustments`, `--feed-history` 폴더, `--daily` 폴더도 함께(일봉 폴더는 통째로 `input/daily/`로, 시세 폴더 밖이라 서버 묶음에서는 오지 않고 연구용 PC의 조각으로 가며 바뀐 조각만 올라간다). `--gate-long-daily`는 관문이 읽는 2000~2009년 일봉과 메타·계수·상장폐지 목록만(`reports/`와 2010년 뒤 일봉 제외) `input/gate-long-daily/`로, `--gate-synthetic`은 `reports/`를 뺀 파일만 `input/gate-synthetic/`로 보낸다(드라이브 경유 시 달별 조각으로 한 번 올려 두고 재사용한다). `--daily`·관문 옵션을 주지 않으면 예전과 같다. 연구용 PC와 **똑같은 파일**이라 체크포인트를 PC와 Colab이 서로 이어 쓸 수 있다 (`sync`가 더한 `extra/` 묶음과 data.go.kr 종가까지 이미 들어 있다).
 
 **어디서 오는가**:
 
@@ -151,7 +151,7 @@ stonk-research colab delete --all
 
 ## 결과 회수
 
-탐색이 끝나면 런타임에서 SHA-256을 함께 받아 확인하며 `--out`으로 파일을 받는다: `search-report.txt`, `search-ranking.json`, `recipe.json`, `daily.csv`, `search-checkpoint.json`, `search-ledger.json`, 그리고 탐색의 전체 출력 `colab-search.log`. 명령의 끝 코드는 탐색의 끝 코드와 같다 (0 성공, `no-trade`여도 0. 1 실패, 2 사용법 오류). `recipe.json`을 서버로 보내는 법은 [recipes.md](recipes.md#연구용-pc-레시피-올리기).
+탐색이 끝나면 런타임에서 SHA-256을 함께 받아 확인하며 `--out`으로 파일을 받는다: `search-report.txt`, `search-ranking.json`, `recipe.json`, `daily.csv`, `search-checkpoint.json`, `search-ledger.json`, 관문 실행 시 `gate/gate-report.md`·`gate/gate.json`, 그리고 탐색의 전체 출력 `colab-search.log`. 명령의 끝 코드는 탐색의 끝 코드와 같다 (0 성공, `no-trade`여도 0. 1 실패, 2 사용법 오류). `recipe.json`을 서버로 보내는 법은 [recipes.md](recipes.md#연구용-pc-레시피-올리기).
 
 ## 기록 (보고에 쓰는 줄)
 
