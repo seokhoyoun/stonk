@@ -30,7 +30,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
     public const string Producer = "stonk-pit";
 
     /// <summary>Raise when what the build makes from the same inputs changes; it goes into every feed's sourceDocId.</summary>
-    public const int ToolVersion = 3;
+    public const int ToolVersion = 4;
 
     public const string ReportPath = "reports/mf-history-build.md";
 
@@ -702,15 +702,15 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         };
     }
 
-    /// <summary>The last fiscal year whose four quarters may stand on an annual report alone (no quarterly statements before 2015).</summary>
-    public const int LastAnnualOnlyFiscalYear = 2014;
+    /// <summary>The last fiscal year whose four quarters may stand on an annual report alone (OpenDART fnlttSinglAcntAll starts at FY2015 annual reports, with no FY2015 Q1–Q3).</summary>
+    public const int LastAnnualOnlyFiscalYear = 2015;
 
     /// <summary>
     /// The annual report whose one-year amounts stand as the TTM when the four quarters ending at the latest are short
-    /// only by quarters of fiscal years up to <see cref="LastAnnualOnlyFiscalYear"/> (2010–2014 have annual reports
-    /// only, and 2015's first three quarters lack the 2014 quarters before them): the latest known annual report of
+    /// only by quarters of fiscal years up to <see cref="LastAnnualOnlyFiscalYear"/> (2009–2015 have annual reports
+    /// only, and 2016's first three quarters lack the 2015 quarters before them): the latest known annual report of
     /// such a fiscal year, of the latest's consolidated/separate kind, ending inside those four quarters, from its own
-    /// filing date. Null otherwise, so nothing from fiscal 2016 on changes.
+    /// filing date. Null otherwise, so nothing from fiscal 2016's own quarters onward changes.
     /// </summary>
     public static DartFilings.FilingPeriod? AnnualTtmFor(
         IReadOnlyList<DartFilings.FilingPeriod> known,
@@ -1058,7 +1058,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
         md.AppendLine();
         var annualTtm = outcomes.Where(o => o.AnnualTtm is not null).OrderBy(o => o.Company.Stock.Code, StringComparer.Ordinal).ToList();
-        md.AppendLine("## 연간 영업이익을 TTM으로 쓴 회사 (2014 사업연도까지)");
+        md.AppendLine(inv, $"## 연간 영업이익을 TTM으로 쓴 회사 ({LastAnnualOnlyFiscalYear} 사업연도까지)");
         md.AppendLine();
         if (annualTtm.Count == 0)
         {
@@ -1066,7 +1066,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
         }
         else
         {
-            md.AppendLine(inv, $"{annualTtm.Count:N0}개. 2010~2014 사업연도는 사업보고서만 받으므로(분기·반기 없음), 4분기 가운데 빈 분기가 모두 2014 사업연도까지의 것이면 그날 알려진 가장 새 사업보고서의 1년 영업이익을 TTM으로 씁니다.");
+            md.AppendLine(inv, $"{annualTtm.Count:N0}개. 2009~{LastAnnualOnlyFiscalYear} 사업연도는 사업보고서만 있으므로(2009~2014는 분기·반기 미수집, 2015는 OpenDART API가 사업보고서부터만 제공), 4분기 가운데 빈 분기가 모두 {LastAnnualOnlyFiscalYear} 사업연도까지의 것이면 그날 알려진 가장 새 사업보고서의 1년 영업이익을 TTM으로 씁니다.");
             md.AppendLine();
             md.AppendLine("| 종목코드 | 이름 | 기준 분기 | TTM의 사업보고서 | 접수일 | 읽은 곳 |");
             md.AppendLine("| --- | --- | --- | --- | --- | --- |");

@@ -331,7 +331,7 @@ public sealed class MfHistoryBuildTests : IDisposable
         Assert.Equal("selffund-4196-classic-magic-formula", feed.GetProperty("methodology").GetString());
         Assert.Equal("2025-11-17", feed.GetProperty("asOfDate").GetString());
         Assert.Equal("2025-11-17T23:59:00+09:00", feed.GetProperty("generatedAt").GetString());
-        Assert.Equal("stonk-mf-history-20251117-build3-dart-accounts-1", feed.GetProperty("sourceDocId").GetString());
+        Assert.Equal("stonk-mf-history-20251117-build4-dart-accounts-1", feed.GetProperty("sourceDocId").GetString());
 
         // --feed-history: the same loader as the worker; on Tuesday the Monday feed, not Tuesday's own.
         var watchlist = await DatedFeedWatchlist.LoadAsync(Path.Combine(Folder, "feeds"), 30, null, MarketTimeZone.Seoul, new TimeOnly(9, 0), Ct);

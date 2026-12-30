@@ -1153,38 +1153,47 @@ public sealed class MfHistoryDartOldTests : IDisposable
     private static List<QuarterValue> Series(params (int Year, int Month)[] quarters) => quarters.Select(q => new QuarterValue(new QuarterEnd(q.Year, q.Month), 10m)).ToList();
 
     [Fact]
-    public void AnnualTtm_ForAnAnnualOnlyYear_AndForThe2015QuartersBeforeThe2015AnnualReport()
+    public void AnnualTtm_ForAnAnnualOnlyYear_AndForThe2016QuartersBeforeThe2016AnnualReport()
     {
         var annual2013 = Period(2013, 12, "11011", 300, "2014-03-31");
         var annual2014 = Period(2014, 12, "11011", 400, "2015-03-31");
-        var q1 = Period(2015, 3, "11013", 110, "2015-05-15");
-        var q3 = Period(2015, 9, "11014", 130, "2015-11-14");
+        var annual2015 = Period(2015, 12, "11011", 500, "2016-03-30");
+        var q1_2015 = Period(2015, 3, "11013", 110, "2015-05-15");
+        var q3_2015 = Period(2015, 9, "11014", 130, "2015-11-14");
+        var q1_2016 = Period(2016, 3, "11013", 120, "2016-05-16");
+        var q3_2016 = Period(2016, 9, "11014", 140, "2016-11-14");
 
-        // The latest is the 2014 annual report itself: no quarters at all.
+        // The latest is the 2014 or 2015 annual report itself: no quarters at all.
         Assert.Same(annual2014, HistoryBuild.AnnualTtmFor([annual2013, annual2014], annual2014, new QuarterEnd(2014, 12), [], 12));
+        Assert.Same(annual2015, HistoryBuild.AnnualTtmFor([annual2014, annual2015], annual2015, new QuarterEnd(2015, 12), [], 12));
 
         // 2015 Q1 and Q3: the 2014 quarters are missing; the 2014 annual report stands.
-        Assert.Same(annual2014, HistoryBuild.AnnualTtmFor([annual2014, q1], q1, new QuarterEnd(2015, 3), Series((2015, 3)), 12));
-        Assert.Same(annual2014, HistoryBuild.AnnualTtmFor([annual2014, q1, q3], q3, new QuarterEnd(2015, 9), Series((2015, 3), (2015, 6), (2015, 9)), 12));
+        Assert.Same(annual2014, HistoryBuild.AnnualTtmFor([annual2014, q1_2015], q1_2015, new QuarterEnd(2015, 3), Series((2015, 3)), 12));
+        Assert.Same(annual2014, HistoryBuild.AnnualTtmFor([annual2014, q1_2015, q3_2015], q3_2015, new QuarterEnd(2015, 9), Series((2015, 3), (2015, 6), (2015, 9)), 12));
+
+        // 2016 Q1 and Q3: OpenDART has no FY2015 Q1–Q3, so the 2015 annual report stands.
+        Assert.Same(annual2015, HistoryBuild.AnnualTtmFor([annual2014, annual2015, q1_2016], q1_2016, new QuarterEnd(2016, 3), Series((2016, 3)), 12));
+        Assert.Same(annual2015, HistoryBuild.AnnualTtmFor([annual2015, q1_2016, q3_2016], q3_2016, new QuarterEnd(2016, 9), Series((2016, 3), (2016, 6), (2016, 9)), 12));
 
         // Not of the latest's kind, or ending before the four quarters: none.
-        Assert.Null(HistoryBuild.AnnualTtmFor([Period(2014, 12, "11011", 400, "2015-03-31", "OFS"), q1], q1, new QuarterEnd(2015, 3), Series((2015, 3)), 12));
-        Assert.Null(HistoryBuild.AnnualTtmFor([annual2013, q3], q3, new QuarterEnd(2015, 9), Series((2015, 3), (2015, 6), (2015, 9)), 12));
+        Assert.Null(HistoryBuild.AnnualTtmFor([Period(2014, 12, "11011", 400, "2015-03-31", "OFS"), q1_2015], q1_2015, new QuarterEnd(2015, 3), Series((2015, 3)), 12));
+        Assert.Null(HistoryBuild.AnnualTtmFor([annual2013, q3_2015], q3_2015, new QuarterEnd(2015, 9), Series((2015, 3), (2015, 6), (2015, 9)), 12));
+        Assert.Null(HistoryBuild.AnnualTtmFor([annual2014, q3_2016], q3_2016, new QuarterEnd(2016, 9), Series((2016, 3), (2016, 6), (2016, 9)), 12));
     }
 
     [Fact]
-    public void AnnualTtm_NeverFromFiscal2015On_SoBuildFrom2016IsAsBefore()
+    public void AnnualTtm_NeverFromFiscal2016On_SoBuildFrom2017IsAsBefore()
     {
-        var annual2014 = Period(2014, 12, "11011", 400, "2015-03-31");
         var annual2015 = Period(2015, 12, "11011", 500, "2016-03-30");
+        var annual2016 = Period(2016, 12, "11011", 600, "2017-03-30");
 
-        // A 2015 quarter missing (fiscal 2015): no annual TTM, the company is left out as before.
-        var q1 = Period(2016, 3, "11013", 120, "2016-05-16");
-        Assert.Null(HistoryBuild.AnnualTtmFor([annual2014, annual2015, q1], q1, new QuarterEnd(2016, 3), Series((2016, 3)), 12));
-        Assert.Null(HistoryBuild.AnnualTtmFor([annual2015], annual2015, new QuarterEnd(2015, 12), Series((2015, 3), (2015, 6), (2015, 9)), 12));
+        // A 2016 quarter missing (fiscal 2016): no annual TTM, the company is left out as before.
+        var q1_2017 = Period(2017, 3, "11013", 150, "2017-05-15");
+        Assert.Null(HistoryBuild.AnnualTtmFor([annual2015, annual2016, q1_2017], q1_2017, new QuarterEnd(2017, 3), Series((2017, 3)), 12));
+        Assert.Null(HistoryBuild.AnnualTtmFor([annual2016], annual2016, new QuarterEnd(2016, 12), Series((2016, 3), (2016, 6), (2016, 9)), 12));
 
         // Four quarters there: nothing to fill.
-        Assert.Null(HistoryBuild.AnnualTtmFor([annual2014], annual2014, new QuarterEnd(2014, 12), Series((2014, 3), (2014, 6), (2014, 9), (2014, 12)), 12));
+        Assert.Null(HistoryBuild.AnnualTtmFor([annual2015], annual2015, new QuarterEnd(2015, 12), Series((2015, 3), (2015, 6), (2015, 9), (2015, 12)), 12));
 
         // A March year-end: the fiscal year ending 2015.03 is fiscal 2015.
         Assert.Equal(2015, HistoryBuild.FiscalYearOf(new QuarterEnd(2014, 6), 3));
