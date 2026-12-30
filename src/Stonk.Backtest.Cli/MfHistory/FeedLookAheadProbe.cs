@@ -218,7 +218,7 @@ public static class FeedLookAheadProbe
                 continue;
             }
 
-            result.Add(Known(p.QuarterKnownFrom)
+            result.Add((p.Quarter is null && p.QuarterKnownFrom is null) || Known(p.QuarterKnownFrom)
                 ? p with { Reports = reports }
                 : p with
                 {

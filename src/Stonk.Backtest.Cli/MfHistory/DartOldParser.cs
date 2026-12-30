@@ -277,41 +277,47 @@ public static partial class DartOldParser
             var lines = new List<Line>();
             string? statementCurrency = null;
 
+            (decimal? Amount, decimal? Cumulative) ReadFact(string concept, string statement, ref string? currency)
+            {
+                decimal? amount = null;
+                decimal? cumulative = null;
+                if (facts.TryGetValue(concept, out var byContext))
+                {
+                    foreach (var (contextRef, fact) in byContext)
+                    {
+                        if (!contexts.TryGetValue(contextRef, out var c) || KindOfContext(c) != fs)
+                        {
+                            continue;
+                        }
+
+                        if (amount is null && Current(c, statement))
+                        {
+                            amount = fact.Value;
+                            currency ??= fact.Currency;
+                        }
+
+                        if (statement != "BS" && cumulative is null && Cumulative(c))
+                        {
+                            cumulative = fact.Value;
+                            currency ??= fact.Currency;
+                        }
+                    }
+                }
+
+                if (statement != "BS" && reprtCode == "11013" && amount is not null)
+                {
+                    cumulative = amount;
+                }
+
+                return (amount, cumulative);
+            }
+
             List<Line> ReadRole(List<string> concepts, string statement, ref string? currency)
             {
                 var roleLines = new List<Line>(concepts.Count);
                 foreach (var concept in concepts)
                 {
-                    decimal? amount = null;
-                    decimal? cumulative = null;
-                    if (facts.TryGetValue(concept, out var byContext))
-                    {
-                        foreach (var (contextRef, fact) in byContext)
-                        {
-                            if (!contexts.TryGetValue(contextRef, out var c) || KindOfContext(c) != fs)
-                            {
-                                continue;
-                            }
-
-                            if (amount is null && Current(c, statement))
-                            {
-                                amount = fact.Value;
-                                currency ??= fact.Currency;
-                            }
-
-                            if (statement != "BS" && cumulative is null && Cumulative(c))
-                            {
-                                cumulative = fact.Value;
-                                currency ??= fact.Currency;
-                            }
-                        }
-                    }
-
-                    if (statement != "BS" && reprtCode == "11013" && amount is not null)
-                    {
-                        cumulative = amount;
-                    }
-
+                    var (amount, cumulative) = ReadFact(concept, statement, ref currency);
                     var (family, local) = SplitKey(concept);
                     roleLines.Add(new Line(
                         statement,
@@ -355,6 +361,81 @@ public static partial class DartOldParser
                 lines.AddRange(chosen!);
             }
 
+            // OpenDART's fnlttXbrl.xml ZIP bundles only the company's extension presentation linkbase (entity_*_pre.xml),
+            // not the base DART/IFRS taxonomy presentation linkbases. Unextended standard leaf concepts — notably
+            // dart_OperatingIncomeLoss (영업이익) and unextended standard BS leaves — are present in the instance's
+            // facts but absent from entity_*_pre.xml. Supplement them from facts without duplicating or reordering
+            // lines already present in the presentation linkbase.
+            var hasOperatingIncome = lines.Any(l =>
+                l.Statement is "IS" or "CIS"
+                && l.Amount is not null
+                && string.Equals(l.AccountId, OperatingIncomeConcept, StringComparison.Ordinal));
+            if (!hasOperatingIncome)
+            {
+                var (amount, cumulative) = ReadFact(OperatingIncomeConcept, "IS", ref statementCurrency);
+                if (amount is not null || cumulative is not null)
+                {
+                    var targetStatement = lines.Any(l => l.Statement == "IS" && l.Amount is not null)
+                        ? "IS"
+                        : lines.Any(l => l.Statement == "CIS" && l.Amount is not null)
+                            ? "CIS"
+                            : "IS";
+                    lines.Add(new Line(
+                        targetStatement,
+                        OperatingIncomeConcept,
+                        labels.GetValueOrDefault(OperatingIncomeConcept) ?? "영업이익",
+                        amount,
+                        cumulative));
+                }
+            }
+
+            var presentBs = lines
+                .Where(l => l.Statement == "BS" && l.Amount is not null)
+                .Select(l => l.AccountId)
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var (concept, fallbackLabel) in StandardBsTopConcepts)
+            {
+                if (presentBs.Contains(concept))
+                {
+                    continue;
+                }
+
+                var (amount, _) = ReadFact(concept, "BS", ref statementCurrency);
+                if (amount is not null)
+                {
+                    lines.Add(new Line("BS", concept, labels.GetValueOrDefault(concept) ?? fallbackLabel, amount));
+                    presentBs.Add(concept);
+                }
+            }
+
+            foreach (var (headId, headLabel, sectionConcepts) in StandardBsSectionConcepts)
+            {
+                List<Line>? missing = null;
+                foreach (var concept in sectionConcepts)
+                {
+                    if (presentBs.Contains(concept))
+                    {
+                        continue;
+                    }
+
+                    var (amount, _) = ReadFact(concept, "BS", ref statementCurrency);
+                    if (amount is not null)
+                    {
+                        missing ??= [];
+                        var (_, local) = SplitKey(concept);
+                        missing.Add(new Line("BS", concept, labels.GetValueOrDefault(concept) ?? local, amount));
+                        presentBs.Add(concept);
+                    }
+                }
+
+                if (missing is { Count: > 0 })
+                {
+                    lines.Add(new Line("BS", headId, headLabel, null));
+                    lines.AddRange(missing);
+                    lines.Add(new Line("BS", "ifrs-full_Assets", "자산총계", null));
+                }
+            }
+
             return new Statements(fs, lines, statementCurrency ?? "KRW");
         }
 
@@ -362,6 +443,98 @@ public static partial class DartOldParser
         var separate = Build("OFS");
         return Choose(consolidated, separate, null);
     }
+
+    private const string OperatingIncomeConcept = "dart_OperatingIncomeLoss";
+
+    private static readonly (string Concept, string FallbackLabel)[] StandardBsTopConcepts =
+    [
+        ("ifrs-full_CurrentAssets", "유동자산"),
+        ("ifrs-full_CurrentLiabilities", "유동부채"),
+        ("ifrs-full_NoncontrollingInterests", "비지배지분")
+    ];
+
+    private static readonly (string HeadId, string HeadLabel, string[] Concepts)[] StandardBsSectionConcepts =
+    [
+        ("ifrs-full_CurrentAssets", "유동자산",
+        [
+            "ifrs-full_CashAndCashEquivalents",
+            "dart_ShortTermDepositsNotClassifiedAsCashEquivalents",
+            "ifrs-full_ShorttermDepositsNotClassifiedAsCashEquivalents",
+            "ifrs-full_CurrentInvestments",
+            "ifrs-full_OtherCurrentFinancialAssets",
+            "dart_ShortTermLoans",
+            "dart_CurrentDerivativeAsset",
+            "ifrs-full_CurrentDerivativeFinancialAssets",
+            "ifrs-full_CurrentFinanceLeaseReceivables",
+            "ifrs-full_CurrentFinancialAssetsAtFairValueThroughProfitOrLoss",
+            "ifrs-full_CurrentFinancialAssetsMeasuredAtFairValueThroughOtherComprehensiveIncome",
+            "ifrs-full_CurrentFinancialAssetsAtAmortisedCost",
+            "ifrs-full_NoncurrentAssetsOrDisposalGroupsClassifiedAsHeldForSaleOrAsHeldForDistributionToOwners",
+            "ifrs-full_NoncurrentAssetsOrDisposalGroupsClassifiedAsHeldForSale"
+        ]),
+        ("ifrs-full_NoncurrentAssets", "비유동자산",
+        [
+            "ifrs-full_PropertyPlantAndEquipment",
+            "ifrs-full_PropertyPlantAndEquipmentIncludingRightofuseAssets",
+            "ifrs-full_NoncurrentReceivables",
+            "ifrs-full_TradeAndOtherNoncurrentReceivables",
+            "dart_LongTermTradeAndOtherNonCurrentReceivables",
+            "dart_OtherNonCurrentAssets",
+            "ifrs-full_OtherNoncurrentAssets",
+            "ifrs-full_OtherNoncurrentNonfinancialAssets",
+            "ifrs-full_RightofuseAssets",
+            "ifrs-full_NoncurrentRecognisedAssetsDefinedBenefitPlan",
+            "ifrs-full_RecognisedAssetsDefinedBenefitPlan",
+            "dart_InvestedAssetForPostemploymentBenefit",
+            "ifrs-full_NoncurrentFinanceLeaseReceivables"
+        ]),
+        ("ifrs-full_CurrentLiabilities", "유동부채",
+        [
+            "ifrs-full_ShorttermBorrowings",
+            "ifrs-full_ShortTermBorrowings",
+            "ifrs-full_CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings",
+            "ifrs-full_CurrentLoansReceivedAndCurrentPortionOfNoncurrentLoansReceived",
+            "ifrs-full_CurrentPortionOfLongtermBorrowings",
+            "ifrs-full_CurrentBondsIssuedAndCurrentPortionOfNoncurrentBondsIssued",
+            "ifrs-full_CurrentPortionOfNoncurrentBondsIssued",
+            "dart_CurrentPortionOfConvertibleBonds",
+            "ifrs-full_CurrentFinancialLiabilitiesAtFairValueThroughProfitOrLoss",
+            "ifrs-full_CurrentFinancialLiabilitiesAtAmortisedCost",
+            "ifrs-full_CurrentLeaseLiabilities",
+            "dart_CurrentDerivativeLiabilities",
+            "ifrs-full_CurrentDerivativeFinancialLiabilities",
+            "ifrs-full_OtherCurrentFinancialLiabilities",
+            "ifrs-full_LiabilitiesIncludedInDisposalGroupsClassifiedAsHeldForSale"
+        ]),
+        ("ifrs-full_NoncurrentLiabilities", "비유동부채",
+        [
+            "dart_BondsIssued",
+            "ifrs-full_NoncurrentPortionOfNoncurrentBondsIssued",
+            "dart_ConvertibleBonds",
+            "dart_BondsWithWarrant",
+            "dart_ExchangeableBonds",
+            "ifrs-full_LongtermBorrowings",
+            "dart_LongTermBorrowingsGross",
+            "ifrs-full_NoncurrentFinancialLiabilitiesAtFairValueThroughProfitOrLoss",
+            "ifrs-full_NoncurrentFinancialLiabilitiesAtAmortisedCost",
+            "ifrs-full_NoncurrentLeaseLiabilities",
+            "dart_NonCurrentDerivativeLiabilities",
+            "ifrs-full_NoncurrentDerivativeFinancialLiabilities",
+            "ifrs-full_OtherNoncurrentFinancialLiabilities",
+            "ifrs-full_NoncurrentPayables",
+            "ifrs-full_TradeAndOtherNoncurrentPayables",
+            "dart_LongTermTradeAndOtherNonCurrentPayables",
+            "ifrs-full_NoncurrentProvisionsForEmployeeBenefits",
+            "dart_PostemploymentBenefitObligations",
+            "ifrs-full_NoncurrentProvisions",
+            "ifrs-full_OtherLongtermProvisions",
+            "ifrs-full_CurrentTaxLiabilitiesNoncurrent",
+            "ifrs-full_NoncurrentContractLiabilities",
+            "ifrs-full_OtherNoncurrentLiabilities",
+            "dart_OtherNonCurrentLiabilities",
+            "ifrs-full_OtherNoncurrentNonfinancialLiabilities"
+        ])
+    ];
 
     private static Reading Choose(Statements? consolidated, Statements? separate, long? shares, string? sharesProblem = null, string? sharesHint = null)
     {
@@ -414,7 +587,8 @@ public static partial class DartOldParser
         }
 
         return prefix.Equals("dart", StringComparison.OrdinalIgnoreCase)
-            || (prefix.Length == 0 && namespaceUri.Contains("dart.fss.or.kr", StringComparison.OrdinalIgnoreCase) && !namespaceUri.Contains("entity", StringComparison.OrdinalIgnoreCase))
+            || prefix.StartsWith("dart-", StringComparison.OrdinalIgnoreCase)
+            || (namespaceUri.Contains("dart.fss.or.kr", StringComparison.OrdinalIgnoreCase) && !namespaceUri.Contains("entity", StringComparison.OrdinalIgnoreCase))
             ? "dart"
             : "entity";
     }
