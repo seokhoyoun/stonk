@@ -883,7 +883,7 @@ public sealed class HistoryBuild(MfHistoryStore store, int filingLagDays, TextWr
 
         if (latest.QuarterKnownFrom is { } from && !PointInTime.InFeedOf(from, day, filingLagDays))
         {
-            return $"{latest.End:yyyy.MM} 4분기는 {from:yyyy-MM-dd} 접수분이 있어야 함";
+            return $"{latest.End:yyyy.MM} 4분기에 쓸 3분기 누적 영업이익이 아직 없음";
         }
 
         if (quarters.Any(q => q.FsDiv != latest.FsDiv))

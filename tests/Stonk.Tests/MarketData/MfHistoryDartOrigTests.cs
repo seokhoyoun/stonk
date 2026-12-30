@@ -554,6 +554,178 @@ public sealed class MfHistoryDartOrigTests : IDisposable
         }
     }
 
+    [Fact]
+    public void ReadXbrl_RecoversUnextendedStandardFactsFromInstance_WhenOmittedFromExtensionPresentationLinkbase()
+    {
+        // Mirrors real OpenDART fnlttXbrl.xml ZIPs: entity_pre.xml only holds company extensions (Revenue, CostOfSales,
+        // CurrentAssets, CurrentLiabilities) and omits unextended base-taxonomy leaves (dart:OperatingIncomeLoss,
+        // CashAndCashEquivalents, PropertyPlantAndEquipment, LongtermBorrowings, NoncontrollingInterests).
+        var pre = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <link:linkbase xmlns:link="http://www.xbrl.org/2003/linkbase" xmlns:xlink="http://www.w3.org/1999/xlink">
+              <link:presentationLink xlink:type="extended" xlink:role="http://dart.fss.or.kr/role/ifrs/dart_2018-11-30_role-D210000">
+                <link:loc xlink:type="locator" xlink:href="x.xsd#ifrs-full_AssetsAbstract" xlink:label="root"/>
+                <link:loc xlink:type="locator" xlink:href="x.xsd#ifrs-full_CurrentAssets" xlink:label="ca"/>
+                <link:loc xlink:type="locator" xlink:href="x.xsd#ifrs-full_CurrentLiabilities" xlink:label="cl"/>
+                <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="ca" order="1"/>
+                <link:presentationArc xlink:type="arc" xlink:from="root" xlink:to="cl" order="2"/>
+              </link:presentationLink>
+              <link:presentationLink xlink:type="extended" xlink:role="http://dart.fss.or.kr/role/ifrs/dart_2018-11-30_role-D310000">
+                <link:loc xlink:type="locator" xlink:href="x.xsd#ifrs-full_IncomeStatementAbstract" xlink:label="iroot"/>
+                <link:loc xlink:type="locator" xlink:href="x.xsd#ifrs-full_Revenue" xlink:label="rev"/>
+                <link:loc xlink:type="locator" xlink:href="x.xsd#ifrs-full_CostOfSales" xlink:label="cos"/>
+                <link:presentationArc xlink:type="arc" xlink:from="iroot" xlink:to="rev" order="1"/>
+                <link:presentationArc xlink:type="arc" xlink:from="iroot" xlink:to="cos" order="2"/>
+              </link:presentationLink>
+            </link:linkbase>
+            """;
+
+        var instance = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"
+                        xmlns:iso4217="http://www.xbrl.org/2003/iso4217"
+                        xmlns:ifrs-full="http://xbrl.ifrs.org/taxonomy/2018-03-16/ifrs-full"
+                        xmlns:dart-core="http://dart.fss.or.kr/xbrl/dgt/2018-11-30/dart-core">
+              <xbrli:unit id="KRW"><xbrli:measure>iso4217:KRW</xbrli:measure></xbrli:unit>
+              <xbrli:context id="C_INST">
+                <xbrli:entity><xbrli:identifier scheme="http://dart.fss.or.kr">00000020</xbrli:identifier></xbrli:entity>
+                <xbrli:period><xbrli:instant>2018-09-30</xbrli:instant></xbrli:period>
+              </xbrli:context>
+              <xbrli:context id="C_3M">
+                <xbrli:entity><xbrli:identifier scheme="http://dart.fss.or.kr">00000020</xbrli:identifier></xbrli:entity>
+                <xbrli:period><xbrli:startDate>2018-07-01</xbrli:startDate><xbrli:endDate>2018-09-30</xbrli:endDate></xbrli:period>
+              </xbrli:context>
+              <xbrli:context id="C_9M">
+                <xbrli:entity><xbrli:identifier scheme="http://dart.fss.or.kr">00000020</xbrli:identifier></xbrli:entity>
+                <xbrli:period><xbrli:startDate>2018-01-01</xbrli:startDate><xbrli:endDate>2018-09-30</xbrli:endDate></xbrli:period>
+              </xbrli:context>
+              <ifrs-full:CurrentAssets contextRef="C_INST" unitRef="KRW">2000000000000</ifrs-full:CurrentAssets>
+              <ifrs-full:CurrentLiabilities contextRef="C_INST" unitRef="KRW">800000000000</ifrs-full:CurrentLiabilities>
+              <ifrs-full:CashAndCashEquivalents contextRef="C_INST" unitRef="KRW">300000000000</ifrs-full:CashAndCashEquivalents>
+              <ifrs-full:PropertyPlantAndEquipment contextRef="C_INST" unitRef="KRW">1500000000000</ifrs-full:PropertyPlantAndEquipment>
+              <ifrs-full:LongtermBorrowings contextRef="C_INST" unitRef="KRW">400000000000</ifrs-full:LongtermBorrowings>
+              <ifrs-full:NoncontrollingInterests contextRef="C_INST" unitRef="KRW">50000000000</ifrs-full:NoncontrollingInterests>
+              <ifrs-full:Revenue contextRef="C_3M" unitRef="KRW">900000000000</ifrs-full:Revenue>
+              <ifrs-full:CostOfSales contextRef="C_3M" unitRef="KRW">600000000000</ifrs-full:CostOfSales>
+              <dart-core:OperatingIncomeLoss contextRef="C_3M" unitRef="KRW">120000000000</dart-core:OperatingIncomeLoss>
+              <dart-core:OperatingIncomeLoss contextRef="C_9M" unitRef="KRW">350000000000</dart-core:OperatingIncomeLoss>
+            </xbrli:xbrl>
+            """;
+
+        var zip = Zip(("entity_pre.xml", Encoding.UTF8.GetBytes(pre)), ("entity.xbrl", Encoding.UTF8.GetBytes(instance)));
+        var reading = DartOldParser.ReadXbrl(zip, new DateOnly(2018, 9, 30), "11014");
+
+        Assert.NotNull(reading.Chosen);
+        Assert.Equal("CFS", reading.Chosen!.FsDiv);
+
+        var answer = DartOldParser.ToAnswer(Corp, "20181114000001", 2018, DartOriginalReports.SourceOrigXbrl, reading.Chosen, null, null, "11014");
+        var tableReading = AccountTable.BuiltIn().Read(DartLine.Parse(answer), deriveOperatingIncome: false);
+
+        Assert.False(tableReading.IncomeOutOfOrder);
+        Assert.True(tableReading.BalanceSheetSplit);
+        Assert.Equal(120_000_000_000m, tableReading.Amounts["OperatingIncome"]);
+        Assert.Equal(350_000_000_000m, tableReading.Cumulative["OperatingIncome"]);
+        Assert.Equal(2_000_000_000_000m, tableReading.Amounts["CurrentAssets"]);
+        Assert.Equal(800_000_000_000m, tableReading.Amounts["CurrentLiabilities"]);
+        Assert.Equal(300_000_000_000m, tableReading.Amounts["CashAndEquivalents"]);
+        Assert.Equal(1_500_000_000_000m, tableReading.Amounts["PropertyPlantAndEquipment"]);
+        Assert.Equal(400_000_000_000m, tableReading.Amounts["LongTermBorrowings"]);
+        Assert.Equal(50_000_000_000m, tableReading.Amounts["NonControllingInterest"]);
+    }
+
+    [Fact]
+    public async Task IncompleteOrigXbrl_MissingOperatingIncome_FallsBackToP3WithoutPoisoningPeriod()
+    {
+        SeedCompany(
+        [
+            ("20180515000001", "분기보고서 (2018.03)", "20180515"),
+            ("20180814000001", "반기보고서 (2018.06)", "20180814"),
+            ("20181114000001", "분기보고서 (2018.09)", "20181114"),
+            ("20190329000001", "사업보고서 (2018.12)", "20190329"),
+            ("20190515000001", "분기보고서 (2019.03)", "20190515"),
+            ("20200601000001", "[기재정정]분기보고서 (2019.03)", "20200601")
+        ]);
+        WriteFsAnswer(Corp, 2018, "11013", "20180515000001", 100_000_000_000, 100_000_000_000);
+        WriteFsAnswer(Corp, 2018, "11012", "20180814000001", 110_000_000_000, 210_000_000_000);
+        WriteFsAnswer(Corp, 2018, "11014", "20181114000001", 120_000_000_000, 330_000_000_000);
+        WriteFsAnswer(Corp, 2018, "11011", "20190329000001", 460_000_000_000);
+        WriteFsAnswer(Corp, 2019, "11013", "20200601000001", 140_000_000_000, 140_000_000_000);
+
+        // Plant a broken orig-xbrl for 2019.03 that has BS + Revenue but NO OperatingIncome.
+        var store = new MfHistoryStore(Folder, new SecretRedactor([]));
+        var brokenStatements = new DartOldParser.Statements("CFS",
+        [
+            new("BS", "ifrs-full_CurrentAssets", "유동자산", 2_000_000_000_000m),
+            new("BS", "ifrs-full_CurrentLiabilities", "유동부채", 800_000_000_000m),
+            new("IS", "ifrs-full_Revenue", "매출액", 900_000_000_000m)
+        ]);
+        store.WriteGzipAtomic(
+            DartOriginalReports.AnswerFile(Corp, "20190515000001"),
+            DartOldParser.ToAnswer(Corp, "20190515000001", 2019, DartOriginalReports.SourceOrigXbrl, brokenStatements, null, null, "11013"));
+
+        var (code, _) = await Run("filings");
+        Assert.Equal(BacktestCommandLine.ExitOk, code);
+
+        // On 2019-06-03 (after 2019.03 original filing, before 2020.06 correction): because broken orig-xbrl was
+        // skipped back to P3, PickLatest steps back cleanly to 2018.12 (complete 4 quarters = 460B) instead of
+        // picking 2019.03 without OperatingIncome and failing with MissingQuarters!
+        var day = new DateOnly(2019, 6, 3);
+        WriteMarketDay(day);
+        var result = new HistoryBuild(store, filingLagDays: 1, TextWriter.Null).BuildDay(day, null);
+        Assert.Single(result.Ranking);
+        Assert.Equal(460_000_000_000m, result.Ranking[0].Company.OperatingIncome.MedianKrw);
+        Assert.Equal(new DateOnly(2018, 12, 31), result.Companies.Single().LatestEnd);
+
+        var probe = FeedLookAheadProbe.Run(store, new MfHistoryStore(Path.Combine(_root, "probe-broken-orig"), new SecretRedactor([])), day, filingLagDays: 1);
+        Assert.True(probe.Same, probe.Difference);
+    }
+
+    [Fact]
+    public async Task FeedLookAheadProbe_PassesWithMissingQuarterAndFutureQuarterKnownFrom()
+    {
+        // Case A: FY2015 annual report without OperatingIncome (Quarter == null && QuarterKnownFrom == null).
+        // Case B: FY2016 annual report known on 2017-04-15 whose 3Q correction wasn't filed until 2017-06-01
+        //         (QuarterKnownFrom in the future relative to 2017-04-15 — must NOT leak the future date in report).
+        SeedCompany(
+        [
+            ("20160330000001", "사업보고서 (2015.12)", "20160330"),
+            ("20161114000001", "분기보고서 (2016.09)", "20161114"),
+            ("20170601000001", "[기재정정]분기보고서 (2016.09)", "20170601"),
+            ("20170330000001", "사업보고서 (2016.12)", "20170330")
+        ]);
+        // 2015.12 without OperatingIncome (only BS + Revenue)
+        var store = new MfHistoryStore(Folder, new SecretRedactor([]));
+        var noOpBody = """
+            {
+              "status": "000", "message": "정상",
+              "list": [
+                { "rcept_no": "20160330000001", "reprt_code": "11011", "bsns_year": "2015", "corp_code": "00000020", "sj_div": "BS", "account_id": "ifrs-full_CurrentAssets", "account_nm": "유동자산", "thstrm_amount": "2000000000000", "ord": "1", "currency": "KRW" },
+                { "rcept_no": "20160330000001", "reprt_code": "11011", "bsns_year": "2015", "corp_code": "00000020", "sj_div": "BS", "account_id": "ifrs-full_CurrentLiabilities", "account_nm": "유동부채", "thstrm_amount": "800000000000", "ord": "2", "currency": "KRW" },
+                { "rcept_no": "20160330000001", "reprt_code": "11011", "bsns_year": "2015", "corp_code": "00000020", "sj_div": "IS", "account_id": "ifrs-full_Revenue", "account_nm": "매출액", "thstrm_amount": "900000000000", "ord": "1", "currency": "KRW" }
+              ]
+            }
+            """;
+        Write(Path.Combine("raw", "dart", "fs", Corp, "2015-11011-CFS.json.gz"), Gzip(noOpBody));
+        WriteFsAnswer(Corp, 2016, "11014", "20170601000001", 120_000_000_000, 330_000_000_000);
+        WriteFsAnswer(Corp, 2016, "11011", "20170330000001", 460_000_000_000);
+
+        var (code, _) = await Run("filings");
+        Assert.Equal(BacktestCommandLine.ExitOk, code);
+
+        // Probe on 2016-07-01 (Case A: Quarter == null && QuarterKnownFrom == null).
+        var day2016 = new DateOnly(2016, 7, 1);
+        WriteMarketDay(day2016);
+        var probe2016 = FeedLookAheadProbe.Run(store, new MfHistoryStore(Path.Combine(_root, "probe-20160701"), new SecretRedactor([])), day2016, filingLagDays: 1);
+        Assert.True(probe2016.Same, probe2016.Difference);
+
+        // Probe on 2017-04-15 (Case B: 2016.12 annual known, 3Q corrected in future 2017-06-01 -> report must not leak 2017-06-01).
+        var day2017 = new DateOnly(2017, 4, 15);
+        WriteMarketDay(day2017);
+        var probe2017 = FeedLookAheadProbe.Run(store, new MfHistoryStore(Path.Combine(_root, "probe-20170415"), new SecretRedactor([])), day2017, filingLagDays: 1);
+        Assert.True(probe2017.Same, probe2017.Difference);
+        Assert.DoesNotContain("2017-06-01", probe2017.Full.Report ?? string.Empty, StringComparison.Ordinal);
+    }
+
     private sealed class FakeDart
     {
         public Dictionary<(string RceptNo, string ReprtCode), byte[]> Xbrl { get; } = [];

@@ -168,13 +168,13 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
 
             var filed = PointInTime.ValuesFiled(company.Filings!.Where(f => period.ReceiptNumbers.Contains(f.RceptNo)), answer.RceptNo);
             var apiIndex = reports.FindIndex(r => r.RceptNo == answer.RceptNo);
-            var earlierIndices = filed is { FromCorrection: true } && apiIndex >= 0
+            var candidateEarlier = filed is { FromCorrection: true } && apiIndex >= 0
                 ? Enumerable.Range(0, apiIndex)
                     .Where(i => reports[i].Filed < filed.Value.Filed && store.Exists(DartOriginalReports.AnswerFile(company.CorpCode, reports[i].RceptNo)))
                     .ToList()
                 : [];
 
-            if (earlierIndices.Count == 0)
+            if (candidateEarlier.Count == 0)
             {
                 var basic = Basic(reports) with
                 {
@@ -188,31 +188,24 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                 continue;
             }
 
-            // P2: emit each readable earlier version (from fetch --dart-orig) followed by the final API version.
-            // Unreadable reports before the first readable version stay attached to it (P3 wait); unreadable
-            // intermediate filings (e.g. attachment-only corrections without XBRL) stay with the already-known
-            // version before them so they do not pull a later correction prematurely into publicPeriods.
-            var versionIndices = earlierIndices.Append(apiIndex).ToList();
-            for (var k = 0; k < versionIndices.Count; k++)
+            // Pre-parse the API version and each earlier orig-xbrl version. If an orig-xbrl version is missing a
+            // required line (OperatingIncome or BalanceSheetSplit) that the API version has, treat it as unreadable
+            // and fall back to P3 rather than emitting a broken version that would poison the 4-quarter window.
+            var apiTemplate = WithValues(Basic(reports) with
             {
-                var idx = versionIndices[k];
-                var start = k == 0 ? 0 : idx;
-                var stop = k == versionIndices.Count - 1 ? reports.Count : versionIndices[k + 1];
-                var slice = reports.Skip(start).Take(stop - start).ToList();
-                if (k == versionIndices.Count - 1)
-                {
-                    var apiBasic = Basic(slice) with
-                    {
-                        FsDiv = answer.FsDiv,
-                        BsnsYear = answer.Year,
-                        ValuesRceptNo = answer.RceptNo,
-                        ValuesFiled = filed!.Value.Filed,
-                        ValuesFromCorrection = filed.Value.FromCorrection
-                    };
-                    result.Add(WithValues(apiBasic, answer.Body, deriveOperatingIncome: false));
-                    continue;
-                }
+                FsDiv = answer.FsDiv,
+                BsnsYear = answer.Year,
+                ValuesRceptNo = answer.RceptNo,
+                ValuesFiled = filed!.Value.Filed,
+                ValuesFromCorrection = filed.Value.FromCorrection
+            }, answer.Body, deriveOperatingIncome: false);
+            var apiHasOp = apiTemplate.Status == Status.Ok && apiTemplate.Income is not null && apiTemplate.Income.ContainsKey("OperatingIncome");
+            var apiHasCumOp = period.ReprtCode == "11014" && apiTemplate.Status == Status.Ok && apiTemplate.Cumulative is not null && apiTemplate.Cumulative.ContainsKey("OperatingIncome");
+            var apiHasSplit = apiTemplate.Status == Status.Ok && apiTemplate.BalanceSheetSplit == true;
 
+            var usableEarlier = new List<(int Index, FilingPeriod Parsed)>();
+            foreach (var idx in candidateEarlier)
+            {
                 var version = reports[idx];
                 var body = store.ReadGzip(DartOriginalReports.AnswerFile(company.CorpCode, version.RceptNo));
                 string? fsDiv = null;
@@ -221,7 +214,7 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                     fsDiv = json.RootElement.TryGetProperty("fs_div", out var f) ? f.GetString() : null;
                 }
 
-                var origBasic = Basic(slice) with
+                var parsed = WithValues(Basic([version]) with
                 {
                     FsDiv = fsDiv,
                     BsnsYear = answer.Year,
@@ -229,8 +222,39 @@ public sealed class DartFilings(MfHistoryStore store, AccountTable table, int fi
                     ValuesFiled = version.Filed,
                     ValuesFromCorrection = version.Correction,
                     Source = DartOriginalReports.SourceOrigXbrl
-                };
-                result.Add(WithValues(origBasic, body, deriveOperatingIncome: false));
+                }, body, deriveOperatingIncome: false);
+
+                var usable = parsed.Status == Status.NotKrw
+                    || (parsed.Status == Status.Ok
+                        && (!apiHasOp || (parsed.Income is not null && parsed.Income.ContainsKey("OperatingIncome")))
+                        && (!apiHasCumOp || (parsed.Cumulative is not null && parsed.Cumulative.ContainsKey("OperatingIncome")))
+                        && (!apiHasSplit || parsed.BalanceSheetSplit == true));
+                if (usable)
+                {
+                    usableEarlier.Add((idx, parsed));
+                }
+            }
+
+            if (usableEarlier.Count == 0)
+            {
+                result.Add(apiTemplate);
+                continue;
+            }
+
+            // P2: emit each usable earlier version (from fetch --dart-orig) followed by the final API version.
+            // Unreadable reports before the first usable version stay attached to it (P3 wait); unreadable
+            // intermediate filings (e.g. attachment-only corrections without XBRL) stay with the already-known
+            // version before them so they do not pull a later correction prematurely into publicPeriods.
+            var versionIndices = usableEarlier.Select(x => x.Index).Append(apiIndex).ToList();
+            for (var k = 0; k < versionIndices.Count; k++)
+            {
+                var idx = versionIndices[k];
+                var start = k == 0 ? 0 : idx;
+                var stop = k == versionIndices.Count - 1 ? reports.Count : versionIndices[k + 1];
+                var slice = reports.Skip(start).Take(stop - start).ToList();
+                result.Add(k == versionIndices.Count - 1
+                    ? apiTemplate with { Reports = slice }
+                    : usableEarlier[k].Parsed with { Reports = slice });
             }
         }
 
